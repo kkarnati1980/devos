@@ -1,6 +1,6 @@
 // M3.4-c3-a (docs/modules/M3.4.md, design note "The host service answers once and says when nothing started"): the host
 // service's socket side, asked by the real clients (`requestReview`, `requestTieBreak`) with fake model runners.
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { createConnection } from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -17,6 +17,13 @@ const PASS = { verdict: "PASS", sha: HEAD, summary: "ok", findings: [] };
 const later = () => Date.now() + 60_000;
 const error = (reason) => ({ status: "error", reason });
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+/** Waits for a state instead of a time a busy host may miss; a state that never comes fails the test. */
+const reached = async (what, cond) => { for (const end = Date.now() + 20_000; !cond(); await wait(5)) assert.ok(Date.now() < end, `never reached: ${what}`); };
+
+// A test that fails before its own `close` would leave its server listening; the process then never ends, and the failure is
+// never shown (a CI run hung 24 minutes on that). So every service still open is closed after each test.
+const open = new Set();
+afterEach(() => { for (const close of open) close(); });
 
 async function service(over = {}) {
   const s = { runs: [], logs: [] };
@@ -30,8 +37,12 @@ async function service(over = {}) {
     },
     log: (l) => s.logs.push(l), ...rest,
   });
+  const socks = new Set();
+  s.server.on("connection", (c) => { socks.add(c); c.on("close", () => socks.delete(c)); });
   await new Promise((r) => s.server.listen(s.path, r));
-  s.close = () => new Promise((r) => s.server.close(() => { rmSync(dir, { recursive: true, force: true }); r(); }));
+  const drop = () => { for (const c of socks) c.destroy(); s.server.close(); rmSync(dir, { recursive: true, force: true }); };
+  open.add(drop);
+  s.close = () => new Promise((r) => s.server.close(() => { open.delete(drop); rmSync(dir, { recursive: true, force: true }); r(); }));
   return s;
 }
 /** Sends raw bytes and returns all that comes back. */
@@ -68,7 +79,7 @@ test("a service with no free place starts nothing and says so; a place is free a
   let release;
   const s = await service({ concurrency: 1, review: () => new Promise((r) => { release = () => r({ usage: U, verdict: PASS }); }) });
   const first = requestReview(s.path, REQ, { deadlineAt: later() });
-  while (!release) await wait(5);
+  await reached("the first run started", () => release);
   assert.deepEqual(await requestTieBreak(s.path, TB, { deadlineAt: later() }), error("not_sent"));
   assert.equal(s.runs.length, 1);
   release();
@@ -111,8 +122,8 @@ test("a run is stopped at its limit and when its client goes away; an answer tha
   assert.equal((await requestReview(slow.path, REQ)).status, "verdict");
   await slow.close();
   const left = await service({ review: (_q, o) => until(o) });
-  assert.equal((await requestReview(left.path, REQ, { timeoutMs: 30 })).reason, "timeout");
-  while (!left.signal.aborted) await wait(5);
+  assert.equal((await requestReview(left.path, REQ, { timeoutMs: 500 })).reason, "timeout");
+  await reached("the run of a client that left is stopped", () => left.signal?.aborted);
   await left.close();
 });
 
@@ -138,25 +149,29 @@ test("a deadline that passes while the runner prepares: it is told not to start,
   await s.close();
   // A client that left right after its line: the model is not started for it either.
   let may;
-  const left = await service({ review: async (_q, o) => { await wait(20); may = o.mayStart(); throw new NotStarted(); } });
+  const left = await service({ review: async (_q, o) => { await reached("the client is seen as gone", () => o.signal.aborted); may = o.mayStart(); throw new NotStarted(); } });
   const c = createConnection(left.path);
   c.resume();
   await new Promise((r) => c.on("connect", r));
   c.end(`${JSON.stringify(REQ)}\n`);
   await new Promise((r) => c.on("close", r));
-  while (may === undefined) await wait(5);
+  await reached("the runner asked", () => may !== undefined);
   assert.equal(may, false);
   await left.close();
 });
 
 test("only one whole, well-formed line is a request; anything else starts nothing", async () => {
-  const s = await service({ ioTimeoutMs: 60 });
+  const s = await service();
   const line = JSON.stringify(REQ);
   const refused = '{"ok":false,"error":"bad_request"}\n';
   for (const bytes of ["\n", "{}\n", `${line}\n${line}\n`, `${line}\nx`, `${JSON.stringify({ ...REQ, kind: "challenge" })}\n`, `${JSON.stringify({ ...REQ, extra: 1 })}\n`, `${line.replace('"kind"', '"kind":"review","kind"')}\n`, `${JSON.stringify({ ...REQ, head: "../x" })}\n`, Buffer.from([0xff, 0x0a])]) {
     assert.equal(await raw(s.path, bytes), refused, String(bytes).slice(0, 60));
   }
-  assert.equal(await raw(s.path, line), "", "a line that never ends is cut at the time limit");
+  // Its own service: the short limit must not also have to hold for the large requests on a busy host.
+  const brief = await service({ ioTimeoutMs: 60 });
+  assert.equal(await raw(brief.path, line), "", "a line that never ends is cut at the time limit");
+  assert.equal(brief.runs.length, 0);
+  await brief.close();
   assert.equal(await raw(s.path, "x".repeat(MAX_REQUEST_BYTES + 1)), refused);
   assert.equal(s.runs.length, 0);
   // The largest tie-break the client's rules allow is read whole.
