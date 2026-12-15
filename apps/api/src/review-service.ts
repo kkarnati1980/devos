@@ -279,18 +279,18 @@ export class ReviewService {
   /** c2-b-1's `enqueue`: what to review is read first, then the run is started, then its job is added. */
   private async enqueue(req: ReviewRunRequest, jobKey: string): Promise<void> {
     const request = await this.requestOf(req);
+    // c1's own rules, asked before the run starts: a run ended by a bad request would use up this head's one review. Not
+    // asked when a lost job is added again: its run may only have to answer from its log.
+    if (request !== null) { try { parseReviewRequest({ projectSlug: "any", ...request }); } catch { throw new ReviewServiceError("review-forge_bad_commit"); } }
     const { runId } = await this.deps.log.startRun(req, jobKey, this.deps.limits[req.kind]);
     // From here on the run is open and in the log: if the job cannot be added now, the tick adds it.
     await this.addJob(req, jobKey, runId, request);
   }
 
-  private async requestOf(req: ReviewRunRequest): Promise<unknown> {
+  private async requestOf(req: ReviewRunRequest): Promise<{ base: string; head: string; contract: string; kind: "review" } | null> {
     if (req.kind === "tie-break") return null; // its port reads the round itself
     const { base, contract } = await this.forge("forge", () => this.deps.forge.commit({ projectId: req.projectId, prNumber: req.prNumber }, req.head));
-    const request = { base, head: req.head, contract, kind: "review" };
-    // c1's own rules, asked before the run starts: a run ended by a bad request would use up this head's one review.
-    try { parseReviewRequest({ projectSlug: "any", ...request }); } catch { throw new ReviewServiceError("review-forge_bad_commit"); }
-    return request;
+    return { base, head: req.head, contract, kind: "review" };
   }
 
   private async addJob(req: ReviewRunRequest, jobKey: string, runId: string, request: unknown): Promise<void> {

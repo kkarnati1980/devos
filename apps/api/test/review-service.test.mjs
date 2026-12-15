@@ -75,7 +75,12 @@ test("a run whose job was never added, or was lost, gets its job from the next t
   assert.equal((await h.service.tick()).jobsChecked, 1);
   const runId = h.queue.jobs.get(key).data.runId;
   assert.deepEqual([...h.runs.runs.keys()], [runId]);
-  // Redis loses the job after the call was paid: the job that comes back answers from the run's log.
+  // Redis loses the job: it comes back even when the forge now names a commit that no new review would start with.
+  h.queue.jobs.clear();
+  const { commit } = h.deps.forge;
+  h.deps.forge.commit = async () => ({ base: sha("a"), contract: "" });
+  assert.equal((await h.service.tick()).jobsChecked, 1);
+  h.deps.forge.commit = commit;
   h.queue.jobs.clear();
   await h.service.tick();
   await h.queue.deliver(key);
