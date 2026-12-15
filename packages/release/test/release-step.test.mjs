@@ -67,6 +67,11 @@ test("AT4: a proven main goes to preview before any module gets the turn; the te
   assert.deepEqual(at({ sha: A, status: "running", attempts: 1 }), { step: "wait", for: "preview", sha: A });
   assert.deepEqual(at({ sha: A, status: "failed", attempts: 1 }), { step: "deploy", sha: A });
   assert.deepEqual(at({ sha: A, status: "succeeded", attempts: 1 }), { step: "test", module: "b", sha: B });
+  // Two new submissions were granted (attempts count from there), and the module is merged again: b goes on after it.
+  const after = [modules[0], mod("b", { head: B, dependsOn: ["a"] })];
+  const granted = (preview) => releaseStep(project({ main, modules: after, preview, results: { [A]: GREEN } }));
+  assert.deepEqual(granted({ sha: A, status: "failed", attempts: 0 }), { step: "deploy", sha: A });
+  assert.deepEqual(granted({ sha: A, status: "succeeded", attempts: 1 }), { step: "test", module: "b", sha: B });
   for (const name of ["tests", "review", "readiness"]) {
     for (const v of ["none", "running", "red"]) assert.notEqual(at(null, { ...GREEN, [name]: v }).step, "deploy");
   }
