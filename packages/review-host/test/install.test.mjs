@@ -177,7 +177,7 @@ test("whatever fails before the switch leaves the running service as it was, and
     ["key-anthropic", key("anthropic", "fake_value_0123456789", 0o644)],
     ["key-github", key("github", "\n", 0o600)],
     ["accounts", (h) => { h.users = {}; h.fail = (c) => c.startsWith("useradd"); }],
-    ["accounts", (h) => { h.fail = (c) => { assert.doesNotMatch(c, /^useradd/); return c.startsWith("getent passwd"); }; }],
+    ["accounts", (h) => { h.fail = (c) => c.startsWith("getent passwd"); }],
     ["config", (h) => { h.users["devos-reviewer"] = "devos-reviewer:x:0:0::/:/bin/sh\n"; }],
     ["codex", (h) => { h.fail = (c) => c.startsWith("cp "); }],
     ["apparmor", (h) => { h.fail = (c) => c.startsWith("apparmor_parser"); }],
@@ -189,6 +189,8 @@ test("whatever fails before the switch leaves the running service as it was, and
     h.calls.length = 0;
     await refused(h.install(B), reason, "unchanged");
     assert.equal(h.calls.filter((c) => c.startsWith("systemctl")).length, 0, reason);
+    // A lookup that fails is not an account that is missing.
+    if (h.users["devos-reviewer"]) assert.equal(h.calls.filter((c) => c.startsWith("useradd")).length, 0, reason);
     assert.deepEqual([h.current(), h.running, h.loaded], [`builds/${A}`, A, `unit of ${A}`], reason);
     assert.ok(h.state().builds.includes(A), reason);
     if (reason !== "links") assert.deepEqual([h.state().builds, h.state().codex], [[A], [A]], reason);
