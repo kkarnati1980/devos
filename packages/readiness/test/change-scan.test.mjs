@@ -100,6 +100,8 @@ test("AT12: a manifest or lockfile that the scan does not read is a finding", as
     for (const x of [r.audit, r.licences]) assert.deepEqual(x.findings.map((f) => [f.rule, f.file]), [["manifest_not_scanned", file]]);
   }
   assert.equal((await deps(project({ select: ["SM-14"], steps: [(s) => s.put("web/package.json", '{"type":"module","dependencies":{}}')] }))).audit.ok, true);
+  const linked = await deps(project({ select: ["SM-14"], steps: [(s) => { s.put("web/real.json", '{"dependencies":{"minimist":"0.0.8"}}'); symlinkSync("real.json", join(s.dir, "web/package.json")); }] }));
+  assert.deepEqual(linked.audit.findings.map((f) => [f.rule, f.file]), [["manifest_not_scanned", "web/package.json"]]);
   const none = await deps(project({ select: ["SM-14"], steps: [(s) => s.drop("package-lock.json")] }));
   assert.deepEqual(said(none.audit), [["lockfile_missing", undefined]]);
 });
@@ -127,6 +129,11 @@ test("AT12: a lockfile that leaves a package out or holds another version than w
   const named = await out({ "node_modules/fsevents": entry("fsevents@2.3.3", { dependencies: { minimist: "https://registry.npmjs.org/mkdirp/-/mkdirp-0.5.1.tgz" } }), [mini]: patched }, ({ pkg, lock }) => { pkg.dependencies = { fsevents: "2.3.3" }; lock.packages[""].dependencies = pkg.dependencies; });
   assert.deepEqual(named, [["not_from_registry", "minimist for fsevents@2.3.3"]]);
   assert.equal((await out({ [mk]: mkdirp, [mini]: old }, only))[0][0], "critical_vulnerability");
+  // npm takes what sits under the name, also another package, if its version fits; `*` takes a prerelease.
+  const stand = { ...entry("minimist@0.0.8"), name: "minimist" }, named2 = ({ pkg, lock }) => { pkg.dependencies = { fsevents: "2.3.3", x: "npm:minimist@0.0.8" }; lock.packages[""].dependencies = pkg.dependencies; };
+  const asks = (x) => ({ "node_modules/fsevents": entry("fsevents@2.3.3", { dependencies: { x } }), "node_modules/x": stand });
+  assert.equal((await out(asks("^0.0.8"), named2))[0][0], "critical_vulnerability");
+  for (const x of ["^1.0.0", "npm:mkdirp@*"]) assert.deepEqual(await out(asks(x), named2), [["lockfile_out_of_sync", "x for fsevents@2.3.3"]], x);
   assert.deepEqual(await out({ [mk]: mkdirp, [mini]: patched }, (x) => { only(x); x.pkg.overrides = { minimist: "^1.2.8" }; }), []);
   assert.deepEqual(await out({ [mk]: mkdirp, [mini]: patched }, (x) => { only(x); x.pkg.overrides = { mkdirp: { minimist: "^1.2.8" } }; }), [["override_not_read", "mkdirp"]]);
 });
@@ -183,7 +190,7 @@ test("AT6, AT13: a migration that the last release could not live with fails SM-
   const cases = {
     "DROP TABLE a;": "drop_object", "-- note\rDROP TABLE a;": "drop_object", "\uFEFFDROP TABLE a;": "drop_object",
     "DO $$ BEGIN DROP TABLE a; END $$;": "do_block", "-- sm06: contract nothing uses this any more\nDROP TABLE a;": "drop_object",
-    "SELECT $\u00e9$ ' $\u00e9$; DROP TABLE a; -- '": "unreadable_quoting", "SELECT E'a'\n'\\'' ; DROP TABLE a; --'": "unreadable_quoting", "SELECT 1 AS \u00e9$x$; DROP TABLE a; --$x$": "unreadable_quoting", "SET standard_conforming_strings=off; SELECT '\\''; DROP TABLE a; --'": "unreadable_quoting",
+    "SELECT $\u00e9$ ' $\u00e9$; DROP TABLE a; -- '": "unreadable_quoting", "SELECT E'a'\n'\\'' ; DROP TABLE a; --'": "unreadable_quoting", "SELECT 1 AS \u00e9$x$; DROP TABLE a; --$x$": "unreadable_quoting", "SELECT \u00e9E'\\'; DROP TABLE a; --'": "unreadable_quoting", "SET standard_conforming_strings=off; SELECT '\\''; DROP TABLE a; --'": "unreadable_quoting",
   };
   for (const [text, rule] of Object.entries(cases)) {
     const r = await sql(project({ select: ["SM-06"], steps: [(s) => s.put("migrations/001.sql", text)] }));
@@ -191,7 +198,9 @@ test("AT6, AT13: a migration that the last release could not live with fails SM-
   }
   const nested = await sql(project({ select: ["SM-06"], steps: [(s) => s.put("db/Migrations/1/up.SQL", "DROP TABLE a;"), (s) => { s.put("migrations/README.md", "x"); s.put("migrations/002.mjs", "x"); s.put("migrations/003.sql", Buffer.from([0x44, 0xff])); symlinkSync("/etc/passwd", join(s.dir, "migrations/004.sql")); }] }));
   assert.deepEqual(rules(nested).sort(), [["drop_object", "db/Migrations/1/up.SQL"], ["not_plain_sql", "migrations/002.mjs"], ["not_plain_sql", "migrations/003.sql"], ["not_plain_sql", "migrations/004.sql"]]);
-  assert.equal((await sql(project({ select: ["SM-06"], steps: [(s) => s.put("migrations/001.sql", "CREATE TABLE a (id int);\r\nALTER TABLE a ADD b text;")] }))).ok, true);
+  const linked = await sql(project({ select: ["SM-06"], steps: [(s) => { s.put("db/sql/001.sql", "DROP TABLE a;"); symlinkSync("db/sql", join(s.dir, "migrations")); }] }));
+  assert.deepEqual(rules(linked), [["not_plain_sql", "migrations"]]);
+  assert.equal((await sql(project({ select: ["SM-06"], steps: [(s) => s.put("migrations/001.sql", "SET standard_conforming_strings = on;\nCREATE TABLE a (id int);\r\nALTER TABLE a ADD b text;")] }))).ok, true);
 });
 
 test("AT13: only what the last release did not have is judged, and a declared contract step is passed on", async () => {

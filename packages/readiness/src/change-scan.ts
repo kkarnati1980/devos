@@ -129,11 +129,12 @@ function nearest(byKey: ReadonlyMap<string, Locked>, from: string, name: string)
 /** Whether a locked package is what a manifest asked for; null when it asks for something that is not in the registry. */
 function satisfies(need: Need, p: Locked): boolean | null {
   const alias = /^npm:((?:@[^/@]+\/)?[^@]+)(?:@(.*))?$/s.exec(need.spec);
-  const name = alias?.[1] ?? need.name, range = (alias ? alias[2] ?? "*" : need.spec).trim();
+  const name = alias?.[1], range = (alias ? alias[2] ?? "*" : need.spec).trim();
   const valid = semver.validRange(range, { loose: true });
   if (valid === null && !/^[a-z][\w.-]*$/i.test(range)) return null; // not a range, and not a tag such as `latest`
   // npm itself keeps a peer that does not fit, with a warning: what is locked is what is installed, and it is scanned.
-  return need.peer || p.name === name && (valid === null || semver.satisfies(p.version, valid, { loose: true }));
+  // Only a spec that names another package asks for that one; else npm takes what sits under the name, if its version fits.
+  return need.peer || ((alias === null || p.name === name) && (valid === null || valid === "*" || valid === "" || semver.satisfies(p.version, valid, { loose: true })));
 }
 
 interface DepsCheck {
@@ -159,7 +160,7 @@ export async function dependencyScan(src: SourceInput, tools: DependencyTools): 
     await eachBlob(src, [...new Set([pkgFile, lockFile, ...manifests].flatMap((f) => (f ? [f.id] : [])))], (id, b) => { bytes.set(id, Buffer.from(b)); });
     const read = (f: Entry | undefined): unknown => json(f && bytes.get(f.id));
 
-    const findings: Finding[] = files.filter((f) => OTHER_MANIFEST.test(basename(f.path)) || /\/package-lock\.json$/i.test(f.path)).map((f) => at("manifest_not_scanned", f));
+    const findings: Finding[] = files.filter((f) => OTHER_MANIFEST.test(basename(f.path)) || /\/package-lock\.json$/i.test(f.path) || (f.mode === "120000" && basename(f.path) === "package.json")).map((f) => at("manifest_not_scanned", f));
     for (const f of manifests) {
       const p = read(f);
       if (!isObj(p) || DEP_FIELDS.some((d) => p[d] !== undefined && !(isObj(p[d]) && Object.keys(p[d]).length === 0))) findings.push(at("manifest_not_scanned", f));
@@ -250,7 +251,7 @@ const results = JSON.parse(readFileSync(dir, "utf8")).map((sql) => {
   const r = checkSql(sql);
   const refused = r.refused.map((x) => x.rule);
   // Ways to make Postgres end a quote elsewhere than these rules do.
-  if (/\\$[^\\s$'"]*[^\\x00-\\x7f][^\\s$'"]*\\$|[^\\x00-\\x7f]\\$|standard_conforming_strings/i.test(sql) || (/\\bE'/i.test(sql) && /'[ \\t]*(--[^\\n]*)?\\n\\s*'/.test(sql))) refused.push("unreadable-quoting");
+  if (/\\$[^\\s$'"]*[^\\x00-\\x7f][^\\s$'"]*\\$|[^\\x00-\\x7f](\\$|E')|standard_conforming_strings(?!\\s*(=|\\bto\\b)\\s*'?(on|true)\\b)/i.test(sql) || (/\\bE'/i.test(sql) && /'[ \\t]*(--[^\\n]*)?\\n\\s*'/.test(sql))) refused.push("unreadable-quoting");
   if (statements(sql).some((s) => /^DO\\b/i.test(s.text))) refused.push("do-block");
   return { refused: [...new Set(refused)], allowed: [...new Set(r.allowed.map((x) => x.rule))] };
 });
@@ -263,7 +264,7 @@ writeFileSync(out, JSON.stringify(results));`;
 export async function migrationScan(src: SourceInput, since: string | null, migrationsCheck: string): Promise<MigrationScan> {
   const files = await tree(src);
   const before = new Set((since === null ? [] : await tree({ ...src, sha: since })).map((f) => `${f.id} ${f.path}`));
-  const fresh = files.filter((f) => MIGRATIONS.test(f.path) && !BESIDES.test(basename(f.path)) && !before.has(`${f.id} ${f.path}`));
+  const fresh = files.filter((f) => MIGRATIONS.test(f.mode === "120000" ? `${f.path}/` : f.path) && !BESIDES.test(basename(f.path)) && !before.has(`${f.id} ${f.path}`));
   const dir = mkdtempSync(join(tmpdir(), "s6-migrations-"));
   try {
     const findings: Finding[] = [], contracts: Finding[] = [], sqlFiles: Entry[] = [];
