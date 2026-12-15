@@ -16,6 +16,8 @@ export interface SourceInput {
   sha: string;
   /** The deadline of each program (default 5 minutes). */
   timeoutMs?: number;
+  /** The most a scan may write to the disk, in bytes (default and ceiling `MAX_WRITTEN`). */
+  maxWritten?: number;
 }
 
 /** Findings kept per check; `total` always says how many there were. */
@@ -75,12 +77,23 @@ async function tree(src: SourceInput): Promise<Entry[]> {
 const shown = (path: string): string => Buffer.from(path, "latin1").toString("utf8");
 
 const MAX_BATCH = 32 * 1024 * 1024;
-/** Gives each blob's raw bytes, as git stores them: no attribute, filter or line-ending rule of the app plays a part. */
-async function eachBlob(src: SourceInput, ids: readonly string[], use: (id: string, bytes: Buffer) => void): Promise<number> {
+/** The most that one scan writes to the host's disk. A small clone can hold far more than its size. */
+export const MAX_WRITTEN = 2 * 1024 ** 3;
+/** Throws once `timeoutMs` is over: writing has its own deadline, like each program. */
+function deadline({ timeoutMs = TIMEOUT_MS }: SourceInput): () => void {
+  const until = performance.now() + timeoutMs;
+  return () => { if (performance.now() > until) failed("the files could not be written in time"); };
+}
+/**
+ * Gives each blob's raw bytes, as git stores them: no attribute, filter or line-ending rule of the app plays a part.
+ * `written`: what `use` will write for a blob of that size; over the limit in all, nothing is read or written.
+ */
+async function eachBlob(src: SourceInput, ids: readonly string[], use: (id: string, bytes: Buffer) => void, written: (id: string, size: number) => number = () => 0): Promise<number> {
   if (ids.length === 0) return 0;
   const sizes = (await git(src, ["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"], { input: `${ids.join("\n")}\n` })).toString("utf8").trim().split("\n").map((l) => l.split(" "));
   if (sizes.length !== ids.length) failed("git cat-file left an object out");
   const blobs = sizes.map(([id, type, size], i) => (id !== undefined && id === ids[i] && type !== "missing" && type !== undefined ? { id, type, size: Number(size) } : failed("an object is missing from the clone"))).filter((b) => b.type === "blob");
+  if (blobs.reduce((sum, b) => sum + written(b.id, b.size), 0) > Math.min(src.maxWritten ?? MAX_WRITTEN, MAX_WRITTEN)) failed("the files are too large to scan");
   for (let i = 0; i < blobs.length;) {
     const batch: typeof blobs = [];
     let bytes = 0;
@@ -111,6 +124,29 @@ async function notAsStored(src: SourceInput, files: Entry[]): Promise<Finding[]>
   return [...files.filter((f) => f.mode === "160000").map((f) => at("submodule", f)), ...files.filter((f) => /(^|\/)\.gitattributes$/i.test(f.path) && rewrites.has(f.id)).map((f) => at("rewritten_on_checkout", f))];
 }
 
+/**
+ * Private keys, by DevOS's own rule, beside gitleaks's. Gitleaks reads from a BEGIN line to the next END or BEGIN line and
+ * drops what it read when the word "false" is in it, so a line of code before a key could hide the key. Here each BEGIN
+ * line is judged by what follows it up to the next marker: a run of 40 base64 characters, also when the key is written
+ * as a string with `\\n`, quotes or pluses between its lines. Returns the line of each.
+ */
+function privateKeys(bytes: Buffer): number[] {
+  if (!bytes.includes("PRIVATE KEY")) return [];
+  const s = bytes.toString("latin1");
+  const lines: number[] = [];
+  let line = 1, counted = 0;
+  for (const m of s.matchAll(/-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----/gi)) {
+    const from = m.index + m[0].length;
+    const next = /KEY(?: BLOCK)?-----/gi;
+    next.lastIndex = from;
+    const end = next.exec(s)?.index;
+    if (end === undefined || !/[A-Za-z0-9/=]{40}/.test(s.slice(from, end).replace(/\\[nrt]|[\s"'`+,\\]/g, ""))) continue;
+    for (; counted < m.index; counted++) if (s.charCodeAt(counted) === 10) line += 1;
+    lines.push(line);
+  }
+  return lines;
+}
+
 /** The few endings that some of gitleaks's rules ask for; none of them is on its list of paths to skip. */
 const RULE_ENDING = /(nuget\.config|\.(?:tf|hcl|php|ya?ml|p12|pfx))$/i;
 
@@ -133,20 +169,28 @@ export async function secretScan(src: SourceInput, gitleaks: string): Promise<Sc
     const log = await git(src, ["log", "-z", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--diff-merges=first-parent", "--full-history", "--root", "--format=", src.sha]);
     for (const m of log.toString("latin1").matchAll(/:\d{6} \d{6} [0-9a-f]{40} ([0-9a-f]{40}) [A-Z]\d*\0([^\0]+)\0/g)) if (names.has(m[1]!)) add(m[1]!, m[2]!);
     for (const f of files) if (f.mode !== "160000") add(f.id, f.path);
+    const endingsOf = (id: string): Set<string> => {
+      const endings = new Set([...names.get(id)!].map((n) => RULE_ENDING.exec(n)?.[1]?.toLowerCase()).filter((e) => e !== undefined));
+      return endings.size === 0 ? new Set([".txt"]) : endings;
+    };
     /** The line on which each piece begins. */
     const starts = new Map<string, number[]>();
+    const keys = new Map<string, number[]>();
+    const inTime = deadline(src);
     const count = await eachBlob(src, [...names.keys()], (id, bytes) => {
-      const endings = new Set([...names.get(id)!].map((n) => RULE_ENDING.exec(n)?.[1]?.toLowerCase()).filter((e) => e !== undefined));
-      if (endings.size === 0) endings.add(".txt");
+      const endings = endingsOf(id);
+      const found = privateKeys(bytes);
+      if (found.length > 0) keys.set(id, found);
       const lines: number[] = [];
       for (let from = 0, line = 1; ; from += STEP) {
+        inTime();
         lines.push(line);
         for (const e of endings) writeFileSync(join(blobs, `${id}-${lines.length - 1}${e.startsWith(".") ? "" : "."}${e}`), Buffer.concat([Buffer.alloc(LEAD, "\n"), bytes.subarray(from, from + PIECE)]), { flag: "wx" });
         if (from + PIECE >= bytes.length) break;
         for (const b of bytes.subarray(from, from + STEP)) if (b === 10) line += 1;
       }
       starts.set(id, lines);
-    });
+    }, (id, size) => (Math.ceil(Math.max(0, size - PIECE) / STEP) + 1) * (LEAD + PIECE) * endingsOf(id).size);
     if (count === 0 && files.some((f) => f.mode !== "160000")) failed("no file of the commit was read");
     const r = await run(gitleaks, [
       "dir", blobs, "--config", config, "--gitleaks-ignore-path", none, "--ignore-gitleaks-allow", "--redact=100", "--no-banner", "--no-color",
@@ -158,11 +202,13 @@ export async function secretScan(src: SourceInput, gitleaks: string): Promise<Sc
     if ((r.code === LEAKS) !== found.length > 0) failed("gitleaks's report does not match its exit code");
     const now = new Map(files.map((f) => [f.id, f.path]));
     const seen = new Map<string, Finding>(); // pieces overlap, and one version can have several names
+    const place = (id: string): Pick<Entry, "path" | "id"> => ({ path: now.get(id) ?? [...names.get(id)!][0] ?? "", id });
+    for (const [id, lines] of keys) for (const line of lines) seen.set(`private-key ${id} ${line}`, { ...at("private-key", place(id)), line });
     for (const f of found) {
       const [, id, piece] = /([0-9a-f]{40})-(\d+)[^/]*$/.exec(f.File) ?? failed("gitleaks named a file that it was not given");
       const first = starts.get(id!)?.[Number(piece)] ?? failed("gitleaks named a file that it was not given");
       const line = f.StartLine > LEAD ? first + f.StartLine - LEAD - 1 : null; // null: the rule looks at the name only
-      seen.set(`${f.RuleID} ${id} ${line}`, { ...at(f.RuleID, { path: now.get(id!) ?? [...names.get(id!)!][0] ?? "", id: id! }), line });
+      seen.set(`${f.RuleID} ${id} ${line}`, { ...at(f.RuleID, place(id!)), line });
     }
     return result("F1-1", [...await notAsStored(src, files), ...seen.values()]);
   } catch (e) {
@@ -202,13 +248,15 @@ export async function rawClientScan(src: SourceInput, floorCheck: string): Promi
       else byId.set(f.id, [...(byId.get(f.id) ?? []), f]);
     }
     // No link is written, so nothing here leads out of `work`.
+    const inTime = deadline(src);
     await eachBlob(src, [...byId.keys()], (id, bytes) => {
       for (const f of byId.get(id)!) {
+        inTime();
         const to = join(work, shown(f.path));
         mkdirSync(dirname(to), { recursive: true });
         writeFileSync(to, bytes, { flag: "wx" });
       }
-    });
+    }, (id, size) => size * byId.get(id)!.length);
     const r = await run(process.execPath, ["--input-type=module", "-e", CHECK, work, report, floorCheck], { timeoutMs: src.timeoutMs });
     if (r.code !== 0 || !existsSync(report)) failed("floor-check did not finish");
     const { fails } = JSON.parse(readFileSync(report, "utf8")) as { fails: string[] };
