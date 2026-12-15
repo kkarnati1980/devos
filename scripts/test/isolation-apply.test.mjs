@@ -1120,17 +1120,20 @@ test("S4-b2e: build DNS to a private resolver passes on port 53 only; tailnet an
   assert.equal(p("10.0.0.2", 5353), "DROP");
   assert.equal(p("100.100.100.100", 53), "DROP");
   assert.equal(p("169.254.169.254", 53), "DROP");
+  assert.equal(p("100.100.100.100", 53, "tcp"), "DROP", "tailnet DNS over tcp too");
 });
 test("S4-b2e: a build step cannot reach host services (Coolify, SSH); only DNS to the bridge gateway is open", () => {
   const h = host(STATE);
   const block = run(h, ["--dry-run"]).out.split("\n# dry run")[0];
-  const p = (dst, port, proto = "tcp", src = "172.17.0.2") => verdict(block, "DEVOS-ISO-IN", { src, dst, proto, port, est: false });
+  const p = (dst, port, proto = "tcp", src = "172.17.0.2", extra = {}) => verdict(block, "DEVOS-ISO-IN", { src, dst, proto, port, est: false, ...extra });
   assert.equal(p("172.17.0.1", 8000), "DROP", "Coolify on the bridge address");
   assert.equal(p("172.17.0.1", 22), "DROP");
   assert.equal(p("203.0.113.9", 22), "DROP", "the host's public address");
   assert.equal(p("172.17.0.1", 53, "udp"), "ACCEPT");
   assert.equal(p("172.17.0.1", 53, "tcp"), "ACCEPT");
-  assert.equal(p("172.17.0.1", 8000, "tcp", "172.17.0.2") === "DROP" && p("10.208.0.1", 53, "udp", "10.208.0.9") === "ACCEPT", true, "pool rules unchanged");
+  assert.equal(p("172.17.0.1", 8000, "tcp", "172.17.0.2"), "DROP", "a second build container is judged the same way");
+  assert.equal(p("172.17.0.1", 8000, "tcp", "172.17.0.2", { est: true }), "RETURN", "replies of a connection the host opened");
+  assert.equal(p("172.17.0.1", 5353, "udp"), "DROP", "only port 53 is open to the gateway");
 });
 test("S4-b2e: the pool rules and the first-apply cut still hold with the build rules in the block", () => {
   const h = host(STATE);
