@@ -2496,5 +2496,10 @@ test("v6-2-i-b: the paused event is tried a second time when its first append fa
   store.appendEvent = async (e) => { if (e.payload.paused && failed++ === 0) throw new Error("store-down"); return append(e); };
   assert.deepEqual(await pausedInFlight(store, async () => VERDICT), { status: "paused" });
   assert.equal(failed, 2);
-  assert.deepEqual(statusesOf(store), [[1, "review-calling"], [2, "review-not-called"]]);
+  // The same on a resumed run, where the event follows that delivery's own marker.
+  store.paused.delete(PID);
+  failed = 0;
+  assert.deepEqual(await pausedInFlight(store, async () => VERDICT), { status: "paused" });
+  assert.equal(failed, 2);
+  assert.deepEqual(statusesOf(store), [[1, "review-calling"], [2, "review-not-called"], [3, "review-calling"], [4, "review-not-called"]]);
 });
