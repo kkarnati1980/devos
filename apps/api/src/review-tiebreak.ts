@@ -58,9 +58,13 @@ export function verdictAsRulings(v: Verdict): TieBreakRuling[] {
   });
 }
 
-/** The disputes of one tie-break: each finding as the stored verdict has it, with the Builder's reason from the log. */
-async function disputesOf(p: TieBreakPorts, pr: PrRef, req: ReviewRunRequest, tb: NonNullable<ReviewRunRequest["tieBreak"]>): Promise<Dispute[]> {
+/**
+ * The disputes of one tie-break: each finding as the stored verdict has it, with the Builder's reason from the log. Null
+ * when the round already has its ruling (KK's retry of an earlier attempt stored it while this one waited).
+ */
+async function disputesOf(p: TieBreakPorts, pr: PrRef, req: ReviewRunRequest, tb: NonNullable<ReviewRunRequest["tieBreak"]>): Promise<Dispute[] | null> {
   const [stored, entries] = await Promise.all([p.run.verdictAt(pr.projectId, req.head, tb.round), p.log.roundEntries(pr, tb.round)]);
+  if (entries.some((e) => e.kind === "ruling")) return null;
   const findings = (stored as Verdict | null)?.findings;
   if (!Array.isArray(findings)) throw new Error("review-tiebreak-no_verdict");
   return tb.findings.map((finding) => {
@@ -92,6 +96,8 @@ export function tieBreakDeps(p: TieBreakPorts, req: ReviewRunRequest): ReviewRun
       return p.run.slugOf(id);
     },
     call: async (r, opts): Promise<ReviewCallResult> => {
+      // Nothing is left to rule on: the run ends without a call and without a bill.
+      if (disputes === null) return { status: "error", reason: "refused" };
       const out = await p.call({ projectSlug: r.projectSlug, base: r.base, head: r.head, contract: r.contract, kind: "tie-break", round: tb.round, disputes }, opts);
       if (out.status === "rulings") return { status: "verdict", verdict: rulingsAsVerdict(r.head, tb.round, out.rulings), usage: out.usage };
       return out.reason === "bad_rulings" ? { status: "error", reason: "bad_verdict", usage: out.usage } : out;

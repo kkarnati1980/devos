@@ -213,7 +213,7 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown, deli
     const extra: NoticeInput[] = [];
     if (result.unstored && job.saved === undefined) {
       try { await deps.save({ saved: { unstored: result.unstored } }); } catch {
-        extra.push(notice(pr, `Paid review verdict at risk for pull request ${req.prNumber}`, `Run ${runId}: the verdict could not be saved with the job. It is lost if the run's own record failed as well.`));
+        extra.push(notice(pr, `Paid answer at risk for pull request ${req.prNumber}`, `Run ${runId}: the reviewer's answer could not be saved with the job. It is lost if the run's own record failed as well.`));
       }
     }
     return defer(deps, job, delivery, result.reason, extra);
@@ -248,7 +248,7 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown, deli
     // Refused: the job fails with the verdict still in its data, for KK's retry.
     const a = await advanced();
     if ("status" in a) return a;
-    await write(deps, [notice(pr, `Paid review verdict not stored for pull request ${req.prNumber}`, `Run ${runId}: the verdict store refused the verdict kept in this job. It stays in the job.`)]);
+    await write(deps, [notice(pr, `Paid answer not stored for pull request ${req.prNumber}`, `Run ${runId}: the store refused the answer kept in this job. It stays in the job.`)]);
     return failForGood(runId, "provider_error");
   }
   const a = await advanced();

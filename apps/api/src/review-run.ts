@@ -1,7 +1,7 @@
 // M3.4-c2-a (docs/modules/M3.4.md, design note "A review is a run, and the run records how it ended"): one review
 // call is one M1.5 run. The run row records how the call ended: a stored verdict with its tagged tokens and cost, or a
 // final `error` the queue dead-letters. Nothing here retries a call (decision 8: a review costs money).
-import { DRAIN_MS, REVIEW_TIMEOUT_MS, ReviewError, parseReviewRequest, runReviewJob, type ReviewCallResult, type ReviewJobCommit, type ReviewJobDeps, type ReviewJobOutcome, type ReviewRequest, type ReviewUsage } from "@devos/review";
+import { DRAIN_MS, MAX_TOKENS, REVIEW_TIMEOUT_MS, ReviewError, parseReviewRequest, runReviewJob, type ReviewCallResult, type ReviewJobCommit, type ReviewJobDeps, type ReviewJobOutcome, type ReviewRequest, type ReviewUsage } from "@devos/review";
 import type { ClaimResult, CodexPrice, RunErrorType, RunEvent, RunRow, RunStore } from "@devos/run-engine";
 import { randomUUID } from "node:crypto";
 import { types } from "node:util";
@@ -383,7 +383,7 @@ async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st:
     if (!u) next = "cost";
     else if (!(await step(() => store.addTelemetryOnce(runId, {
       turn: 1, model: u.model, inputTokens: u.inputTokens, outputTokens: u.outputTokens,
-      cacheReadTokens: u.cacheReadTokens, cacheWriteTokens: u.cacheWriteTokens, contextTokens: u.inputTokens + u.cacheReadTokens, tag: bill.tag,
+      cacheReadTokens: u.cacheReadTokens, cacheWriteTokens: u.cacheWriteTokens, contextTokens: Math.min(u.inputTokens + u.cacheReadTokens + u.cacheWriteTokens, MAX_TOKENS), tag: bill.tag,
     }), "cost", TELEMETRY_DONE))) return null;
   }
   if (next === "cost") {

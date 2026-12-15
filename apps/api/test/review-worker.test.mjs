@@ -258,7 +258,7 @@ test("a saved verdict waits for a store that is down; refused, or behind a diffe
   other.stored.set(`${HEAD}#0`, theirs);
   await assert.rejects(handleReviewJob(other.deps, makeJob({ saved })), unrecoverable);
   assert.equal(other.stored.get(`${HEAD}#0`), theirs);
-  assert.match(other.feed[0].title, /Paid review verdict not stored/);
+  assert.match(other.feed[0].title, /Paid answer not stored/);
 
   const invalid = await ended();
   invalid.deps.run.record = async () => { throw Object.assign(new Error("x"), { code: "review-verdict-invalid" }); };
@@ -278,7 +278,7 @@ test("a verdict that cannot be saved with the job is said in the feed at once", 
   h.deps.run.verdictAt = async () => { throw new Error("db down"); };
   h.deps.save = async () => { throw new Error("redis down"); };
   assert.equal((await handleReviewJob(h.deps, makeJob())).status, "deferred");
-  assert.match(h.feed[0].title, /Paid review verdict at risk/);
+  assert.match(h.feed[0].title, /Paid answer at risk/);
 });
 
 test("only KK's retry stores a verdict the store refused; the job passes his flag on and nothing else does", async () => {
