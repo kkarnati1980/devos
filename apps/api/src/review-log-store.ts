@@ -4,8 +4,8 @@
 // refused (`review-log-inconsistent`), never guessed. Each call is one transaction bounded by a statement timeout
 // (ADR-0011 §9). Entries are never updated: the table rejects UPDATE and TRUNCATE by trigger.
 import type { ReviewHistory } from "@devos/review";
-import { historyFromLog, runStateOf, verdictKey, ReviewLogError, type LogEntry, type RunState, type RunStatus, type StoredVerdict } from "./review-log.js";
-import type { PrRef } from "./review-driver.js";
+import { accepts, historyFromLog, runStateOf, verdictKey, ReviewLogError, type LogEntry, type RunState, type RunStatus, type StoredVerdict } from "./review-log.js";
+import { MAX_TIEBREAK_ATTEMPTS, type PrRef } from "./review-driver.js";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SHA = /^[0-9a-f]{40}$/;
@@ -18,6 +18,11 @@ const PG_INT_MAX = 2_147_483_647;
 /** A PR's log is at most 200 rounds of at most 100 findings with a few entries each; more is refused, never truncated. */
 const MAX_ROWS = 50_000;
 const MAX_RULINGS = 100;
+/** At most this many entries in one `appendMany` (the Builder's answers to one round: a finding each, plus sides). */
+const MAX_APPEND = 200;
+/** A later tie-break attempt's `finding` column (the first keeps ''), so each attempt has its own entry key. */
+export const attemptColumn = (attempt: number): string => (attempt === 1 ? "" : `attempt-${attempt}`);
+const isAttempt = (a: unknown): a is number => typeof a === "number" && Number.isSafeInteger(a) && a >= 1 && a <= MAX_TIEBREAK_ATTEMPTS;
 const RUN_STATUSES: ReadonlySet<string> = new Set(["queued", "running", "succeeded", "failed", "cancelled", "limit_hit"]);
 
 export interface ReviewLogTxLike {
@@ -45,12 +50,12 @@ export function checkEntry(e: unknown): LogEntry {
       if (typeof x.head !== "string" || !SHA.test(x.head) || typeof x.runId !== "string" || !UUID.test(x.runId) || typeof x.jobKey !== "string" || !HEX64.test(x.jobKey)) return bad();
       return { kind: "round", round: x.round, head: x.head, runId: x.runId, jobKey: x.jobKey };
     case "tiebreak":
-      if (typeof x.runId !== "string" || !UUID.test(x.runId) || typeof x.jobKey !== "string" || !HEX64.test(x.jobKey)) return bad();
+      if (!isAttempt(x.attempt) || typeof x.runId !== "string" || !UUID.test(x.runId) || typeof x.jobKey !== "string" || !HEX64.test(x.jobKey)) return bad();
       if (!Array.isArray(x.findings) || x.findings.length === 0 || x.findings.length > MAX_RULINGS) return bad();
       {
         const findings = Array.from(x.findings as unknown[], (f) => (isFinding(f) ? f : bad()));
         if (new Set(findings).size !== findings.length) return bad();
-        return { kind: "tiebreak", round: x.round, findings: findings.sort(), runId: x.runId, jobKey: x.jobKey };
+        return { kind: "tiebreak", round: x.round, attempt: x.attempt, findings: findings.sort(), runId: x.runId, jobKey: x.jobKey };
       }
     case "response":
       if (!isFinding(x.finding) || (x.response !== "accepted" && x.response !== "disputed")) return bad();
@@ -81,7 +86,7 @@ export function checkEntry(e: unknown): LogEntry {
 function columns(e: LogEntry): { finding: string; jobKey: string | null; runId: string | null; payload: Record<string, unknown> } {
   switch (e.kind) {
     case "round": return { finding: "", jobKey: e.jobKey, runId: e.runId, payload: { head: e.head } };
-    case "tiebreak": return { finding: "", jobKey: e.jobKey, runId: e.runId, payload: { findings: e.findings } };
+    case "tiebreak": return { finding: attemptColumn(e.attempt), jobKey: e.jobKey, runId: e.runId, payload: { attempt: e.attempt, findings: e.findings } };
     case "ruling": return { finding: "", jobKey: null, runId: null, payload: { rulings: e.rulings } };
     case "response": return { finding: e.finding, jobKey: null, runId: null, payload: { response: e.response } };
     case "ruling_response": return { finding: e.finding, jobKey: null, runId: null, payload: { builder: e.builder } };
@@ -95,7 +100,9 @@ interface Row { kind: string; round: number; finding: string; job_key: string | 
 function entryOf(r: Row): LogEntry {
   const p = (r.payload && typeof r.payload === "object" ? r.payload : {}) as Record<string, unknown>;
   const raw: Record<string, unknown> = { kind: r.kind, round: r.round };
-  if (r.kind === "round" || r.kind === "tiebreak") Object.assign(raw, { head: p.head, findings: p.findings, runId: r.run_id, jobKey: r.job_key });
+  if (r.kind === "round") Object.assign(raw, { head: p.head, runId: r.run_id, jobKey: r.job_key });
+  // The payload's attempt must agree with the `finding` column, which keeps each attempt's key apart (checked below).
+  else if (r.kind === "tiebreak") Object.assign(raw, { attempt: p.attempt, findings: p.findings, runId: r.run_id, jobKey: r.job_key });
   else if (r.kind === "ruling") raw.rulings = p.rulings;
   else Object.assign(raw, { finding: r.finding, response: p.response, builder: p.builder, decision: p.decision });
   try {
@@ -108,22 +115,6 @@ function entryOf(r: Row): LogEntry {
 }
 
 const same = (a: LogEntry, b: LogEntry): boolean => JSON.stringify(a) === JSON.stringify(b);
-
-/**
- * What the fold alone cannot judge (decision 9): the disputes of a round are frozen once Opus is asked about them.
- * - A tie-break names exactly the findings disputed now, so a dispute that landed after the driver read the history is
- *   refused here, before the paid call, instead of making its ruling unstorable after it.
- * - No new answer to a round is taken once that round has a tie-break or a ruling.
- */
-function allowed(entry: LogEntry, entries: readonly LogEntry[], now: ReviewHistory): boolean {
-  if (entry.kind === "tiebreak") {
-    const r = now.rounds[entry.round];
-    const disputed = (r?.findings ?? []).filter((f) => f.response === "disputed").map((f) => f.id).sort();
-    return disputed.length === entry.findings.length && disputed.every((f, i) => f === entry.findings[i]);
-  }
-  if (entry.kind === "response") return !entries.some((e) => (e.kind === "tiebreak" || e.kind === "ruling") && e.round === entry.round);
-  return true;
-}
 
 export class PrismaReviewLogStore {
   constructor(private readonly db: ReviewLogTxLike, private readonly timeoutMs = 10_000) {}
@@ -143,41 +134,50 @@ export class PrismaReviewLogStore {
    * run or decision already logged under another key) is refused with `review-log-conflict` and changes nothing.
    */
   async append(prIn: PrRef, entryIn: LogEntry): Promise<"inserted" | "existing"> {
+    const [out] = await this.appendMany(prIn, [entryIn]);
+    return out as "inserted" | "existing";
+  }
+
+  /**
+   * c2-b-2b-2: appends several entries of one PR in one transaction under the PR's lock, in order, all or none. A reader
+   * (an `advance` choosing a tie-break) sees none of them or all of them, so the Builder's answers to a round never reach
+   * the driver half written. Any refusal rolls back every entry of the call.
+   */
+  async appendMany(prIn: PrRef, entriesIn: readonly LogEntry[]): Promise<("inserted" | "existing")[]> {
     const pr = checkPr(prIn);
-    const entry = checkEntry(entryIn);
-    const c = columns(entry);
+    if (!Array.isArray(entriesIn) || entriesIn.length === 0 || entriesIn.length > MAX_APPEND) return bad();
+    const wanted = Array.from(entriesIn as unknown[], checkEntry);
     return this.tx(async (tx) => {
       // One writer per PR at a time, and the log with the new entry must still fold (pre-review M3): the table is
       // append-only, so an entry the fold would refuse (a late response after its ruling, a finding the verdict does
       // not have, a response to a round still running) would break the PR's history for good.
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${`review_log:${pr.projectId}:${pr.prNumber}`}))) AS l`;
-      if (entry.kind === "round" || entry.kind === "tiebreak") {
+      const runIds = [...new Set(wanted.flatMap((e) => (e.kind === "round" || e.kind === "tiebreak" ? [e.runId] : [])))];
+      if (runIds.length > 0) {
         // Pre-review r2 L2: a run entry names a run of this PR's own project.
-        const own: { found: number }[] = await tx.$queryRaw`
-          SELECT 1 AS found FROM "run" WHERE "id" = ${entry.runId}::uuid AND "project_id" = ${pr.projectId}::uuid`;
-        if (own.length === 0) throw new ReviewLogError("review-log-invalid");
+        const own: { n: number }[] = await tx.$queryRaw`
+          SELECT count(*)::int AS n FROM "run" WHERE "id" = ANY(${runIds}::uuid[]) AND "project_id" = ${pr.projectId}::uuid`;
+        if (Number(own[0]?.n) !== runIds.length) throw new ReviewLogError("review-log-invalid");
       }
-      const loaded = await load(tx, pr);
-      if (!loaded.entries.some((e) => same(e, entry))) {
-        // Every new entry is judged on the log under the lock: what the fold or `allowed` refuses is never written. A new
-        // review round is the next index (pre-review r2 L1), and only once the round before it has ended.
-        const lastHead = [...loaded.entries].reverse().find((e): e is Extract<LogEntry, { kind: "round" }> => e.kind === "round")?.head ?? "0".repeat(40);
-        const fold = (entries: readonly LogEntry[]): ReviewHistory => historyFromLog({ head: lastHead, ci: null, entries, verdicts: loaded.verdicts, runs: loaded.runs });
-        let ok: boolean;
-        try { ok = allowed(entry, loaded.entries, fold(loaded.entries)); fold([...loaded.entries, entry]); } catch { ok = false; }
-        if (!ok) throw new ReviewLogError("review-log-conflict");
+      // Read once: under the lock the PR's log changes only by this call's own inserts, added to `log` as they are made.
+      const loaded = await load(tx, pr, runIds);
+      const log: LogEntry[] = [...loaded.entries];
+      const out: ("inserted" | "existing")[] = [];
+      for (const entry of wanted) {
+        if (log.some((e) => same(e, entry))) { out.push("existing"); continue; }
+        // Every new entry is judged on the log under the lock: what `accepts` refuses is never written.
+        if (!accepts(entry, log, loaded.verdicts, loaded.runs)) throw new ReviewLogError("review-log-conflict");
+        const c = columns(entry);
+        const ins: { id: string }[] = await tx.$queryRaw`
+          INSERT INTO "review_log" ("project_id", "pr_number", "kind", "round", "finding", "job_key", "run_id", "payload")
+          VALUES (${pr.projectId}::uuid, ${pr.prNumber}, ${entry.kind}, ${entry.round}, ${c.finding}, ${c.jobKey}, ${c.runId}::uuid, ${JSON.stringify(c.payload)}::jsonb)
+          ON CONFLICT DO NOTHING RETURNING "id"::text AS id`;
+        // The entry is not in the PR's log, so a twin here is a run or decision already logged elsewhere.
+        if (ins.length !== 1) throw new ReviewLogError("review-log-conflict");
+        log.push(entry);
+        out.push("inserted");
       }
-      const ins: { id: string }[] = await tx.$queryRaw`
-        INSERT INTO "review_log" ("project_id", "pr_number", "kind", "round", "finding", "job_key", "run_id", "payload")
-        VALUES (${pr.projectId}::uuid, ${pr.prNumber}, ${entry.kind}, ${entry.round}, ${c.finding}, ${c.jobKey}, ${c.runId}::uuid, ${JSON.stringify(c.payload)}::jsonb)
-        ON CONFLICT DO NOTHING RETURNING "id"::text AS id`;
-      if (ins.length === 1) return "inserted";
-      const rows: Row[] = await tx.$queryRaw`
-        SELECT "kind", "round", "finding", "job_key", "run_id"::text AS run_id, "payload" FROM "review_log"
-        WHERE "project_id" = ${pr.projectId}::uuid AND "pr_number" = ${pr.prNumber} AND "kind" = ${entry.kind} AND "round" = ${entry.round} AND "finding" = ${c.finding}`;
-      const found = rows[0];
-      if (found && same(entryOf(found), entry)) return "existing";
-      throw new ReviewLogError("review-log-conflict");
+      return out;
     });
   }
 
@@ -242,7 +242,7 @@ function checkCi(ci: unknown): { sha: string; green: boolean } | null {
  * the verdicts (pre-review M2): a run read as ended has its verdict visible to the later statement, so a round that
  * stored its verdict is never read as an `error` round.
  */
-async function load(tx: any, pr: PrRef): Promise<{ entries: LogEntry[]; verdicts: Map<string, StoredVerdict>; runs: Map<string, RunStatus> }> {
+async function load(tx: any, pr: PrRef, newRunIds: readonly string[] = []): Promise<{ entries: LogEntry[]; verdicts: Map<string, StoredVerdict>; runs: Map<string, RunStatus> }> {
   const rows: Row[] = await tx.$queryRaw`
     SELECT "kind", "round", "finding", "job_key", "run_id"::text AS run_id, "payload" FROM "review_log"
     WHERE "project_id" = ${pr.projectId}::uuid AND "pr_number" = ${pr.prNumber}
@@ -250,7 +250,7 @@ async function load(tx: any, pr: PrRef): Promise<{ entries: LogEntry[]; verdicts
   if (rows.length > MAX_ROWS) throw new ReviewLogError("review-log-too-large");
   const entries = rows.map(entryOf);
   const runEntries = entries.filter((e): e is Extract<LogEntry, { kind: "round" | "tiebreak" }> => e.kind === "round" || e.kind === "tiebreak");
-  const runs = await readRuns(tx, runEntries.map((e) => e.runId));
+  const runs = await readRuns(tx, [...new Set([...runEntries.map((e) => e.runId), ...newRunIds])]);
   const heads = [...new Set(entries.flatMap((e) => (e.kind === "round" ? [e.head] : [])))];
   const verdicts = new Map<string, StoredVerdict>();
   if (heads.length > 0) {
