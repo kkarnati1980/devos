@@ -34,7 +34,7 @@ if (a[0] === "network" && a[1] === "inspect") {
 }
 if (a[0] === "inspect" && fmt.includes("ExposedPorts")) { const c = Object.values(sc.networks).flatMap((n) => Object.entries(n.containers || {})).find(([id]) => id === last); if (!c) process.exit(1); out((c[1].ports || []).join(" ")); }
 if (a[0] === "inspect") { const c = Object.values(sc.networks).flatMap((n) => Object.entries(n.containers || {})).find(([id]) => id === last); if (!c) process.exit(1); out(c[1].limits); }
-if (a[0] === "ps") out(sc.image || "");
+if (a[0] === "ps") out([...(sc.image ? ["eeeeeeeeeeee " + sc.image] : []), ...(sc.apiLabelled || [])].join("\n"));
 if (a[0] === "image") out("");
 if (a[0] === "build") {
   const ctx = a[a.length - 1];
@@ -75,7 +75,7 @@ const base = () => ({
   },
 });
 
-function run(name, scenario, { rules = "", noDocker = false, noTailscale = false, docker0 = "172.17.0.1/16" } = {}) {
+function run(name, scenario, { rules = "", noDocker = false, noTailscale = false, docker0 = "172.17.0.1/16", noLn = false, env = {} } = {}) {
   const dir = path.join(tmp, name);
   const bin = path.join(dir, "bin");
   fs.mkdirSync(path.join(dir, "devos/isolation"), { recursive: true });
@@ -92,12 +92,12 @@ case "$*" in
 esac
 `;
   fs.writeFileSync(path.join(bin, "ip"), ipScript, { mode: 0o755 });
-  for (const t of ["timeout", "bash", "node", "sed", "head", "tr", "grep", "mktemp", "rm", "ln", "mkdir"]) {
+  for (const t of ["timeout", "bash", "node", "sed", "head", "tr", "grep", "mktemp", "rm", "ln", "mkdir"].filter((t) => !(noLn && t === "ln"))) {
     // `rm` may be a shell shim on a developer box; prefer the real binary.
     const real = (t === "rm" && fs.existsSync("/usr/bin/rm")) ? "/usr/bin/rm" : spawnSync("bash", ["-c", `command -v ${t}`], { encoding: "utf8" }).stdout.trim();
     fs.symlinkSync(real, path.join(bin, t));
   }
-  const r = spawnSync("/bin/bash", [CHECK], { encoding: "utf8", timeout: 60_000, env: { PATH: bin, DEVOS_DIR: path.join(dir, "devos"), FAKE_SCENARIO: path.join(dir, "scenario.json"), FAKE_LOG: path.join(dir, "log") } });
+  const r = spawnSync("/bin/bash", [CHECK], { encoding: "utf8", timeout: 60_000, env: { ...env, PATH: bin, DEVOS_DIR: path.join(dir, "devos"), FAKE_SCENARIO: path.join(dir, "scenario.json"), FAKE_LOG: path.join(dir, "log") } });
   const calls = fs.readFileSync(path.join(dir, "log"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
   return { code: r.status, out: (r.stdout + r.stderr).trim(), calls };
 }
@@ -292,4 +292,59 @@ test("AT12 incomplete: no running API image to build from, or no tailscale0, is 
   assert.equal(r2.code, 3, r2.out);
   assert.ok(r2.out.includes("AT12: no tailscale0 IPv4"), r2.out);
   assert.ok(!buildRun(r2).targets.some((t) => t.endsWith(":443")), "no tailnet target without an address");
+});
+
+// Codex PR504-r1: the base image, the "passed" note, the symlink fixture, the cleanup and the time budget.
+test("AT12 base image: an api-labelled container on a project network is never trusted; more than one trusted candidate is incomplete", () => {
+  const sc = noProbeNets();
+  sc.image = "";
+  sc.apiLabelled = ["bbbbbbbbbbbb attacker/evil:latest"]; // bbbbbbbbbbbb is on devos-p-shop-live (a project bridge)
+  const r = run("at12evil", sc);
+  assert.equal(r.code, 3, r.out);
+  assert.ok(r.out.includes("AT12: no running DevOS API image to build from"), r.out);
+  assert.ok(!r.calls.some((c) => Array.isArray(c) && c[0] === "build"), "the project's image is never built from");
+  const sc2 = noProbeNets();
+  sc2.apiLabelled = ["999999999999 other/api:1"]; // a second one outside every project network
+  const r2 = run("at12two", sc2);
+  assert.equal(r2.code, 3, r2.out);
+  assert.match(r2.out, /AT12: 2 DevOS API containers outside the project networks, none is trusted/);
+  assert.ok(!r2.calls.some((c) => Array.isArray(c) && c[0] === "build"));
+  const sc3 = noProbeNets();
+  sc3.apiLabelled = ["bbbbbbbbbbbb attacker/evil:latest"];
+  const r3 = run("at12mixed", sc3);
+  assert.equal(r3.code, 3, r3.out);
+  const b = r3.calls.find((c) => Array.isArray(c) && c[0] === "build");
+  assert.ok(b, "the trusted container's image is still built from");
+  assert.ok(!JSON.stringify(r3.calls).includes("attacker/evil"), "the project's image appears nowhere");
+});
+
+test("AT12 without tailscale0 never prints the passed note", () => {
+  const r = run("at12nonote", noProbeNets(), { noTailscale: true });
+  assert.equal(r.code, 3, r.out);
+  assert.ok(!r.out.includes("AT12 (build bridge) passed"), r.out);
+  assert.ok(r.out.includes("AT12: no tailscale0 IPv4"), r.out);
+});
+
+test("AT12 fail: a symlink fixture that cannot be made is a failure, not a pass", () => {
+  const r = run("at12nofix", noProbeNets(), { noLn: true });
+  assert.equal(r.code, 1, r.out);
+  assert.ok(r.out.includes("AT12: cannot set up the symlink fixture"), r.out);
+  assert.ok(!r.out.includes("AT12 (build bridge) passed"), r.out);
+  assert.equal(r.calls.filter((c) => Array.isArray(c) && c[0] === "build").length, 1, "the symlink build never ran");
+});
+
+test("AT12 cleanup: both throwaway images are removed on every path, also when the probe build fails", () => {
+  const sc = noProbeNets();
+  sc.buildFails = true;
+  const r = run("at12clean", sc);
+  const removed = r.calls.filter((c) => Array.isArray(c) && c[0] === "image" && c[1] === "rm").map((c) => c.at(-1));
+  assert.equal(removed.length, 2, removed.join());
+  assert.ok(removed.some((t) => t.endsWith("-sym")) && removed.some((t) => !t.endsWith("-sym")));
+});
+
+test("AT12 time budget: with no time left no build runs and the check is incomplete (exit 3), never a pass", () => {
+  const r = run("at12time", noProbeNets(), { env: { ISO_TOTAL_SECONDS: "5" } });
+  assert.equal(r.code, 3, r.out);
+  assert.ok(r.out.includes("AT12: out of time for the build probe"), r.out);
+  assert.ok(!r.calls.some((c) => Array.isArray(c) && c[0] === "build"));
 });

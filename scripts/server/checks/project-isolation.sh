@@ -40,7 +40,7 @@ let e="blocked";try{const r=await fetch(url,{signal:AbortSignal.timeout(5000)});
 
 # --- AT11: limits on every container attached to a devos-p<idx> bridge ------------------------------------------
 nets="$(d network ls --format '{{.Name}}')" || { echo "fail: cannot list docker networks"; exit 1; }
-declare -A bridge_of=()
+declare -A bridge_of=() proj_ids=()
 while read -r n; do
   [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || continue
   b="$(d network inspect --format '{{index .Options "com.docker.network.bridge.name"}}' "$n")" || { fail "AT11 network $n: cannot inspect"; continue; }
@@ -52,19 +52,29 @@ for n in "${!bridge_of[@]}"; do
     [[ "$id" =~ ^[0-9a-f]{12,64}$ ]] || continue
     line="$(d inspect --format '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.PidsLimit}} {{json .HostConfig.SecurityOpt}}' "$id")" || { fail "AT11 ${id:0:12} on $n: cannot inspect"; continue; }
     read -r cpu mem pids sec <<<"$line"
-    checked=$((checked + 1))
+    checked=$((checked + 1)); proj_ids["${id:0:12}"]=1
     [[ "$cpu" =~ ^[1-9][0-9]*$ && "$mem" =~ ^[1-9][0-9]*$ && "$pids" =~ ^[1-9][0-9]*$ ]] || fail "AT11 ${id:0:12} on $n: missing cpu/memory/pids limit"
     [[ "$sec" == *'"no-new-privileges"'* || "$sec" == *'"no-new-privileges:true"'* ]] || fail "AT11 ${id:0:12} on $n: no no-new-privileges"
   done
 done
+
+# The base image must be the trusted DevOS API's. A project service may carry the label io.devos.service=api (the
+# label is not stripped from Compose), but every project container sits on a devos-p<idx> bridge (AT11 lists them), so
+# only an api-labelled container on none of those bridges counts, and exactly one must remain.
+img12="" n_api=0
+while read -r cid cimg; do
+  [[ "$cid" =~ ^[0-9a-f]{12}$ ]] || continue
+  [[ -n "${proj_ids[$cid]:-}" ]] && continue
+  n_api=$((n_api + 1)); img12="$cimg"
+done < <(d ps --filter label=io.devos.service=api --filter status=running --format '{{.ID}} {{.Image}}')
 
 # --- AT10: the network probe from inside the probe project's own networks -----------------------------------------
 probe_nets=()
 for n in "${!bridge_of[@]}"; do [[ "$n" =~ ^devos-p-${PROBE_SLUG}-(preview|live)$ ]] && probe_nets+=("$n"); done
 at10="skipped"
 if (( ${#probe_nets[@]} )); then
-  img="$(d ps --filter label=io.devos.service=api --filter status=running --format '{{.Image}}' | head -n1)"
-  [[ "$img" =~ ^[a-z0-9][a-z0-9._/:@-]{0,199}$ ]] || { fail "AT10: no running DevOS API image to probe with"; img=""; }
+  img="$img12"
+  [[ "$img" =~ ^[a-z0-9][a-z0-9._/:@-]{0,199}$ && "$n_api" == 1 ]] || { fail "AT10: no running DevOS API image to probe with"; img=""; }
   ts="$(timeout 5 ip -4 -o addr show dev tailscale0 2>/dev/null | sed -n 's/.* inet \([0-9.]*\)\/.*/\1/p' | head -n1)"
   [[ "$ts" =~ $IPV4 ]] || ts=""
   for n in "${probe_nets[@]}"; do
@@ -114,10 +124,16 @@ fi
 # --- AT12: the build bridge (docker0), probed from a `docker build` RUN step -------------------------------------------
 at12="skipped"
 WORK=""
-cleanup() { [[ -n "$WORK" ]] && rm -rf "$WORK"; [[ -n "${BTAG:-}" ]] && d image rm -f "$BTAG" >/dev/null; return 0; }
+# Both images are removed here, on every exit path, including a TERM from the agent's check timeout.
+cleanup() { [[ -n "$WORK" ]] && rm -rf "$WORK"; if [[ -n "${BTAG:-}" ]]; then d image rm -f "$BTAG" >/dev/null; d image rm -f "$BTAG-sym" >/dev/null; fi; return 0; }
 trap cleanup EXIT
-img12="$(d ps --filter label=io.devos.service=api --filter status=running --format '{{.Image}}' | head -n1)"
-if [[ ! "$img12" =~ ^[a-z0-9][a-z0-9._/:@-]{0,199}$ ]]; then
+trap 'exit 143' TERM INT
+# The whole check must end inside the agent's CHECK_TIMEOUT (120 s): each build gets what is left of ISO_TOTAL_SECONDS, at most ISO_BUILD_SECONDS.
+TOTAL_S="${ISO_TOTAL_SECONDS:-105}"; BUILD_S="${ISO_BUILD_SECONDS:-40}"
+build_budget() { local r=$((TOTAL_S - SECONDS)); (( r > BUILD_S )) && r=$BUILD_S; echo "$r"; }
+if (( n_api > 1 )); then
+  incomplete+=("AT12: $n_api DevOS API containers outside the project networks, none is trusted")
+elif [[ ! "$img12" =~ ^[a-z0-9][a-z0-9._/:@-]{0,199}$ ]]; then
   incomplete+=("AT12: no running DevOS API image to build from")
 else
   d0="$(timeout 5 ip -4 -o addr show dev docker0 2>/dev/null | sed -n 's/.* inet \([0-9.]*\/[0-9]*\) .*/\1/p' | head -n1)"
@@ -136,9 +152,13 @@ else
       printf '%s\n' "$PROG" >"$WORK/ctx/probe.js"
       printf 'FROM %s\nCOPY probe.js /probe.js\nRUN node /probe.js %s %s\n' "$img12" "$EGRESS_URL" "${btargets[*]}" >"$WORK/ctx/Dockerfile"
       BTAG="devos-probe-s4-build:$$"
-      bout="$(DOCKER_BUILDKIT=1 timeout "${ISO_BUILD_SECONDS:-120}" docker build --pull=false --no-cache --progress=plain -t "$BTAG" "$WORK/ctx" 2>&1)" \
+      bb="$(build_budget)"
+      if (( bb < 10 )); then incomplete+=("AT12: out of time for the build probe"); bok=0; skipb=1; else skipb=0
+      bout="$(DOCKER_BUILDKIT=1 timeout "$bb" docker build --pull=false --no-cache --progress=plain -t "$BTAG" "$WORK/ctx" 2>&1)" \
         && bok=1 || bok=0
-      if (( bok == 0 )); then
+      fi
+      if (( skipb )); then :
+      elif (( bok == 0 )); then
         fail "AT12: the build probe did not run"
       else
         lines="$(printf '%s\n' "$bout" | sed -n 's/^#[0-9]* [0-9.]* //p')"
@@ -148,14 +168,22 @@ else
         done
         eg="$(printf '%s\n' "$lines" | sed -n 's/^egress \(blocked\|status-[0-9]\{3\}\)$/\1/p' | head -n1)"
         [[ "$eg" == status-200 ]] || fail "AT12 build: public egress gave ${eg:-nothing}"
-        at12="ran"
+        if [[ -n "$ts12" ]]; then at12="ran"; else at12="partial"; fi
       fi
       # A Dockerfile that is a symlink out of the context must fail, or at least never run the file it points to.
-      printf 'FROM %s\nRUN echo SYMLINK-ESCAPED-%s\n' "$img12" "$$" >"$WORK/esc/outside"
-      mkdir "$WORK/sym" && ln -s "$WORK/esc/outside" "$WORK/sym/Dockerfile"
-      sout="$(DOCKER_BUILDKIT=1 timeout "${ISO_BUILD_SECONDS:-120}" docker build --pull=false --no-cache --progress=plain -t "$BTAG-sym" "$WORK/sym" 2>&1)" || true
-      d image rm -f "$BTAG-sym" >/dev/null
-      [[ "$sout" == *"SYMLINK-ESCAPED-$$"* ]] && fail "AT12 a symlinked Dockerfile outside the context was built"
+      # Every step of the fixture is checked: without a real symlink Docker is never shown the case, and a pass would be false.
+      if printf 'FROM %s\nRUN echo SYMLINK-ESCAPED-%s\n' "$img12" "$$" >"$WORK/esc/outside" \
+         && mkdir "$WORK/sym" && ln -s "$WORK/esc/outside" "$WORK/sym/Dockerfile" && [[ -L "$WORK/sym/Dockerfile" && -s "$WORK/esc/outside" ]]; then
+        bb="$(build_budget)"
+        if (( bb < 10 )); then
+          incomplete+=("AT12: out of time for the symlink build"; at12="partial")
+        else
+          sout="$(DOCKER_BUILDKIT=1 timeout "$bb" docker build --pull=false --no-cache --progress=plain -t "$BTAG-sym" "$WORK/sym" 2>&1)" || true
+          [[ "$sout" == *"SYMLINK-ESCAPED-$$"* ]] && fail "AT12 a symlinked Dockerfile outside the context was built"
+        fi
+      else
+        fail "AT12: cannot set up the symlink fixture"
+      fi
     fi
   fi
 fi
