@@ -83,11 +83,30 @@ test("AT9: no result writes no row and stops; the next delivery runs only what i
 test("AT9: a cancelled job starts nothing more, and the run it ended leaves no row", async () => {
   const store = memory();
   const stop = new AbortController();
-  const { calls, sandbox } = fake({ AT1: ended(0), AT2: () => { stop.abort(); return ended(137); } });
+  const { calls, sandbox } = fake({ AT1: ended(0), AT2: () => { stop.abort(); return { kind: "no_result", reason: "cancelled" }; } });
   assert.deepEqual(await runPlan(job, { store, sandbox, signal: stop.signal }), { status: "stopped", testId: "AT2", reason: "cancelled" });
   assert.deepEqual(await outcome(store), [["AT1", true, 0]]);
   assert.deepEqual(await runPlan(job, { store, sandbox, signal: stop.signal }), { status: "stopped", testId: "AT2", reason: "cancelled" });
   assert.equal(calls.length, 2);
+});
+
+test("AT9: a result that arrives while the job is cancelled is stored, so the next delivery cannot turn it green", async () => {
+  const store = memory();
+  const stop = new AbortController();
+  const first = fake({ AT1: () => { stop.abort(); return ended(1); } });
+  assert.deepEqual(await runPlan(job, { store, sandbox: first.sandbox, signal: stop.signal }), { status: "stopped", testId: "AT2", reason: "cancelled" });
+  assert.deepEqual(await outcome(store), [["AT1", false, 1]]);
+  const second = fake({ AT1: ended(0), AT2: ended(0), AT3: ended(0) });
+  assert.deepEqual(await runPlan(job, { store, sandbox: second.sandbox }), { status: "done" });
+  assert.deepEqual(second.calls.map(([, e]) => e.id), ["AT2", "AT3"]);
+  assert.equal(await state(store), "red");
+});
+
+test("AT9: a run that ended with a signal or a sandbox error is not passed, whatever exit code comes with it", async () => {
+  const store = memory();
+  const { sandbox } = fake({ AT1: ended(0, { signal: "SIGKILL" }), AT2: ended(0, { error: "oom" }), AT3: ended(0) });
+  assert.deepEqual(await runPlan(job, { store, sandbox }), { status: "done" });
+  assert.deepEqual((await outcome(store)).map(([, passed]) => passed), [false, false, true]);
 });
 
 test("AT9: two deliveries at once: the first stored result of a test stands; another store failure is thrown", async () => {
