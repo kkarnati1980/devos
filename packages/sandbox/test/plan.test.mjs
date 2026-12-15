@@ -25,7 +25,7 @@ test("AT2: the sandbox carries every hardening flag and the requested limits, an
   const cat = readCatalogue(CAT);
   const p = sandboxPlan(parseRequest({ ...START, limits: { memoryMb: 1024, cpus: 1, pids: 200 } }), cat, TOKEN);
   const [net, proxy, connect, start, sb] = p.steps;
-  assert.deepEqual(net, ["network", "create", "--internal", "--label", "io.devos.sandbox=1", "--label", `io.devos.sandbox.run=${RUN}`, `devos-sb-${RUN}`]);
+  assert.deepEqual(net, ["network", "create", "--internal", "--opt", "com.docker.network.bridge.gateway_mode_ipv4=isolated", "--opt", "com.docker.network.bridge.gateway_mode_ipv6=isolated", "--label", "io.devos.sandbox=1", "--label", `io.devos.sandbox.run=${RUN}`, `devos-sb-${RUN}`]);
   for (const argv of [proxy, sb]) {
     assert.equal(argv[0], "create");
     assert.equal(flagValue(argv, "--user"), "1000:1000");
