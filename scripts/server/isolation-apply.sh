@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # DevOS — host firewall block for project network isolation, F3-1 (S4-b, DEVOS-65)
-# Version: 1.5.1
+# Version: 1.6.0
+# v1.6.0 (DEVOS-130, S4-b2e): the build bridge. `docker build` RUN steps run on docker0 (172.17.0.0/16), outside the
+# pool, so the block now also drops their traffic to private, tailnet, link-local and host-local targets and to every
+# host port except DNS on the gateway (rules first in both chains; DNS on port 53 stays open to private resolvers).
 # v1.5.1 (DEVOS-128): the "conntrack" reason code is split in three, so server-check tells which fix is needed:
 # conntrack-missing (the conntrack tool is not installed: a package to install), conntrack-incomplete (a cut ran
 # and failed or was not reached: retried next tick) and conntrack-queue (the pending list could not be written,
@@ -74,6 +77,8 @@ POOL="10.208.0.0/14"
 FWD=DEVOS-ISO-FWD
 IN=DEVOS-ISO-IN
 ISO6=DEVOS-ISO6
+BUILD_NET="172.17.0.0/16"   # S4-b2e (DEVOS-130): Docker's default bridge, where `docker build` RUN steps run
+BUILD_GW="172.17.0.1"
 conf() { sed -n "s/^$1=\\([A-Za-z0-9._:\\/ -]\\{1,300\\}\\)\$/\\1/p" "$CONF" 2>/dev/null | head -n1; }
 UFW_AFTER="$(conf ISOLATION_UFW_AFTER_RULES)"; UFW_AFTER="${UFW_AFTER:-/etc/ufw/after.rules}"
 UFW_AFTER6="$(conf ISOLATION_UFW_AFTER6_RULES)"; UFW_AFTER6="${UFW_AFTER6:-/etc/ufw/after6.rules}"
@@ -393,6 +398,17 @@ generate() {
   echo "*filter"
   echo ":$FWD - [0:0]"
   echo ":$IN - [0:0]"
+  # S4-b2e (DEVOS-130): build bridge first, because the pool test below returns for every other source.
+  echo "-A $FWD -s $BUILD_NET -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN"
+  echo "-A $FWD -s $BUILD_NET -d $BUILD_NET -j RETURN"
+  for c in 100.64.0.0/10 169.254.0.0/16 127.0.0.0/8 0.0.0.0/8 224.0.0.0/4 240.0.0.0/4; do
+    echo "-A $FWD -s $BUILD_NET -d $c -j DROP"
+  done
+  echo "-A $FWD -s $BUILD_NET -p udp --dport 53 -j RETURN"
+  echo "-A $FWD -s $BUILD_NET -p tcp --dport 53 -j RETURN"
+  for c in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do
+    echo "-A $FWD -s $BUILD_NET -d $c -j DROP"
+  done
   echo "-A $FWD ! -s $POOL -j RETURN"
   echo "-A $FWD -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN"
   for line in "${sorted[@]}"; do
@@ -408,6 +424,10 @@ generate() {
     [[ "$egress" == true ]] && echo "-A $FWD -s $(subnet "$idx") -m comment --comment \"$slug/$env egress\" -j RETURN"
   done
   echo "-A $FWD -j DROP"
+  echo "-A $IN -s $BUILD_NET -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN"
+  echo "-A $IN -s $BUILD_NET -d $BUILD_GW -p udp --dport 53 -j ACCEPT"
+  echo "-A $IN -s $BUILD_NET -d $BUILD_GW -p tcp --dport 53 -j ACCEPT"
+  echo "-A $IN -s $BUILD_NET -j DROP"
   echo "-A $IN ! -s $POOL -j RETURN"
   echo "-A $IN -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN"
   for line in "${sorted[@]}"; do
