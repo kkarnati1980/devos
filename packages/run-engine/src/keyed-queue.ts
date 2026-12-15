@@ -11,7 +11,10 @@ export interface KeyedJob<T> {
   readonly data: Readonly<T>;
   /** 1 for the first delivery; every start counts, also one after a crash. */
   delivery: number;
-  /** Merges these fields into the job's current data, durably: the next delivery carries them. */
+  /**
+   * Merges these fields into the job's current data, durably: the next delivery carries them. Rejects, writing nothing,
+   * once this delivery has lost the job to another worker. Fields whose save failed are written again by the next save.
+   */
   save(fields: Partial<T>): Promise<void>;
 }
 
@@ -30,21 +33,29 @@ export interface KeyedQueueOptions {
   errorDeferMs?: number;
 }
 
-/** BullMQ fails a job after this many worker crashes (its default is 1). A crash says nothing about the job. */
-const MAX_STALLED = 1_000;
+/**
+ * BullMQ fails a job after this many worker crashes, counted over the job's whole life (its default is 1). A crash says
+ * nothing about the job.
+ */
+const MAX_STALLED = Number.MAX_SAFE_INTEGER;
 /** An unexpected error says nothing about the job either: only `UnrecoverableError` ends it. */
 const MAX_TRIES = 1_000_000;
 const MAX_DEFER_MS = 24 * 3600_000;
 const JOB = "job";
+/** Writes the job's data only while this delivery still holds the job's lock (BullMQ's own `updateData` does not ask). */
+const SAVE = 'if redis.call("GET", KEYS[2]) ~= ARGV[1] then return 0 end redis.call("HSET", KEYS[1], "data", ARGV[2]) return 1';
 
 export class KeyedQueue<T extends object> {
   readonly queue: Queue;
   private worker: Worker | null = null;
   private readonly clients: Redis[] = [];
   private readonly ms: number;
+  private readonly redis: Redis;
 
   constructor(private readonly opts: KeyedQueueOptions) {
     this.ms = opts.opTimeoutMs ?? 10_000;
+    this.redis = this.client();
+    this.redis.on("error", () => {}); // each call has its own deadline and rejects by itself
     this.queue = new Queue(opts.name, { connection: this.client() });
   }
 
@@ -67,15 +78,25 @@ export class KeyedQueue<T extends object> {
       this.queue.name,
       async (job: Job, token?: string) => {
         let data = { ...(job.data as T) };
+        // Everything saved in this delivery, failed saves included: a save that timed out may still land, so the next one
+        // must carry its fields. Saves are written one after another, each with the whole value.
+        let wanted = data;
+        let last: Promise<unknown> = Promise.resolve();
         const keyed: KeyedJob<T> = {
           id: String(job.id),
           get data() { return data; },
           delivery: job.attemptsStarted,
-          save: async (fields) => {
-            // `updateData` replaces the whole value, so it is given everything saved so far, not what the job started with.
-            const next = { ...data, ...fields };
-            await deadline(job.updateData(next), this.ms, "save");
-            data = next;
+          save: (fields) => {
+            wanted = { ...wanted, ...fields };
+            const next = wanted;
+            const mine = last.then(async () => {
+              const key = this.queue.toKey(String(job.id));
+              const held = await deadline(this.redis.eval(SAVE, 2, key, `${key}:lock`, token ?? "", JSON.stringify(next)), this.ms, "save");
+              if (held !== 1) throw new Error("queue-save-lock-lost");
+              data = next;
+            });
+            last = mine.catch(() => {});
+            return mine;
           },
         };
         // Any throw but `UnrecoverableError`, one from Redis itself included, is BullMQ's ordinary retry after `errorDeferMs`.
