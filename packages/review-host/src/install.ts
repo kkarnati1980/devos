@@ -139,7 +139,7 @@ export async function installReviewd(o: InstallOptions): Promise<{ socketGid: nu
   /** Back to the last proved build, proved again; without one, nothing runs. */
   async function back(proved: string | null): Promise<Live> {
     try {
-      if (proved !== null) { await profile(proved); await activate(proved); return "previous"; }
+      if (proved !== null) { await profile(proved).catch(() => {}); await activate(proved); return "previous"; }
       await run(["systemctl", "stop", UNIT], STEP_MS);
       await rm(join(root, "current"), { force: true });
       return "none";

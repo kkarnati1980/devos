@@ -131,6 +131,11 @@ test("a new build that does not prove itself is undone: the last proved build ru
   h.fail = (c) => c.startsWith("systemctl restart") && once && !(once = false);
   await refused(h.install(B), "switch", "previous");
   assert.deepEqual(h.state(), serves(A));
+  // The way back does not stop at its profile: the proved build's own start decides.
+  h.starts[B] = { lines: [] };
+  h.fail = (c) => c.startsWith("apparmor_parser") && c.includes(A);
+  await refused(h.install(B), "start-timeout", "previous");
+  assert.deepEqual(h.state(), serves(A));
 });
 
 test("a first build that does not prove itself leaves nothing running and nothing that starts at boot", async () => {
@@ -172,6 +177,7 @@ test("whatever fails before the switch leaves the running service as it was, and
     ["key-anthropic", key("anthropic", "fake_value_0123456789", 0o644)],
     ["key-github", key("github", "\n", 0o600)],
     ["accounts", (h) => { h.users = {}; h.fail = (c) => c.startsWith("useradd"); }],
+    ["accounts", (h) => { h.fail = (c) => { assert.doesNotMatch(c, /^useradd/); return c.startsWith("getent passwd"); }; }],
     ["config", (h) => { h.users["devos-reviewer"] = "devos-reviewer:x:0:0::/:/bin/sh\n"; }],
     ["codex", (h) => { h.fail = (c) => c.startsWith("cp "); }],
     ["apparmor", (h) => { h.fail = (c) => c.startsWith("apparmor_parser"); }],
