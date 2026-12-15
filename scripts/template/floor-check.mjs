@@ -38,23 +38,39 @@ const SERVER_HTTP_OK = /^import\s+(\w+|\*\s+as\s+\w+|\{\s*createServer\s*\})\s+f
 const SECRET_SHAPE = /(SECRET|TOKEN|KEY|PASSWORD|PASSWD|PRIVATE|CREDENTIAL)/i;
 const CODE = /\.(m?js|cjs|m?ts|cts|tsx|jsx|py)$/i;
 // S6-b-2 (DEVOS-67): Node runs a file without an ending too (`node bin/server`), and `require` runs any ending it does
-// not know. So files without an ending are read, except these well-known texts, and so is every file that code loads.
-const TEXTS = /^(\..*|(Docker|Container|Make|Proc|Caddy|Jenkins)file|LICEN[CS]E|COPYING|NOTICE|CODEOWNERS|README|CHANGELOG|AUTHORS|VERSION)$/i;
+// not know. So a file without an ending is read unless it is a script of another program, a hook or setting in a dot
+// folder, or a text (a well-known name, or one in capitals); and every file that code or a package.json loads is read.
+const TEXTS = /^(\..*|(docker|container|make|proc|caddy|jenkins|brew|gem|rake|vagrant)file|[A-Z0-9_-]+|licen[cs]e|copying|notice|codeowners|readme|changelog|contributing|authors|version|todo)$/;
 const LOADED = new RegExp(String.raw`\b(?:from|import|require)${G}\(?${G}(?:"(\.[^"\n]*)"|'(\.[^'\n]*)'|\`(\.[^\`\n]*)\`)`, "g");
-const noEnding = (f) => !path.basename(f).includes(".") && !TEXTS.test(path.basename(f));
-/** The files that are read as code: by their name, and by being loaded with a relative path from one that is. */
+const ENTRY_FIELDS = ["main", "module", "browser", "bin", "exports", "imports"];
+const leaves = (v) => (typeof v === "string" ? [v] : v && typeof v === "object" ? Object.values(v).flatMap(leaves) : []);
+/** The files that are read as code: by their name, by a package.json's entry fields, or loaded by a relative path. */
 function codeFiles(dir, files) {
-  const all = new Set(files), read = new Set(files.filter((f) => CODE.test(f) || noEnding(f)));
+  const text = (f) => fs.readFileSync(path.join(dir, f), "utf8");
+  const bare = (f) => {
+    const name = path.basename(f);
+    if (name.includes(".") || f.split(path.sep).some((p) => p.startsWith(".")) || TEXTS.test(name) || TEXTS.test(name.toLowerCase())) return false;
+    const program = /^#!([^\n]*)/.exec(text(f));
+    return !program || /\b(node|nodejs|deno|bun|tsx|ts-node|python[\d.]*)\b/.test(program[1]);
+  };
+  const all = new Set(files), read = new Set(files.filter((f) => CODE.test(f) || bare(f)));
+  const add = (to) => { if (all.has(to) && !to.endsWith(".json")) read.add(to); };
+  for (const f of files.filter((x) => path.basename(x) === "package.json")) {
+    let pkg;
+    try { pkg = JSON.parse(text(f)); } catch { continue; }
+    for (const s of ENTRY_FIELDS.flatMap((k) => leaves(pkg?.[k]))) {
+      const to = path.join(path.dirname(f), s), star = to.indexOf("*");
+      if (star < 0) add(to);
+      else for (const x of files) if (!/\.(md|css|svg|png|html?)$/.test(x) && x.startsWith(to.slice(0, star)) && x.endsWith(to.slice(to.lastIndexOf("*") + 1))) add(x);
+    }
+  }
   for (const f of read) { // grows while it is walked
     if (/\.py$/i.test(f)) continue;
-    for (const m of blankComments(fs.readFileSync(path.join(dir, f), "utf8")).matchAll(LOADED)) {
-      const spec = (m[1] ?? m[2] ?? m[3]).replace(/[?#].*$/s, "");
-      let name = spec;
-      try { name = decodeURIComponent(spec); } catch { /* not an encoded path */ }
-      for (const s of [spec, name]) {
-        const to = path.join(path.dirname(f), s);
-        if (all.has(to) && !/\.json$/i.test(to)) read.add(to);
-      }
+    for (const m of blankComments(text(f)).matchAll(LOADED)) {
+      const spec = m[1] ?? m[2] ?? m[3], bareSpec = spec.replace(/[?#].*$/s, "");
+      let decoded = bareSpec;
+      try { decoded = decodeURIComponent(bareSpec); } catch { /* not an encoded path */ }
+      for (const s of [spec, bareSpec, decoded]) add(path.join(path.dirname(f), s)); // `require` takes the first, `import` the last
     }
   }
   return read;

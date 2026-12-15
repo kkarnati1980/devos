@@ -20,6 +20,9 @@ const FLOOR_CHECK = at("scripts/template/floor-check.mjs");
 const tgz = (name, version) => `https://registry.npmjs.org/${name}/-/${name.split("/").pop()}-${version}.tgz`;
 const REAL = {
   "minimist@0.0.8": "sha512-miQKw5Hv4NS1Psg2517mV4e4dYNaO3++hjAvLOAzKqZ61rH8NS1SK+vbfBWZ5PY/Me/bEWhUwqMghEW5Fb9T7Q==",
+  "mkdirp@0.5.1": "sha512-SknJC52obPfGQPnjIkXbmA6+5H15E+fR+E4iR2oQ3zzCLbd7/ONua69R/Gw7AgkTLsRG+r5fzksYwWe1AgTyWA==",
+  "minimist@1.2.8": "sha512-2yyAR8qBkN3YuheJanUpWC5U3bb5osDywNB8RzDVlDwDHbocAJveqqj1u8+SVD7jkWT4yvsHCpWqqWqAxb0zCA==",
+  "json-schema@0.2.3": "sha512-a3xHnILGMtk+hDOqNwHzF6e2fNbiMrXZvxKQiEv2MlgQP+pjIOzqAmKYD2mDpXYE/44M7g+n9p2bKkYWDUcXCQ==",
   "axe-core@4.14.1": "sha512-FHfa+lmNjQZfJz1q8wKqIDwC6DExcHt/pkjNQb09a3NPjCKg2rhu5qb2S4r76ASyFNNtuFooJpZe37OgudVGtQ==",
   "fsevents@2.3.3": "sha512-5xoDfX+fL7faATnagmWPpbFtwh/R77WmMMqqHGS65C3vvB0YHrgF+B1YmZ3441tMj5n63k0212XNoJwzlhffQw==",
 };
@@ -59,6 +62,9 @@ test("AT12: the licence is the registry's, not the lockfile's; copyleft fails SM
   assert.deepEqual([r.audit.ok, said(r.licences), r.licences.report], [true, [["licence_weak", id]], { "MPL-2.0": [id] }]);
   const approved = async (versions, licence) => (await deps(p, { approved: [{ name: "axe-core", versions, licence }] })).licences.ok;
   assert.deepEqual([await approved(["4.14.1"], "MPL-2.0"), await approved(["4.14.0"], "MPL-2.0"), await approved(["4.14.1"], "MIT")], [true, false, false]);
+  const none = app({ "node_modules/json-schema": entry("json-schema@0.2.3") }), unstated = { name: "json-schema", versions: ["0.2.3"], licence: "none stated" };
+  assert.deepEqual(said((await deps(none)).licences), [["licence_unknown", "json-schema@0.2.3"]]);
+  assert.equal((await deps(none, { approved: [unstated] })).licences.ok, true);
 });
 
 test("AT12: a lockfile that does not say what is installed fails both checks", async () => {
@@ -69,6 +75,7 @@ test("AT12: a lockfile that does not say what is installed fails both checks", a
     "no checksum": [{ [key]: entry(id, { integrity: undefined }) }, "not_the_registrys", id],
     "a package said to be bundled that is not": [{ "node_modules/fsevents": entry(fine), "node_modules/fsevents/node_modules/minimist": { version: "0.0.8", inBundle: true } }, "not_the_registrys", id],
     "a version that does not exist": [{ "node_modules/fsevents": { ...entry(fine), version: "2.3.99999" } }, "not_from_registry", "fsevents@2.3.99999"],
+    "a version with more to it": [{ [key]: { ...entry(id), version: "0.0.8+x" } }, "not_from_registry", "minimist@0.0.8+x"],
     "a version that is an address": [{ [key]: { ...entry(id), version: "file:../x" } }, "not_from_registry", key],
     "a local folder": [{ [key]: entry(id), "lib/x": { version: "1.0.0" } }, "local_package", "lib/x"],
     "a link": [{ [key]: entry(id), "node_modules/x": { version: "1.0.0", resolved: "lib/x", link: true } }, "local_package", "node_modules/x"],
@@ -88,7 +95,7 @@ test("AT12: a package under another name is judged by its own", async () => {
 });
 
 test("AT12: a manifest or lockfile that the scan does not read is a finding", async () => {
-  for (const [file, text] of [["npm-shrinkwrap.json", "{}"], ["web/yarn.lock", ""], ["requirements.txt", "x\n"], ["web/package.json", '{"dependencies":{"minimist":"0.0.8"}}'], ["web/package.json", "{"]]) {
+  for (const [file, text] of [["npm-shrinkwrap.json", "{}"], ["web/yarn.lock", ""], ["web/package-lock.json", "{}"], ["requirements.txt", "x\n"], ["web/package.json", '{"dependencies":{"minimist":"0.0.8"}}'], ["web/package.json", "{"]]) {
     const r = await deps(project({ select: ["SM-14"], steps: [(s) => s.put(file, text)] }));
     for (const x of [r.audit, r.licences]) assert.deepEqual(x.findings.map((f) => [f.rule, f.file]), [["manifest_not_scanned", file]]);
   }
@@ -105,12 +112,57 @@ test("AT12: settings, scripts and engine rules of the app do not reach npm", asy
   assert.deepEqual(said(r.audit), [["critical_vulnerability", "minimist"]]);
 });
 
-test("AT12: when npm cannot run or answer there is no result", async () => {
+test("AT12: a lockfile that leaves a package out or holds another version than was asked for fails; an override counts", async () => {
+  const mkdirp = entry("mkdirp@0.5.1"), old = entry("minimist@0.0.8"), patched = entry("minimist@1.2.8");
+  const out = async (packages, edit) => said((await deps(app(packages, edit))).audit);
+  const wants = (spec) => ({ pkg, lock }) => { pkg.dependencies = { minimist: spec }; lock.packages[""].dependencies = pkg.dependencies; };
+  const mk = "node_modules/mkdirp", mini = "node_modules/minimist", only = ({ pkg, lock }) => { pkg.dependencies = { mkdirp: "0.5.1" }; lock.packages[""].dependencies = pkg.dependencies; };
+  assert.deepEqual(await out({ [mk]: mkdirp }), [["lockfile_out_of_sync", "minimist for mkdirp@0.5.1"]]);
+  assert.deepEqual(await out({ [mk]: mkdirp, [mini]: patched }, only), [["lockfile_out_of_sync", "minimist for mkdirp@0.5.1"]]);
+  assert.deepEqual(await out({ [mini]: patched }, wants("0.0.8")), [["lockfile_out_of_sync", "minimist for the app"]]);
+  assert.deepEqual(await out({ [mini]: patched }, wants("github:minimistjs/minimist#v0.2.1")), [["not_from_registry", "minimist for the app"]]);
+  assert.deepEqual(await out({ [mini]: patched }, wants("latest")), []);
+  assert.equal((await out({ [mk]: mkdirp, [mini]: old }, only))[0][0], "critical_vulnerability");
+  assert.deepEqual(await out({ [mk]: mkdirp, [mini]: patched }, (x) => { only(x); x.pkg.overrides = { minimist: "^1.2.8" }; }), []);
+  assert.deepEqual(await out({ [mk]: mkdirp, [mini]: patched }, (x) => { only(x); x.pkg.overrides = { mkdirp: { minimist: "^1.2.8" } }; }), [["override_not_read", "mkdirp"]]);
+});
+
+const json = (o) => new Response(JSON.stringify(o));
+test("AT12: only the registry's own documents are asked for, whatever a package depends on", async () => {
+  const asked = [], addresses = { a: "git+https://github.com/x/y.git", b: "http://127.0.0.1:9/secret.tgz", c: "x/y", d: "file:../up" };
+  for (const [name, spec] of Object.entries(addresses)) {
+    const r = await deps(app({ "node_modules/fsevents": entry("fsevents@2.3.3") }), { fetch: async (url, init) => {
+      asked.push(url);
+      assert.equal(init.redirect, "error");
+      return json({ name: "fsevents", version: "2.3.3", license: "MIT", dependencies: { [name]: spec }, dist: { tarball: tgz("fsevents", "2.3.3"), integrity: REAL["fsevents@2.3.3"] } });
+    } });
+    assert.deepEqual(said(r.audit), [["lockfile_out_of_sync", `${name} for fsevents@2.3.3`]]);
+  }
+  assert.deepEqual([...new Set(asked)], ["https://registry.npmjs.org/fsevents/2.3.3"]);
+});
+
+test("AT12: a package that brings others in its archive must have them in the lockfile", async () => {
+  const doc = { name: "fsevents", version: "2.3.3", license: "MIT", dependencies: { minimist: "0.0.8" }, bundleDependencies: ["minimist"], dist: { tarball: tgz("fsevents", "2.3.3"), integrity: REAL["fsevents@2.3.3"] } };
+  const get = async (url) => (url.includes("/fsevents/") ? json(doc) : fetch(url));
+  const key = "node_modules/fsevents", inside = `${key}/node_modules/minimist`;
+  assert.deepEqual(said((await deps(app({ [key]: entry("fsevents@2.3.3") }), { fetch: get })).audit), [["lockfile_out_of_sync", "minimist for fsevents@2.3.3"]]);
+  const r = await deps(app({ [key]: entry("fsevents@2.3.3"), [inside]: { version: "0.0.8", inBundle: true } }), { fetch: get });
+  assert.ok(said(r.audit).some(([rule, p]) => rule === "critical_vulnerability" && p === "minimist"));
+});
+
+test("AT12: when npm or the registry does not answer there is no result", async () => {
   const p = app({ "node_modules/minimist": entry("minimist@0.0.8") });
   const fake = (name, body) => { const f = join(root, name); writeFileSync(f, `#!/bin/sh\n${body}\n`); chmodSync(f, 0o755); return f; };
-  for (const npm of [join(root, "absent"), fake("silent", "exit 0"), fake("offline", `echo '{"error":{"code":"ENOTFOUND","summary":"minimist@0.0.8"}}'; exit 1`), fake("other", `echo '{"error":{"code":"E404","summary":"not found","detail":"xminimist@0.0.80 is not in this registry"}}'; exit 1`), fake("noaudit", `case "$1" in install) exec npm "$@";; *) echo '{"message":"down"}'; exit 1;; esac`)]) {
+  for (const npm of [join(root, "absent"), fake("silent", "exit 0"), fake("down", `echo '{"message":"down"}'; exit 1`), fake("error", `echo '{"error":{"code":"ENOTFOUND"}}'; exit 1`)]) {
     await assert.rejects(deps(p, { npm }), { code: "scan_failed" }, npm);
   }
+  let n = 0;
+  for (const get of [async () => { n += 1; throw new TypeError("offline"); }, async () => new Response("", { status: 503 }), async () => json({ name: "other" })]) {
+    await assert.rejects(deps(p, { fetch: get }), { code: "scan_failed" });
+  }
+  assert.equal(n, 3);
+  n = 0;
+  assert.equal((await deps(p, { fetch: async (url) => { n += 1; return n < 3 ? new Response("", { status: 503 }) : fetch(url); } })).audit.ok, false);
 });
 
 const sql = (p, since = null) => migrationScan(p, since, RULES);
@@ -119,6 +171,7 @@ test("AT6, AT13: a migration that the last release could not live with fails SM-
   const cases = {
     "DROP TABLE a;": "drop_object", "-- note\rDROP TABLE a;": "drop_object", "\uFEFFDROP TABLE a;": "drop_object",
     "DO $$ BEGIN DROP TABLE a; END $$;": "do_block", "-- sm06: contract nothing uses this any more\nDROP TABLE a;": "drop_object",
+    "SELECT $\u00e9$ ' $\u00e9$; DROP TABLE a; -- '": "unreadable_quoting", "SET standard_conforming_strings=off; SELECT '\\''; DROP TABLE a; --'": "unreadable_quoting",
   };
   for (const [text, rule] of Object.entries(cases)) {
     const r = await sql(project({ select: ["SM-06"], steps: [(s) => s.put("migrations/001.sql", text)] }));
@@ -149,12 +202,15 @@ test("F2-1: a raw client behind a lone line end, in a file without an ending, or
     "src/a.MJS": [["src/a.MJS", CALL]], "bin/server": [["bin/server", CALL]],
     "src/x.txt": [["src/main.cjs", 'require("./x.txt");\n'], ["src/x.txt", CALL]],
     "src/y z.svg": [["src/main.mjs", 'import "./x.dat?v=1";\n'], ["src/x.dat", 'import "./y%20z.svg";\n'], ["src/y z.svg", CALL]],
+    "src/x.JSON": [["src/main.cjs", 'require("./x.JSON");\n'], ["src/x.JSON", CALL]], "src/a#b.txt": [["src/main.cjs", 'require("./a#b.txt");\n'], ["src/a#b.txt", CALL]],
+    "lib/c.txt": [["lib/package.json", '{"main":"c.txt"}'], ["lib/c.txt", CALL]], "src/i.txt": [["package.json", '{"imports":{"#x":{"default":"./src/*.txt"}}}'], ["src/i.txt", CALL]],
+    "bin/tool": [["bin/tool", `#!/usr/bin/env node\n${CALL}`]],
     "LICENSE": [["src/main.cjs", 'require("../LICENSE");\n'], ["LICENSE", CALL]],
   };
   for (const [file, puts] of Object.entries(cases)) {
     const r = await rawClientScan(project({ steps: [(s) => { for (const [f, t] of puts) s.put(f, t); }] }), FLOOR_CHECK);
     assert.deepEqual(rules(r), [["raw_http_client", file]], file);
   }
-  const texts = await rawClientScan(project({ steps: [(s) => { s.put("LICENSE", CALL); s.put("docs/x.txt", CALL); s.put("src/data.mjs", 'import d from "./d.json" with { type: "json" };\n'); s.put("src/d.json", '"fetch("'); }] }), FLOOR_CHECK);
+  const texts = await rawClientScan(project({ steps: [(s) => { for (const f of ["LICENSE", "CONTRIBUTING", "TODO", ".husky/pre-push", "Dockerfile.dev", "web/Dockerfile"]) s.put(f, CALL); s.put("bin/deploy", "#!/bin/sh\ngit fetch --all\n"); s.put("docs/x.txt", CALL); s.put("src/data.mjs", 'import d from "./d.json" with { type: "json" };\n'); s.put("src/d.json", '"fetch("'); }] }), FLOOR_CHECK);
   assert.equal(texts.ok, true);
 });

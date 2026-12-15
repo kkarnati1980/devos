@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { devNull, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import semver from "semver";
 import { ReadinessError } from "./index.js";
 import { at, eachBlob, failed, result, run, tree, type Entry, type Finding, type ScanResult, type SourceInput } from "./source-scan.js";
 
@@ -16,8 +17,9 @@ export interface DependencyTools {
   licencePolicy: string;
   /** Copyleft that KK approved for this app (D13): package, versions and the exact licence. */
   approved?: readonly { name: string; versions: readonly string[]; licence: string }[];
-  /** For tests: the npm program (default `npm`). */
+  /** For tests: the npm program (default `npm`), and what asks the registry. */
   npm?: string;
+  fetch?: typeof fetch;
 }
 export interface DependencyScans {
   /** SM-14-L1 */
@@ -41,7 +43,7 @@ const json = (bytes: Buffer | undefined): unknown => { try { return bytes === un
 async function npm(tools: DependencyTools, dir: string, args: string[], timeoutMs?: number): Promise<{ code: number; body: unknown }> {
   const { HTTPS_PROXY, https_proxy, NO_PROXY, no_proxy, NODE_EXTRA_CA_CERTS } = process.env;
   const r = await run(tools.npm ?? "npm", [
-    ...args, "--json", "--ignore-scripts", `--registry=${REGISTRY}`, `--userconfig=${devNull}`, `--globalconfig=${join(dir, "none")}`, `--cache=${join(dir, "cache")}`, "--no-fund", "--no-update-notifier",
+    ...args, "--json", `--registry=${REGISTRY}`, `--userconfig=${devNull}`, `--globalconfig=${join(dir, "none")}`, `--cache=${join(dir, "cache")}`, "--no-fund", "--no-update-notifier",
   ], { timeoutMs, cwd: dir, env: { HOME: dir, HTTPS_PROXY, https_proxy, NO_PROXY, no_proxy, NODE_EXTRA_CA_CERTS } });
   return { code: r.code, body: json(r.out) };
 }
@@ -61,32 +63,71 @@ function lockedPackages(lock: Obj): { packages: Locked[]; odd: { rule: string; k
   return { packages, odd };
 }
 
+const strings = (v: unknown): Record<string, string> => Object.fromEntries(Object.entries(isObj(v) ? v : {}).filter((e): e is [string, string] => typeof e[1] === "string"));
+interface Published { resolved: string; integrity: string; licence: string; bundled: readonly string[]; needs: Need[] }
+interface Need { name: string; spec: string; peer: boolean }
+/** What a manifest says must be installed beside it. An optional package is in npm's lockfile too, also for another platform. */
+function needs(m: Obj): Need[] {
+  const meta = isObj(m.peerDependenciesMeta) ? m.peerDependenciesMeta : {};
+  const peers = Object.entries(strings(m.peerDependencies)).filter(([n]) => !(isObj(meta[n]) && meta[n].optional === true));
+  const own = { ...strings(m.dependencies), ...strings(m.optionalDependencies) };
+  return [...Object.entries(own).map(([name, spec]) => ({ name, spec, peer: false })), ...peers.filter(([n]) => own[n] === undefined).map(([name, spec]) => ({ name, spec, peer: true }))];
+}
+const TRIES = 3;
+const AT_ONCE = 16;
+const MAX_DOCUMENT = 4 * 1024 * 1024;
 /**
- * What the registry itself says about each package: npm resolves every one of them afresh, under a name of DevOS's, into
- * a lockfile of DevOS's. Null when the registry does not have one of them.
+ * The registry's own document of each `name@version`, or null when it has none. Read one by one, never with
+ * `npm install`: that also resolves what those packages depend on, and so clones git repos, runs their `prepare` scripts
+ * and fetches any address that a published package names. Here only DevOS's registry is asked.
  */
-async function fromRegistry(tools: DependencyTools, dir: string, ids: readonly string[], timeoutMs?: number): Promise<Map<string, Obj> | { missing: string }> {
-  mkdirSync(dir);
-  writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "devos-scan", version: "0.0.0", private: true, dependencies: Object.fromEntries(ids.map((id, i) => [`p${i}`, `npm:${id}`])) }));
-  const r = await npm(tools, dir, ["install", "--package-lock-only", "--force", "--legacy-peer-deps", "--no-audit"], timeoutMs);
-  if (r.code !== 0) {
-    const error = isObj(r.body) && isObj(r.body.error) ? r.body.error : {};
-    const said = `${String(error.summary)}\n${String(error.detail)}`;
-    // Only a package of the app's own list is the app's fault; one that npm wanted besides is not.
-    const missing = ["ETARGET", "E404"].includes(String(error.code)) ? ids.find((id) => new RegExp(`(^|[\\s'"])${id.replace(/[^\w@/-]/g, "\\$&")}(['"\\s]|\\.?$|\\.\\s)`, "m").test(said)) : undefined;
-    return missing === undefined ? failed("npm could not resolve the packages") : { missing };
-  }
-  const lock = json(readFileSync(join(dir, "package-lock.json")));
-  const found = new Map<string, Obj>();
-  ids.forEach((id, i) => {
-    const e = isObj(lock) && isObj(lock.packages) ? lock.packages[`node_modules/p${i}`] : undefined;
-    if (!isObj(e) || `${String(e.name)}@${String(e.version)}` !== id || typeof e.integrity !== "string") return failed("npm resolved another package");
-    found.set(id, e);
-  });
+async function fromRegistry(tools: DependencyTools, packages: ReadonlyMap<string, Locked>, timeoutMs = 5 * 60_000): Promise<Map<string, Published | null>> {
+  const get = tools.fetch ?? fetch, deadline = AbortSignal.timeout(timeoutMs), found = new Map<string, Published | null>();
+  const one = async ({ id, name, version }: Locked): Promise<void> => {
+    for (let n = 1; ; n += 1) {
+      try {
+        const res = await get(`${REGISTRY}${name.replace("/", "%2f")}/${encodeURIComponent(version)}`, { redirect: "error", signal: AbortSignal.any([deadline, AbortSignal.timeout(30_000)]) });
+        if (res.status === 404 || res.status === 405) { await res.body?.cancel(); found.set(id, null); return; }
+        const body = await res.text(); // the registry's own document: npm reads the same one whole
+        const m: unknown = res.ok && body.length <= MAX_DOCUMENT ? JSON.parse(body) : undefined;
+        const dist = isObj(m) && isObj(m.dist) ? m.dist : undefined;
+        if (!isObj(m) || dist === undefined || m.name !== name || m.version !== version || typeof dist.tarball !== "string") throw new Error("no document");
+        const l = isObj(m.license) ? m.license.type : m.license, b = m.bundleDependencies ?? m.bundledDependencies;
+        found.set(id, {
+          resolved: dist.tarball, licence: typeof l === "string" && l.trim() !== "" ? l.trim().slice(0, 200) : "none stated",
+          integrity: typeof dist.integrity === "string" ? dist.integrity : `sha1-${Buffer.from(String(dist.shasum), "hex").toString("base64")}`,
+          bundled: b === true ? Object.keys(strings(m.dependencies)) : Array.isArray(b) ? b.filter((x) => typeof x === "string") : [], needs: needs(m),
+        });
+        return;
+      } catch {
+        if (n === TRIES || deadline.aborted) failed("the npm registry did not answer");
+        await new Promise((done) => { setTimeout(done, 500 * n); });
+      }
+    }
+  };
+  const queue = [...packages.values()];
+  await Promise.all(Array.from({ length: AT_ONCE }, async () => { for (let p = queue.pop(); p !== undefined; p = queue.pop()) await one(p); }));
   return found;
 }
 
-const bundles = (e: Obj | undefined): boolean => e?.bundleDependencies === true || (Array.isArray(e?.bundleDependencies) && e.bundleDependencies.length > 0);
+/** The entry that Node finds for `name` from the package at `from` ("" is the app). */
+function nearest(byKey: ReadonlyMap<string, Locked>, from: string, name: string): Locked | undefined {
+  for (let at = from; ;) {
+    const hit = byKey.get(`${at === "" ? "" : `${at}/`}node_modules/${name}`);
+    if (hit !== undefined || at === "") return hit;
+    const up = at.lastIndexOf("/node_modules/");
+    at = up < 0 ? "" : at.slice(0, up);
+  }
+}
+/** Whether a locked package is what a manifest asked for; null when it asks for something that is not in the registry. */
+function satisfies(need: Need, p: Locked): boolean | null {
+  const alias = /^npm:((?:@[^/@]+\/)?[^@]+)(?:@(.*))?$/s.exec(need.spec);
+  const name = alias?.[1] ?? need.name, range = (alias ? alias[2] ?? "*" : need.spec).trim();
+  const valid = semver.validRange(range, { loose: true });
+  if (valid === null && !/^[a-z][\w.-]*$/i.test(range)) return null; // not a range, and not a tag such as `latest`
+  // npm itself keeps a peer that does not fit, with a warning: what is locked is what is installed.
+  return p.name === name && (valid === null || need.peer || semver.satisfies(p.version, valid, { loose: true }));
+}
 
 interface DepsCheck {
   checkLockfile(pkg: unknown, lock: unknown): string[];
@@ -111,7 +152,7 @@ export async function dependencyScan(src: SourceInput, tools: DependencyTools): 
     await eachBlob(src, [...new Set([pkgFile, lockFile, ...manifests].flatMap((f) => (f ? [f.id] : [])))], (id, b) => { bytes.set(id, Buffer.from(b)); });
     const read = (f: Entry | undefined): unknown => json(f && bytes.get(f.id));
 
-    const findings: Finding[] = files.filter((f) => OTHER_MANIFEST.test(basename(f.path))).map((f) => at("manifest_not_scanned", f));
+    const findings: Finding[] = files.filter((f) => OTHER_MANIFEST.test(basename(f.path)) || /\/package-lock\.json$/i.test(f.path)).map((f) => at("manifest_not_scanned", f));
     for (const f of manifests) {
       const p = read(f);
       if (!isObj(p) || DEP_FIELDS.some((d) => p[d] !== undefined && !(isObj(p[d]) && Object.keys(p[d]).length === 0))) findings.push(at("manifest_not_scanned", f));
@@ -125,10 +166,15 @@ export async function dependencyScan(src: SourceInput, tools: DependencyTools): 
     for (const o of odd) findings.push(here(o.rule, o.key));
     if (findings.length > 0 || packages.length === 0) return both(findings);
 
-    const ids = [...new Set(packages.map((p) => p.id))].sort();
-    const known = await fromRegistry(tools, join(dir, "registry"), ids, src.timeoutMs);
-    if (!(known instanceof Map)) return both([here("not_from_registry", known.missing)]);
-    const byKey = new Map(packages.map((p) => [p.key, known.get(p.id)]));
+    const byId = new Map(packages.map((p) => [p.id, p])), byKey = new Map(packages.map((p) => [p.key, p]));
+    const ids = [...byId.keys()].sort();
+    const own = pkg as Obj;
+    // Overrides change what the packages ask for. Only the plain form is read: one package, everywhere.
+    const overrides = isObj(own.overrides) ? own.overrides : {}, direct = { ...strings(own.peerDependencies), ...strings(own.devDependencies), ...strings(own.dependencies), ...strings(own.optionalDependencies) };
+    for (const [name, spec] of Object.entries(overrides)) if (!NAME.test(name) || typeof spec !== "string" || spec === "") findings.push({ ...here("override_not_read", name), ...(pkgFile && { file: "package.json", object: pkgFile.id }) });
+    const known = await fromRegistry(tools, byId, src.timeoutMs);
+    for (const id of ids) if (known.get(id) === null) findings.push(here("not_from_registry", id));
+    if (findings.length > 0) return both(findings);
     for (const p of packages) {
       const real = known.get(p.id)!;
       if (p.entry.resolved === real.resolved && p.entry.integrity === real.integrity) continue;
@@ -136,16 +182,25 @@ export async function dependencyScan(src: SourceInput, tools: DependencyTools): 
       let outer = p.key, bundled = false;
       while (p.entry.inBundle === true && p.entry.resolved === undefined && p.entry.integrity === undefined && !bundled && outer.includes("/node_modules/")) {
         outer = outer.slice(0, outer.lastIndexOf("/node_modules/"));
-        bundled = bundles(byKey.get(outer));
+        bundled = (known.get(byKey.get(outer)?.id ?? "")?.bundled.length ?? 0) > 0;
       }
       if (!bundled) findings.push(here("not_the_registrys", p.id));
+    }
+    // `npm ci` refuses a lockfile that leaves something out or holds another version; `npm install` quietly installs it.
+    const root0 = needs({ ...own, dependencies: { ...strings(own.devDependencies), ...strings(own.dependencies) } });
+    for (const [key, id, list] of [["", "the app", root0] as const, ...packages.map((p) => [p.key, p.id, known.get(p.id)!.needs] as const)]) {
+      for (const need of list) {
+        const over = key === "" ? undefined : overrides[need.name];
+        const spec = typeof over !== "string" ? need.spec : over.startsWith("$") ? direct[over.slice(1)] ?? over : over;
+        const hit = nearest(byKey, key, need.name), fits = hit && satisfies({ ...need, spec }, hit);
+        if (!fits) findings.push(here(fits === null ? "not_from_registry" : "lockfile_out_of_sync", `${need.name} for ${id}`));
+      }
     }
     if (findings.length > 0) return both(findings);
 
     const work = join(dir, "app");
     mkdirSync(work);
     // Only what says which packages there are: no script, setting or engine rule of the app reaches npm.
-    const own = pkg as Obj;
     writeFileSync(join(work, "package.json"), JSON.stringify({ name: "app", version: "0.0.0", private: true, ...Object.fromEntries([...DEP_FIELDS, "peerDependenciesMeta"].filter((f) => isObj(own[f])).map((f) => [f, own[f]])) }));
     writeFileSync(join(work, "package-lock.json"), bytes.get(lockFile!.id)!);
     const { body } = await npm(tools, work, ["audit", "--package-lock-only", "--audit-level=none"], src.timeoutMs);
@@ -157,12 +212,12 @@ export async function dependencyScan(src: SourceInput, tools: DependencyTools): 
     // The registry's word for each licence, not the lockfile's.
     const listing: Record<string, { name: string; versions: string[]; license: string }[]> = Object.create(null);
     for (const id of ids) {
-      const cut = id.lastIndexOf("@"), l = known.get(id)!.license, said = typeof l === "string" && l.trim() !== "" ? l.trim().slice(0, 200) : "none stated";
+      const cut = id.lastIndexOf("@"), said = known.get(id)!.licence;
       (listing[said] ??= []).push({ name: id.slice(0, cut), versions: [id.slice(cut + 1)], license: said });
     }
     const policy = { ...JSON.parse(readFileSync(tools.licencePolicy, "utf8")) as Obj, reviewed: [] };
     const judged = licence.evaluate(listing, policy);
-    const approved = (id: string): boolean => (tools.approved ?? []).some((a) => a.versions.some((v) => `${a.name}@${v}` === id) && known.get(id)?.license === a.licence);
+    const approved = (id: string): boolean => (tools.approved ?? []).some((a) => a.versions.some((v) => `${a.name}@${v}` === id) && known.get(id)?.licence === a.licence);
     const unapproved = judged.failures.filter((f) => !approved(f.package)).map((f) => here(`licence_${f.class}`, f.package));
     return { audit: result("SM-14-L1", bad), licences: { ...result("SM-14-F1", unapproved), report: judged.report } };
   } catch (e) {
@@ -186,6 +241,8 @@ const { checkSql, statements } = await import(pathToFileURL(check).href);
 const results = JSON.parse(readFileSync(dir, "utf8")).map((sql) => {
   const r = checkSql(sql);
   const refused = r.refused.map((x) => x.rule);
+  // Two ways to make Postgres end a quote elsewhere than these rules do.
+  if (/\\$[^\\s$'"]*[^\\x00-\\x7f][^\\s$'"]*\\$|standard_conforming_strings/i.test(sql)) refused.push("unreadable-quoting");
   if (statements(sql).some((s) => /^DO\\b/i.test(s.text))) refused.push("do-block");
   return { refused: [...new Set(refused)], allowed: [...new Set(r.allowed.map((x) => x.rule))] };
 });
