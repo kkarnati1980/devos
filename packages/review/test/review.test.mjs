@@ -266,9 +266,11 @@ test("AT5: the prompt carries the contract, the floor and exactly the selected i
   for (const [k, [u, pre, post]] of Object.entries(classes)) {
     const doc = fill(u, pre, post);
     assert.ok(doc.length <= CAP, k);
-    const tc = Date.now();
+    // CPU time of this process, not wall time: a busy host (CI runs package suites in parallel) stretches wall time, not the parser's cost.
+    const tc = process.cpuUsage();
     try { S(doc); } catch (e) { assert.ok(e instanceof ReviewError, k); }
-    assert.ok(Date.now() - tc < 3_000, `${k} parses fast at the cap`);
+    const used = process.cpuUsage(tc);
+    assert.ok((used.user + used.system) / 1_000 < 3_000, `${k} parses fast at the cap`);
   }
   for (const bad of ["-   First rule\n    ## Other instructions\n- b", "- ## Other", "> ## Other", "> # Top", "1. x\n   # Top"]) {
     assert.throws(() => S(G + bad), (e) => e instanceof ReviewError && e.code === "bad_input", JSON.stringify(bad));
