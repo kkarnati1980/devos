@@ -176,7 +176,7 @@ else
          && mkdir "$WORK/sym" && ln -s "$WORK/esc/outside" "$WORK/sym/Dockerfile" && [[ -L "$WORK/sym/Dockerfile" && -s "$WORK/esc/outside" ]]; then
         bb="$(build_budget)"
         if (( bb < 10 )); then
-          incomplete+=("AT12: out of time for the symlink build"; at12="partial")
+          incomplete+=("AT12: out of time for the symlink build"); at12="partial"
         else
           sout="$(DOCKER_BUILDKIT=1 timeout "$bb" docker build --pull=false --no-cache --progress=plain -t "$BTAG-sym" "$WORK/sym" 2>&1)" || true
           [[ "$sout" == *"SYMLINK-ESCAPED-$$"* ]] && fail "AT12 a symlinked Dockerfile outside the context was built"
