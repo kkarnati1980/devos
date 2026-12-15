@@ -183,6 +183,7 @@ test("syncReviewCards acts only on cards decided in its window, stops at cards t
   ];
   const list = async (f) => {
     if (f.action === TIEBREAK_FAILED_ACTION && f.status === "rejected") throw Object.assign(new Error("x"), { code: "db_down" });
+    if (f.action === DISPUTE_CARD_ACTION && f.target) return cards.filter((c) => c.target === f.target);
     return f.action === DISPUTE_CARD_ACTION && f.status === "approved" ? cards : [];
   };
   const advanced = [];
@@ -203,6 +204,25 @@ test("syncReviewCards acts only on cards decided in its window, stops at cards t
   assert.deepEqual(advanced, [9]);
   assert.equal(r.advanced, 0);
   assert.equal(r.truncated, false);
+});
+
+test("syncReviewCards follows the driver's rule when two cards share a target: the newest decides, a pending one waits, a tie is a rejection", async () => {
+  const now = Date.now();
+  const target = disputeTarget(PR, B, 1, "F1");
+  const card = (id, status, ago) => ({ id, action: DISPUTE_CARD_ACTION, target, projectId: PR.projectId, status, createdAt: new Date(now - ago), decidedAt: status === "pending" ? null : new Date(now - ago) });
+  for (const [older, newer, want] of [
+    [card("a", "approved", 60_000), card("b", "rejected", 1000), "dismiss"],
+    [card("a", "rejected", 60_000), card("b", "approved", 1000), "fix"],
+    [card("a", "approved", 60_000), card("b", "pending", 1000), null],
+    [card("a", "approved", 1000), card("b", "rejected", 1000), "dismiss"],
+  ]) {
+    const list = async (f) => (f.action === DISPUTE_CARD_ACTION ? [newer, older].filter((c) => !f.status || c.status === f.status) : []);
+    const { deps, appended } = feedback(list, { now: () => now });
+    const r = await syncReviewCards(deps);
+    assert.deepEqual(r.failed, []);
+    assert.deepEqual([...new Set(appended.map((k) => JSON.parse(k)[1].decision))], want ? [want] : [], `${older.status} then ${newer.status}`);
+    assert.equal(r.recorded, want ? 1 : 0);
+  }
 });
 
 test("syncReviewCards pages by cursor and stops at its scan bound, saying so", async () => {

@@ -138,7 +138,7 @@ test("c2-b-2b-2: a review round joins the log only when the history, read now, a
   assert.equal(acc(dismissed, round(2, B)), true);
 });
 
-test("c2-b-2b-2: an answer is taken only while its round is the newest and has no tie-break or ruling", () => {
+test("c2-b-2b-2: an answer or a side is taken only while its round is the newest; an answer also needs no tie-break or ruling", () => {
   const base = disputedTwice();
   const entries = base.entries.filter((e) => e.kind === "round");
   const answer = (r) => ({ kind: "response", round: r, finding: "F1", response: "disputed" });
@@ -146,6 +146,13 @@ test("c2-b-2b-2: an answer is taken only while its round is the newest and has n
   assert.equal(acc({ ...base, entries }, answer(0)), false, "the next round is logged");
   const asked = { ...base, entries: [...entries, { ...answer(1), finding: "F2" }, tb(1, 1, "F2")] };
   assert.equal(acc(asked, answer(1)), false, "Opus was already asked");
+  // The Builder's side on a ruling is frozen by the next round too; KK's decision is always taken.
+  const ruled = { ...base, entries: [...base.entries, { kind: "ruling", round: 1, rulings: [{ finding: "F1", outcome: "upheld" }, { finding: "F2", outcome: "dismissed" }] }] };
+  const side = { kind: "ruling_response", round: 1, finding: "F1", builder: "disputing" };
+  const kk = { kind: "kk_decision", round: 1, finding: "F1", decision: "dismiss" };
+  assert.deepEqual([acc(ruled, side), acc(ruled, kk)], [true, true]);
+  const moved = { ...ruled, entries: [...ruled.entries, round(2, C)], runs: { ...ruled.runs, run2: "running" } };
+  assert.deepEqual([acc(moved, side), acc(moved, kk)], [false, true]);
 });
 
 test("c2-b-2b-2: tie-break attempt n needs attempt n-1 logged and ended, the same findings and no ruling yet", () => {

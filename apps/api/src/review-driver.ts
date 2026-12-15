@@ -81,7 +81,7 @@ export type CardOutcome = "raised" | "existing" | { failed: string };
 export const MAX_TIEBREAK_ATTEMPTS = 3;
 
 /** KK's answer on the card for (action, target): the newest card that did not expire, or null when there is none. */
-async function cardDecision(deps: DriverDeps, action: string, target: string): Promise<"pending" | "approved" | "rejected" | null> {
+export async function cardDecision(deps: { cards: Pick<DriverDeps["cards"], "list"> }, action: string, target: string): Promise<"pending" | "approved" | "rejected" | null> {
   const found = await deps.cards.list({ action, target, limit: 50 });
   const items = (Array.isArray(found) ? found : found.items).filter((c) => c.status !== "expired");
   if (items.length === 0) return null;

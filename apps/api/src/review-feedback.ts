@@ -8,7 +8,7 @@
 //   `review.tiebreak-failed` card is advanced once, so an approved tie-break retry is enqueued by the driver itself.
 // Both only append to the log (idempotent: the same entry twice is one row) and then call `advance`, which adds no
 // second paid call for a decision that already has a run. Nothing here throws for one bad card or PR: each is reported.
-import { DISPUTE_CARD_ACTION, TIEBREAK_FAILED_ACTION, type PrRef } from "./review-driver.js";
+import { cardDecision, DISPUTE_CARD_ACTION, TIEBREAK_FAILED_ACTION, type PrRef } from "./review-driver.js";
 import { DEFAULT_CARD_WINDOW_MS, type Card, type ListFilter } from "./approvals.js";
 import type { LogEntry } from "./review-log.js";
 
@@ -136,8 +136,13 @@ export async function syncReviewCards(deps: ReviewFeedbackDeps): Promise<SyncRes
           if (!t || card.projectId !== t.pr.projectId) { out.failed.push({ id: card.id, code: "review-feedback-bad_target" }); continue; }
           if (action === DISPUTE_CARD_ACTION) {
             try {
-              const r = await deps.log.append(t.pr, { kind: "kk_decision", round: t.round, finding: t.finding, decision: status === "approved" ? "fix" : "dismiss" });
-              if (r === "inserted") out.recorded++; else out.existing++;
+              // The driver's own rule for one target (its newest card decides), never this card's status alone: the log
+              // is append-only, so an older card's answer written first would be final.
+              const answer = await cardDecision(deps, action, card.target);
+              if (answer === "approved" || answer === "rejected") {
+                const r = await deps.log.append(t.pr, { kind: "kk_decision", round: t.round, finding: t.finding, decision: answer === "approved" ? "fix" : "dismiss" });
+                if (r === "inserted") out.recorded++; else out.existing++;
+              }
             } catch (e) {
               out.failed.push({ id: card.id, code: errCode(e) });
               continue;

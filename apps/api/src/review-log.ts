@@ -147,7 +147,8 @@ export function historyFromLog(input: FoldInput): ReviewHistory {
  * - A tie-break names exactly the findings disputed now and its round has no ruling yet. Attempt n needs attempt n-1
  *   logged and ended. A dispute that landed later is refused before the paid call, not after it (decision 9).
  * - The Builder's answers to a round are frozen by that round's tie-break or ruling, and by the next round's entry: a
- *   dispute that arrives once the PR has moved on could ask for a tie-break whose ruling decides nothing.
+ *   dispute that arrives once the PR has moved on could ask for a tie-break whose ruling decides nothing. Its side on a
+ *   ruling is frozen by the next round as well, so KK is never asked about a finding a running review may supersede.
  */
 export function accepts(
   entry: LogEntry, entries: readonly LogEntry[], verdicts: ReadonlyMap<string, StoredVerdict>, runs: ReadonlyMap<string, RunStatus>,
@@ -167,6 +168,8 @@ export function accepts(
     if (entry.kind === "response") {
       return !entries.some((e) => ((e.kind === "tiebreak" || e.kind === "ruling") && e.round === entry.round) || (e.kind === "round" && e.round > entry.round));
     }
+    // The Builder's side on a ruling is frozen by the next round too; KK's decision never is.
+    if (entry.kind === "ruling_response") return !entries.some((e) => e.kind === "round" && e.round > entry.round);
     return true;
   } catch {
     return false;
