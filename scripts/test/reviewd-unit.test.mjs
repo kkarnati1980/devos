@@ -46,10 +46,30 @@ test("a build is made from this commit and from pinned parts, in the layout the 
   assert.ok(build.includes('digest("base64") !== want) throw'), "a download with another checksum is refused");
   assert.ok(build.includes("pnpm install --frozen-lockfile"));
   for (const f of ['"$OUT/app"', '"$OUT/house/rules.md"', '"$OUT/house/build-standard.json"', '"$OUT/unit/"']) assert.ok(build.includes(f), f);
-  assert.ok(read("packages/review-host/src/main.ts").includes('"../../house"'));
+  assert.match(read("packages/review-host/src/main.ts"), /"\.\.\/\.\."\);\n.*join\(build, "config\.json"\), house: join\(build, "house"\)/);
   const docker = read("scripts/server/reviewd/reviewd.Dockerfile");
   assert.match(docker, /node:22-bookworm-slim@sha256:\*\) ;; \*\) .*exit 1/);
   assert.ok(docker.includes("build.sh /out && cp /usr/local/bin/node /out/node"));
   // What the build reads is in Docker's context.
   assert.ok(read(".dockerignore").split("\n").includes("!docs/standards/build-standard.yaml"));
+});
+
+test("the installer's shell half builds exactly the commit, writes only a new build, and hands over to that build's program", () => {
+  const sh = live(read("scripts/server/install-reviewd.sh"));
+  const text = sh.join("\n");
+  assert.match(text, /^git archive --format=tar "\$SHA" \\\n\| timeout --kill-after=30 1800 docker build .*--output "type=local,dest=\$OUT" - /m);
+  assert.match(text, /^NODE_IMAGE='node:22-bookworm-slim@sha256:[0-9a-f]{64}'$/m);
+  assert.ok(sh.includes("flock -n 9 || fail locked"));
+  assert.equal(sh.at(-1), 'exec env -i PATH="$PATH" LC_ALL=C.UTF-8 "$OUT/node" "$OUT/app/dist/install-main.js"');
+  assert.doesNotMatch(text, /systemctl|keys\//);
+  const build = read("scripts/server/reviewd/build.sh");
+  for (const f of ["devos-review-codex.apparmor", '"$OUT/settings.json"']) assert.ok(build.includes(f), f);
+  assert.deepEqual(Object.keys(JSON.parse(read("scripts/server/reviewd/settings.json"))), ["concurrency", "codex", "opus", "github"]);
+});
+
+test("the AppArmor profile gives user namespaces to the installed Codex and its bwrap, and to nothing else", () => {
+  assert.deepEqual(live(read("scripts/server/reviewd/devos-review-codex.apparmor")), [
+    "abi <abi/4.0>,", "include <tunables/global>",
+    "profile devos-review-codex /opt/devos-review/*/{bin/codex,codex-resources/bwrap} flags=(unconfined) {", "userns,", "}",
+  ]);
 });

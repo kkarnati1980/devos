@@ -9,3 +9,4 @@ export * from "./prove.js";
 export * from "./runners.js";
 export * from "./config.js";
 export * from "./start.js";
+export * from "./install.js";

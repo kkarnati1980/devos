@@ -4,7 +4,8 @@
 #   app/    the service and its packages (entry: app/dist/main.js)
 #   house/  DevOS's own rules at this commit: rules.md and the catalogue as JSON
 #   codex/  the pinned Codex CLI with its bwrap beside it
-#   unit/   devos-reviewd.service and devos-reviewer.nft
+#   unit/   devos-reviewd.service, devos-reviewer.nft and the AppArmor profile
+#   settings.json  the models, the account and the number of places (the installer makes config.json from it)
 set -eu
 OUT="$1"
 [ ! -e "$OUT" ] || { echo "build: $OUT exists" >&2; exit 1; }
@@ -40,4 +41,5 @@ rm "$OUT/codex.tgz"
 [ -x "$OUT/codex/bin/codex" ]
 [ -x "$OUT/codex/codex-resources/bwrap" ]
 
-cp scripts/server/reviewd/devos-reviewd.service scripts/server/reviewd/devos-reviewer.nft "$OUT/unit/"
+cp scripts/server/reviewd/devos-reviewd.service scripts/server/reviewd/devos-reviewer.nft scripts/server/reviewd/devos-review-codex.apparmor "$OUT/unit/"
+cp scripts/server/reviewd/settings.json "$OUT/settings.json"

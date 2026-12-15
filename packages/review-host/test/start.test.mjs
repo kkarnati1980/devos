@@ -265,6 +265,8 @@ test("c3-b-3c-1: the proof runs its command for real: each thing a sandbox must 
   const refused = (p) => assert.rejects(p, /^Error: review-sandbox-not_proved$/);
   await prove("sealed", sealed);
   await refused(prove("no-sandbox-at-all", ""));
+  // A Codex that no longer gives the model's commands what its git needs.
+  await refused(prove("no-git", `${sealed} fs.rmSync(".git", { recursive: true, force: true });`));
   await refused(prove("writes", noNetwork));
   await refused(prove("network", readOnly));
   await refused(prove("cannot-read", `${sealed} a[2] = "exit 11";`));
