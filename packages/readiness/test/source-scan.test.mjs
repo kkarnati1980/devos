@@ -112,9 +112,11 @@ test("AT7: a key deep in a file is found once, with its line, also behind a deco
 });
 
 test("a file that checkout would rewrite fails both scans: the bytes that were read are not the ones that are built", async () => {
-  const p = project({ steps: [(s) => s.put("src/.gitattributes", "*.mjs working-tree-encoding=UTF-16LE\n")] });
-  for (const r of [await secrets(p), await clients(p)]) assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["rewritten_on_checkout", "src/.gitattributes"]]);
-  const plain = project({ steps: [(s) => s.put(".gitattributes", "# no filter=x needed\n* text=auto\n")] });
+  for (const rule of ["*.mjs working-tree-encoding=UTF-16LE", "\v#x.mjs working-tree-encoding=UTF-16LE", "*.mjs ident", "[attr]m ident", "*.bin filter=lfs"]) {
+    const p = project({ steps: [(s) => s.put("src/.gitattributes", `${rule}\n`)] });
+    for (const r of [await secrets(p), await clients(p)]) assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["rewritten_on_checkout", "src/.gitattributes"]], rule);
+  }
+  const plain = project({ steps: [(s) => s.put(".gitattributes", "# line endings, for identity only\n* text=auto\n")] });
   for (const r of [await secrets(plain), await clients(plain)]) assert.equal(r.ok, true);
 });
 
@@ -134,6 +136,8 @@ test("AT6: a raw HTTP client fails F2-1, also in a folder that the static check 
   }
   const odd = await clients(project({ steps: [(s) => s.put("src/a: b\n.mjs", "fetch(1);\n")] }));
   assert.deepEqual(odd.findings.map((f) => [f.rule, f.file]), [["raw_http_client", "src/a: b\n.mjs"]]);
+  const longer = await clients(project({ steps: [(s) => { s.put("src/a.mjs", "1;\n"); s.put("src/a.mjs: b.mjs", "fetch(1);\n"); }] }));
+  assert.deepEqual(longer.findings.map((f) => f.file), ["src/a.mjs: b.mjs"]);
 });
 
 test("the static check's list is read whole, whatever the app makes it print", async () => {

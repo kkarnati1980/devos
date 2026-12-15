@@ -105,7 +105,8 @@ const at = (rule: string, f: Pick<Entry, "path" | "id">): Finding => ({ rule, fi
 async function notAsStored(src: SourceInput, files: Entry[]): Promise<Finding[]> {
   const rewrites = new Set<string>();
   await eachBlob(src, [...new Set(files.filter((f) => /(^|\/)\.gitattributes$/i.test(f.path) && f.mode !== "160000").map((f) => f.id))], (id, bytes) => {
-    if (bytes.toString("latin1").split("\n").some((l) => !/^\s*#/.test(l) && /(working-tree-encoding|filter)=/.test(l))) rewrites.add(id);
+    // The words anywhere, in a comment too: reading the file as git does would be a second thing to get wrong.
+    if (/working-tree-encoding|filter|\bident\b/.test(bytes.toString("latin1"))) rewrites.add(id);
   });
   return [...files.filter((f) => f.mode === "160000").map((f) => at("submodule", f)), ...files.filter((f) => /(^|\/)\.gitattributes$/i.test(f.path) && rewrites.has(f.id)).map((f) => at("rewritten_on_checkout", f))];
 }
@@ -215,8 +216,8 @@ export async function rawClientScan(src: SourceInput, floorCheck: string): Promi
     for (const line of fails) {
       if (!line.startsWith("FAIL F2-1 ")) continue;
       const rest = line.slice("FAIL F2-1 ".length);
-      let end = rest.indexOf(": "); // a file's name may hold ": " itself
-      while (end >= 0 && !read.has(rest.slice(0, end))) end = rest.indexOf(": ", end + 1);
+      let end = rest.lastIndexOf(": "); // a file's name may hold ": " itself, so the longest name that fits
+      while (end > 0 && !read.has(rest.slice(0, end))) end = rest.lastIndexOf(": ", end - 1);
       const f = read.get(rest.slice(0, Math.max(end, 0))) ?? failed("floor-check named a file that it was not given");
       hits.set(f.path, at("raw_http_client", f));
     }
