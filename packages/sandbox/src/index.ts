@@ -10,3 +10,4 @@ export * from "./model-route.js";
 export * from "./start-proxy.js";
 export * from "./launcher.js";
 export * from "./host.js";
+export * from "./output-archive.js";
