@@ -1,0 +1,181 @@
+// S6-b-1 acceptance tests AT6 (F1-1, F2-1), AT7 and AT8 (docs/modules/S6.md): real git, the gitleaks that CI pins, and
+// projects made by S3's `apply`.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { appendFileSync, cpSync, symlinkSync } from "node:fs";
+import { join } from "node:path";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { before, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { install } from "../../../scripts/security/install-gitleaks.mjs";
+import { project, root } from "./project.mjs";
+import { rawClientScan, secretScan, templateTests } from "../dist/source-scan.js";
+
+const TEMPLATE = fileURLToPath(new URL("../../../templates/golden-path", import.meta.url));
+// Built at run time, so the repo's own secret scan never meets it (decision 0024).
+const letters = (n, seed) => Array.from({ length: n }, (_, i) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[(seed * (i + 3) * 7 + i * i) % 32]).join("");
+const SECRET = `${"AK"}${"IA"}${letters(16, 5)}`;
+const FLOOR_CHECK = fileURLToPath(new URL("../../../scripts/template/floor-check.mjs", import.meta.url));
+const LINE = `const k = "${SECRET}";\n`;
+
+let gitleaks;
+before(async () => { gitleaks = await install(); });
+
+const secrets = (p) => secretScan(p, gitleaks);
+const clients = (p) => rawClientScan(p, FLOOR_CHECK);
+
+test("AT6: a project made from the template passes F1-1 and F2-1", async () => {
+  const p = project({ select: ["SM-02", "SM-06", "SM-14"] });
+  assert.deepEqual(await secrets(p), { check: "F1-1", ok: true, total: 0, findings: [] });
+  assert.deepEqual(await clients(p), { check: "F2-1", ok: true, total: 0, findings: [] });
+});
+
+test("AT6: a secret in the tree fails F1-1, and so does one that an earlier commit held; neither is in the result", async () => {
+  const tree = await secrets(project({ steps: [(s) => s.put("src/pay.mjs", LINE)] }));
+  assert.equal(tree.ok, false);
+  assert.deepEqual([tree.findings[0].file, tree.findings[0].line], ["src/pay.mjs", 1]);
+  const past = await secrets(project({ steps: [(s) => s.put("src/pay.mjs", LINE), (s) => s.drop("src/pay.mjs")] }));
+  assert.equal(past.ok, false);
+  assert.equal(past.findings[0].file, "src/pay.mjs");
+  assert.match(past.findings[0].object, /^[0-9a-f]{40}$/);
+  assert.equal(JSON.stringify([tree, past]).includes(SECRET), false);
+});
+
+test("AT7: nothing in the app's repo hides a secret from F1-1", async () => {
+  const cases = {
+    "an ignore file": [(s) => s.put("src/pay.mjs", LINE), (s) => s.put(".gitleaksignore", `${s.git("rev-parse", "HEAD")}:src/pay.mjs:aws-access-token:1\nsrc/pay.mjs:aws-access-token:1\n`)],
+    "a config file": [(s) => { s.put("src/pay.mjs", LINE); s.put(".gitleaks.toml", "[allowlist]\npaths = ['''.*''']\n"); }],
+    "an inline comment": [(s) => s.put("src/pay.mjs", LINE.replace("\n", ` // ${"gitleaks"}:allow\n`))],
+    "a git attribute": [(s) => { s.put("src/pay.mjs", LINE); s.put(".gitattributes", "* -diff binary\n"); }],
+    "a rename from a path the rules skip": [(s) => s.put("logo.png", LINE), (s) => { s.drop("logo.png"); s.put("src/pay.mjs", LINE); }],
+    "a merge commit": [(s) => {
+      s.git("switch", "-qc", "side"); s.put("a.txt", "a\n"); s.commit();
+      s.git("switch", "-q", "main"); s.put("b.txt", "b\n"); s.commit();
+      s.git("merge", "-q", "--no-commit", "--no-ff", "side"); s.put("src/pay.mjs", LINE); s.commit();
+    }],
+  };
+  for (const f of ["src/gitleaks.toml.mjs", "src/jquery-pay.js", "vendor/bundle/x.mjs", "env/lib/pay.mjs", "src/websocket", "config.bin", "package-lock.json"]) {
+    cases[`the name ${f}`] = [(s) => s.put(f, LINE)];
+  }
+  cases["the first bytes of an image"] = [(s) => s.put("src/gif.js", `GIF89a=1;\n${LINE}`)];
+  for (const [mark, offset] of [["ustar", 257], ["DICM", 128], ["CD001", 32769]]) for (const shift of [0, -1]) {
+    cases[`${mark} at ${offset + shift}`] = [(s) => s.put("src/a.mjs", `//${"x".repeat(offset + shift - 2)}${mark}\n${LINE}`)];
+  }
+  for (const before of [9_390, 9_990, 12_190, 99_990]) cases[`one long line, ${before} bytes in`] = [(s) => s.put("src/a.mjs", `/*${"x ".repeat(before / 2)}*/${LINE}`)];
+  cases["a file name that begins with a line break, dropped again"] = [(s) => s.put("\nx.mjs", LINE), (s) => s.drop("\nx.mjs")];
+  for (const [name, steps] of Object.entries(cases)) {
+    const r = await secrets(project({ steps }));
+    assert.equal(r.ok, false, name);
+    assert.ok(r.findings.some((f) => f.rule === "aws-access-token"), name);
+  }
+});
+
+test("AT7: a private key that two commits put together is found, since each version of a file is read whole", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const pem = privateKey.export({ type: "pkcs8", format: "pem" }).trim().split("\n");
+  const r = await secrets(project({ steps: [(s) => s.put("a.txt", `${pem.slice(0, -1).join("\n")}\n`), (s) => s.put("a.txt", `${pem.join("\n")}\n`)] }));
+  assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["private-key", "a.txt"]]);
+});
+
+test("AT7: a rule that asks for a file's ending still holds when the same bytes also have another name", async () => {
+  const pw = `administrator_login_password = "${["summer", "rain", "22"].join("-")}"\n`;
+  const r = await secrets(project({ steps: [(s) => s.put("db.tf", pw), (s) => { s.drop("db.tf"); s.put("a.txt", pw); }] }));
+  assert.deepEqual(r.findings.map((f) => [f.rule, f.file, f.line]), [["hashicorp-tf-password", "a.txt", 1]]);
+});
+
+test("AT7: a key deep in a file is found once, with its line, also behind a decoy checksum", async () => {
+  const pem = generateKeyPairSync("rsa", { modulusLength: 4096 }).privateKey.export({ type: "pkcs8", format: "pem" });
+  for (const lines of [0, 600, 700, 800, 2400, 9000]) {
+    const r = await secrets(project({ steps: [(s) => s.put("a.txt", `${"a line here\n".repeat(lines)}${pem}${"more\n".repeat(5000)}`)] }));
+    assert.deepEqual(r.findings.map((f) => [f.rule, f.line]), [["private-key", lines + 1]]);
+  }
+  const decoy = await secrets(project({ steps: [(s) => s.put("a.txt", `// -----BEGIN ${"PRIVATE"} KEY----- sha1-${"A".repeat(27)}=\n${pem}`)] }));
+  assert.equal(decoy.ok, false);
+});
+
+test("a file that checkout would rewrite fails both scans: the bytes that were read are not the ones that are built", async () => {
+  for (const rule of ["*.mjs working-tree-encoding=UTF-16LE", "\v#x.mjs working-tree-encoding=UTF-16LE", "*.mjs ident", "[attr]m ident", "*.bin filter=lfs"]) {
+    const p = project({ steps: [(s) => s.put("src/.gitattributes", `${rule}\n`)] });
+    for (const r of [await secrets(p), await clients(p)]) assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["rewritten_on_checkout", "src/.gitattributes"]], rule);
+  }
+  const plain = project({ steps: [(s) => s.put(".gitattributes", "# line endings, for identity only\n* text=auto\n")] });
+  for (const r of [await secrets(plain), await clients(plain)]) assert.equal(r.ok, true);
+});
+
+test("a lockfile's checksums are no secrets", async () => {
+  const integrity = `sha512-${createHash("sha512").update("x").digest("base64")}`;
+  const lock = { lockfileVersion: 3, packages: Object.fromEntries(["object-keys", "api-key", "token-types"].map((k) => [`node_modules/${k}`, { version: "1.1.1", resolved: `https://registry.npmjs.org/${k}/-/${k}-1.1.1.tgz`, integrity }])) };
+  assert.deepEqual((await secrets(project({ steps: [(s) => s.put("package-lock.json", JSON.stringify(lock, null, 2))] }))).findings, []);
+});
+
+test("AT6: a raw HTTP client fails F2-1, also in a folder that the static check takes for build output", async () => {
+  const raw = await clients(project({ steps: [(s) => s.put("src/x.mjs", 'export const x = () => fetch("http://10.0.0.1");\n')] }));
+  assert.equal(raw.ok, false);
+  assert.ok(raw.findings.every((f) => f.file === "src/x.mjs" && f.rule === "raw_http_client"));
+  for (const file of ["dist/x.mjs", "dist", "node_modules/a/x.mjs", "src/node_modules/a/x.mjs"]) {
+    const r = await clients(project({ steps: [(s) => s.put(file, "fetch(1);\n")] }));
+    assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["not_scanned", file]]);
+  }
+  const odd = await clients(project({ steps: [(s) => s.put("src/a: b\n.mjs", "fetch(1);\n")] }));
+  assert.deepEqual(odd.findings.map((f) => [f.rule, f.file]), [["raw_http_client", "src/a: b\n.mjs"]]);
+  const longer = await clients(project({ steps: [(s) => { s.put("src/a.mjs", "1;\n"); s.put("src/a.mjs: b.mjs", "fetch(1);\n"); }] }));
+  assert.deepEqual(longer.findings.map((f) => f.file), ["src/a.mjs: b.mjs"]);
+});
+
+test("the static check's list is read whole, whatever the app makes it print", async () => {
+  const flood = `const CLIENT_CONFIG_KEYS = ["\nfloor-check: KEY", ${Array.from({ length: 9000 }, (_, i) => `"KEY${i}"`).join(", ")}];\n`;
+  const r = await clients(project({ steps: [(s) => { for (const n of ["aa", "ab", "ac"]) s.put(`src/${n}.mjs`, flood); s.put("src/raw.mjs", "fetch(1);\n"); }] }));
+  assert.deepEqual(r.findings.map((f) => f.file), ["src/raw.mjs"]);
+  const many = await clients(project({ steps: [(s) => { for (let i = 0; i < 1500; i += 1) s.put(`src/f${i}.mjs`, "fetch(1);\n"); }] }));
+  assert.deepEqual([many.ok, many.total, many.findings.length], [false, 1500, 200]);
+});
+
+test("the static check is stopped at its deadline, and the caller is not held up", async () => {
+  const p = project({ steps: [(s) => s.put("tools/x.py", `# fetch${"/**/".repeat(60)}x\n`)] });
+  let ticks = 0;
+  const t = setInterval(() => { ticks += 1; }, 50);
+  try { await assert.rejects(clients({ ...p, timeoutMs: 2000 }), { code: "scan_failed" }); } finally { clearInterval(t); }
+  assert.ok(ticks > 10);
+});
+
+test("a symbolic link fails F2-1: it gives code a second name, and it could lead out of the checkout", async () => {
+  for (const [to, more] of [["/dev/zero"], ["x.txt", (s) => s.put("src/x.txt", "fetch(1);\n")]]) {
+    const r = await clients(project({ steps: [(s) => { more?.(s); symlinkSync(to, join(s.dir, "src/x.mjs")); }] }));
+    assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["symbolic_link", "src/x.mjs"]]);
+  }
+});
+
+test("a submodule was read by no scan, so it fails both", async () => {
+  const p = project({ steps: [(s) => { s.git("update-index", "--add", "--cacheinfo", `160000,${"c".repeat(40)},vendor/lib`); s.git("commit", "-qm", "sub"); s.git("reset", "-q", "--hard"); }] });
+  for (const r of [await secrets(p), await clients(p)]) assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["submodule", "vendor/lib"]]);
+});
+
+test("a scan that could not run is no result: a work tree, a shallow clone, a commit that is not there, a broken scanner", async () => {
+  const p = project({ steps: [(s) => s.put("a.txt", "a\n")] });
+  const refused = { name: "ReadinessError", code: "scan_failed" };
+  await assert.rejects(secrets({ ...p, repo: join(p.dir, ".git") }), refused);
+  const shallow = join(root, "shallow.git");
+  execFileSync("git", ["clone", "-q", "--bare", "--depth", "1", `file://${p.dir}`, shallow], { timeout: 30_000 });
+  await assert.rejects(secrets({ repo: shallow, sha: p.sha }), refused);
+  await assert.rejects(clients({ ...p, sha: "d".repeat(40) }), refused);
+  await assert.rejects(secretScan(p, "/bin/true"), refused);
+  await assert.rejects(secretScan(p, "/bin/false"), refused);
+  await assert.rejects(secretScan(p, join(root, "absent")), refused);
+  await assert.rejects(secrets({ ...p, sha: "main" }), { code: "bad_input" });
+});
+
+const c = (id, how = "auto") => ({ id, module: id.split("-").slice(0, id.startsWith("F") ? 1 : 2).join("-"), how });
+test("AT8: a template test counts only as the template's own bytes; the three that apps edit may differ", async () => {
+  const select = ["SM-01", "SM-06", "SM-11", "SM-14", "SM-16"];
+  const checks = [c("F1-1"), c("F2-2"), c("SM-01-L1"), c("SM-01-F1"), c("SM-06-L1"), c("SM-06-L2"), c("SM-11-L1"), c("SM-14-L1"), c("SM-16-L1")];
+  const at = (steps) => templateTests(project({ select, steps }), TEMPLATE, checks);
+  const demo = { check: "SM-11-L1", reason: "demo_unchanged" }, changed = (check) => ({ check, reason: "test_changed" });
+  assert.deepEqual(await at([]), [demo]);
+  const add = (f) => (s) => appendFileSync(join(s.dir, f), "\n");
+  const journey = "test/e2e/main-journey.e2e.mjs";
+  assert.deepEqual(await at([add(journey), add("test/sm-16-ai.test.mjs"), add("test/sm-14-deps.test.mjs")]), []);
+  assert.deepEqual(await at([add(journey), add("test/safe-fetch.test.mjs"), add("test/sm-01-validate.test.mjs")]), [changed("F2-2"), changed("SM-01-L1")]);
+  assert.deepEqual(await at([(s) => { s.drop(journey); s.drop("test/sm-06-data.test.mjs"); s.drop("test/sm-16-ai.test.mjs"); }]), [changed("SM-06-L1"), changed("SM-11-L1"), changed("SM-16-L1")]);
+  const linked = await at([add(journey), (s) => { cpSync(join(s.dir, "test/sm-01-validate.test.mjs"), join(s.dir, "copy.mjs")); s.drop("test/sm-01-validate.test.mjs"); symlinkSync("../copy.mjs", join(s.dir, "test/sm-01-validate.test.mjs")); }]);
+  assert.deepEqual(linked, [changed("SM-01-L1")]);
+});

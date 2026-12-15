@@ -25,6 +25,7 @@ COPY packages/model-router/package.json packages/model-router/
 COPY packages/policy/package.json packages/policy/
 COPY packages/provision/package.json packages/provision/
 COPY packages/release/package.json packages/release/
+COPY packages/readiness/package.json packages/readiness/
 COPY packages/review/package.json packages/review/
 COPY packages/review-host/package.json packages/review-host/
 COPY packages/run-engine/package.json packages/run-engine/
