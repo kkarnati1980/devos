@@ -25,10 +25,12 @@ COPY packages/model-router/package.json packages/model-router/
 COPY packages/policy/package.json packages/policy/
 COPY packages/provision/package.json packages/provision/
 COPY packages/review/package.json packages/review/
+COPY packages/review-host/package.json packages/review-host/
 COPY packages/run-engine/package.json packages/run-engine/
 COPY packages/shared/package.json packages/shared/
 COPY packages/teardown/package.json packages/teardown/
 COPY packages/tester/package.json packages/tester/
+COPY packages/selector/package.json packages/selector/
 RUN pnpm install --frozen-lockfile
 COPY apps apps
 COPY packages packages

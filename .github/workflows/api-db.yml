@@ -22,9 +22,15 @@ jobs:
         ports: ["5432:5432"]
         options: >-
           --health-cmd "pg_isready -U devos" --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7.4
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 20
     env:
       # CI-only throwaway database in the job's service container; not a real credential.
       DATABASE_URL: postgresql://devos:devos_ci_only@localhost:5432/devos
+      REDIS_URL: redis://localhost:6379
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
@@ -40,5 +46,8 @@ jobs:
         run: pnpm --filter @devos/db exec prisma migrate deploy
       - name: Build the db client
         run: pnpm --filter @devos/db run build
+      # M3.4-c2-b-2b-3b: its tests use the real `KeyedQueue`; the api's own scripts do not build that package.
+      - name: Build the run engine
+        run: pnpm --filter @devos/run-engine run build
       - name: M1.4 AT14 settings and vault stores against Postgres
         run: pnpm --filter @devos/api run test:db
