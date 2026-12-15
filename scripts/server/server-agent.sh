@@ -615,9 +615,17 @@ sandboxd_state() {  # epoch key state
   { printf '%s %s %s\n' "$1" "$2" "$3" > "$ST/sandboxd.state.new" && mv -f "$ST/sandboxd.state.new" "$ST/sandboxd.state"; } \
     || { log "sandboxd: could not write sandboxd.state"; return 1; }
 }
+# Only a positive answer says no install runs (pre-review 2): exactly `inactive` or `failed`, with their own exit status 3 or
+# 4 (a transient unit that ended is gone, so `inactive`). No answer, no bus or `deactivating` means: wait for the next tick.
+sandboxd_idle() {
+  local a rc=0
+  a="$(timeout 30 systemctl is-active "$SANDBOXD_UNIT.service" 2>/dev/null)" || rc=$?
+  [[ "$rc:$a" =~ ^[34]:(inactive|failed)$ ]] && return 0
+  log "sandboxd: install still running, or systemd did not say"; return 1
+}
 sandboxd_collect() {  # key -> the result of an install that was started; 1 while it runs
   local rc="" codes st
-  if timeout 30 systemctl is-active --quiet "$SANDBOXD_UNIT.service"; then log "sandboxd: install still running"; return 1; fi
+  sandboxd_idle || return 1
   [[ -s "$ST/sandboxd.rc" ]] && rc="$(head -c 8 "$ST/sandboxd.rc" | tr -cd '0-9')"
   [[ -e "$ST/sandboxd.out" ]] || : > "$ST/sandboxd.out"
   redact < "$ST/sandboxd.out" | tail -n 20 | while IFS= read -r l; do log "sandboxd: $l"; done
@@ -654,6 +662,7 @@ sandboxd_tick() {
     [[ "$last" =~ ^[0-9]{1,12}$ ]] && (( now - last < SANDBOXD_RETRY )) && return 0
   fi
   if [[ $DRY -eq 1 ]]; then log "${sha:0:7}: WOULD install the sandbox launcher"; return 0; fi
+  sandboxd_idle || return 0   # whatever the state file says: a running install builds from the copy replaced below
   # Its own copy of exactly this SHA's tree: the agent's checkout moves on with later ticks.
   if ! { rm -rf "$src" && mkdir -m 700 "$src" && git -C "$WORK" archive "$sha" > "$TMP/launcher.tar" && tar -xf "$TMP/launcher.tar" -C "$src"; }; then
     log "sandboxd: could not copy the tree of ${sha:0:7}; next tick retries"; return 0
@@ -666,6 +675,7 @@ sandboxd_tick() {
        bash -c 'timeout --kill-after="$1" "$2" bash "$3" --install > "$4.out" 2>&1 < /dev/null; echo "$?" > "$4.rc"' launcher-install \
        "$SANDBOXD_KILL_AFTER" "$SANDBOXD_TIMEOUT" "$src/scripts/server/install-sandboxd.sh" "$ST/sandboxd" </dev/null 8>&- >/dev/null 2>&1; then
     log "${sha:0:7}: started the sandbox launcher install"
+  elif ! sandboxd_idle; then log "sandboxd: systemd-run failed; a later tick reads what became of it"
   else
     sandboxd_state "$now" "$key" "fail (not-started)" || true
     log "sandboxd: the install unit could not be started"

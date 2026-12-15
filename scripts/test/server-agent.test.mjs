@@ -2004,18 +2004,24 @@ const sbState = () => fs.readFileSync(path.join(D(), "agent/sandboxd.state"), "u
 const sbSet = (rc, out) => { fs.writeFileSync(path.join(D(), "sb.rc"), String(rc)); fs.writeFileSync(path.join(D(), "sb.out"), out); };
 const live = (files, msg) => { const sha = commit(files, msg); M.main = sha; green(sha); pass(sha); return sha; };
 // Fakes: `systemd-run` keeps its options and runs the command to its end with only the --setenv variables, as a unit would
-// (SB_RUN=hold: the unit stays active and never ends; fail: no unit is made); `systemctl is-active` reads whether it is held.
+// (SB_RUN=hold: the unit stays active and never ends; fail: no unit is made; late: the unit is made but the call fails). Like systemd, it refuses a name in use; `systemctl is-active` answers `active` while it is held,
+// `inactive` with exit 4 when there is no such unit, and nothing with exit 1 when the bus does not answer (SB_BUS=down).
 const sbAgent = (extra = {}, args = []) => {
   const bin = path.join(tmp, "sbbin");
   fs.mkdirSync(bin, { recursive: true });
   fs.writeFileSync(path.join(bin, "systemd-run"), `#!/usr/bin/env bash
 echo "$*" > "${D()}/sb.unit"
-[[ "$SB_RUN" == fail ]] && exit 1
+[[ "$SB_RUN" == fail || -e "${D()}/sb.held" ]] && exit 1
+[[ "$SB_RUN" == late ]] && { : > "${D()}/sb.held"; exit 124; }
 [[ "$SB_RUN" == hold ]] && { : > "${D()}/sb.held"; exit 0; }
 e=(); while [[ "$1" == --* ]]; do [[ "$1" == --setenv=* ]] && e+=("\${1#--setenv=}"); shift; done
 env -i "\${e[@]}" "$@"; exit 0
 `, { mode: 0o755 });
-  fs.writeFileSync(path.join(bin, "systemctl"), `#!/usr/bin/env bash\n[[ "$*" == "is-active --quiet devos-launcher-install.service" && -e "${D()}/sb.held" ]]\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "systemctl"), `#!/usr/bin/env bash
+[[ "$*" == "is-active devos-launcher-install.service" && "$SB_BUS" != down ]] || exit 1
+[[ -e "${D()}/sb.held" ]] && { echo "\${SB_BUS:-active}"; [[ -z "$SB_BUS" ]]; exit $(( $? * 3 )); }
+echo inactive; exit 4
+`, { mode: 0o755 });
   return runAgent({ PATH: `${bin}:${process.env.PATH}`, ...extra }, args);
 };
 
@@ -2086,6 +2092,20 @@ test("c2-b-ii-c AT16y: an install still running is left alone; one that ended wi
   assert.match(r.out, /install still running/);
   assert.match(sbState(), / running$/);
   assert.equal(sbRuns().length, 0);
+  // systemd does not answer, or the unit is on its way out: neither says that the install ended, so nothing is touched.
+  for (const SB_BUS of ["down", "deactivating"]) {
+    const q = await sbAgent({ SANDBOXD_RETRY: "0", SB_BUS });
+    assert.equal(q.code, 0, q.out);
+    assert.match(sbState(), / running$/, SB_BUS);
+    assert.equal(fs.readFileSync(path.join(D(), "launcher-src/packages/sandbox/src/a.ts"), "utf8"), "held\n", `${SB_BUS}: its tree stays`);
+  }
+  // The same when the state file does not know of it.
+  const kept = sbState();
+  fs.rmSync(path.join(D(), "agent/sandboxd.state"));
+  await sbAgent();
+  assert.ok(!fs.existsSync(path.join(D(), "agent/sandboxd.state")));
+  assert.equal(fs.readFileSync(path.join(D(), "launcher-src/packages/sandbox/src/a.ts"), "utf8"), "held\n");
+  fs.writeFileSync(path.join(D(), "agent/sandboxd.state"), `${kept}\n`);
   // A KILL or a reboot: the unit is gone and left no exit status. The changed inputs are then tried at once.
   fs.rmSync(path.join(D(), "sb.held"));
   const gone = await sbAgent({ SB_RUN: "fail" });
@@ -2095,6 +2115,10 @@ test("c2-b-ii-c AT16y: an install still running is left alone; one that ended wi
   assert.equal(sbRuns().length, 0, "not again within the hour");
   await sbAgent({ SANDBOXD_RETRY: "0" });
   assert.equal(sbRuns().length, 1);
+  // A start whose call failed although the unit was made is still an install that runs.
+  live({ "packages/sandbox/src/a.ts": "held three\n" }, "sandboxd held three");
+  await sbAgent(); await sbAgent({ SB_RUN: "late" });
+  assert.match(sbState(), / running$/);
 });
 
 test("c2-b-ii-c AT16y: never from a refused SHA, after a failed deploy or with no installer at the SHA; a run over its time is ended, by KILL if it must be", async () => {
