@@ -1,7 +1,7 @@
 // M3.3-c2-a (docs/modules/M3.3.md, decision 13): what the tester role image starts. It runs the one command of
 // `/work/command.json` in `/work/repo` without a shell, sends its output to `/work/output.log`, and ends with the
 // command's own exit code, which the launcher reads from outside (decision 11). It reads the command before any code of
-// the commit runs. It must stay free of imports outside Node, so the image needs this one file.
+// the commit runs. It must stay free of imports outside Node, so the image needs only this file, `entry-main.js` and the package's `package.json`.
 import { spawn } from "node:child_process";
 import { openSync, readFileSync } from "node:fs";
 import { constants } from "node:os";
