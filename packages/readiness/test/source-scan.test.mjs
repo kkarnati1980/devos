@@ -136,6 +136,14 @@ test("AT6: a raw HTTP client fails F2-1, also in a folder that the static check 
   assert.deepEqual(odd.findings.map((f) => [f.rule, f.file]), [["raw_http_client", "src/a: b\n.mjs"]]);
 });
 
+test("the static check's list is read whole, whatever the app makes it print", async () => {
+  const flood = `const CLIENT_CONFIG_KEYS = ["\nfloor-check: KEY", ${Array.from({ length: 9000 }, (_, i) => `"KEY${i}"`).join(", ")}];\n`;
+  const r = await clients(project({ steps: [(s) => { for (const n of ["aa", "ab", "ac"]) s.put(`src/${n}.mjs`, flood); s.put("src/raw.mjs", "fetch(1);\n"); }] }));
+  assert.deepEqual(r.findings.map((f) => f.file), ["src/raw.mjs"]);
+  const many = await clients(project({ steps: [(s) => { for (let i = 0; i < 1500; i += 1) s.put(`src/f${i}.mjs`, "fetch(1);\n"); }] }));
+  assert.deepEqual([many.ok, many.total, many.findings.length], [false, 1500, 200]);
+});
+
 test("the static check is stopped at its deadline, and the caller is not held up", async () => {
   const p = project({ steps: [(s) => s.put("tools/x.py", `# fetch${"/**/".repeat(60)}x\n`)] });
   let ticks = 0;

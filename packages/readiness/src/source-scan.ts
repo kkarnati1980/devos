@@ -23,12 +23,8 @@ export const MAX_FINDINGS = 200;
 const TIMEOUT_MS = 5 * 60_000;
 const MAX_OUTPUT = 64 * 1024 * 1024;
 const LEAKS = 9;
-/** Gitleaks's default rules. Lockfiles are scanned too, and a value that is only a checksum is no secret. */
-const RULES = `[extend]
-useDefault = true
-[allowlist]
-regexes = ['''^sha(?:1|256|384|512)-[A-Za-z0-9+/]{0,86}={0,2}$''']
-`;
+/** Gitleaks's default rules, as they are. */
+const RULES = "[extend]\nuseDefault = true\n";
 /**
  * Gitleaks 8.21.2 looks at a file 10,000 bytes at a time and misses what lies across two of those, and it skips a file
  * that its first bytes make look like an archive or an image. So it gets pieces that DevOS cut: each is looked at in one
@@ -177,6 +173,13 @@ export async function secretScan(src: SourceInput, gitleaks: string): Promise<Sc
 /** What `floorCheck` does not read, because in a checkout it is build output. Committed, it is source. */
 const UNREAD = /(^|\/)(node_modules|\.git)(\/|$)|^(dist|build|coverage)(\/|$)/;
 
+/** Runs `floorCheck` and writes its whole list to a file: its own command prints text of the app, and can lose its end. `check` is not the first argument: floor-check would take itself for the command. */
+const CHECK = `import { writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+const [dir, out, check] = process.argv.slice(1);
+const { floorCheck } = await import(pathToFileURL(check).href);
+writeFileSync(out, JSON.stringify({ fails: floorCheck(dir) }));`;
+
 /**
  * F2-1: S3's static check over the commit's files. `floorCheck` is the path of DevOS's own `scripts/template/floor-check.mjs`;
  * it runs as a program, because text of the app can keep a pattern busy for ever and only a program can be stopped.
@@ -185,6 +188,8 @@ export async function rawClientScan(src: SourceInput, floorCheck: string): Promi
   const files = await tree(src);
   const dir = mkdtempSync(join(tmpdir(), "s6-source-"));
   try {
+    const work = join(dir, "tree"), report = join(dir, "report.json");
+    mkdirSync(work);
     const byId = new Map<string, Entry[]>();
     const odd: Finding[] = [];
     for (const f of files) {
@@ -194,20 +199,28 @@ export async function rawClientScan(src: SourceInput, floorCheck: string): Promi
       else if (UNREAD.test(f.path)) odd.push(at("not_scanned", f));
       else byId.set(f.id, [...(byId.get(f.id) ?? []), f]);
     }
-    // A link is written as a file that holds its target's name, so nothing here leads out of `dir`.
+    // A link is written as a file that holds its target's name, so nothing here leads out of `work`.
     await eachBlob(src, [...byId.keys()], (id, bytes) => {
       for (const f of byId.get(id)!) {
-        const to = join(dir, shown(f.path));
+        const to = join(work, shown(f.path));
         mkdirSync(dirname(to), { recursive: true });
         writeFileSync(to, bytes, { flag: "wx" });
       }
     });
-    const r = await run(process.execPath, [floorCheck, dir], { timeoutMs: src.timeoutMs });
-    const out = r.out.toString("utf8");
-    if ((r.code !== 0 && r.code !== 1) || !/^floor-check: /m.test(out) || (r.code === 1) !== /^FAIL /m.test(out)) failed("floor-check did not finish");
-    const raw = [...byId.values()].flat().filter((f) => out.includes(`FAIL F2-1 ${shown(f.path)}: `)).map((f) => at("raw_http_client", f));
-    if (/^FAIL F2-1 /m.test(out) && raw.length === 0) failed("floor-check named a file that it was not given");
-    return result("F2-1", [...await notAsStored(src, files), ...odd, ...raw]);
+    const r = await run(process.execPath, ["--input-type=module", "-e", CHECK, work, report, floorCheck], { timeoutMs: src.timeoutMs });
+    if (r.code !== 0 || !existsSync(report)) failed("floor-check did not finish");
+    const { fails } = JSON.parse(readFileSync(report, "utf8")) as { fails: string[] };
+    const read = new Map([...byId.values()].flat().map((f) => [shown(f.path), f]));
+    const hits = new Map<string, Finding>(); // one per file, however many ways it reaches the network
+    for (const line of fails) {
+      if (!line.startsWith("FAIL F2-1 ")) continue;
+      const rest = line.slice("FAIL F2-1 ".length);
+      let end = rest.indexOf(": "); // a file's name may hold ": " itself
+      while (end >= 0 && !read.has(rest.slice(0, end))) end = rest.indexOf(": ", end + 1);
+      const f = read.get(rest.slice(0, Math.max(end, 0))) ?? failed("floor-check named a file that it was not given");
+      hits.set(f.path, at("raw_http_client", f));
+    }
+    return result("F2-1", [...await notAsStored(src, files), ...odd, ...hits.values()]);
   } catch (e) {
     if (e instanceof ReadinessError) throw e;
     return failed("the commit's files could not be written");
