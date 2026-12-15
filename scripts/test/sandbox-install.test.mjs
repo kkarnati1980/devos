@@ -6,7 +6,7 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
-import { realpathSync, mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, rmSync, symlinkSync, readlinkSync, statSync } from "node:fs";
+import { realpathSync, mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, renameSync, rmSync, symlinkSync, readlinkSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -1538,7 +1538,7 @@ test("w3-b2a6 (AT16s, unchanged from main: \"makes no systemctl call\"): the scr
   // `if [ "$MODE" = install ]; then … fi` block; those functions are called only from such a block or from the halt,
   // which runs only with HALT=1, set only inside such a block. The staging cases prove the same by behaviour (no call).
   const SD = /\b(systemctl|busctl|SYSTEMCTL|BUSCTL|daemon-reload|disable|enable|is-active|LoadState|GetUnit|list-units|mktemp|install -T|ln -T|ln -sT)\b/;
-  const fns = ["sc", "loaded_none", "held_none", "fresh", "down", "ours", "points", "unit_own", "live", "same", "answers", "own", "halt"];
+  const fns = ["sc", "loaded_none", "held_none", "fresh", "down", "ours", "points", "unit_own", "live", "same", "answers", "own", "halt", "cur_kept", "prior", "prior_reads", "tear"];
   let inFn = null, inMode = false;
   const callers = [];
   for (const l of src) {
@@ -1559,9 +1559,10 @@ test("w3-b2a6 (AT16s, unchanged from main: \"makes no systemctl call\"): the scr
   // w3-b2b plan, design note "Ask the manager what it loaded; do not predict it": no walk of the unit paths at all.
   assert.ok(!src.some((l) => /\b(unit_free|hop|UnitPath)\b|find -L/.test(l)), "no unit-path scan");
   // `readlink` only ever reads the launcher's `/proc/<pid>/exe` (the start's proof) and, in `points` (w3-b2b-1b), the two
-  // links the installing run makes at their fixed paths; never any other unit path.
+  // links the installing run makes at their fixed paths, and in `prior_reads` (w3-b2b-2) the build `current` names; never any
+  // other unit path.
   assert.deepEqual(src.filter((l) => /\breadlink\b/.test(l)).map((l) => l.trim()), [
-    'points() { fsx readlink -- "$1" && [ "$BX_RAW" = "$2"$\'\\n\' ]; }', 'fsx readlink -- "$PROC/$pid/exe" || return 1']);
+    'points() { fsx readlink -- "$1" && [ "$BX_RAW" = "$2"$\'\\n\' ]; }', 'fsx readlink -- "$CUR" || return 1', 'fsx readlink -- "$PROC/$pid/exe" || return 1']);
   const pointed = src.flatMap((l) => [...l.matchAll(/\bpoints ("[^"]*")/g)].map((m) => m[1]));
   assert.deepEqual([...new Set(pointed)].sort(), ['"$CUR"', '"$WANTS"'], "points reads only the two links");
 });
@@ -1743,6 +1744,25 @@ esac
 exit 1
 `);
 }
+/**
+ * w3-b2b-2 (AT16w-2): a host with a good install made by the installer itself, its launcher running, then a second `--install`
+ * on it. `between(p)` changes the host between the two runs; `s.old` is the first run's build. The calls of the first run
+ * are dropped from the log, so `s.calls` is the second run's alone.
+ */
+function upgrade(env = {}, between = () => {}) {
+  return install(env, (p) => {
+    const dir = path.dirname(p);
+    const bin = path.join(dir, "bin");
+    const first = spawnSync(REAL_BASH, [SCRIPT, "--install"], { encoding: "utf8", timeout: SPAWN_LIMIT_MS, killSignal: "SIGKILL", env: { PATH: `${bin}:${process.env.PATH}`, SANDBOXD_PREFIX: p, DOCKER: path.join(bin, "docker"), GETFACL: path.join(bin, "getfacl") } });
+    assert.equal(first.status, 0, first.stderr);
+    for (const f of ["calls.log", "rmi.gone"]) rmSync(path.join(dir, f), { force: true });
+    writeFileSync(path.join(dir, "first-pid"), readFileSync(path.join(dir, "sd/pid")));
+    between(p);
+  });
+}
+const firstPid = (s) => Number(readFileSync(path.join(s.dir, "first-pid"), "utf8"));
+/** Whether a process still runs; one that ended but is not reaped yet (state Z) does not. */
+const running = (pid) => { try { return !/^\d+ \(.*\) Z/s.test(readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return false; } };
 /** Runs `--install` with the fake systemd; the fake launcher a good run leaves running is ended when the case ends. */
 function install(env = {}, pre = () => {}) {
   // systemd's own unit directories exist on any host booted with systemd (Codex PR484-r2 (1)).
@@ -2812,3 +2832,143 @@ test("w3-b2b-1 (AT16w-1, Codex PR481-r1 (4)): by source, every filesystem comman
 });
 
 function alive(s) { const f = path.join(s.dir, "sd/pid"); if (!existsSync(f)) return false; try { process.kill(Number(readFileSync(f, "utf8")), 0); return true; } catch { return false; } }
+
+// M3.1 w3-b2b-2 (AT16w-2), design note "An upgrade is the old install's removal, then a first install".
+const currentOf = (s) => readlinkSync(path.join(s.root, "current"));
+const buildsOf = (s) => readdir(path.join(s.root, "builds")).map((b) => `builds/${b}`);
+/** The previous install's build, as the second run found it: `between` records what `current` named. */
+const noteOld = (p) => writeFileSync(path.join(path.dirname(p), "old"), readlinkSync(path.join(p, "root/.devos/sandbox/current")));
+const oldOf = (s) => readFileSync(path.join(s.dir, "old"), "utf8");
+/** A failed upgrade after the stop: nothing installed or running, `current` back at the previous build, only that build kept. */
+const haltedUpgrade = (s, reason) => {
+  assert.equal(s.r.status, 1, reason);
+  assert.equal(s.r.stdout, "", reason);
+  assert.equal(s.r.stderr, HALTED_AFTER(reason));
+  for (const f of [unitPath(s), wantsPath(s), dropinPath(s), path.join(s.prefix, "run/devos-sandbox")]) assert.ok(!existsSync(f) && !lexists(f), `${reason}: ${f}`);
+  assert.equal(currentOf(s), oldOf(s), `${reason}: current names the previous build`);
+  assert.deepEqual(buildsOf(s), [oldOf(s)], `${reason}: only the previous build is kept`);
+  assert.deepEqual(readdir(s.root).sort(), ["builds", "current"], `${reason}: no temp link left`);
+  assert.ok(!s.wasAlive && !running(firstPid(s)), `${reason}: nothing runs, nothing is started again`);
+};
+/** A refused or failed upgrade before the stop: the previous install is as it was and still running. */
+const untouched = (s, label) => {
+  assert.equal(currentOf(s), oldOf(s), label);
+  assert.deepEqual(buildsOf(s), [oldOf(s)], label);
+  assert.ok(existsSync(unitPath(s)), `${label}: unit`);
+  assert.ok(s.wasAlive, `${label}: launcher still running`);
+  assert.ok(!sdCalls(s).some((c) => /^systemctl (stop|start|enable|reset-failed|daemon-reload)/.test(c)), `${label}: nothing changed in systemd`);
+};
+
+test("w3-b2b-2 (AT16w-2): `--install` over a good install replaces the unit, proves the new build, switches `current` by a rename and keeps the previous build", { timeout: 120_000 }, () => {
+  const s = upgrade({}, (p) => { noteOld(p); writeFileSync(path.join(p, "etc/systemd/system/devos-sandboxd.service"), "[Service]\n# an older version\n"); });
+  assert.equal(s.r.status, 0, s.r.stderr);
+  assert.equal(s.r.stderr, "");
+  assert.ok(s.r.stdout.startsWith("sandboxd-install-ok "));
+  assert.notEqual(currentOf(s), oldOf(s));
+  assert.deepEqual(buildsOf(s).sort(), [oldOf(s), currentOf(s)].sort(), "the previous build is kept");
+  assert.equal(readFileSync(unitPath(s), "utf8"), readFileSync(path.join(REPO, "scripts/server/sandboxd/devos-sandboxd.service"), "utf8"));
+  assert.equal(readlinkSync(wantsPath(s)), "/etc/systemd/system/devos-sandboxd.service");
+  assert.deepEqual(readdir(s.root).sort(), ["builds", "current"], "no temp link left");
+  assert.ok(!running(firstPid(s)) && s.wasAlive, "the old launcher ended, the new one runs");
+  const c = s.calls;
+  const at = (v) => c.indexOf(`systemctl ${v} devos-sandboxd.service`);
+  assert.ok(at("stop") > c.findLastIndex((x) => x.startsWith("docker build")), "stopped only after everything is built");
+  assert.ok(at("stop") < at("start") && at("start") < at("enable --no-reload"));
+  assert.equal(c.filter((x) => x === "systemctl stop devos-sandboxd.service").length, 1);
+  assert.ok(c.slice(at("stop"), at("start")).some((x) => x.startsWith("getfacl -d ")), "/run's default ACL is read again after the stop");
+  assert.ok(!c.some((x) => x.startsWith("docker rmi") && x.includes(oldOf(s).slice("builds/".length))), "the previous tags are kept");
+});
+
+test("w3-b2b-2 (AT16w-2): a failure before the stop leaves the previous install running as it was", { timeout: 120_000 }, () => {
+  const b = upgrade({ FAIL_BUILD: "role.Dockerfile" }, noteOld);
+  assert.equal(b.r.stderr, "sandboxd-install-failed build-role\n");
+  untouched(b, "a failed build");
+  // The install changed while the builds ran (a drop-in appeared): it is proved again right before the stop.
+  const late = upgrade({}, (p) => { noteOld(p); writeFileSync(path.join(path.dirname(p), "bin/getfacl"), `#!/bin/sh\nmkdir -p "${p}/run/systemd/system/devos-sandboxd.service.d"; : > "${p}/run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf"\n`, { mode: 0o755 }); });
+  assert.equal(late.r.stderr, "sandboxd-install-failed installed\n");
+  untouched(late, "a drop-in that appeared");
+});
+
+test("w3-b2b-2 (AT16w-2, AT16b): a failure after the stop halts: nothing is installed or started, and `current` names the previous build again", { timeout: 240_000 }, () => {
+  for (const [env, reason, between] of [
+    [{ SD_FAIL: "start" }, "start"],
+    [{ SD_FAIL: "enable" }, "enable"],
+    [{ SD_NOANSWER: "1" }, "start-unanswered"],
+    // The rename onto `current` is made and then reported failed: it is switched back.
+    [{}, "current", (p) => writeFileSync(path.join(path.dirname(p), "bin/mv"), `#!/bin/sh\n/bin/mv "$@" || exit $?\ncase "$*" in *current.i-*) [ -e "${path.dirname(p)}/cut" ] || { : > "${path.dirname(p)}/cut"; exit 1; } ;; esac\n`, { mode: 0o755 })],
+    // The launcher dies while `current` is switched: the last proof fails.
+    [{}, "start-exited", (p) => writeFileSync(path.join(path.dirname(p), "bin/mv"), `#!/bin/sh\n/bin/mv "$@" || exit $?\ncase "$*" in *current.i-*) if [ -f "${SD_PID(p)}" ]; then kill -9 "$(cat "${SD_PID(p)}")"; rm -f "${SD_PID(p)}"; fi ;; esac\n`, { mode: 0o755 })],
+    // TERM during the switch.
+    [{}, "interrupted", (p) => writeFileSync(path.join(path.dirname(p), "bin/mv"), `#!/bin/sh\ncase "$*" in *current.i-*) [ -e "${path.dirname(p)}/cut" ] || { : > "${path.dirname(p)}/cut"; ${TERM_UP}; } ;; esac\nexec /bin/mv "$@"\n`, { mode: 0o755 })],
+  ]) haltedUpgrade(upgrade(env, (p) => { noteOld(p); between?.(p); }), reason);
+});
+
+test("w3-b2b-2 (AT16w-2, AT16b): a stop that is not proved, a signal during the removal, and a default ACL found after the stop each halt", { timeout: 240_000 }, () => {
+  // `stop` leaves the RuntimeDirectory: the host never reads as free again, so the halt is unproven and the build is kept.
+  const dir = upgrade({ SD_KEEP_RUNDIR: "1" }, noteOld);
+  assert.equal(dir.r.stderr, "sandboxd-install-failed stop\nsandboxd-install-halt-unproven\n");
+  assert.equal(currentOf(dir), oldOf(dir));
+  assert.equal(buildsOf(dir).length, 2);
+  assert.ok(!sdCalls(dir).some((c) => c.startsWith("systemctl start")), "nothing started");
+  // TERM while the previous wants link is removed: the halt finishes the removal.
+  const sig = upgrade({}, (p) => { noteOld(p); const rm = path.join(path.dirname(p), "bin/rm"); writeFileSync(rm, readFileSync(rm, "utf8").replace("#!/bin/sh\n", `#!/bin/sh\ncase "$*" in *multi-user.target.wants*) [ -e "${path.dirname(p)}/sent" ] || { : > "${path.dirname(p)}/sent"; ${TERM_UP}; } ;; esac\n`), { mode: 0o755 }); });
+  assert.ok(existsSync(path.join(sig.dir, "sent")));
+  haltedUpgrade(sig, "interrupted");
+  // A default ACL on /run that appears once the unit was stopped.
+  const acl = upgrade({}, (p) => { noteOld(p); writeFileSync(path.join(path.dirname(p), "bin/getfacl"), `#!/bin/sh\ngrep -q 'systemctl stop' "${path.dirname(p)}/calls.log" && echo 'default:user:1000:rwx'\nexit 0\n`, { mode: 0o755 }); });
+  haltedUpgrade(acl, "run-default-acl");
+  // A stopped unit the manager keeps as failed is reset, as in a first install's halt, and the upgrade goes on.
+  const held = upgrade({ SD_FAILED_HELD: "1" }, noteOld);
+  assert.equal(held.r.status, 0, held.r.stderr);
+});
+
+test("w3-b2b-2 (AT16w-2): `--install` after a halted or cut upgrade upgrades again from the build `current` names", { timeout: 120_000 }, () => {
+  const gone = (p) => { noteOld(p); const sd = path.join(path.dirname(p), "sd"); process.kill(Number(readFileSync(path.join(sd, "pid"), "utf8")), "SIGKILL"); rmSync(path.join(sd, "pid")); rmSync(path.join(p, "run/devos-sandbox"), { recursive: true }); };
+  const unit = (p) => path.join(p, "etc/systemd/system/devos-sandboxd.service");
+  const wants = (p) => path.join(p, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service");
+  // What a proved halt leaves: no unit, no link, `current` at the previous build.
+  const halted = upgrade({}, (p) => { gone(p); rmSync(unit(p)); rmSync(wants(p)); rmSync(path.join(path.dirname(p), "sd/loaded")); });
+  assert.equal(halted.r.status, 0, halted.r.stderr);
+  assert.ok(!sdCalls(halted).some((c) => c.startsWith("systemctl stop")), "nothing to stop");
+  // What a SIGKILL between the two removals leaves: the unit without its wants link.
+  const cut = upgrade({}, (p) => { gone(p); rmSync(wants(p)); });
+  assert.equal(cut.r.status, 0, cut.r.stderr);
+  for (const s of [halted, cut]) {
+    assert.deepEqual(buildsOf(s).sort(), [oldOf(s), currentOf(s)].sort());
+    assert.ok(s.wasAlive && lexists(wantsPath(s)));
+  }
+});
+
+test("w3-b2b-2 (AT16w-2): anything but an install this installer made is refused before anything is staged, and left as it was", { timeout: 240_000 }, () => {
+  const cur = (p) => path.join(p, "root/.devos/sandbox/current");
+  const relink = (p, to) => { rmSync(cur(p)); symlinkSync(to, cur(p)); };
+  const sys = (p, f) => path.join(p, "etc/systemd/system", f);
+  for (const [label, env, between] of [
+    ["no `current`", {}, (p) => rmSync(cur(p))],
+    ["`current` names no build id", {}, (p) => relink(p, "builds/old")],
+    ["`current` names a build id and more", {}, (p) => relink(p, `${readlinkSync(cur(p))}\n`)],
+    ["`current` names a missing build", {}, (p) => relink(p, "builds/i-20260101000000-00000000")],
+    ["`current` is a directory", {}, (p) => { rmSync(cur(p)); mkdirSync(cur(p)); }],
+    ["a build with no launcher", {}, (p) => rmSync(path.join(cur(p), "app/dist/sandboxd-main.js"))],
+    ["a build that is a link", {}, (p) => { const b = path.join(p, "root/.devos/sandbox", readlinkSync(cur(p))); renameSync(b, `${b}.x`); symlinkSync(`${b}.x`, b); }],
+    ["a linked unit", {}, (p) => { renameSync(sys(p, "devos-sandboxd.service"), path.join(p, "u")); symlinkSync(path.join(p, "u"), sys(p, "devos-sandboxd.service")); }],
+    ["a wants link to another unit", {}, (p) => { const w = sys(p, "multi-user.target.wants/devos-sandboxd.service"); rmSync(w); symlinkSync("/etc/systemd/system/other.service", w); }],
+    ["a drop-in systemd loaded", { SD_FOREIGN: "/etc/systemd/system/devos-sandboxd.service.d/x.conf" }, () => {}],
+    ["a runtime drop-in", {}, (p) => { const d = path.join(p, "run/systemd/system/devos-sandboxd.service.d"); mkdirSync(d, { recursive: true }); writeFileSync(path.join(d, "50-devos-install.conf"), ""); }],
+    ["a socket unit of the launcher's name", { SD_HELD: "devos-sandboxd.socket" }, () => {}],
+    ["no unit, but a socket is there", {}, (p) => { rmSync(sys(p, "devos-sandboxd.service")); rmSync(sys(p, "multi-user.target.wants/devos-sandboxd.service")); }],
+  ]) {
+    const s = upgrade(env, between);
+    assert.equal(s.r.stderr, "sandboxd-install-failed installed\n", label);
+    assert.ok(!s.calls.some((c) => c.startsWith("docker")), `${label}: no Docker call`);
+    assert.ok(!sdCalls(s).some((c) => /^systemctl (stop|start|enable|reset-failed|daemon-reload)/.test(c)), `${label}: nothing changed in systemd`);
+    assert.ok(s.wasAlive, `${label}: the launcher still runs`);
+  }
+});
+
+test("w3-b2b-2 (AT16s-i, unchanged): the staging run still refuses a good install, and never asks whether it can be upgraded", { timeout: 60_000 }, () => {
+  const s = upgrade({ ARGS: [] }, noteOld);
+  assert.equal(s.r.stderr, "sandboxd-install-failed installed\n");
+  assert.deepEqual(sdCalls(s), []);
+  untouched(s, "staging");
+});

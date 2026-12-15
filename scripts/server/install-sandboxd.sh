@@ -120,7 +120,7 @@
 # `_sbd_L_PID`, `_sbd_R_PID` and `_sbd_r_PID` are assigned by `coproc` inside `release`; this check only reads their
 # attributes (Codex PR499-r3 low, ShellCheck SC2154).
 # shellcheck disable=SC2154
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${CUR_MADE@a}${WANTS_MADE@a}${WDIR_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}${BX_RAW@a}${bp@a}${br@a}${BXQ@a}${BXK@a}${BXP@a}${BXD@a}${bw@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${CUR_MADE@a}${WANTS_MADE@a}${WDIR_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}${BX_RAW@a}${bp@a}${br@a}${BXQ@a}${BXK@a}${BXP@a}${BXD@a}${bw@a}${PREV@a}${OLD@a}${CUR_TMP@a}${b@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -432,7 +432,7 @@ loaded_none() {
 }
 held_none() {
   local t
-  for t in service socket timer path; do
+  for t in "$@"; do
     bx 30 -e env -u DBUS_SYSTEM_BUS_ADDRESS busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s "devos-sandboxd.$t"
     [ "$BX_RC:$BX_RAW" = "1:Call failed: Unit devos-sandboxd.$t not loaded."$'\n' ] || return 1
   done
@@ -446,11 +446,13 @@ held_none() {
 # before anything is staged, and re-read by the halt's `halted` proof.
 fresh() {
   [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] \
-    && [ ! -e "$SOCKET" ] && [ ! -L "$SOCKET" ] && [ ! -e "$CUR" ] && [ ! -L "$CUR" ] && [ ! -e "$RUNDIR" ] && [ ! -L "$RUNDIR" ] \
+    && [ ! -e "$SOCKET" ] && [ ! -L "$SOCKET" ] && cur_kept && [ ! -e "$RUNDIR" ] && [ ! -L "$RUNDIR" ] \
     && [ -d "${UNIT%/*}" ] && [ ! -L "${UNIT%/*}" ] && [ -d "${DROPIN%/*/*}" ] && [ ! -L "${DROPIN%/*/*}" ] && [ ! -L "${DROPIN%/*}" ] \
-    && [ ! -L "$LOCKF" ] && loaded_none && held_none
+    && [ ! -L "$LOCKF" ] && loaded_none && held_none service socket timer path
 }
 gone() { [ -z "$1" ] || { [ ! -e "$1" ] && [ ! -L "$1" ]; }; }
+# w3-b2b-2 (AT16w-2): with no previous install (PREV empty) `current` is absent; with one it still names that build.
+cur_kept() { if [ -n "$PREV" ]; then points "$CUR" "$PREV"; else gone "$CUR"; fi; }
 down() {
   bx 30 systemctl is-active devos-sandboxd.service
   case "$BX_RC:$BX_RAW" in $'3:inactive\n' | $'3:failed\n' | $'4:inactive\n' | $'4:failed\n') return 0 ;; *) return 1 ;; esac
@@ -462,6 +464,36 @@ ours() {
 }
 # AT16w-1: whether $1 is a link whose text is exactly $2 (BX_RAW keeps every byte, a trailing newline of the name included).
 points() { fsx readlink -- "$1" && [ "$BX_RAW" = "$2"$'\n' ]; }
+# M3.1 w3-b2b-2 (AT16w-2), design note "An upgrade is the old install's removal, then a first install": whether this host
+# holds an installation this installer made, by reads alone. `current` is the record: an install makes it last, after its
+# proof, so it names `builds/<a build id of this script's form>`, a real directory that holds the launcher. With it, either
+# - nothing else is there (`fresh`, with `current` kept): what a halted upgrade leaves; or
+# - the unit is a regular file at its one path, the manager's unit of that name is that file with no drop-in and no other
+#   name (`unit_own`), the wants link is absent or points at it, and no socket, timer or path unit has the launcher's name.
+# Anything else is not an install to upgrade, and the refusal below judges it as before. Sets PREV (what `current` names),
+# OLD (1: a unit to stop and remove) and UNIT_INO (that unit's file); on a refusal all three are cleared.
+prior() {
+  PREV="" OLD=0 UNIT_INO=""
+  prior_reads || { PREV="" OLD=0 UNIT_INO=""; return 1; }
+}
+prior_reads() {
+  local t b
+  [ -L "$CUR" ] || return 1
+  fsx readlink -- "$CUR" || return 1
+  t="${BX_RAW%$'\n'}"
+  [[ "$t" =~ ^builds/i-[0-9]{14}-[0-9a-f]{8}$ ]] && [ "$BX_RAW" = "$t"$'\n' ] || return 1
+  b="$ROOT/$t"
+  [ -d "${b%/*}" ] && [ ! -L "${b%/*}" ] && [ -d "$b" ] && [ ! -L "$b" ] \
+    && [ -f "$b/node" ] && [ -f "$b/app/dist/sandboxd-main.js" ] && [ -f "$b/catalogue.json" ] || return 1
+  PREV="$t"
+  if [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ]; then fresh; return; fi
+  [ -f "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -L "${UNIT%/*}" ] && gone "$DROPIN" && [ -d "${DROPIN%/*/*}" ] \
+    && [ ! -L "${DROPIN%/*/*}" ] && [ ! -L "${DROPIN%/*}" ] && [ ! -L "$LOCKF" ] && [ ! -L "${WANTS%/*}" ] || return 1
+  gone "$WANTS" || points "$WANTS" "${UNIT#"$P"}" || return 1
+  fsx stat -c %i -- "$UNIT" || return 1
+  UNIT_INO="$BX_OUT" OLD=1
+  held_none socket timer path && unit_own ""
+}
 unit_own() {
   local out line f="" dp="" nm="" nf=0 nd=0 nn=0
   bx 30 systemctl show -p FragmentPath -p DropInPaths -p Names devos-sandboxd.service || return 1
@@ -511,17 +543,9 @@ own() {
   [ "$BX_RAW" = "$NEWB/node"$'\n' ] || return 1
   bx 10 sh -c 'printf "%s\0%s\0" "$1/node" "$1/app/dist/sandboxd-main.js" | cmp -s - "$2"' sh "$NEWB" "$PROC/$pid/cmdline"
 }
-# The halt of a first install (design note "The halt proves the refusal's state again, by reads, not by command results"):
-# it stops only a unit proved ours and removes only what this run made; a command's exit status decides only whether to
-# try a step, never whether the halt is proved. It is `halted` only when, after a reload that succeeded, the unit reads
-# down, the installing run's refusal (`fresh`) passes again and every path the run recorded as made is gone; otherwise
-# `halt-unproven`, and the build and its tags are kept (a unit may still name them).
-halt() {
-  trap '' INT TERM HUP
-  HALT=0
-  set +e
-  # Codex PR501-r3 (1): nothing of the halt runs, and no path is read, before the last started command is proved ended.
-  if ! bx_settle; then say "sandboxd-install-halt-unproven"; return 0; fi
+# The steps that take down a unit of the run's: the halt's, and (w3-b2b-2) the upgrade's for the previous install, whose unit
+# `prior` proved ours. No step's status is judged here; the caller proves the result by reads (`down`, `fresh`).
+tear() {
   # Codex PR481-r2 (1), design note "The halt stops its own unit even when it reads down": a unit proved ours is always
   # sent `stop` (a queued start job is cancelled only so); a unit not proved ours is never sent one.
   if [ "$OWNED" = 1 ] && ours; then sc stop devos-sandboxd.service; fi
@@ -532,17 +556,35 @@ halt() {
   # link at the one path the refusal read empty is removed only when the run recorded it before `enable`, and only while it
   # points at the unit; its directory only when the run recorded that absent too, and only empty.
   if [ "$WANTS_MADE" = 1 ] && points "$WANTS" "${UNIT#"$P"}"; then fsx rm -f -- "$WANTS"; fi
-  if [ "$WDIR_MADE" = 1 ] && [ -d "${WANTS%/*}" ] && [ ! -L "${WANTS%/*}" ]; then fsx rmdir -- "${WANTS%/*}"; fi
   ours && fsx rm -f -- "$UNIT"
+  return 0
+}
+# The halt (design note "The halt proves the refusal's state again, by reads, not by command results"):
+# it stops only a unit proved ours and removes only what this run made; a command's exit status decides only whether to
+# try a step, never whether the halt is proved. It is `halted` only when, after a reload that succeeded, the unit reads
+# down, the installing run's refusal (`fresh`) passes again and every path the run recorded as made is gone; otherwise
+# `halt-unproven`, and the build and its tags are kept (a unit may still name them).
+halt() {
+  trap '' INT TERM HUP
+  HALT=0
+  set +e
+  # Codex PR501-r3 (1): nothing of the halt runs, and no path is read, before the last started command is proved ended.
+  if ! bx_settle; then say "sandboxd-install-halt-unproven"; return 0; fi
+  tear
+  if [ "$WDIR_MADE" = 1 ] && [ -d "${WANTS%/*}" ] && [ ! -L "${WANTS%/*}" ]; then fsx rmdir -- "${WANTS%/*}"; fi
   fsx rm -f -- "$DROPIN" ${UNIT_TMP:+"$UNIT_TMP"} ${DROPIN_TMP:+"$DROPIN_TMP"}
   if [ "$DDIR_MADE" = 1 ] && [ -d "${DROPIN%/*}" ] && [ ! -L "${DROPIN%/*}" ]; then fsx rmdir -- "${DROPIN%/*}"; fi
   # AT16w-1: `current` only when recorded, and only while it points at this run's build; another's keeps `fresh` unproved.
-  if [ "$CUR_MADE" = 1 ] && points "$CUR" "builds/$BUILD"; then fsx rm -f -- "$CUR"; fi
+  # AT16w-2: over a previous install it is put back, by rename, to the build it named; that build is not started (AT16b).
+  if [ "$CUR_MADE" = 1 ] && points "$CUR" "builds/$BUILD"; then
+    if [ -z "$PREV" ]; then fsx rm -f -- "$CUR"; else fsx ln -sfT -- "$PREV" "$CUR_TMP" && fsx mv -fT -- "$CUR_TMP" "$CUR"; fi
+  fi
+  if [ -n "$CUR_TMP" ]; then fsx rm -f -- "$CUR_TMP"; fi
   # Codex PR484-r3 (2): the launcher lock file the proof start made (recorded before the start) is removed only once the
   # unit reads down, so a launcher still holding it never loses it.
   if [ "$LOCKF_MADE" = 1 ] && down && [ -f "$LOCKF" ] && [ ! -L "$LOCKF" ]; then fsx rm -f -- "$LOCKF"; fi
   # Codex PR481-r2 (2): without a reload that succeeded, the manager's answers may predate the removals.
-  if sc daemon-reload && down && fresh && gone "$UNIT_TMP" && gone "$DROPIN_TMP" \
+  if sc daemon-reload && down && fresh && gone "$UNIT_TMP" && gone "$DROPIN_TMP" && gone "$CUR_TMP" \
      && { [ "$DDIR_MADE" != 1 ] || gone "${DROPIN%/*}"; } && { [ "$LOCKF_MADE" != 1 ] || gone "$LOCKF"; } \
      && { [ "$WDIR_MADE" != 1 ] || gone "${WANTS%/*}"; } && [ -z "$BXQ" ]; then
     INSTALLED=0
@@ -559,6 +601,9 @@ LOCKF_MADE=0
 WANTS_MADE=0
 WDIR_MADE=0
 CUR_MADE=0
+CUR_TMP=""
+PREV=""
+OLD=0
 BUILD_GONE=0
 INSTALLED=0
 OWNED=0
@@ -601,7 +646,11 @@ command -v "$GETFACL" >/dev/null 2>&1 || fail getfacl-missing
 # Codex PR476-r3 (medium), design note "A refusal comes before anything is staged" (w3-b2a7): the refusal runs right after
 # the lock and the getfacl check, before the build directory, any Docker call or any tag exists, so a refused run has
 # nothing of its own to release and cannot leave a tag or a staged build behind whatever Docker answers.
-{ [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] \
+# w3-b2b-2 (AT16w-2): the installing run first asks whether this is an install it can upgrade; the staging run never does.
+if [ "$MODE" = install ]; then
+  prior || true
+fi
+[ -n "$PREV" ] || { [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] \
   && [ ! -e "$SOCKET" ] && [ ! -L "$SOCKET" ] && rundir_clear; } || fail installed
 # The installing run (AT16w-1a-i-a) also refuses, before anything is staged, a `current` link left by an earlier install and
 # any unit of the launcher's name the manager holds (`list-units --all` by pattern loads nothing; `GetUnit` resolves every
@@ -614,7 +663,7 @@ if [ "$MODE" = install ]; then
   # always do on a host booted with systemd), so the only directory the run may make is the drop-in's, which it records.
   # Codex PR484-r1 (3): the directories the unit and the proof drop-in are written into are never links (systemd follows a
   # linked drop-in directory, so a link would load the proof drop-in into another unit's configuration).
-  fresh || fail installed
+  [ -n "$PREV" ] || fresh || fail installed
 fi
 
 # Staging is this install's own build directory under `$ROOT/builds` (c2-b-ii-a-1b-i-v); made after the lock (a second
@@ -1030,9 +1079,32 @@ if [ "$MODE" = install ]; then
   bx 70 "$DOCKER" rmi "devos-sandboxd-build:$BUILD" || fail cleanup
   BUILD_GONE=1
   NEWB="/root/.devos/sandbox/builds/$BUILD"
+  # AT16w-2: the previous install is proved again right before anything of it is touched (the builds took minutes); until
+  # `HALT=1` a failure leaves it running as it was. Its unit and wants link are then the run's to take down, so a failure
+  # or a signal at any later step halts, and the halt finishes the same removal.
+  if [ -n "$PREV" ]; then
+    prior || fail installed
+    OWNED="$OLD" WANTS_MADE="$OLD"
+  fi
   # Pre-review of the 1a-ii rebuild: HALT and INSTALLED are set by one simple command, so no signal's trap can run between
   # them (bash runs traps only between commands): the EXIT trap sees both or neither.
   HALT=1 INSTALLED=1
+  # AT16w-2: after this block the host reads as one with no installation but for `current`, so every step below is a first
+  # install's. systemd drops a stopped unit from memory in its own time, so the proof is read again for up to 10 s.
+  if [ "$OLD" = 1 ]; then
+    tear || true
+    down || fail stop
+    sc daemon-reload || fail daemon-reload
+    until_s=$((SECONDS + 10))
+    until fresh; do
+      [ "$SECONDS" -lt "$until_s" ] || fail stop
+      bx 2 sleep 1 || fail stop
+    done
+    OWNED=0 WANTS_MADE=0 UNIT_INO=""
+    # AT16b: `/run`'s default ACL is read again after the stop, since the next start makes the RuntimeDirectory anew.
+    bx 30 "$GETFACL" -d -c -p "$P/run" || fail run-acl-unreadable
+    [ -z "${BX_RAW//[[:space:]]/}" ] || fail run-default-acl
+  fi
   # Pre-review of w3-b2b-1a (medium): the drop-in's directory is a path this run may make, so whether it makes it is
   # recorded before the `mkdir`; the halt removes it (empty only, `rmdir`) and the `halted` proof requires it gone.
   [ -e "${DROPIN%/*}" ] || [ -L "${DROPIN%/*}" ] || DDIR_MADE=1
@@ -1104,7 +1176,13 @@ if [ "$MODE" = install ]; then
   # `ln -T` without `-f` never replaces an entry. The unit names `current`, so the next start, at boot or after an exit,
   # runs exactly the build whose start was proved.
   CUR_MADE=1
-  fsx ln -sT -- "builds/$BUILD" "$CUR" || fail current
+  if [ -z "$PREV" ]; then fsx ln -sT -- "builds/$BUILD" "$CUR" || fail current
+  else
+    # AT16w-2: switched by one rename, so `current` always names a proved build; only while it names the previous one.
+    { [ ! -e "$CUR.$BUILD.tmp" ] && [ ! -L "$CUR.$BUILD.tmp" ]; } || fail current
+    CUR_TMP="$CUR.$BUILD.tmp"
+    { fsx ln -sT -- "builds/$BUILD" "$CUR_TMP" && points "$CUR" "$PREV" && fsx mv -fT -- "$CUR_TMP" "$CUR"; } || fail current
+  fi
   points "$CUR" "builds/$BUILD" || fail current
   { same && own; } || fail start-exited
   # The install stands: from here nothing halts or releases it. Until this line a signal is `interrupted` and halts. The build
