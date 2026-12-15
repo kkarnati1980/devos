@@ -497,14 +497,14 @@ prior_reads() {
 }
 # Pre-review of w3-b2b-2 (medium 2): a host that could never read free after the stop is refused while its launcher still
 # runs. The manager lists no unit by the launcher's pattern but the launcher itself (none, when it is stopped and not
-# loaded), and no unit requires, wants, binds or triggers it but the target its own link names.
+# loaded), and no unit requires, wants, binds, triggers or upholds it, or starts it on failure, but the target its own link names.
 alone() {
   local line
   bx 30 systemctl list-units --all --plain --no-legend --no-pager --full 'devos-sandboxd*' || return 1
   case "$BX_OUT" in "") ;; *$'\n'*) return 1 ;; "devos-sandboxd.service "*) ;; *) return 1 ;; esac
-  bx 30 systemctl show -p RequiredBy -p RequisiteOf -p WantedBy -p BoundBy -p ConsistsOf -p TriggeredBy devos-sandboxd.service || return 1
+  bx 30 systemctl show -p RequiredBy -p RequisiteOf -p WantedBy -p BoundBy -p ConsistsOf -p TriggeredBy -p UpheldBy -p OnFailureOf devos-sandboxd.service || return 1
   while IFS= read -r line; do
-    case "$line" in "RequiredBy=" | "RequisiteOf=" | "WantedBy=" | "WantedBy=multi-user.target" | "BoundBy=" | "ConsistsOf=" | "TriggeredBy=") ;; *) return 1 ;; esac
+    case "$line" in "RequiredBy=" | "RequisiteOf=" | "WantedBy=" | "WantedBy=multi-user.target" | "BoundBy=" | "ConsistsOf=" | "TriggeredBy=" | "UpheldBy=" | "OnFailureOf=") ;; *) return 1 ;; esac
   done <<<"$BX_OUT"
 }
 unit_own() {

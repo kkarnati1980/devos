@@ -1708,8 +1708,8 @@ case "$1" in
   reset-failed) rm -f "$SD/held"; [ -z "$SD_GC" ] || exit 1; exit 0 ;;
   show)
     case "$*" in
-      # SD_REQ (w3-b2b-2): another unit that requires the launcher.
-      *"-p RequiredBy"*) printf 'RequiredBy=%s\\nRequisiteOf=\\nWantedBy=multi-user.target\\nBoundBy=\\nConsistsOf=\\nTriggeredBy=\\n' "$SD_REQ"; exit 0 ;;
+      # SD_REQ, SD_UPHELD (w3-b2b-2): another unit that requires, or upholds, the launcher.
+      *"-p RequiredBy"*) printf 'RequiredBy=%s\\nRequisiteOf=\\nWantedBy=multi-user.target\\nBoundBy=\\nConsistsOf=\\nTriggeredBy=\\nUpheldBy=%s\\nOnFailureOf=\\n' "$SD_REQ" "$SD_UPHELD"; exit 0 ;;
       *"-p FragmentPath"*) loaded || { printf 'FragmentPath=\\nDropInPaths=\\nNames=devos-sandboxd.service\\n'; exit 0; }
         d=""; dropin && d="$D"; [ -n "$SD_FOREIGN" ] && d="\${d:+$d }$SD_FOREIGN"
         printf 'FragmentPath=%s\\nDropInPaths=%s\\nNames=devos-sandboxd.service\\n' "$U" "$d"; exit 0 ;;
@@ -2970,6 +2970,7 @@ test("w3-b2b-2 (AT16w-2): anything but an install this installer made is refused
     ["a socket unit of the launcher's name", { SD_HELD: "devos-sandboxd.socket" }, () => {}],
     ["another unit the launcher's pattern lists", { SD_LIST: "devos-sandboxd-check.timer loaded active waiting x\n" }, () => {}],
     ["a unit that requires the launcher", { SD_REQ: "other.service" }, () => {}],
+    ["a unit that upholds the launcher", { SD_UPHELD: "other.service" }, () => {}],
     ["no unit, but a socket is there", {}, (p) => { rmSync(sys(p, "devos-sandboxd.service")); rmSync(sys(p, "multi-user.target.wants/devos-sandboxd.service")); }],
   ]) {
     const s = upgrade(env, between);
