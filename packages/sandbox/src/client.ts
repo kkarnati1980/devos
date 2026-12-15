@@ -21,7 +21,8 @@ export class LauncherError extends Error {
 }
 
 export type StartAnswer = { ok: true } | { ok: false; error: string };
-export interface StatusAnswer { state: RunState; reason: string | null }
+/** `exitCode`: the sandbox's own, from outside it; absent unless the run ended by itself with a code the launcher knows. */
+export interface StatusAnswer { state: RunState; reason: string | null; exitCode?: number }
 export interface LauncherClientOptions {
   /** Whole-call limit of `status` and `list` (ms, default 10 s). */
   askMs?: number;
@@ -163,7 +164,9 @@ export class LauncherClient {
     if (a.ok !== true || a.runId !== runId || !isState(a.state)) throw new LauncherError("bad_answer");
     const reason = a.reason ?? null;
     if (reason !== null && (typeof reason !== "string" || !CODE.test(reason))) throw new LauncherError("bad_answer");
-    return { state: a.state, reason };
+    if (a.exitCode === undefined) return { state: a.state, reason };
+    if (reason !== "exited" || typeof a.exitCode !== "number" || !Number.isInteger(a.exitCode) || a.exitCode < 0 || a.exitCode > 255) throw new LauncherError("bad_answer");
+    return { state: a.state, reason, exitCode: a.exitCode };
   }
 
   /**

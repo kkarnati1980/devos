@@ -232,3 +232,27 @@ test("AT15b a request outside the launcher's schema is never sent; a bad socket 
   assert.deepEqual(seen, []);
   for (const p of [undefined, "", "rel.sock", "/a\0b", `/${"x".repeat(107)}`]) assert.throws(() => new LauncherClient(p), /launcher-socket-path-invalid/);
 });
+
+test("AT15c status gives the sandbox's own exit code for a run that ended by itself, and only then", { timeout: 30_000 }, async (t) => {
+  const ends = { [id(1)]: "0\n", [id(2)]: "137\n", [id(3)]: "", [id(4)]: "1\n2\n", [id(5)]: "256\n", [id(6)]: "-1\n" };
+  const { client } = await real(t, (argv) => {
+    const run = argv[0] === "wait" ? Object.keys(ends).find((k) => argv[1].includes(k)) : undefined;
+    return run === undefined ? null : { code: 0, stdout: ends[run], timeout: false };
+  });
+  const want = { [id(1)]: { exitCode: 0 }, [id(2)]: { exitCode: 137 }, [id(3)]: {}, [id(4)]: {}, [id(5)]: {}, [id(6)]: {} };
+  for (const [n, run] of Object.keys(ends).entries()) {
+    await client.start(req(n + 1));
+    await until(async () => (await client.status(run)).state === "ended");
+    assert.deepEqual(await client.status(run), { state: "ended", reason: "exited", ...want[run] }, JSON.stringify(ends[run]));
+  }
+  // A cancelled run's `docker wait` also returns a code (137, from the launcher's own removal): that is not the sandbox's end.
+  await client.start(req(7));
+  await client.cancel(id(7));
+  assert.deepEqual(await client.status(id(7)), { state: "ended", reason: "cancel" });
+
+  const ended = { ok: true, runId: id(1), state: "ended", reason: "exited" };
+  for (const bad of [{ ...ended, exitCode: "0" }, { ...ended, exitCode: 0.5 }, { ...ended, exitCode: -1 }, { ...ended, exitCode: 256 }, { ...ended, exitCode: null }, { ...ended, reason: "cancel", exitCode: 0 }, { ...ended, state: "running", reason: null, exitCode: 0 }]) {
+    const { client: c } = await fake(t, () => line(bad));
+    await assert.rejects(c.status(id(1)), code("bad_answer"), JSON.stringify(bad));
+  }
+});
