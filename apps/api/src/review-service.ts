@@ -3,7 +3,8 @@
 // owns four things none of them can: one PR's work runs one at a time, every port has a deadline, a started run always
 // has a job, and a message the scheduled tick would repeat is said once. It decides nothing itself.
 import type { DeadLetter, Delivered, KeyedJob } from "@devos/run-engine";
-import type { DriverDeps, PrRef, ReviewRunRequest } from "./review-driver.js";
+import { parseReviewRequest } from "@devos/review";
+import { PR_NOT_OPEN, type DriverDeps, type PrRef, type ReviewRunRequest } from "./review-driver.js";
 import { recordBuilderResponses, syncReviewCards, type BuilderResponse, type SyncResult } from "./review-feedback.js";
 import type { LogEntry, RunState } from "./review-log.js";
 import type { OpenRun, RunLimits } from "./review-log-store.js";
@@ -35,8 +36,8 @@ export interface ReviewLogPort {
 export interface ReviewForge {
   /** The open pull requests of DevOS's projects. */
   openPrs(): Promise<PrRef[]>;
-  /** The PR's head commit and the CI result the forge holds for it. */
-  current(pr: PrRef): Promise<{ head: string; ci: { sha: string; green: boolean } | null }>;
+  /** The PR's head commit and the CI result the forge holds for it, or null when the PR is closed or merged. */
+  current(pr: PrRef): Promise<{ head: string; ci: { sha: string; green: boolean } | null } | null>;
   /** What a review of `head` is compared with: the base commit and the module contract the PR names. */
   commit(pr: PrRef, head: string): Promise<{ base: string; contract: string }>;
 }
@@ -58,7 +59,8 @@ export interface ReviewServiceDeps {
   tickMs?: number;
 }
 
-export interface TickResult { readded: number; advanced: number; cards: SyncResult | null; failed: string[] }
+/** `jobsChecked`: open runs whose job is known to exist (kept or added again). `advanced`: PRs asked for their next step. */
+export interface TickResult { jobsChecked: number; advanced: number; cards: SyncResult | null; failed: string[] }
 
 /**
  * The verdict store's own worst case is 20 s (a 10 s transaction after a 10 s pool wait). Its deadline is longer, so
@@ -108,6 +110,8 @@ const codeOf = (e: unknown): string => {
   return typeof c === "string" && /^[a-z0-9_-]{1,64}$/.test(c) ? c : "failed";
 };
 
+const textOf = (n: NoticeInput): string => JSON.stringify([n.projectId, n.title, n.body]);
+
 export class ReviewService {
   private readonly turns = new Turns();
   /** Per PR (and one line for the service): what the feed was last told, so the tick never says it again. */
@@ -125,8 +129,10 @@ export class ReviewService {
     const { log, forge, cards, run } = deps;
     this.driver = {
       history: async (pr) => {
-        const { head, ci } = await this.forge("forge", () => forge.current(pr));
-        return log.history(pr, head, ci);
+        const now = await this.forge("forge", () => forge.current(pr));
+        // A card decided, or a run ended, after the PR was closed must buy nothing for it.
+        if (now === null) throw new ReviewServiceError(PR_NOT_OPEN);
+        return log.history(pr, now.head, now.ci);
       },
       runState: (k) => log.runState(k),
       prBusy: (pr) => log.prBusy(pr),
@@ -168,7 +174,10 @@ export class ReviewService {
 
   /** The Builder's answers to one round, all in one call (c2-b-2b-2). `review-service-busy` writes nothing: send them again. */
   async answers(pr: PrRef, inputs: readonly BuilderResponse[]): ReturnType<typeof recordBuilderResponses> {
-    const out = await this.inTurn(prKey(pr), this.waitMs, () => recordBuilderResponses(this.feedback((p) => this.advance(p)), pr, inputs));
+    const out = await this.inTurn(prKey(pr), this.waitMs, () => recordBuilderResponses(this.feedback(async (p) => {
+      const { next } = await this.advance(p);
+      if ("error" in next) throw new ReviewServiceError(next.error); // reported to the Builder as `advanceFailed`
+    }), pr, inputs));
     return out ?? { refused: "review-service-busy" };
   }
 
@@ -194,7 +203,7 @@ export class ReviewService {
   }
 
   private async runTick(): Promise<TickResult> {
-    const out: TickResult = { readded: 0, advanced: 0, cards: null, failed: [] };
+    const out: TickResult = { jobsChecked: 0, advanced: 0, cards: null, failed: [] };
     const notices: NoticeInput[] = [];
     const done = new Set<string>();
     const step = async (name: string, fn: () => Promise<void>): Promise<void> => {
@@ -207,13 +216,15 @@ export class ReviewService {
       const key = prKey(pr);
       if (done.has(key)) return;
       done.add(key);
-      if ((await this.inTurn(key, 0, () => this.advance(pr))) !== null) out.advanced++;
+      const a = await this.inTurn(key, 0, () => this.advance(pr));
+      if (a === null) return;
+      if ("error" in a.next) out.failed.push(`pr ${key}:${a.next.error}`); else out.advanced++;
     };
     await step("open runs", async () => {
       const open = await this.deps.log.openRuns();
       for (const r of open.runs) {
         // One run whose commit the forge cannot name never keeps another's job from being added.
-        try { await this.addJob(r.req, r.jobKey, r.runId, await this.requestOf(r.req)); out.readded++; } catch (e) {
+        try { await this.addJob(r.req, r.jobKey, r.runId, await this.requestOf(r.req)); out.jobsChecked++; } catch (e) {
           out.failed.push(`job ${r.runId}:${codeOf(e)}`);
           notices.push(this.notice(r.req, `Review job not checked for pull request ${r.req.prNumber}`, `The scheduled check could not make sure that run ${r.runId} still has its job (${codeOf(e)}). The next check tries again.`));
         }
@@ -240,7 +251,7 @@ export class ReviewService {
     const out = await this.inTurn(key, this.waitMs, async (): Promise<Delivered> => {
       let deferred = false;
       try {
-        const r = await handleReviewJob({ run: this.run, driver: this.driver, tieBreak: this.deps.tieBreak, save: (f) => job.save(f), feed: (n) => this.say(n) }, job.data, job.delivery);
+        const r = await handleReviewJob({ run: this.run, driver: this.driver, tieBreak: this.deps.tieBreak, save: (f) => job.save(f), feed: async (n) => { await this.say(n); this.remember(key, n); } }, job.data, job.delivery);
         deferred = r.status === "deferred";
         return r.status === "deferred" ? { deferMs: r.afterMs } : { done: true };
       } finally {
@@ -276,7 +287,10 @@ export class ReviewService {
   private async requestOf(req: ReviewRunRequest): Promise<unknown> {
     if (req.kind === "tie-break") return null; // its port reads the round itself
     const { base, contract } = await this.forge("forge", () => this.deps.forge.commit({ projectId: req.projectId, prNumber: req.prNumber }, req.head));
-    return { base, head: req.head, contract, kind: "review" };
+    const request = { base, head: req.head, contract, kind: "review" };
+    // c1's own rules, asked before the run starts: a run ended by a bad request would use up this head's one review.
+    try { parseReviewRequest({ projectSlug: "any", ...request }); } catch { throw new ReviewServiceError("review-forge_bad_commit"); }
+    return request;
   }
 
   private async addJob(req: ReviewRunRequest, jobKey: string, runId: string, request: unknown): Promise<void> {
@@ -302,13 +316,18 @@ export class ReviewService {
 
   private say(n: NoticeInput): Promise<void> { return bound(this.ms, "feed", () => this.deps.feed(n)); }
 
+  private remember(key: string, n: NoticeInput): void {
+    const texts = this.said.get(key) ?? new Set<string>();
+    this.said.set(key, texts.add(textOf(n)));
+  }
+
   /** Writes the notices that the last round under `key` did not hold; what is no longer true is forgotten, so it is said when it returns. */
   private async sayNew(key: string, notices: readonly NoticeInput[]): Promise<number> {
     const before = this.said.get(key) ?? new Set<string>();
     const now = new Set<string>();
     let errors = 0;
     for (const n of notices) {
-      const text = JSON.stringify([n.projectId, n.title, n.body]);
+      const text = textOf(n);
       if (!before.has(text) && !now.has(text)) { try { await this.say(n); } catch { errors++; continue; } }
       now.add(text);
     }

@@ -42,8 +42,26 @@ test("AT10 wiring: from an open PR to two disputed rounds, the third paid call i
   assert.deepEqual(asked.map((r) => r.tieBreak), [{ round: 1, findings: ["F1", "F2"] }]);
   assert.equal(h.calls.length, 2, "no third review was bought");
   assert.equal((await h.cardStore.list({ action: TIEBREAK_FAILED_ACTION })).length, 1);
+  // What the job already said is not said again by the tick.
+  const said = h.feed.length;
+  assert.ok(h.feed.some((n) => /whether to try once more/.test(n.body)));
+  await h.service.tick();
+  assert.equal(h.feed.length, said);
+  // KK allows one more attempt after the PR was closed: nothing is bought for it.
+  const [card] = await h.cardStore.list({ action: TIEBREAK_FAILED_ACTION });
+  await h.cardStore.decide(card.id, { status: "approved", by: "kk:test", at: new Date() }, { action: "approval.decided", summary: "t", details: {} });
+  const open = h.forge;
+  h.forge = null;
+  h.open = [];
+  await h.service.tick();
+  assert.deepEqual((await h.service.prChanged(PR)).next, { step: "closed" });
+  assert.deepEqual([h.queue.jobs.size, h.feed.length], [3, said]);
+  h.forge = open;
+  await h.service.tick();
+  assert.equal(h.queue.jobs.size, 4, "reopened: the approved attempt is started");
+  await h.queue.deliver(h.keys().at(-1));
   // Every run's task ended with it.
-  assert.deepEqual([...h.tasks.values()], ["done", "done", "failed"]);
+  assert.deepEqual([...h.tasks.values()], ["done", "done", "failed", "failed"]);
   await h.service.stop();
   assert.equal(h.queue.closed, true);
 });
@@ -54,7 +72,7 @@ test("a run whose job was never added, or was lost, gets its job from the next t
   assert.equal(h.queue.jobs.size, 0);
   assert.match(h.feed[0].body, /review-queue_failed/);
   h.queue.addError = null;
-  assert.equal((await h.service.tick()).readded, 1);
+  assert.equal((await h.service.tick()).jobsChecked, 1);
   const runId = h.queue.jobs.get(key).data.runId;
   assert.deepEqual([...h.runs.runs.keys()], [runId]);
   // Redis loses the job after the call was paid: the job that comes back answers from the run's log.
@@ -182,6 +200,20 @@ test("a forge that cannot name the commit starts nothing: no run, no log entry, 
   const h = harness({ forge: { commit: async () => { throw new Error("gone"); } } });
   assert.deepEqual((await h.service.prChanged(PR)).next, { error: "review-forge_failed" });
   assert.deepEqual([h.runs.runs.size, h.entries.size, h.queue.jobs.size], [0, 0, 0]);
+  // So does one that names a commit or contract the review would refuse: the head keeps its one review.
+  for (const commit of [{ base: sha("0"), contract: "" }, { base: "main", contract: "docs/modules/M1.md" }, { base: sha("a"), contract: "docs/modules/M1.md" }]) {
+    const b = harness({ forge: { commit: async () => commit } });
+    assert.deepEqual((await b.service.prChanged(PR)).next, { error: "review-forge_bad_commit" });
+    assert.equal(b.runs.runs.size, 0);
+  }
+});
+
+test("answers that were written but could not move the PR on say so", async () => {
+  const h = await started({});
+  h.answer = (r) => changes(r.head);
+  await h.queue.deliver(h.reviewKey());
+  h.deps.forge.current = async () => { throw new Error("x"); };
+  assert.deepEqual(await h.service.answers(PR, [{ kind: "response", round: 0, finding: "F1", response: "accepted" }]), { recorded: ["inserted"], advanceFailed: "review-forge_failed" });
 });
 
 test("KK's retry runs a failed job with a store retry and fresh counts; it never buys a second review", async () => {
