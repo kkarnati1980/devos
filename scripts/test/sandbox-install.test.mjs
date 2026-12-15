@@ -701,8 +701,8 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
       // can hold": \`bx\`'s status line goes only into its coproc's pipe, and its \`go\` into this shell's own dup of it.
       `      printf '\\ne%d\\n' "$?"`,
       `        printf 'go\\n' >&"$bk"`,
-      // Codex PR501-r2 (1): \`bx\`'s coproc's \`r\` (ready) line goes only into its own pipe.
-      `      printf 'r\\n'`,
+      // Codex PR503-r1 (1): the \`r\` (ready) line of the command's own \`sh\` goes only into the coproc's pipe.
+      `      timeout -s KILL -k 1 "$bn" sh -c 'printf "r\\n"; IFS= read -r _sbd_g || exit 1; [ "$_sbd_g" = go ] || exit 1; exec "$@" </dev/null '"$be" sh "$@" 2>/dev/null`,
       // The proof's expected cmdline, written by \`bx\`'s \`sh\` into its own pipe to \`cmp\`, and the proof drop-in into its own temp file.
       `  bx 10 sh -c 'printf "%s\\0%s\\0" "$1/node" "$1/app/dist/sandboxd-main.js" | cmp -s - "$2"' sh "$NEWB" "$PROC/$pid/cmdline"`,
     ].includes(l) || /^  \{ fsx sh -c 'set -C; printf "\[Service\]\\n.*> "\$1"' sh "\$DROPIN_TMP" "\$NEWB" \\$/.test(l);
@@ -2692,41 +2692,69 @@ test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r1): by source, the transaction and th
   }
   assert.match(src, /^sc\(\) \{ bx 120 systemctl "\$@"; \}$/m);
   assert.match(src, /^fsx\(\) \{ bx 30 "\$@"; \}$/m);
-  // bx's coproc holds nothing of the run's lock, and waits for `go` before it starts anything.
+  // bx's coproc holds nothing of the run's lock, and the command waits for `go` inside its running `timeout` (PR503-r1).
   const bx = src.slice(src.indexOf("\nbx() {"), src.indexOf("\n}\n", src.indexOf("\nbx() {")));
-  assert.ok(bx.indexOf("exec 8>&- 9>&-") < bx.indexOf('[ "$bo" = go ] || exit 0') && bx.indexOf('[ "$bo" = go ] || exit 0') < bx.indexOf("timeout -s KILL -k 1"), "closes the lock, then waits for go");
+  assert.ok(bx.indexOf("exec 8>&- 9>&-") > 0 && bx.indexOf("exec 8>&- 9>&-") < bx.indexOf("timeout -s KILL -k 1") && bx.indexOf("timeout -s KILL -k 1") < bx.indexOf('[ "$_sbd_g" = go ] || exit 1') && bx.indexOf('[ "$_sbd_g" = go ] || exit 1') < bx.indexOf('exec "$@"'), "closes the lock, starts the timer, then waits for go");
   assert.match(bx, /read -r -d '' -t "\$bt" -u "\$bq" bo/);
   // Design note "A bx child inherits no fd above 2" (CI on #501 `2159d40b`, pre-review low): the coproc closes every fd
   // above 2 from its own /proc/self/fd listing, before it waits for `go`.
-  assert.match(bx, /for _sbd_f in \/proc\/self\/fd\/\*; do\n\s+_sbd_f="\$\{_sbd_f##\*\/\}"\n\s+case "\$_sbd_f" in 0 \| 1 \| 2 \| "" \| \*\[!0-9\]\*\) ;; \*\) _sbd_c="\$_sbd_c \$_sbd_f>&-" ;; esac\n\s+done\n\s+eval "exec 8>&- 9>&-\$_sbd_c"\n/);
-  assert.ok(bx.indexOf('eval "exec 8>&- 9>&-$_sbd_c"') < bx.indexOf('[ "$bo" = go ] || exit 0'), "closes every fd above 2, then waits for go");
+  assert.match(bx, /for _sbd_f in \/proc\/self\/fd\/\*; do\n\s+_sbd_f="\$\{_sbd_f##\*\/\}"\n\s+case "\$_sbd_f" in 0 \| 1 \| 2\) _sbd_k="\$_sbd_k\$_sbd_f" ;; "" \| \*\[!0-9\]\*\) ;; \*\) _sbd_c="\$_sbd_c \$_sbd_f>&-" ;; esac\n\s+done\n\s+\[ "\$_sbd_k" = 012 \] \|\| exit 0\n\s+eval "exec 8>&- 9>&-\$_sbd_c"\n/);
+  assert.ok(bx.indexOf('eval "exec 8>&- 9>&-$_sbd_c"') < bx.indexOf('[ "$_sbd_g" = go ] || exit 1'), "closes every fd above 2, then waits for go");
   // The only wait in bx is on its own coproc, after the status line is proved (never after a 255).
   assert.ok(bx.indexOf("*) return 255 ;; esac") < bx.indexOf('wait "$bp"') && (bx.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n").match(/\bwait\b/g) || []).length === 1, "reaps its coproc only after a proved result");
 });
 
-// Codex PR501-r2 (1), design note "A coproc starts its command only on a `go` sent while the reader still waits": `bx`,
-// taken from the installer's own source, run once as it is and once with its coproc's `r` (ready) line held 12 s, so the
-// coproc stalls before it shows it is ready. Held, `bx` returns 255 within its 10 s bound for `r` and sends no `go`, so
-// the coproc, once it goes on, never starts its command (here a `touch` of a marker), even after the read has expired.
-test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r2 (1)): a `bx` coproc that stalls before it is ready never starts its command", { timeout: 60_000 }, () => {
+// Codex PR501-r2 (1) and PR503-r1, design notes "A coproc starts its command only on a `go` sent while the reader still
+// waits" and "The command's timer runs before `go`, and an unreadable listing starts nothing": `bx`, taken from the
+// installer's own source, run as it is and with three faults before the command is ready: the coproc stalls before it
+// starts `timeout`, the exec of `timeout` itself stalls, and the fd listing does not expand. Each time `bx` returns 255
+// inside its 10 s bound for `r` and sends no `go`, so the command (a `touch` of a marker) never starts, however late the
+// stalled part goes on.
+test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r2 (1), PR503-r1): a `bx` coproc that stalls or cannot list its fds before it is ready never starts its command", { timeout: 110_000 }, () => {
   const src = scriptSrc();
   const i = src.indexOf("\nbx() {");
   const fn = src.slice(i + 1, src.indexOf("\n}\n", i) + 2);
   const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-bx-stall-")));
   try {
     writeFileSync(path.join(dir, "bx.sh"), fn);
-    const run = (hold) => {
-      const m = path.join(dir, hold ? "held" : "plain");
-      const t0 = Date.now();
-      const r = spawnSync("bash", ["-c", `${hold ? `printf() { if [ "$1" = 'r\\n' ]; then sleep 12; fi; builtin printf "$@"; }\n` : ""}. "$1"\nbx 5 touch -- "$2"\nrc=$?\nbuiltin printf 'rc=%s\\n' "$rc"\n${hold ? "sleep 16\n" : ""}[ -e "$2" ] && builtin printf 'made\\n'\nexit 0`, "sh", path.join(dir, "bx.sh"), m], { encoding: "utf8", timeout: 50_000 });
-      return { out: r.stdout, ms: Date.now() - t0, status: r.status };
+    const REAL_TIMEOUT = spawnSync("sh", ["-c", "command -v timeout"], { encoding: "utf8" }).stdout.trim();
+    mkdirSync(path.join(dir, "slow"));
+    writeFileSync(path.join(dir, "slow/timeout"), `#!/bin/sh\n${REAL_SLEEP} 12\nexec ${REAL_TIMEOUT} "$@"\n`);
+    chmodSync(path.join(dir, "slow/timeout"), 0o755);
+    const faults = {
+      plain: ["", 0],
+      stalled: [`eval() { ${REAL_SLEEP} 12; builtin eval "$@"; }\n`, 16],
+      exec: [`PATH="${dir}/slow:$PATH"\n`, 16],
+      listing: ["set -f\n", 1],
     };
-    const plain = run(false);
-    assert.equal(plain.out, "rc=0\nmade\n", "unheld: bx runs its command");
-    const held = run(true);
-    assert.equal(held.status, 0);
-    assert.equal(held.out, "rc=255\n", "held before r: bx returns 255 and the command never runs");
-    assert.ok(held.ms < 40_000, `took ${held.ms} ms`);
+    for (const [name, [fault, wait]] of Object.entries(faults)) {
+      const m = path.join(dir, name);
+      const t0 = Date.now();
+      const r = spawnSync("bash", ["-c", `${fault}. "$1"\nbx 5 touch -- "$2"\nrc=$?\nprintf 'rc=%s\\n' "$rc"\n${REAL_SLEEP} ${wait}\n[ -e "$2" ] && printf 'made\\n'\nexit 0`, "sh", path.join(dir, "bx.sh"), m], { encoding: "utf8", timeout: 50_000 });
+      assert.equal(r.status, 0, name);
+      assert.equal(r.stdout, name === "plain" ? "rc=0\nmade\n" : "rc=255\n", name);
+      assert.ok(Date.now() - t0 < 40_000, `${name} took ${Date.now() - t0} ms`);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// Codex PR503-r1 (1): a command whose own start stalls after `go` is ended by the timer that already runs, inside the read.
+test("w3-b2b-1a-ii (AT16w-1a, Codex PR503-r1 (1)): what stalls after `go` is killed by a timer that already ran", { timeout: 60_000 }, () => {
+  const src = scriptSrc();
+  const i = src.indexOf("\nbx() {");
+  const fn = src.slice(i + 1, src.indexOf("\n}\n", i) + 2);
+  const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-bx-late-")));
+  try {
+    writeFileSync(path.join(dir, "bx.sh"), fn);
+    const m = path.join(dir, "made");
+    // `go` is held 2 s by this shell, so a 3 s bound that started before `r` ends a command that needs 2 s more.
+    const r = spawnSync("bash", ["-c", `printf() { if [ "$1" = 'go\\n' ]; then ${REAL_SLEEP} 2; fi; builtin printf "$@"; }\n. "$1"\nbx 3 sh -c '${REAL_SLEEP} 2; : > "$1"' sh "$2"\nbuiltin printf 'rc=%s\\n' "$?"\n${REAL_SLEEP} 3\n[ -e "$2" ] && builtin printf 'made\\n'\nexit 0`, "sh", path.join(dir, "bx.sh"), m], { encoding: "utf8", timeout: 50_000 });
+    // What `timeout` returns after its own KILL depends on the host (137 from GNU coreutils, 124 on GitHub's ubuntu-latest,
+    // #503 `75e5bef0`), so the exact status expected is the one this host's `timeout` gives for the same kill.
+    const ref = spawnSync("timeout", ["-s", "KILL", "-k", "1", "1", "sh", "-c", `exec ${REAL_SLEEP} 5`], { encoding: "utf8", timeout: 20_000 });
+    const killed = ref.status ?? (ref.signal === "SIGKILL" ? 137 : null);
+    assert.ok(killed === 124 || killed === 137, `this host's timeout reports a kill as ${ref.status}/${ref.signal}`);
+    assert.equal(r.stdout, `rc=${killed}\n`);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -2734,8 +2762,8 @@ test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r2): by source, `bx` sends `go` only a
   const src = scriptSrc();
   const bx = src.slice(src.indexOf("\nbx() {"), src.indexOf("\n}\n", src.indexOf("\nbx() {")));
   const own = bx.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
-  const r = own.indexOf("printf 'r\\n'");
-  assert.ok(r > 0 && own[r - 1] === 'eval "exec 8>&- 9>&-$_sbd_c"' && own[r + 1] === "IFS= read -r bo || exit 0", "the coproc prints r after its fds are closed, then waits for go");
+  const r = own.findIndex((l) => l.startsWith(`timeout -s KILL -k 1 "$bn" sh -c 'printf "r\\n"; IFS= read -r _sbd_g || exit 1; [ "$_sbd_g" = go ] || exit 1; exec "$@" </dev/null '"$be" sh "$@" 2>/dev/null`));
+  assert.ok(r > 0 && own[r - 1] === 'eval "exec 8>&- 9>&-$_sbd_c"' && own[r - 2] === '[ "$_sbd_k" = 012 ] || exit 0' && own[r + 1] === `printf '\\ne%d\\n' "$?"`, "after its fds are proved and closed the coproc starts the timer, whose sh prints r, waits for go and execs the command");
   const ready = own.indexOf('if IFS= read -r -t 10 -u "$bq" br && [ "$br" = r ]; then');
   // Codex PR501-r3 (1): the in-flight record is set right before `go`, so a trap that interrupts the result's read finds it.
   assert.ok(ready > r && own[ready + 1] === 'BXQ="$bq" BXK="$bk" BXP="$bp" BXD=$((SECONDS + bt + 1))' && own[ready + 2] === `printf 'go\\n' >&"$bk"`, "go only after r was read within 10 s, right after the record");
@@ -2849,8 +2877,8 @@ test("w3-b2b-1 (AT16w-1, Codex PR481-r1 (4)): by source, every filesystem comman
   }
   // Codex PR501-r1: \`fsx\` is \`bx\`, whose command runs under \`timeout -s KILL -k 1\` and is read with a bound.
   assert.match(src, /\nfsx\(\) \{ bx 30 "\$@"; \}\n/);
-  assert.match(src, /timeout -s KILL -k 1 "\$bn" sh -c 'exec "\$@"' sh "\$@" 2>\/dev\/null <\/dev\/null/);
-  assert.match(src, /timeout -s KILL -k 1 "\$bn" sh -c 'exec "\$@" 2>&1 >\/dev\/null' sh "\$@" 2>\/dev\/null <\/dev\/null/, "the -e form captures only the command's stderr");
+  assert.match(src, /timeout -s KILL -k 1 "\$bn" sh -c 'printf "r\\n"; IFS= read -r _sbd_g \|\| exit 1; \[ "\$_sbd_g" = go \] \|\| exit 1; exec "\$@" <\/dev\/null '"\$be" sh "\$@" 2>\/dev\/null/);
+  assert.match(src, /if \[ "\$1" = -e \]; then be='2>&1 >\/dev\/null'; shift; fi/, "the -e form captures only the command's stderr");
   assert.ok(!/\bsc disable\b/.test(src), "the halt sends no disable");
 });
 
@@ -2926,6 +2954,23 @@ for (const [env, reason, between] of [
   haltedUpgrade(upgrade(env, (p) => { noteOld(p); between?.(p); }), reason);
 });
 
+test("w3-b2b-2 (AT16w-2, AT16b): the halt stops and removes the unit before it renames `current` back", { timeout: 60_000 }, () => {
+  // Each rename of `current` notes whether the unit file is there and whether the new launcher runs; the first is reported failed.
+  const s = upgrade({}, (p) => { noteOld(p); const d = path.dirname(p); writeFileSync(path.join(d, "bin/mv"), `#!/bin/sh\ncase "$*" in *current.i-*) u=gone; [ -e "${p}/etc/systemd/system/devos-sandboxd.service" ] && u=unit; l=down; [ -f "${SD_PID(p)}" ] && kill -0 "$(cat "${SD_PID(p)}")" 2>/dev/null && l=up; echo "$u $l" >> "${d}/renames" ;; esac\n/bin/mv "$@" || exit $?\ncase "$*" in *current.i-*) [ -e "${d}/cut" ] || { : > "${d}/cut"; exit 1; } ;; esac\n`, { mode: 0o755 }); });
+  haltedUpgrade(s, "current");
+  assert.equal(readFileSync(path.join(s.dir, "renames"), "utf8"), "unit up\ngone down\n");
+});
+
+test("w3-b2b-2 (AT16w-2): `current` is switched only while it still names the previous build", { timeout: 60_000 }, () => {
+  // `current` is pointed elsewhere between the temp link and the rename: it is not replaced, and the halt cannot prove it.
+  const s = upgrade({}, (p) => { noteOld(p); writeFileSync(path.join(path.dirname(p), "bin/ln"), `#!/bin/sh\n/bin/ln "$@" || exit $?\ncase "$*" in *current.i-*) /bin/ln -sfnT builds/elsewhere "${p}/root/.devos/sandbox/current" ;; esac\n`, { mode: 0o755 }); });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stdout, "");
+  assert.equal(s.r.stderr, "sandboxd-install-failed current\nsandboxd-install-halt-unproven\n");
+  assert.equal(currentOf(s), "builds/elsewhere");
+  assert.ok(!existsSync(unitPath(s)) && !s.wasAlive, "the unit is stopped and removed");
+});
+
 test("w3-b2b-2 (AT16w-2, AT16b): a stop that fails is never taken as done: the halt stops the unit itself, or says it could not", { timeout: 120_000 }, () => {
   // The first `stop` fails: the unit is still there for the halt to prove its own and stop.
   haltedUpgrade(upgrade({ SD_STOP_FAILS: "1" }, noteOld), "stop");
@@ -2950,6 +2995,9 @@ test("w3-b2b-2 (AT16w-2, AT16b): a host that does not read free after the stop, 
   // A default ACL on /run that appears once the unit was stopped.
   const acl = upgrade({}, (p) => { noteOld(p); writeFileSync(path.join(path.dirname(p), "bin/getfacl"), `#!/bin/sh\ngrep -q 'systemctl stop' "${path.dirname(p)}/calls.log" && echo 'default:user:1000:rwx'\nexit 0\n`, { mode: 0o755 }); });
   haltedUpgrade(acl, "run-default-acl");
+  // The same read failing once the unit was stopped.
+  const blind = upgrade({}, (p) => { noteOld(p); writeFileSync(path.join(path.dirname(p), "bin/getfacl"), `#!/bin/sh\ngrep -q 'systemctl stop' "${path.dirname(p)}/calls.log" && exit 1\nexit 0\n`, { mode: 0o755 }); });
+  haltedUpgrade(blind, "run-acl-unreadable");
   // A stopped unit the manager keeps as failed is reset, as in a first install's halt, and the upgrade goes on.
   const held = upgrade({ SD_FAILED_HELD: "1" }, noteOld);
   assert.equal(held.r.status, 0, held.r.stderr);
