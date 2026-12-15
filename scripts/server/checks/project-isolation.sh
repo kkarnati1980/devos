@@ -28,7 +28,7 @@ PUBLIC_IP="1.1.1.1"                    # raw TCP 443 without DNS: proves the fir
 command -v docker >/dev/null 2>&1 || { echo "skipped: docker not installed"; exit 3; }
 d() { timeout "$EX" docker "$@" 2>/dev/null; }
 IPV4='^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$'
-fails=() checked=0 incomplete=()
+fails=() checked=0 incomplete=() inspect_gap=0
 fail() { fails+=("$1"); }
 # The probe program: fixed text (stdin for AT10, a file in the build context for AT12); its arguments are validated
 # ip:port pairs and the fixed egress URL.
@@ -43,14 +43,14 @@ nets="$(d network ls --format '{{.Name}}')" || { echo "fail: cannot list docker 
 declare -A bridge_of=() proj_ids=()
 while read -r n; do
   [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || continue
-  b="$(d network inspect --format '{{index .Options "com.docker.network.bridge.name"}}' "$n")" || { fail "AT11 network $n: cannot inspect"; continue; }
+  b="$(d network inspect --format '{{index .Options "com.docker.network.bridge.name"}}' "$n")" || { fail "AT11 network $n: cannot inspect"; inspect_gap=1; continue; }
   [[ "$b" =~ ^devos-p(0|[1-9][0-9]{0,3})$ ]] && bridge_of[$n]="$b"
 done <<<"$nets"
 for n in "${!bridge_of[@]}"; do
-  ids="$(d network inspect --format '{{range $id, $c := .Containers}}{{$id}} {{end}}' "$n")" || { fail "AT11 network $n: cannot list containers"; continue; }
+  ids="$(d network inspect --format '{{range $id, $c := .Containers}}{{$id}} {{end}}' "$n")" || { fail "AT11 network $n: cannot list containers"; inspect_gap=1; continue; }
   for id in $ids; do
     [[ "$id" =~ ^[0-9a-f]{12,64}$ ]] || continue
-    line="$(d inspect --format '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.PidsLimit}} {{json .HostConfig.SecurityOpt}}' "$id")" || { fail "AT11 ${id:0:12} on $n: cannot inspect"; continue; }
+    line="$(d inspect --format '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.PidsLimit}} {{json .HostConfig.SecurityOpt}}' "$id")" || { fail "AT11 ${id:0:12} on $n: cannot inspect"; inspect_gap=1; continue; }
     read -r cpu mem pids sec <<<"$line"
     checked=$((checked + 1)); proj_ids["${id:0:12}"]=1
     [[ "$cpu" =~ ^[1-9][0-9]*$ && "$mem" =~ ^[1-9][0-9]*$ && "$pids" =~ ^[1-9][0-9]*$ ]] || fail "AT11 ${id:0:12} on $n: missing cpu/memory/pids limit"
@@ -59,14 +59,29 @@ for n in "${!bridge_of[@]}"; do
 done
 
 # The base image must be the trusted DevOS API's. A project service may carry the label io.devos.service=api (the
-# label is not stripped from Compose), but every project container sits on a devos-p<idx> bridge (AT11 lists them), so
-# only an api-labelled container on none of those bridges counts, and exactly one must remain.
-img12="" n_api=0
+# label is not stripped from Compose), so the label proves nothing. Every project container sits on a devos-p<idx>
+# bridge, which a tenant cannot choose, so a candidate counts only when its OWN networks are read successfully and
+# every one is a known network that is not a devos-p bridge. A candidate that cannot be read, or any gap in the AT11
+# listing above (a project container may be missing from it), makes the identity unproven: incomplete, never a guess.
+img12="" n_api=0 n_unv=0
 while read -r cid cimg; do
   [[ "$cid" =~ ^[0-9a-f]{12}$ ]] || continue
   [[ -n "${proj_ids[$cid]:-}" ]] && continue
-  n_api=$((n_api + 1)); img12="$cimg"
+  cn="$(d inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$cid")" || cn=""
+  ok_net=0
+  if [[ -n "${cn// /}" ]]; then
+    ok_net=1
+    for nn in $cn; do
+      [[ -n "${bridge_of[$nn]:-}" ]] && ok_net=0
+      grep -qxF -- "$nn" <<<"$nets" || ok_net=0
+    done
+  fi
+  if (( ok_net )); then n_api=$((n_api + 1)); img12="$cimg"; else n_unv=$((n_unv + 1)); fi
 done < <(d ps --filter label=io.devos.service=api --filter status=running --format '{{.ID}} {{.Image}}')
+# api_state: ok (exactly one proven, nothing unproven), none (no candidate at all), ambiguous (anything else)
+if (( n_api == 1 && n_unv == 0 && inspect_gap == 0 )); then api_state=ok
+elif (( n_api + n_unv == 0 && inspect_gap == 0 )); then api_state=none
+else api_state=ambiguous; fi
 
 # --- AT10: the network probe from inside the probe project's own networks -----------------------------------------
 probe_nets=()
@@ -74,7 +89,8 @@ for n in "${!bridge_of[@]}"; do [[ "$n" =~ ^devos-p-${PROBE_SLUG}-(preview|live)
 at10="skipped"
 if (( ${#probe_nets[@]} )); then
   img="$img12"
-  [[ "$img" =~ ^[a-z0-9][a-z0-9._/:@-]{0,199}$ && "$n_api" == 1 ]] || { fail "AT10: no running DevOS API image to probe with"; img=""; }
+  if [[ "$api_state" == ambiguous ]]; then incomplete+=("AT10: the DevOS API container is not proven (not run)"); img=""
+  elif [[ ! "$img" =~ ^[a-z0-9][a-z0-9._/:@-]{0,199}$ || "$api_state" != ok ]]; then fail "AT10: no running DevOS API image to probe with"; img=""; fi
   ts="$(timeout 5 ip -4 -o addr show dev tailscale0 2>/dev/null | sed -n 's/.* inet \([0-9.]*\)\/.*/\1/p' | head -n1)"
   [[ "$ts" =~ $IPV4 ]] || ts=""
   for n in "${probe_nets[@]}"; do
@@ -131,9 +147,9 @@ trap 'exit 143' TERM INT
 # The whole check must end inside the agent's CHECK_TIMEOUT (120 s): each build gets what is left of ISO_TOTAL_SECONDS, at most ISO_BUILD_SECONDS.
 TOTAL_S="${ISO_TOTAL_SECONDS:-105}"; BUILD_S="${ISO_BUILD_SECONDS:-40}"
 build_budget() { local r=$((TOTAL_S - SECONDS)); (( r > BUILD_S )) && r=$BUILD_S; echo "$r"; }
-if (( n_api > 1 )); then
-  incomplete+=("AT12: $n_api DevOS API containers outside the project networks, none is trusted")
-elif [[ ! "$img12" =~ ^[a-z0-9][a-z0-9._/:@-]{0,199}$ ]]; then
+if [[ "$api_state" == ambiguous ]]; then
+  incomplete+=("AT12: the DevOS API container is not proven (${n_api} proven, ${n_unv} unproven, listing gap ${inspect_gap}), no build")
+elif [[ "$api_state" != ok || ! "$img12" =~ ^[a-z0-9][a-z0-9._/:@-]{0,199}$ ]]; then
   incomplete+=("AT12: no running DevOS API image to build from")
 else
   d0="$(timeout 5 ip -4 -o addr show dev docker0 2>/dev/null | sed -n 's/.* inet \([0-9.]*\/[0-9]*\) .*/\1/p' | head -n1)"
@@ -178,8 +194,12 @@ else
         if (( bb < 10 )); then
           incomplete+=("AT12: out of time for the symlink build"); at12="partial"
         else
-          sout="$(DOCKER_BUILDKIT=1 timeout "$bb" docker build --pull=false --no-cache --progress=plain -t "$BTAG-sym" "$WORK/sym" 2>&1)" || true
-          [[ "$sout" == *"SYMLINK-ESCAPED-$$"* ]] && fail "AT12 a symlinked Dockerfile outside the context was built"
+          sout="$(DOCKER_BUILDKIT=1 timeout "$bb" docker build --pull=false --no-cache --progress=plain -t "$BTAG-sym" "$WORK/sym" 2>&1)"; src=$?
+          if [[ "$sout" == *"SYMLINK-ESCAPED-$$"* ]]; then fail "AT12 a symlinked Dockerfile outside the context was built"
+          elif (( src == 124 || src == 125 || src == 126 || src == 127 || src >= 128 )) || [[ -z "$sout" ]]; then
+            # A timeout, a signal, or Docker not running it at all: the fixture was never evaluated, so no pass.
+            incomplete+=("AT12: the symlink build was not evaluated (exit $src)"); at12="partial"
+          fi
         fi
       else
         fail "AT12: cannot set up the symlink fixture"

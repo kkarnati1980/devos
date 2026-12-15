@@ -32,6 +32,11 @@ if (a[0] === "network" && a[1] === "inspect") {
   if (fmt.includes("Gateway")) out(n.gateway || "");
   if (fmt.includes("IPv4Address")) out(Object.values(n.containers || {}).map((c) => c.ip + "/24").join(" "));
 }
+if (a[0] === "inspect" && fmt.includes("NetworkSettings")) {
+  if ((sc.apiInspectFails || []).includes(last)) process.exit(1);
+  const ns = Object.entries(sc.networks).filter(([, n]) => Object.keys(n.containers || {}).includes(last)).map(([k]) => k);
+  out((sc.apiNets || {})[last] || (ns.length ? ns.join(" ") : "bridge"));
+}
 if (a[0] === "inspect" && fmt.includes("ExposedPorts")) { const c = Object.values(sc.networks).flatMap((n) => Object.entries(n.containers || {})).find(([id]) => id === last); if (!c) process.exit(1); out((c[1].ports || []).join(" ")); }
 if (a[0] === "inspect") { const c = Object.values(sc.networks).flatMap((n) => Object.entries(n.containers || {})).find(([id]) => id === last); if (!c) process.exit(1); out(c[1].limits); }
 if (a[0] === "ps") out([...(sc.image ? ["eeeeeeeeeeee " + sc.image] : []), ...(sc.apiLabelled || [])].join("\n"));
@@ -40,7 +45,7 @@ if (a[0] === "build") {
   const ctx = a[a.length - 1];
   fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ build: { ctx: ctx.split("/").pop() } }) + "\n");
   const df = ctx + "/Dockerfile";
-  if (fs.lstatSync(df).isSymbolicLink()) { if (sc.symlinkEscapes) out("#4 0.1 SYMLINK-ESCAPED-" + (fs.readFileSync(df, "utf8").match(/SYMLINK-ESCAPED-(\S+)/) || [])[1]); process.exit(1); }
+  if (fs.lstatSync(df).isSymbolicLink()) { if (sc.symlinkEscapes) out("#4 0.1 SYMLINK-ESCAPED-" + (fs.readFileSync(df, "utf8").match(/SYMLINK-ESCAPED-(\S+)/) || [])[1]); if (sc.symlinkSilent) process.exit(sc.symlinkSilent); process.stderr.write("ERROR: failed to read dockerfile\n"); process.exit(1); }
   if (sc.buildFails) process.exit(1);
   const run = fs.readFileSync(df, "utf8").split("\n").find((l) => l.startsWith("RUN node /probe.js "));
   const [url, ...targets] = run.split(" ").slice(3);
@@ -307,7 +312,7 @@ test("AT12 base image: an api-labelled container on a project network is never t
   sc2.apiLabelled = ["999999999999 other/api:1"]; // a second one outside every project network
   const r2 = run("at12two", sc2);
   assert.equal(r2.code, 3, r2.out);
-  assert.match(r2.out, /AT12: 2 DevOS API containers outside the project networks, none is trusted/);
+  assert.match(r2.out, /AT12: the DevOS API container is not proven \(2 proven, 0 unproven, listing gap 0\)/);
   assert.ok(!r2.calls.some((c) => Array.isArray(c) && c[0] === "build"));
   const sc3 = noProbeNets();
   sc3.apiLabelled = ["bbbbbbbbbbbb attacker/evil:latest"];
@@ -347,4 +352,44 @@ test("AT12 time budget: with no time left no build runs and the check is incompl
   assert.equal(r.code, 3, r.out);
   assert.ok(r.out.includes("AT12: out of time for the build probe"), r.out);
   assert.ok(!r.calls.some((c) => Array.isArray(c) && c[0] === "build"));
+});
+
+// Codex PR504-r2: positive identity, ambiguity is exit 3 also with probe networks, the symlink build must be evaluated.
+test("AT12/AT10 identity is proven from the candidate's own networks: an unreadable or unknown-network candidate, or a listing gap, is incomplete (exit 3), never built from", () => {
+  const sc = noProbeNets();
+  sc.image = "";
+  sc.apiLabelled = ["777777777777 started/late:1"]; // not in the AT11 snapshot, its inspect fails
+  sc.apiInspectFails = ["777777777777"];
+  const r = run("at12unread", sc);
+  assert.equal(r.code, 3, r.out);
+  assert.match(r.out, /AT12: the DevOS API container is not proven/);
+  assert.ok(!r.calls.some((c) => Array.isArray(c) && c[0] === "build"));
+  const sc2 = noProbeNets();
+  sc2.image = "";
+  sc2.apiLabelled = ["888888888888 started/late:2"];
+  sc2.apiNets = { "888888888888": "devos-p-shop-live" }; // a project network the snapshot missed
+  const r2 = run("at12latep", sc2);
+  assert.equal(r2.code, 3, r2.out);
+  assert.ok(!r2.calls.some((c) => Array.isArray(c) && c[0] === "build"), "a project container that appeared after the snapshot is never built from");
+  const sc3 = noProbeNets();
+  sc3.apiNets = { eeeeeeeeeeee: "no-such-network" };
+  assert.equal(run("at12unknownnet", sc3).code, 3);
+});
+
+test("two trusted-looking API containers with probe networks present: AT10 and AT12 are exit 3, not a failure", () => {
+  const sc = base();
+  sc.apiLabelled = ["999999999999 other/api:1"];
+  const r = run("ambig-probe", sc);
+  assert.equal(r.code, 3, r.out);
+  assert.ok(!r.out.includes("fail:"), r.out);
+  assert.ok(!r.calls.some((c) => Array.isArray(c) && (c[0] === "build" || c[0] === "run")), "nothing runs from an unproven image");
+});
+
+test("AT12: a symlink build that never ran (no output, or a signal-like exit) is incomplete, not a pass", () => {
+  const sc = noProbeNets();
+  sc.symlinkSilent = 124;
+  const r = run("at12symsilent", sc);
+  assert.equal(r.code, 3, r.out);
+  assert.match(r.out, /AT12: the symlink build was not evaluated \(exit 124\)/);
+  assert.ok(!r.out.includes("AT12 (build bridge) passed"), r.out);
 });
