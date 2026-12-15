@@ -688,8 +688,8 @@ fi
 # Design note "The release is recorded as failed before bash forks for it" (Codex PR498-r3): when `fork` fails, bash 5.2 retries
 # with sleeps of 1, 2, 4 and 8 s (`make_child`, FORKSLEEP_MAX 16) and then throws to top level: the non-interactive shell
 # abandons the current command and the run, and runs the EXIT trap (a trap abandoned the same way ends the shell). So:
-# - an abandoned tail release reaches the EXIT trap with RELFAIL already set, which prints `sandboxd-install-release-failed`
-#   without trying again, as for any failed tail release;
+# - a release abandoned in a run's tail would reach the EXIT trap with RELFAIL already set, which prints
+#   `sandboxd-install-release-failed` without trying again (since w3-b2b-1b only the EXIT trap releases);
 # - the release holds the lock at most 15 s longer than the 120 s read (no reporter exists during the retry, so nothing of
 #   the run's is left running); each later external step (`say`) has its own bound plus the same retry; then the shell exits
 #   and the lock is released;
@@ -865,8 +865,8 @@ cleanup() {
   # Design note "No line the installer prints can block" (pre-review low): the group's fd 2 also takes the shell's own
   # job-status line if `rm` alone is killed, which would otherwise be a blocking write with the signals ignored.
   # w3-b2b-1a-i-b (AT16w-1a-i-b): in the installing run every removal of the build directory is `release` above, bounded
-  # and reported (design note "The trap shell makes no unbounded step and signals no process by number", M3.1). A release the tail already tried and could not prove is not tried again (one bound
-  # per run); only its fixed line is printed, after the run's own.
+  # and reported (design note "The trap shell makes no unbounded step and signals no process by number", M3.1). Since w3-b2b-1b this is the only
+  # release of a run (a good install keeps its build); RELFAIL still keeps one that was tried from being tried twice.
   if [ "$MODE" = install ]; then
     # w3-b2b-1a-ii: a failed tag release after a proved halt (HALTED=2) has already printed this line, so it is printed
     # at most once.
