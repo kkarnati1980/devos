@@ -123,6 +123,21 @@ test("a paid run whose end was not written gets its lost job back whatever the f
   assert.deepEqual([h.calls.length, h.verdicts.size, [...h.runs.runs.values()][0].status], [1, 1, "succeeded"]);
 });
 
+test("a lost job whose run may no longer call is added whatever the forge names, so the open row ends uncharged", async () => {
+  const h = harness();
+  h.service.start();
+  await h.service.tick();
+  const key = h.reviewKey();
+  const runId = h.queue.jobs.get(key).data.runId;
+  // What a run leaves whose one call was refused before it was sent, for a reason other than a pause.
+  await h.runs.appendEvent({ runId, seq: 1, ts: Date.now(), type: "status", payload: { status: "review-not-called" } });
+  h.queue.jobs.clear();
+  h.deps.forge.commit = async () => ({ base: sha("a"), contract: "" });
+  assert.deepEqual([(await h.service.tick()).failed, h.queue.jobs.size], [[], 1]);
+  await h.queue.deliver(key);
+  assert.deepEqual([h.runs.runs.get(runId).status, h.calls.length], ["failed", 0]);
+});
+
 test("one PR at a time: answers, events and the tick wait for or skip a PR whose job has the turn; another PR is not held up", async () => {
   let release;
   const h = await started({});
