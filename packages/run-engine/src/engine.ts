@@ -39,6 +39,8 @@ export interface RunEngineOptions {
   idleTimeoutMs?: number;
   /** Wait for adapter.result after the event stream ends or a cancel (ms, default 15 s). */
   resultTimeoutMs?: number;
+  /** How often a running run asks the store whether it was stopped from outside (ms, default 2 s; M1.5 AT16). */
+  stopPollMs?: number;
 }
 
 export interface RunOutcome {
@@ -145,6 +147,33 @@ export class RunEngine {
     return true;
   }
 
+  /**
+   * M1.5 AT16: another process (Archive, in the API) stops a run by ending its row, so a running run asks the store every
+   * `stopPollMs` and then cancels itself. A failed read or a failed cancel is tried again at the next tick; a run that is
+   * already ending on a limit is left to it. The returned function ends the watch.
+   */
+  private watchStop(runId: string, slot: { reason: "cancelled" | "limit" | null }): () => void {
+    const ms = this.opts.stopPollMs ?? 2_000;
+    let over = false;
+    let timer: NodeJS.Timeout;
+    const tick = async (): Promise<void> => {
+      try {
+        if ((await this.opts.store.isRunStopped(runId)) && !over && slot.reason !== "limit") {
+          await this.cancel(runId);
+          return;
+        }
+      } catch {
+        // the next tick asks again
+      }
+      if (!over) timer = setTimeout(() => void tick(), ms);
+    };
+    timer = setTimeout(() => void tick(), ms);
+    return () => {
+      over = true;
+      clearTimeout(timer);
+    };
+  }
+
   async execute(input: RunInput): Promise<RunOutcome> {
     const { store, policy } = this.opts;
     const run = await store.loadRun(input.runId);
@@ -202,6 +231,18 @@ export class RunEngine {
     // Spend so far: the larger of the checkpoint and the recorded cost entries (a crash may have
     // recorded cost after the last checkpoint).
     state.costUsd = Math.max(state.costUsd, await store.runCostUsd(run.id));
+
+    // ---- stopped from outside before this execute (M1.5 AT16): never start, and end a runtime a killed worker left ----
+    if (await store.isRunStopped(run.id)) {
+      if (cp) await within(this.opts.adapterFor(input.provider).cancel(run.id), this.opts.resultTimeoutMs ?? 15_000, "cancel").catch(() => undefined);
+      const ending: Ending = {
+        step: "record", status: "cancelled", errorType: "cancelled", message: "cancelled", retryable: false, countsAsAttempt: false,
+        reservationId: null, usd: 0, tokens: 0, usage: ZERO_USAGE, costEstimated: false, provider: input.provider, totalUsd: state.costUsd, seqBefore: seq,
+      };
+      state.state.ending = ending;
+      await checkpoint();
+      return this.finalize(run, state, ending, emit, checkpoint, () => seq);
+    }
 
     if (await store.isProjectPaused(run.projectId)) {
       if (retried) {
@@ -275,6 +316,8 @@ export class RunEngine {
     const adapter = this.opts.adapterFor(input.provider);
     const slot = { adapter, reason: null as "cancelled" | "limit" | null };
     this.active.set(run.id, slot);
+    const endWatch = this.watchStop(run.id, slot);
+    let startCalled = false;
     const started = this.now();
     const deadline = started + run.maxSeconds * 1000;
     let limit: RunErrorType | null = null;
@@ -286,10 +329,14 @@ export class RunEngine {
     };
     let result;
     try {
-      await store.markRunning(run.id);
+      if (!(await store.markRunning(run.id))) {
+        slot.reason = "cancelled"; // stopped since the check above: the row stays cancelled
+        throw new RunFailure("cancelled", "cancelled-before-start", false);
+      }
       await emit("status", { state: cp ? "resumed" : "started", fromTurn: state.turn, adapter: adapter.name });
       // Every wait is bounded by the run's max_seconds deadline as well as its own timeout.
       const left = () => Math.max(1, deadline - this.now());
+      startCalled = true;
       await withinDeadline(adapter.start(task, envelope), this.opts.startTimeoutMs ?? 30_000, left(), "start");
 
       const it = adapter.events()[Symbol.asyncIterator]();
@@ -355,7 +402,8 @@ export class RunEngine {
         slot.reason = "limit";
       }
       if (!(e instanceof RunFailure && e.type === "sandbox_error")) await adapter.cancel(run.id).catch(() => undefined);
-      result = await within(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, "result").catch(() => null);
+      // An adapter that was never started has no result to wait for.
+      result = startCalled ? await within(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, "result").catch(() => null) : null;
       if (streamError.type === "internal" && !(e instanceof RunFailure)) {
         // The store failed mid-run (the worker is as good as dead): settle the money, then rethrow so
         // the queue retries and the next execute resumes from the last checkpoint.
@@ -366,8 +414,11 @@ export class RunEngine {
         throw e;
       }
     } finally {
+      endWatch();
       this.active.delete(run.id);
     }
+    // A stop since the last tick: the outcome agrees with the row (a failed read leaves the run's own ending).
+    if (!slot.reason && (await store.isRunStopped(run.id).catch(() => false))) slot.reason = "cancelled";
 
     // ---- ending: outcome first, then settle → cost → record → event → finish ----
     const usage = result?.usage ?? ZERO_USAGE;

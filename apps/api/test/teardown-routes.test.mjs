@@ -288,9 +288,10 @@ test("pre-review 3: a restore that succeeded answers 200 even when the re-read f
 });
 
 test("pre-review 4: production wiring is off with a code; the reader bounds every query and defaults archive_days to 30", async () => {
-  const base = { mod: {}, td: {}, db: {}, databaseUrl: "postgresql://x", vault: { reveal: async () => null }, policy: { decide: async () => ({ enforcedOutcome: "deny" }) }, env: {}, timeoutMs: 1000 };
+  const base = { mod: {}, td: {}, runs: { cancelProjectRuns: async () => 0 }, db: {}, databaseUrl: "postgresql://x", vault: { reveal: async () => null }, policy: { decide: async () => ({ enforcedOutcome: "deny" }) }, env: {}, timeoutMs: 1000 };
   assert.deepEqual(buildTeardownServices({ ...base, td: null }), { off: "teardown-not-loaded" });
   assert.deepEqual(buildTeardownServices({ ...base, mod: null }), { off: "teardown-not-loaded" });
+  assert.deepEqual(buildTeardownServices({ ...base, runs: null }), { off: "teardown-run-cancel-not-loaded" });
   assert.deepEqual(buildTeardownServices({ ...base, vault: null }), { off: "teardown-vault-not-configured" });
   const offCfg = buildTeardownServices(base);
   assert.ok("off" in offCfg && /^provision-/.test(offCfg.off), JSON.stringify(offCfg));
