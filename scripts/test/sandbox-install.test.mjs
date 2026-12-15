@@ -2894,8 +2894,7 @@ test("w3-b2b-2 (AT16w-2): a failure before the stop leaves the previous install 
   untouched(late, "a drop-in that appeared");
 });
 
-test("w3-b2b-2 (AT16w-2, AT16b): a failure after the stop halts: nothing is installed or started, and `current` names the previous build again", { timeout: 240_000 }, () => {
-  for (const [env, reason, between] of [
+for (const [env, reason, between] of [
     [{ SD_FAIL: "start" }, "start"],
     [{ SD_FAIL: "enable" }, "enable"],
     [{ SD_NOANSWER: "1" }, "start-unanswered"],
@@ -2905,10 +2904,11 @@ test("w3-b2b-2 (AT16w-2, AT16b): a failure after the stop halts: nothing is inst
     [{}, "start-exited", (p) => writeFileSync(path.join(path.dirname(p), "bin/mv"), `#!/bin/sh\n/bin/mv "$@" || exit $?\ncase "$*" in *current.i-*) if [ -f "${SD_PID(p)}" ]; then kill -9 "$(cat "${SD_PID(p)}")"; rm -f "${SD_PID(p)}"; fi ;; esac\n`, { mode: 0o755 })],
     // TERM during the switch.
     [{}, "interrupted", (p) => writeFileSync(path.join(path.dirname(p), "bin/mv"), `#!/bin/sh\ncase "$*" in *current.i-*) [ -e "${path.dirname(p)}/cut" ] || { : > "${path.dirname(p)}/cut"; ${TERM_UP}; } ;; esac\nexec /bin/mv "$@"\n`, { mode: 0o755 })],
-  ]) haltedUpgrade(upgrade(env, (p) => { noteOld(p); between?.(p); }), reason);
+]) test(`w3-b2b-2 (AT16w-2, AT16b): a failure after the stop (${Object.keys(env)[0] ?? "at the switch"}: ${reason}) halts: nothing is installed or started, and \`current\` names the previous build again`, { timeout: 60_000 }, () => {
+  haltedUpgrade(upgrade(env, (p) => { noteOld(p); between?.(p); }), reason);
 });
 
-test("w3-b2b-2 (AT16w-2, AT16b): a stop that is not proved, a signal during the removal, and a default ACL found after the stop each halt", { timeout: 240_000 }, () => {
+test("w3-b2b-2 (AT16w-2, AT16b): a stop that fails is never taken as done: the halt stops the unit itself, or says it could not", { timeout: 120_000 }, () => {
   // The first `stop` fails: the unit is still there for the halt to prove its own and stop.
   haltedUpgrade(upgrade({ SD_STOP_FAILS: "1" }, noteOld), "stop");
   // Every `stop` fails: the halt says so and nothing is started beside the launcher that still runs.
@@ -2916,6 +2916,9 @@ test("w3-b2b-2 (AT16w-2, AT16b): a stop that is not proved, a signal during the 
   assert.equal(never.r.stderr, "sandboxd-install-failed stop\nsandboxd-install-halt-unproven\n");
   assert.ok(never.wasAlive && !sdCalls(never).some((c) => c.startsWith("systemctl start")));
   assert.equal(currentOf(never), oldOf(never));
+});
+
+test("w3-b2b-2 (AT16w-2, AT16b): a host that does not read free after the stop, a signal during the removal, and a default ACL found after the stop each halt", { timeout: 120_000 }, () => {
   // `stop` leaves the RuntimeDirectory: the host never reads as free again, so the halt is unproven and the build is kept.
   const dir = upgrade({ SD_KEEP_RUNDIR: "1" }, noteOld);
   assert.equal(dir.r.stderr, "sandboxd-install-failed stop\nsandboxd-install-halt-unproven\n");
@@ -2951,7 +2954,7 @@ test("w3-b2b-2 (AT16w-2): `--install` after a halted or cut upgrade upgrades aga
   }
 });
 
-test("w3-b2b-2 (AT16w-2): anything but an install this installer made is refused before anything is staged, and left as it was", { timeout: 240_000 }, () => {
+{
   const cur = (p) => path.join(p, "root/.devos/sandbox/current");
   const relink = (p, to) => { rmSync(cur(p)); symlinkSync(to, cur(p)); };
   const sys = (p, f) => path.join(p, "etc/systemd/system", f);
@@ -2972,14 +2975,14 @@ test("w3-b2b-2 (AT16w-2): anything but an install this installer made is refused
     ["a unit that requires the launcher", { SD_REQ: "other.service" }, () => {}],
     ["a unit that upholds the launcher", { SD_UPHELD: "other.service" }, () => {}],
     ["no unit, but a socket is there", {}, (p) => { rmSync(sys(p, "devos-sandboxd.service")); rmSync(sys(p, "multi-user.target.wants/devos-sandboxd.service")); }],
-  ]) {
+]) test(`w3-b2b-2 (AT16w-2): not an install this installer made (${label}): refused before anything is staged, and left as it was`, { timeout: 60_000 }, () => {
     const s = upgrade(env, between);
     assert.equal(s.r.stderr, "sandboxd-install-failed installed\n", label);
     assert.ok(!s.calls.some((c) => c.startsWith("docker")), `${label}: no Docker call`);
     assert.ok(!sdCalls(s).some((c) => /^systemctl (stop|start|enable|reset-failed|daemon-reload)/.test(c)), `${label}: nothing changed in systemd`);
     assert.ok(s.wasAlive, `${label}: the launcher still runs`);
-  }
 });
+}
 
 test("w3-b2b-2 (AT16s-i, unchanged): the staging run still refuses a good install, and never asks whether it can be upgraded", { timeout: 60_000 }, () => {
   const s = upgrade({ ARGS: [] }, noteOld);
