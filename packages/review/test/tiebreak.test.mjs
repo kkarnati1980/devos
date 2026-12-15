@@ -166,6 +166,11 @@ test("the largest answer the rules accept fits the bounds; a reason the database
   const rulings = ids.map((f) => ({ finding: f, outcome: "upheld", reason: "\u0001".repeat(2000) }));
   const big = await fake(reply({ ok: true, head: HEAD, usage: U, rulings }));
   try { assert.equal((await requestTieBreak(big.path, req)).rulings.length, 100); } finally { await big.close(); }
+  // One ruling more than the schema can hold is never parsed, so its usage is not read (the run charges the estimate).
+  const over = await fake(reply({ ok: true, head: HEAD, usage: U, rulings: [...rulings, rulings[0]] }));
+  try { assert.deepEqual(await requestTieBreak(over.path, req), { status: "error", reason: "bad_reply" }); } finally { await over.close(); }
+  const full = { ...D("F1"), file: "é".repeat(300), evidence: "\u0001".repeat(2000), consequence: "\u{1f600}".repeat(1000) };
+  assert.deepEqual(parseTieBreakRequest({ ...REQ, disputes: [full] }).disputes, [full]);
   for (const reason of ["a\u0000b", "\ud800", "  "]) {
     const svc = await fake(reply({ ok: true, head: HEAD, usage: U, rulings: [R("F1", "upheld"), { ...R("F3", "upheld"), reason }] }));
     try { assert.deepEqual(await requestTieBreak(svc.path, REQ), { status: "error", reason: "bad_rulings", usage: U }); } finally { await svc.close(); }
