@@ -120,7 +120,7 @@
 # `_sbd_L_PID`, `_sbd_R_PID` and `_sbd_r_PID` are assigned by `coproc` inside `release`; this check only reads their
 # attributes (Codex PR499-r3 low, ShellCheck SC2154).
 # shellcheck disable=SC2154
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${CUR_MADE@a}${WANTS_MADE@a}${WDIR_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}${BX_RAW@a}${bp@a}${br@a}${BXQ@a}${BXK@a}${BXP@a}${BXD@a}${bw@a}${PREV@a}${OLD@a}${CUR_TMP@a}${b@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${CUR_MADE@a}${WANTS_MADE@a}${WDIR_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}${BX_RAW@a}${bp@a}${br@a}${BXQ@a}${BXK@a}${BXP@a}${BXD@a}${bw@a}${PREV@a}${OLD@a}${CUR_TMP@a}${b@a}${RAN@a}${SWEEP_DOCKER@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -577,6 +577,21 @@ drop_own() {
   ours && fsx rm -f -- "$UNIT"
   return 0
 }
+# M3.1 c2-b-ii-a-1b-ii (AT16x), design note "A launcher this install stopped has its runs reaped by this install" (Codex
+# PR428-r2 (1), r3 (2)): a stopped launcher's sandboxes run on in Docker with no wall-clock limit, and after a halt no next
+# launcher starts to reap them. So a proved halt runs the restart sweep of the build this run staged: every container and
+# network with the run label, whatever its age, each Docker call with its own limit. Passes only when nothing failed.
+# One `bx` call, so it is bounded as a whole, holds none of the run's descriptors and takes no signal. `index.js` does not
+# export the sweep, so the two modules are named.
+sweep_runs() {
+  bx 600 env SWEEP_DOCKER="$DOCKER" "$STAGE/node" --input-type=module -e '
+    const { restartSweep } = await import(process.argv[1] + "/launcher.js");
+    const { dockerCli, SWEEP_LISTING_OUTPUT } = await import(process.argv[1] + "/host.js");
+    const bin = process.env.SWEEP_DOCKER;
+    const r = await restartSweep({ docker: dockerCli(bin), sweepDocker: dockerCli(bin, SWEEP_LISTING_OUTPUT), log: () => {} });
+    process.exit(r.failed === 0 ? 0 : 1);
+  ' "$STAGE/app/dist"
+}
 # The halt (design note "The halt proves the refusal's state again, by reads, not by command results"):
 # it stops only a unit proved ours and removes only what this run made; a command's exit status decides only whether to
 # try a step, never whether the halt is proved. It is `halted` only when, after a reload that succeeded, the unit reads
@@ -609,6 +624,8 @@ halt() {
     INSTALLED=0
     HALTED=1
     say "sandboxd-install-halted"
+    # AT16x: only after the proof (a launcher that may still run owns its runs), and only when one may have run.
+    if [ "$RAN" = 1 ]; then sweep_runs || say "sandboxd-install-unswept"; fi
   else
     say "sandboxd-install-halt-unproven"
   fi
@@ -623,6 +640,7 @@ CUR_MADE=0
 CUR_TMP=""
 PREV=""
 OLD=0
+RAN=0
 BUILD_GONE=0
 INSTALLED=0
 OWNED=0
@@ -1111,6 +1129,7 @@ if [ "$MODE" = install ]; then
   # AT16w-2: after this block the host reads as one with no installation but for `current`, so every step below is a first
   # install's. systemd drops a stopped unit from memory in its own time, so the proof is read again for up to 10 s.
   if [ "$OLD" = 1 ]; then
+    RAN=1
     stop_own || true
     down || fail stop
     drop_own || true
@@ -1161,6 +1180,7 @@ if [ "$MODE" = install ]; then
   # Codex PR484-r3 (2): the proof start's `flock` creates the launcher lock file when it is absent, so the run records
   # that before the start; the halt removes it only when recorded.
   [ -e "$LOCKF" ] || [ -L "$LOCKF" ] || LOCKF_MADE=1
+  RAN=1
   sc start devos-sandboxd.service || fail start
   live || fail start-exited
   FIRST="$BX_OUT"

@@ -48,6 +48,16 @@ echo "docker $*" >> "${log}"
 env | grep -c '^\\(SHELLOPTS\\|BASH_ENV\\|BASH_XTRACEFD\\)=' >> "${dir}/shellenv"
 echo "host=$DOCKER_HOST context=$DOCKER_CONTEXT config=$DOCKER_CONFIG others=$(env | sed -n 's/^\\(DOCKER_[A-Z_]*\\|BUILDX_[A-Z_]*\\|BUILDKIT_[A-Z_]*\\)=.*/\\1/p' | grep -vx 'DOCKER_HOST\\|DOCKER_CONFIG' | sort | tr '\\n' ,)" >> "${log}.env"
 [ "$1" = "$FAIL" ] && exit 1
+# AT16x: the restart sweep's calls (its driver gives \`docker\` a clean environment, so the state is in files). \`orphans\`
+# holds one line per labelled object, "<container|network> <id>"; \`stuck\` names ids whose removal fails.
+orphans() { [ ! -f "${dir}/orphans" ] || sed -n "s/^$1 //p" "${dir}/orphans"; }
+reap() { grep -qsxF "$1" "${dir}/stuck" && exit 1; sed -i "/ $1\$/d" "${dir}/orphans"; exit 0; }
+case "$*" in
+  "ps -a -q --no-trunc --filter label="*) orphans container; exit 0 ;;
+  "network ls -q --no-trunc --filter label="*) orphans network; exit 0 ;;
+  "inspect --type container --format "*|"network inspect --format "*) for id in "$@"; do :; done; echo "$id 11111111-1111-4111-8111-111111111111 \\"2026-12-01T00:00:00Z\\""; exit 0 ;;
+esac
+if [ -f "${dir}/orphans" ]; then for id in "$@"; do :; done; case "$*" in "rm -f $id"|"network rm -f $id") grep -qF " $id" "${dir}/orphans" && reap "$id" ;; esac; fi
 # FAIL_RMI: \`rmi\` fails (a daemon outage at cleanup, Codex PR431-r1 (1)).
 [ "$1" = rmi ] && [ -n "$FAIL_RMI" ] && exit 1
 # FAIL_RMI_TAGS: only the \`rmi\` that names the agent tag fails (the release after a halt, Codex PR481-r1 (3)).
@@ -1538,7 +1548,7 @@ test("w3-b2a6 (AT16s, unchanged from main: \"makes no systemctl call\"): the scr
   // `if [ "$MODE" = install ]; then … fi` block; those functions are called only from such a block or from the halt,
   // which runs only with HALT=1, set only inside such a block. The staging cases prove the same by behaviour (no call).
   const SD = /\b(systemctl|busctl|SYSTEMCTL|BUSCTL|daemon-reload|disable|enable|is-active|LoadState|GetUnit|list-units|mktemp|install -T|ln -T|ln -sT)\b/;
-  const fns = ["sc", "loaded_none", "held_none", "fresh", "down", "ours", "points", "unit_own", "live", "same", "answers", "own", "halt", "cur_kept", "prior", "prior_reads", "alone", "stop_own", "drop_own"];
+  const fns = ["sc", "loaded_none", "held_none", "fresh", "down", "ours", "points", "unit_own", "live", "same", "answers", "own", "halt", "cur_kept", "prior", "prior_reads", "alone", "stop_own", "drop_own", "sweep_runs"];
   let inFn = null, inMode = false;
   const callers = [];
   for (const l of src) {
@@ -2989,4 +2999,43 @@ test("w3-b2b-2 (AT16s-i, unchanged): the staging run still refuses a good instal
   assert.equal(s.r.stderr, "sandboxd-install-failed installed\n");
   assert.deepEqual(sdCalls(s), []);
   untouched(s, "staging");
+});
+
+// M3.1 c2-b-ii-a-1b-ii (AT16x), design note "A launcher this install stopped has its runs reaped by this install".
+const ORPHANS = [["container", "c".repeat(64)], ["container", "d".repeat(64)], ["network", "e".repeat(64)]];
+const seedOrphans = (p) => writeFileSync(path.join(path.dirname(p), "orphans"), ORPHANS.map((o) => `${o.join(" ")}\n`).join(""));
+const orphansLeft = (s) => readFileSync(path.join(s.dir, "orphans"), "utf8").trim().split("\n").filter(Boolean);
+const sweeps = (s) => s.calls.filter((c) => c.startsWith("docker ps -a -q")).length;
+
+test("c2-b-ii-a-1b-ii (AT16x): a halted upgrade reaps what the stopped launcher left running, after the proof and before its build is released", { timeout: 60_000 }, () => {
+  const s = upgrade({ SD_FAIL: "start" }, (p) => { noteOld(p); seedOrphans(p); });
+  haltedUpgrade(s, "start");
+  assert.deepEqual(orphansLeft(s), []);
+  assert.equal(sweeps(s), 1);
+  assert.ok(s.calls.findIndex((c) => c.startsWith("docker ps -a -q")) > s.calls.lastIndexOf("systemctl stop devos-sandboxd.service"), "only after the last stop");
+});
+
+test("c2-b-ii-a-1b-ii (AT16x): an object that cannot be removed, or a sweep that cannot run, adds `sandboxd-install-unswept`; the others are still removed", { timeout: 60_000 }, () => {
+  const stuck = upgrade({ SD_FAIL: "start" }, (p) => { noteOld(p); seedOrphans(p); writeFileSync(path.join(path.dirname(p), "stuck"), `${ORPHANS[0][1]}\n`); });
+  assert.equal(stuck.r.stderr, "sandboxd-install-failed start\nsandboxd-install-halted\nsandboxd-install-unswept\n");
+  assert.deepEqual(orphansLeft(stuck), [ORPHANS[0].join(" ")]);
+  assert.deepEqual(buildsOf(stuck), [oldOf(stuck)], "the build is still released");
+});
+
+test("c2-b-ii-a-1b-ii (AT16x): no sweep while a launcher may still run, none when none ever ran, and none on a good upgrade", { timeout: 120_000 }, () => {
+  const never = upgrade({ SD_STOP_FAILS: "9" }, (p) => { noteOld(p); seedOrphans(p); });
+  assert.equal(never.r.stderr, "sandboxd-install-failed stop\nsandboxd-install-halt-unproven\n");
+  // A first install that halts before its start (the unit is not the manager's only file).
+  const early = install({ SD_FOREIGN: "/etc/x.conf" }, seedOrphans);
+  assert.equal(early.r.stderr, HALTED_AFTER("unit-foreign"));
+  // The new launcher runs the same sweep itself when it starts (AT9), so the installer leaves it to that.
+  const good = upgrade({}, (p) => { noteOld(p); seedOrphans(p); });
+  assert.equal(good.r.status, 0, good.r.stderr);
+  for (const s of [never, early, good]) { assert.equal(sweeps(s), 0); assert.equal(orphansLeft(s).length, ORPHANS.length); }
+});
+
+test("c2-b-ii-a-1b-ii (AT16x): a first install that halts after its start sweeps too", { timeout: 60_000 }, () => {
+  const s = install({ SD_FAIL: "enable" }, seedOrphans);
+  assert.equal(s.r.stderr, HALTED_AFTER("enable"));
+  assert.deepEqual(orphansLeft(s), []);
 });
