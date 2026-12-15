@@ -11,6 +11,12 @@ export const PROXY_PORT = 3128;
 export const MODEL_PORT = 8080;
 /** Decision 5: the launcher copies the vault key per run to `<KEY_RUN_ROOT>/<runId>/model-key` (1000:1000, 0400). */
 export const KEY_RUN_ROOT = "/run/devos-sandbox/keys";
+/**
+ * M3.1-c4, design note "The host has no address on a run's network": `--internal` alone still gives the bridge an address, so a
+ * sandbox reaches every host service that listens on all interfaces (SSH, Coolify). Docker's `isolated` gateway mode, allowed
+ * only with `--internal`, gives the bridge none. A daemon without that mode refuses the create, so the run fails closed.
+ */
+const ISOLATED = ["4", "6"].flatMap((v) => ["--opt", `com.docker.network.bridge.gateway_mode_ipv${v}=isolated`]);
 /** The proxy token: 32 random bytes, base64url (the launcher makes it; part c). */
 export const TOKEN: RegExp = Object.freeze(/^[A-Za-z0-9_-]{43}$/);
 // Codex PR342-r2: exported RegExps are mutable (`lastIndex`, `test` can be replaced), so the checks use private copies.
@@ -240,7 +246,7 @@ export function sandboxPlan(req: StartRequest, cat: Catalogue, token: string): S
   const proxyEnv: Record<string, string> = {};
   const sandboxSecrets: Record<string, string> = {};
   const steps: string[][] = [
-    ["network", "create", "--internal", ...labels(id), names.network],
+    ["network", "create", "--internal", ...ISOLATED, ...labels(id), names.network],
     [
       "create", "--name", names.proxy, ...labels(id), "--network", names.network, "--network-alias", PROXY_ALIAS,
       ...hardening(PROXY_LIMITS.memoryMb, PROXY_LIMITS.cpus, PROXY_LIMITS.pids),
