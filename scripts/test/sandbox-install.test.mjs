@@ -2593,7 +2593,12 @@ test("w3-b2b-1a-ii (AT16w-1a, Codex PR503-r1 (1)): what stalls after `go` is kil
     const m = path.join(dir, "made");
     // `go` is held 2 s by this shell, so a 3 s bound that started before `r` ends a command that needs 2 s more.
     const r = spawnSync("bash", ["-c", `printf() { if [ "$1" = 'go\\n' ]; then ${REAL_SLEEP} 2; fi; builtin printf "$@"; }\n. "$1"\nbx 3 sh -c '${REAL_SLEEP} 2; : > "$1"' sh "$2"\nbuiltin printf 'rc=%s\\n' "$?"\n${REAL_SLEEP} 3\n[ -e "$2" ] && builtin printf 'made\\n'\nexit 0`, "sh", path.join(dir, "bx.sh"), m], { encoding: "utf8", timeout: 50_000 });
-    assert.equal(r.stdout, "rc=137\n");
+    // What `timeout` returns after its own KILL depends on the host (137 from GNU coreutils, 124 on GitHub's ubuntu-latest,
+    // #503 `75e5bef0`), so the exact status expected is the one this host's `timeout` gives for the same kill.
+    const ref = spawnSync("timeout", ["-s", "KILL", "-k", "1", "1", "sh", "-c", `exec ${REAL_SLEEP} 5`], { encoding: "utf8", timeout: 20_000 });
+    const killed = ref.status ?? (ref.signal === "SIGKILL" ? 137 : null);
+    assert.ok(killed === 124 || killed === 137, `this host's timeout reports a kill as ${ref.status}/${ref.signal}`);
+    assert.equal(r.stdout, `rc=${killed}\n`);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
