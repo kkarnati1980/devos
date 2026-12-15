@@ -1988,14 +1988,14 @@ test("S4-d AT-d-3: tailnet-snat.sh is installed from the allow-list, runs every 
 });
 
 // ---- M3.1 c2-b-ii-c (DEVOS-290): the sandbox launcher is installed from the D1-passed SHA when its inputs change ----
-// A stand-in for install-sandboxd.sh (its own tests are sandbox-install.test.mjs). The agent gives it a clean environment,
-// so what it must do is read from a file: an exit code, and the lines to print. It records its arguments, its environment's
-// names, the commit it ran from and whether it holds the agent's lock.
+// A stand-in for install-sandboxd.sh (its own tests are sandbox-install.test.mjs): what it must do is read from files. It
+// records its arguments, its environment's names, its own tree's marker and whether it holds the agent's lock.
 const sbFake = () => `#!/usr/bin/env bash
 d="${D()}"; w="$(cd "$(dirname "\${BASH_SOURCE[0]}")/../.." && pwd)"
-printf '%s|%s|%s|%s\\n' "$*" "$(env | cut -d= -f1 | grep -vx '_\\|PWD\\|SHLVL\\|OLDPWD' | sort | paste -sd,)" "$(git -C "$w" rev-parse HEAD)" "$([[ -e /proc/$$/fd/8 ]] && echo held || echo free)" >> "$d/sb.runs"
-[[ -f "$d/sb.sleep" ]] && sleep 30
+[[ -f "$d/sb.trap" ]] && trap '' TERM
+printf '%s|%s|%s|%s|%s\\n' "$*" "$(env | cut -d= -f1 | grep -vx '_\\|PWD\\|SHLVL\\|OLDPWD' | sort | paste -sd,)" "$w" "$(cat "$w/packages/sandbox/src/"*)" "$([[ -e /proc/$$/fd/8 ]] && echo held || echo free)" >> "$d/sb.runs"
 [[ -f "$d/sb.out" ]] && cat "$d/sb.out"
+for i in $(seq "$(cat "$d/sb.sleep" 2>/dev/null || echo 0)"); do sleep 1; done
 exit "$(cat "$d/sb.rc" 2>/dev/null || echo 0)"
 `;
 const sbFiles = (n) => ({ ...baseFiles(), "scripts/server/install-sandboxd.sh": sbFake(), "scripts/server/sandboxd/catalogue.json": "{}\n", "packages/sandbox/src/a.ts": `${n}\n`, "tsconfig.base.json": "{}\n" });
@@ -2003,76 +2003,126 @@ const sbRuns = () => (fs.existsSync(path.join(D(), "sb.runs")) ? fs.readFileSync
 const sbState = () => fs.readFileSync(path.join(D(), "agent/sandboxd.state"), "utf8").trim();
 const sbSet = (rc, out) => { fs.writeFileSync(path.join(D(), "sb.rc"), String(rc)); fs.writeFileSync(path.join(D(), "sb.out"), out); };
 const live = (files, msg) => { const sha = commit(files, msg); M.main = sha; green(sha); pass(sha); return sha; };
+// Fakes: `systemd-run` keeps its options and runs the command to its end with only the --setenv variables, as a unit would
+// (SB_RUN=hold: the unit stays active and never ends; fail: no unit is made); `systemctl is-active` reads whether it is held.
+const sbAgent = (extra = {}, args = []) => {
+  const bin = path.join(tmp, "sbbin");
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, "systemd-run"), `#!/usr/bin/env bash
+echo "$*" > "${D()}/sb.unit"
+[[ "$SB_RUN" == fail ]] && exit 1
+[[ "$SB_RUN" == hold ]] && { : > "${D()}/sb.held"; exit 0; }
+e=(); while [[ "$1" == --* ]]; do [[ "$1" == --setenv=* ]] && e+=("\${1#--setenv=}"); shift; done
+env -i "\${e[@]}" "$@"; exit 0
+`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "systemctl"), `#!/usr/bin/env bash\n[[ "$*" == "is-active --quiet devos-launcher-install.service" && -e "${D()}/sb.held" ]]\n`, { mode: 0o755 });
+  return runAgent({ PATH: `${bin}:${process.env.PATH}`, ...extra }, args);
+};
 
-test("c2-b-ii-c AT16y: a handled SHA installs the launcher once, from that SHA, in a clean environment; only a change of its inputs runs it again", async () => {
+test("c2-b-ii-c AT16y: a handled SHA installs the launcher once, from its own copy of that SHA; only a change of its inputs runs it again", async () => {
   resetMock(); freshState();
-  const a = live(sbFiles("one"), "sandboxd one");
-  const r1 = await runAgent();
+  live(sbFiles("one"), "sandboxd one");
+  const r1 = await sbAgent();
   assert.equal(r1.code, 0, r1.out);
   assert.equal(sbRuns().length, 0, "not before the SHA's own checks are published");
-  const dry = await runAgent({}, ["--dry-run"]);
+  const dry = await sbAgent({}, ["--dry-run"]);
   assert.match(dry.out, /WOULD install the sandbox launcher/);
   assert.equal(sbRuns().length, 0, "--dry-run never runs it");
-  // Something left in the checkout is gone before it is built from.
+  // What is lying in the agent's checkout, or left from an earlier copy, is never built from.
   fs.writeFileSync(path.join(tmp, "work/packages/sandbox/src/a.ts"), "edited\n");
-  fs.writeFileSync(path.join(tmp, "work/packages/sandbox/src/extra.ts"), "extra\n");
-  const r2 = await runAgent({ DOCKER_HOST: "tcp://elsewhere", SANDBOXD_PREFIX: "/x" });
+  fs.mkdirSync(path.join(D(), "launcher-src/packages/sandbox/src"), { recursive: true });
+  fs.writeFileSync(path.join(D(), "launcher-src/packages/sandbox/src/extra.ts"), "extra\n");
+  const r2 = await sbAgent({ DOCKER_HOST: "tcp://elsewhere", SANDBOXD_PREFIX: "/x" });
   assert.equal(r2.code, 0, r2.out);
-  assert.deepEqual(sbRuns(), [`--install|HOME,PATH|${a}|free`]);
-  assert.equal(fs.readFileSync(path.join(tmp, "work/packages/sandbox/src/a.ts"), "utf8"), "one\n");
-  assert.ok(!fs.existsSync(path.join(tmp, "work/packages/sandbox/src/extra.ts")));
+  assert.deepEqual(sbRuns(), [`--install|HOME,PATH|${path.join(D(), "launcher-src")}|one|free`]);
+  assert.match(fs.readFileSync(path.join(D(), "sb.unit"), "utf8"), /--collect --unit=devos-launcher-install /);
+  assert.match(sbState(), /^\d+ [0-9a-f]{64} running$/, "the result is read by a later tick");
+  await sbAgent();
   assert.match(sbState(), /^\d+ [0-9a-f]{64} ok$/);
-  await runAgent();
+  await sbAgent();
   assert.equal(sbRuns().length, 1, "an installed launcher is left alone");
   live({ "other.txt": "x" }, "unrelated");
-  await runAgent(); await runAgent();
+  await sbAgent(); await sbAgent();
   assert.equal(sbRuns().length, 1, "an unrelated change never restarts it");
-  const b = live({ "packages/sandbox/src/a.ts": "two\n" }, "sandboxd two");
-  await runAgent(); await runAgent();
+  live({ "packages/sandbox/src/a.ts": "two\n" }, "sandboxd two");
+  await sbAgent(); await sbAgent();
   assert.equal(sbRuns().length, 2);
-  assert.ok(sbRuns()[1].includes(b));
+  assert.match(sbRuns()[1], /\|two\|/);
 });
 
 test("c2-b-ii-c AT16y: a failure is recorded by its fixed codes, logged redacted, and tried again only after SANDBOXD_RETRY; changed inputs are tried at once", async () => {
   resetMock(); freshState();
   live(sbFiles("fail one"), "sandboxd fail");
   sbSet(1, `noise ${SK}\nsandboxd-install-failed start\nsandboxd-install-halted\nsandboxd-install-unswept\n`);
-  await runAgent();
-  const r = await runAgent();
+  await sbAgent(); await sbAgent();
+  const r = await sbAgent();
   assert.equal(r.code, 0, "a failure never stops the tick");
   assert.match(sbState(), /^\d+ [0-9a-f]{64} fail \(start,halted,unswept\)$/);
+  assert.match(r.out, /sandboxd: noise/);
   assert.doesNotMatch(r.out, /abcdefghijklmnop1234/, "output is redacted");
-  await runAgent();
+  assert.ok(!fs.existsSync(path.join(D(), "agent/sandboxd.out")), "the raw output is not kept");
+  await sbAgent();
   assert.equal(sbRuns().length, 1, "not again within the hour");
   sbSet(1, `sandboxd-install-failed ${SK}\n`);
-  await runAgent({ SANDBOXD_RETRY: "0" });
+  await sbAgent({ SANDBOXD_RETRY: "0" }); await sbAgent();
   assert.equal(sbRuns().length, 2);
   assert.match(sbState(), / fail \(exit 1\)$/, "only a fixed code reaches the state");
   live({ "packages/sandbox/src/a.ts": "fail two\n" }, "sandboxd fixed");
   sbSet(0, "sandboxd-install-ok agent=x egress=y\n");
-  await runAgent(); await runAgent();
+  await sbAgent(); await sbAgent(); await sbAgent();
   assert.equal(sbRuns().length, 3);
   assert.match(sbState(), / ok$/);
 });
 
-test("c2-b-ii-c AT16y: never from a refused SHA, after a failed deploy or with no installer at the SHA; a run over its time is ended and recorded", async () => {
+test("c2-b-ii-c AT16y: an install still running is left alone; one that ended with no result, or was never started, waits its hour", async () => {
+  resetMock(); freshState();
+  live(sbFiles("held"), "sandboxd held");
+  await sbAgent(); await sbAgent({ SB_RUN: "hold" });
+  assert.match(sbState(), / running$/);
+  // Changed inputs do not start a second install beside it.
+  live({ "packages/sandbox/src/a.ts": "held two\n" }, "sandboxd held two");
+  await sbAgent();
+  const r = await sbAgent({ SANDBOXD_RETRY: "0" });
+  assert.match(r.out, /install still running/);
+  assert.match(sbState(), / running$/);
+  assert.equal(sbRuns().length, 0);
+  // A KILL or a reboot: the unit is gone and left no exit status. The changed inputs are then tried at once.
+  fs.rmSync(path.join(D(), "sb.held"));
+  const gone = await sbAgent({ SB_RUN: "fail" });
+  assert.match(gone.out, /sandboxd: fail \(no-result\)/);
+  assert.match(sbState(), / fail \(not-started\)$/);
+  await sbAgent();
+  assert.equal(sbRuns().length, 0, "not again within the hour");
+  await sbAgent({ SANDBOXD_RETRY: "0" });
+  assert.equal(sbRuns().length, 1);
+});
+
+test("c2-b-ii-c AT16y: never from a refused SHA, after a failed deploy or with no installer at the SHA; a run over its time is ended, by KILL if it must be", async () => {
   resetMock(); freshState();
   const bad = commit(sbFiles("refused"), "sandboxd refused"); M.main = bad; green(bad);
   M.statuses[bad] = [{ context: "codex-review", state: "failure", created_at: "2026-11-06T00:00:01Z" }];
-  await runAgent(); await runAgent();
+  await sbAgent(); await sbAgent();
   assert.ok(fs.existsSync(path.join(D(), `agent/refused.${bad}`)));
   assert.equal(sbRuns().length, 0, "refused");
   const sha = live(sbFiles("slow"), "sandboxd slow");
-  await runAgent();
+  await sbAgent();
   fs.writeFileSync(path.join(D(), `agent/deployed.${sha}`), "failure deploy failed\n");
-  await runAgent();
+  await sbAgent();
   assert.equal(sbRuns().length, 0, "failed deploy");
   fs.rmSync(path.join(D(), `agent/deployed.${sha}`));
-  fs.writeFileSync(path.join(D(), "sb.sleep"), "");
-  await runAgent({ SANDBOXD_TIMEOUT: "1", SANDBOXD_KILL_AFTER: "1" });
+  // TERM is ignored, so only the KILL ends it.
+  fs.writeFileSync(path.join(D(), "sb.trap"), ""); fs.writeFileSync(path.join(D(), "sb.sleep"), "20");
+  const t = Date.now();
+  await sbAgent({ SANDBOXD_TIMEOUT: "1", SANDBOXD_KILL_AFTER: "1" });
+  assert.ok(Date.now() - t < 15_000, "ended long before its 20 s");
+  await sbAgent();
   assert.match(sbState(), / fail \(timeout\)$/);
+  // An install that stood before the limit passed is not a failure.
+  fs.rmSync(path.join(D(), "sb.trap")); sbSet(0, "sandboxd-install-ok agent=x egress=y\n");
+  await sbAgent({ SANDBOXD_RETRY: "0", SANDBOXD_TIMEOUT: "1", SANDBOXD_KILL_AFTER: "1" }); await sbAgent();
+  assert.match(sbState(), / ok$/);
   live({ "scripts/server/install-sandboxd.sh": null }, "no installer");
-  await runAgent(); const r = await runAgent({ SANDBOXD_RETRY: "0" });
+  await sbAgent(); const r = await sbAgent({ SANDBOXD_RETRY: "0" });
   assert.equal(r.code, 0, r.out);
-  assert.equal(sbRuns().length, 1);
+  assert.equal(sbRuns().length, 2);
 });
