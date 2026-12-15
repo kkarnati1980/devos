@@ -1080,3 +1080,68 @@ test("S4-b2c (Codex PR165-r1): an IPv4 removal failure still removes the IPv6 dr
   assert.equal(after6(h), UFW_HEAD6 + M01_6);
   assert.equal(run(h).code, 4, "kept off");
 });
+
+// --- S4-b2e (DEVOS-130): the build bridge (docker0, 172.17.0.0/16) is held to the same floor as the pool ----------
+// A tiny first-match evaluator over the generated block, for the rule shapes the block uses (-s/-d CIDR, `! -s`,
+// -p/--dport, conntrack ctstate, -j RETURN|DROP|ACCEPT). A packet that falls off the chain RETURNs to the caller.
+const cidr = (c) => { const [x, y, z, w, pre] = c.split(/[./]/).map(Number); return { n: ((x << 24) | (y << 16) | (z << 8) | w) >>> 0, pre: pre ?? 32 }; };
+const inNet = (ip, c) => { const { n, pre } = cidr(c); const i = cidr(ip).n; const m = pre === 0 ? 0 : (0xffffffff << (32 - pre)) >>> 0; return ((i & m) >>> 0) === ((n & m) >>> 0); };
+function verdict(block, chain, pkt) {
+  for (const l of block.split("\n").filter((x) => x.startsWith(`-A ${chain} `))) {
+    const neg = / ! -s (\S+)/.exec(l), s = / -s (\S+)/.exec(l.replace(/ ! -s \S+/, "")), d = / -d (\S+)/.exec(l);
+    if (neg && inNet(pkt.src, neg[1])) continue;
+    if (s && !inNet(pkt.src, s[1])) continue;
+    if (d && !inNet(pkt.dst, d[1])) continue;
+    const pr = / -p (\S+)/.exec(l), dp = /--dport (\d+)/.exec(l);
+    if (pr && pr[1] !== pkt.proto) continue;
+    if (dp && Number(dp[1]) !== pkt.port) continue;
+    if (/--ctstate RELATED,ESTABLISHED/.test(l) && !pkt.est) continue;
+    return /-j (\w+)$/.exec(l)[1];
+  }
+  return "RETURN";
+}
+test("S4-b2e: a build step on docker0 cannot reach private, tailnet, link-local or host-local targets", () => {
+  const h = host(STATE);
+  const block = run(h, ["--dry-run"]).out.split("\n# dry run")[0];
+  const p = (dst, extra = {}) => verdict(block, "DEVOS-ISO-FWD", { src: "172.17.0.2", dst, proto: "tcp", port: 443, est: false, ...extra });
+  for (const dst of ["10.0.0.5", "10.208.0.7", "172.18.0.2", "192.168.1.1", "100.100.100.100", "169.254.169.254", "127.0.0.1", "224.0.0.1"]) {
+    assert.equal(p(dst), "DROP", `build -> ${dst}`);
+  }
+  assert.equal(p("93.184.216.34"), "RETURN", "the public internet stays reachable (image pulls, package installs)");
+  assert.equal(p("172.17.0.9"), "RETURN", "inside the bridge itself");
+  assert.equal(p("10.0.0.5", { est: true }), "RETURN", "replies of an existing connection");
+});
+test("S4-b2e: build DNS to a private resolver passes on port 53 only; tailnet and link-local DNS stay dropped", () => {
+  const h = host(STATE);
+  const block = run(h, ["--dry-run"]).out.split("\n# dry run")[0];
+  const p = (dst, port, proto = "udp") => verdict(block, "DEVOS-ISO-FWD", { src: "172.17.0.2", dst, proto, port, est: false });
+  assert.equal(p("10.0.0.2", 53), "RETURN");
+  assert.equal(p("10.0.0.2", 53, "tcp"), "RETURN");
+  assert.equal(p("10.0.0.2", 5353), "DROP");
+  assert.equal(p("100.100.100.100", 53), "DROP");
+  assert.equal(p("169.254.169.254", 53), "DROP");
+  assert.equal(p("100.100.100.100", 53, "tcp"), "DROP", "tailnet DNS over tcp too");
+});
+test("S4-b2e: a build step cannot reach host services (Coolify, SSH); only DNS to the bridge gateway is open", () => {
+  const h = host(STATE);
+  const block = run(h, ["--dry-run"]).out.split("\n# dry run")[0];
+  const p = (dst, port, proto = "tcp", src = "172.17.0.2", extra = {}) => verdict(block, "DEVOS-ISO-IN", { src, dst, proto, port, est: false, ...extra });
+  assert.equal(p("172.17.0.1", 8000), "DROP", "Coolify on the bridge address");
+  assert.equal(p("172.17.0.1", 22), "DROP");
+  assert.equal(p("203.0.113.9", 22), "DROP", "the host's public address");
+  assert.equal(p("172.17.0.1", 53, "udp"), "ACCEPT");
+  assert.equal(p("172.17.0.1", 53, "tcp"), "ACCEPT");
+  assert.equal(p("172.17.0.1", 8000, "tcp", "172.17.0.2"), "DROP", "a second build container is judged the same way");
+  assert.equal(p("172.17.0.1", 8000, "tcp", "172.17.0.2", { est: true }), "RETURN", "replies of a connection the host opened");
+  assert.equal(p("172.17.0.1", 5353, "udp"), "DROP", "only port 53 is open to the gateway");
+});
+test("S4-b2e: the pool rules and the first-apply cut still hold with the build rules in the block", () => {
+  const h = host(STATE);
+  const block = run(h, ["--dry-run"]).out.split("\n# dry run")[0];
+  const q = (src, dst, extra = {}) => verdict(block, "DEVOS-ISO-FWD", { src, dst, proto: "tcp", port: 443, est: false, ...extra });
+  assert.equal(q("10.208.0.5", "10.208.0.9"), "RETURN", "inside its own /24");
+  assert.equal(q("10.208.0.5", "10.0.0.1"), "DROP");
+  assert.equal(q("10.209.1.5", "93.184.216.34"), "RETURN", "declared egress");
+  assert.equal(q("10.208.0.5", "93.184.216.34"), "DROP", "no egress declared");
+  assert.equal(q("198.51.100.4", "10.0.0.1"), "RETURN", "other sources are not ours to judge");
+});
