@@ -1582,5 +1582,8 @@ test("Pre-review 2 of a2 (low 3): a claim that committed, with its reply and its
   assert.equal(evs[2].seq, 3);
   assert.equal(evs[2].payload.reason, "review-not_sent");
   assert.equal(store.costs.length, 0);
-  assert.notEqual(out.reason, "review-interrupted");
+  // The run is settled from seq 3 on and ended, not left open.
+  assert.equal(out.status, "failed");
+  assert.equal(out.reason, "review-not_sent");
+  assert.equal(store.runs.get("run-1").status, "failed");
 });
