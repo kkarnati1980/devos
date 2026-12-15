@@ -17,7 +17,7 @@ export interface CommitOptions {
   git?: string;
   fetchTimeoutMs?: number;
   stepTimeoutMs?: number;
-  maxCheckout?: { readonly bytes: number; readonly files: number };
+  maxCheckout?: CheckoutLimits;
 }
 export interface CommitRequest { projectSlug: string; base: string; head: string; contract: string }
 export interface ReviewedCommit {
@@ -38,8 +38,10 @@ export interface ReviewedCommit {
 
 export const SELECTION_PATH = "docs/standards/selection.md";
 const MAX_SELECTION_BYTES = 400_000;
+export interface CheckoutLimits { readonly bytes: number; readonly files: number; readonly path: number }
 /** The largest checkout: a few kilobytes of objects can name one large blob many times, so the sizes are added up first. */
-export const MAX_CHECKOUT = Object.freeze({ bytes: 512 * 1_048_576, files: 50_000 });
+/** `files` counts files and directories. `path` is in bytes: git can write a path that is too long for anyone else to remove. */
+export const MAX_CHECKOUT = Object.freeze({ bytes: 512 * 1_048_576, files: 50_000, path: 1_024 });
 const MAX_LISTING_BYTES = 20_000_000;
 const PREFIX = "review-";
 const SHA_RE = new RegExp(SHA_PATTERN);
@@ -80,10 +82,11 @@ async function within(asked: Promise<Remote>, signal: AbortSignal, ms: number): 
 }
 
 /** What a checkout would write, from `ls-tree -r -l -z`: refuses one over the limits, and returns the submodule paths. */
-function checkTree(listing: Buffer, max: { readonly bytes: number; readonly files: number }): Buffer[] {
+function checkTree(listing: Buffer, max: CheckoutLimits): Buffer[] {
   const links: Buffer[] = [];
   let bytes = 0;
   let files = 0;
+  let last: string[] = [];
   for (let at = 0; at < listing.length;) {
     const end = listing.indexOf(0, at);
     const tab = listing.indexOf(0x09, at);
@@ -91,16 +94,29 @@ function checkTree(listing: Buffer, max: { readonly bytes: number; readonly file
     if (m === null) throw new NotStarted("tree_failed");
     if (m[1] === "160000") links.push(Buffer.from(listing.subarray(tab + 1, end)));
     else bytes += Number(m[2]);
-    files += 1;
+    if (end - tab - 1 > max.path) throw new NotStarted("path_too_long");
+    // The listing is in tree order, so a directory is new exactly when the path before it was not in it.
+    const dirs = listing.toString("latin1", tab + 1, end).split("/").slice(0, -1);
+    let shared = 0;
+    while (shared < dirs.length && dirs[shared] === last[shared]) shared += 1;
+    files += 1 + dirs.length - shared;
+    last = dirs;
     if (!(bytes <= max.bytes) || files > max.files) throw new NotStarted("checkout_too_large");
     at = end + 1;
   }
   return links;
 }
 
-/** Removes what reviews of an earlier service process left behind. Call it once, before the service listens. */
-export async function sweepReviews(root: string): Promise<void> {
-  for (const name of await readdir(root)) if (name.startsWith(PREFIX)) await rm(join(root, name), { recursive: true, force: true });
+/**
+ * Removes what reviews of an earlier service process left behind. Call it once, before the service listens. One directory
+ * that cannot be removed stops neither the others nor the service; the names that are left are returned for the log.
+ */
+export async function sweepReviews(root: string): Promise<string[]> {
+  const left: string[] = [];
+  for (const name of await readdir(root)) {
+    if (name.startsWith(PREFIX)) await rm(join(root, name), { recursive: true, force: true }).catch(() => { left.push(name); });
+  }
+  return left;
 }
 
 /** Fetches, checks out and reads one commit. The caller calls `remove()` when the review has ended. */
@@ -145,7 +161,7 @@ async function read(o: CommitOptions, req: CommitRequest, signal: AbortSignal, h
 
   await chmod(home, 0o755); // the model runs as another user; who may enter is decided by `root`'s own mode
   await mkdir(dir);
-  const remote = await within(o.remoteOf(req.projectSlug), signal, o.stepTimeoutMs ?? 60_000);
+  const remote = await within((async () => o.remoteOf(req.projectSlug))(), signal, o.stepTimeoutMs ?? 60_000);
   await must("init", ["init", "-q", "--template=", "--initial-branch=devos"]);
   await mkdir(join(dir, ".git", "info"), { recursive: true });
   await writeFile(join(dir, ".git", "info", "attributes"), ATTRIBUTES);

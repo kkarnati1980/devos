@@ -167,17 +167,39 @@ test("the sweep removes what an earlier service left, and nothing else", async (
   const root = mkdtempSync(join(top, "sweep-"));
   mkdirSync(join(root, "review-abc", "repo"), { recursive: true });
   mkdirSync(join(root, "keep"));
-  await sweepReviews(root);
+  assert.deepEqual(await sweepReviews(root), []);
   assert.deepEqual(readdirSync(root), ["keep"]);
+  // A path too long for an absolute name, written from inside as git does: it stays, is named, and stops nothing else.
+  mkdirSync(join(root, "review-a"));
+  execFileSync("/bin/sh", ["-c", 'd=$(printf "%0200d" 0); i=0; while [ $i -lt 22 ]; do mkdir "$d" && cd -P "$d" || exit 1; i=$((i+1)); done'], { cwd: join(root, "review-a") });
+  mkdirSync(join(root, "review-b"));
+  assert.deepEqual(await sweepReviews(root), ["review-a"]);
+  assert.deepEqual(readdirSync(root).sort(), ["keep", "review-a"]);
+  execFileSync("rm", ["-rf", join(root, "review-a")]);
 });
 
 test("a checkout over the size or file limit is refused before it is written, also when one blob is named many times", async () => {
   const p = project();
   const base = p.commit(START);
   const head = p.commit(Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`b${i}.bin`, Buffer.alloc(100_000)])));
-  await refused(p.open(base, head, { maxCheckout: { bytes: 900_000, files: 100 } }), "checkout_too_large");
-  await refused(p.open(base, head, { maxCheckout: { bytes: 2_000_000, files: 11 } }), "checkout_too_large");
-  await (await p.open(base, head, { maxCheckout: { bytes: 1_100_000, files: 12 } })).remove();
+  await refused(p.open(base, head, { maxCheckout: { bytes: 900_000, files: 100, path: 1_024 } }), "checkout_too_large");
+  await refused(p.open(base, head, { maxCheckout: { bytes: 2_000_000, files: 13, path: 1_024 } }), "checkout_too_large");
+  await (await p.open(base, head, { maxCheckout: { bytes: 1_100_000, files: 14, path: 1_024 } })).remove();
+  assert.deepEqual(readdirSync(p.root), []);
+});
+
+test("directories count towards the limit once each, and a path git could write but nobody remove is refused", async () => {
+  const p = project();
+  const base = p.commit(START); // a.js, docs, docs/modules, docs/modules/M1.md: 4
+  const deep = p.commit({ "x/y/z/1": "1", "x/y/z/2": "2", "x/y/3": "3" }); // 3 files, 3 directories
+  const limit = (files) => ({ maxCheckout: { bytes: 1_000_000, files, path: 1_024 } });
+  await refused(p.open(base, deep, limit(9)), "checkout_too_large");
+  await (await p.open(base, deep, limit(10))).remove();
+  const name = "n".repeat(200);
+  p.git("update-index", "--add", "--cacheinfo", `100644,${p.git("rev-parse", "HEAD:a.js")},${Array(20).fill(name).join("/")}`);
+  p.git("commit", "-q", "-m", "long");
+  await refused(p.open(base, p.git("rev-parse", "HEAD")), "path_too_long");
+  await refused(p.open(base, deep, { remoteOf: () => { throw new Error("sync"); } }), "no_remote");
   assert.deepEqual(readdirSync(p.root), []);
 });
 
