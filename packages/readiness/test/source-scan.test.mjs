@@ -5,17 +5,18 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { install } from "../../../scripts/security/install-gitleaks.mjs";
 import { apply } from "../../../scripts/template/apply.mjs";
-import { floorCheck } from "../../../scripts/template/floor-check.mjs";
 import { rawClientScan, secretScan, templateTests } from "../dist/source-scan.js";
 
 const TEMPLATE = fileURLToPath(new URL("../../../templates/golden-path", import.meta.url));
 // Built at run time, so the repo's own secret scan never meets it (decision 0024).
 const letters = (n, seed) => Array.from({ length: n }, (_, i) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[(seed * (i + 3) * 7 + i * i) % 32]).join("");
 const SECRET = `${"AK"}${"IA"}${letters(16, 5)}`;
+const FLOOR_CHECK = fileURLToPath(new URL("../../../scripts/template/floor-check.mjs", import.meta.url));
 const LINE = `const k = "${SECRET}";\n`;
 
 const root = mkdtempSync(join(tmpdir(), "s6b-"));
@@ -39,7 +40,7 @@ function project({ select = [], steps = [] } = {}) {
   return { repo: bare, sha: git("rev-parse", "HEAD"), dir };
 }
 const secrets = (p) => secretScan(p, gitleaks);
-const clients = (p) => rawClientScan(p, floorCheck);
+const clients = (p) => rawClientScan(p, FLOOR_CHECK);
 
 test("AT6: a project made from the template passes F1-1 and F2-1", async () => {
   const p = project({ select: ["SM-02", "SM-06", "SM-14"] });
@@ -53,7 +54,8 @@ test("AT6: a secret in the tree fails F1-1, and so does one that an earlier comm
   assert.deepEqual([tree.findings[0].file, tree.findings[0].line], ["src/pay.mjs", 1]);
   const past = await secrets(project({ steps: [(s) => s.put("src/pay.mjs", LINE), (s) => s.drop("src/pay.mjs")] }));
   assert.equal(past.ok, false);
-  assert.match(past.findings[0].commit, /^[0-9a-f]{40}$/);
+  assert.equal(past.findings[0].file, "src/pay.mjs");
+  assert.match(past.findings[0].object, /^[0-9a-f]{40}$/);
   assert.equal(JSON.stringify([tree, past]).includes(SECRET), false);
 });
 
@@ -61,7 +63,7 @@ test("AT7: nothing in the app's repo hides a secret from F1-1", async () => {
   const cases = {
     "an ignore file": [(s) => s.put("src/pay.mjs", LINE), (s) => s.put(".gitleaksignore", `${s.git("rev-parse", "HEAD")}:src/pay.mjs:aws-access-token:1\nsrc/pay.mjs:aws-access-token:1\n`)],
     "a config file": [(s) => { s.put("src/pay.mjs", LINE); s.put(".gitleaks.toml", "[allowlist]\npaths = ['''.*''']\n"); }],
-    "an inline comment": [(s) => s.put("src/pay.mjs", LINE.replace("\n", " // gitleaks:allow\n"))],
+    "an inline comment": [(s) => s.put("src/pay.mjs", LINE.replace("\n", ` // ${"gitleaks"}:allow\n`))],
     "a git attribute": [(s) => { s.put("src/pay.mjs", LINE); s.put(".gitattributes", "* -diff binary\n"); }],
     "a rename from a path the rules skip": [(s) => s.put("logo.png", LINE), (s) => { s.drop("logo.png"); s.put("src/pay.mjs", LINE); }],
     "a merge commit": [(s) => {
@@ -70,21 +72,53 @@ test("AT7: nothing in the app's repo hides a secret from F1-1", async () => {
       s.git("merge", "-q", "--no-commit", "--no-ff", "side"); s.put("src/pay.mjs", LINE); s.commit();
     }],
   };
+  for (const f of ["src/gitleaks.toml.mjs", "src/jquery-pay.js", "vendor/bundle/x.mjs", "env/lib/pay.mjs", "src/websocket", "config.bin", "package-lock.json"]) {
+    cases[`the name ${f}`] = [(s) => s.put(f, LINE)];
+  }
+  cases["the first bytes of an image"] = [(s) => s.put("src/gif.js", `GIF89a=1;\n${LINE}`)];
   for (const [name, steps] of Object.entries(cases)) {
     const r = await secrets(project({ steps }));
     assert.equal(r.ok, false, name);
-    assert.ok(r.findings.some((f) => f.file === "src/pay.mjs"), name);
+    assert.ok(r.findings.some((f) => f.rule === "aws-access-token"), name);
   }
+});
+
+test("AT7: a private key that two commits put together is found, since each version of a file is read whole", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const pem = privateKey.export({ type: "pkcs8", format: "pem" }).trim().split("\n");
+  const r = await secrets(project({ steps: [(s) => s.put("a.txt", `${pem.slice(0, -1).join("\n")}\n`), (s) => s.put("a.txt", `${pem.join("\n")}\n`)] }));
+  assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["private-key", "a.txt"]]);
+});
+
+test("a file that checkout would rewrite fails both scans: the bytes that were read are not the ones that are built", async () => {
+  const p = project({ steps: [(s) => s.put("src/.gitattributes", "*.mjs working-tree-encoding=UTF-16LE\n")] });
+  for (const r of [await secrets(p), await clients(p)]) assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["rewritten_on_checkout", "src/.gitattributes"]]);
+});
+
+test("a lockfile's checksums are no secrets", async () => {
+  const integrity = `sha512-${createHash("sha512").update("x").digest("base64")}`;
+  const lock = { lockfileVersion: 3, packages: Object.fromEntries(["object-keys", "api-key", "token-types"].map((k) => [`node_modules/${k}`, { version: "1.1.1", resolved: `https://registry.npmjs.org/${k}/-/${k}-1.1.1.tgz`, integrity }])) };
+  assert.deepEqual((await secrets(project({ steps: [(s) => s.put("package-lock.json", JSON.stringify(lock, null, 2))] }))).findings, []);
 });
 
 test("AT6: a raw HTTP client fails F2-1, also in a folder that the static check takes for build output", async () => {
   const raw = await clients(project({ steps: [(s) => s.put("src/x.mjs", 'export const x = () => fetch("http://10.0.0.1");\n')] }));
   assert.equal(raw.ok, false);
   assert.ok(raw.findings.every((f) => f.file === "src/x.mjs" && f.rule === "raw_http_client"));
-  for (const file of ["dist/x.mjs", "node_modules/a/x.mjs", "src/node_modules/a/x.mjs"]) {
+  for (const file of ["dist/x.mjs", "dist", "node_modules/a/x.mjs", "src/node_modules/a/x.mjs"]) {
     const r = await clients(project({ steps: [(s) => s.put(file, "fetch(1);\n")] }));
-    assert.deepEqual(r.findings, [{ rule: "not_scanned", file, line: null, commit: null }]);
+    assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["not_scanned", file]]);
   }
+  const odd = await clients(project({ steps: [(s) => s.put("src/a: b\n.mjs", "fetch(1);\n")] }));
+  assert.deepEqual(odd.findings.map((f) => [f.rule, f.file]), [["raw_http_client", "src/a: b\n.mjs"]]);
+});
+
+test("the static check is stopped at its deadline, and the caller is not held up", async () => {
+  const p = project({ steps: [(s) => s.put("tools/x.py", `# fetch${"/**/".repeat(60)}x\n`)] });
+  let ticks = 0;
+  const t = setInterval(() => { ticks += 1; }, 50);
+  try { await assert.rejects(clients({ ...p, timeoutMs: 2000 }), { code: "scan_failed" }); } finally { clearInterval(t); }
+  assert.ok(ticks > 10);
 });
 
 test("a link in the app's repo never leads the check out of the checkout", async () => {
@@ -94,7 +128,7 @@ test("a link in the app's repo never leads the check out of the checkout", async
 
 test("a submodule was read by no scan, so it fails both", async () => {
   const p = project({ steps: [(s) => { s.git("update-index", "--add", "--cacheinfo", `160000,${"c".repeat(40)},vendor/lib`); s.git("commit", "-qm", "sub"); s.git("reset", "-q", "--hard"); }] });
-  for (const r of [await secrets(p), await clients(p)]) assert.deepEqual(r.findings, [{ rule: "submodule", file: "vendor/lib", line: null, commit: null }]);
+  for (const r of [await secrets(p), await clients(p)]) assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["submodule", "vendor/lib"]]);
 });
 
 test("a scan that could not run is no result: a work tree, a shallow clone, a commit that is not there, a broken scanner", async () => {
