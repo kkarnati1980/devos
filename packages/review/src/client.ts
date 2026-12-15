@@ -179,7 +179,7 @@ export interface ReviewJobDeps {
 /** The job's commit: the request without a project, which the job names once, by `projectId`. */
 /**
  * No `deadlineAt`: a job's deadline travels only through `deps.call`'s opts (v6-1 pre-review, low). No `settled` either:
- * its text is read when the call is about to be made (`settledDeps` in apps/api), never kept in a queue job.
+ * its text is read when the call is about to be made (`reReviewDeps` in apps/api), never kept in a queue job.
  */
 export type ReviewJobCommit = Omit<ReviewRequest, "projectSlug" | "settled" | "deadlineAt">;
 /**
