@@ -173,3 +173,29 @@ test("AT16 a run on its limit keeps that ending", async () => {
   const out = await run(s, a);
   assert.deepEqual([out.status, a.cancels], ["limit_hit", 1]);
 });
+
+test("AT17 a limit whose cancel fails or hangs is still that limit, ended in bounded time, never a retried error", async () => {
+  for (const cancel of [async () => { throw new Error("launcher-down"); }, () => new Promise(() => {})]) {
+    const s = storeWith(row({ maxSeconds: 0.05 })); const a = runtime();
+    a.cancel = cancel;
+    const t0 = Date.now();
+    const out = await run(s, a, policy(), { resultTimeoutMs: 200, stopPollMs: 60_000 });
+    assert.deepEqual([out.status, out.errorType, out.retryable], ["limit_hit", "timeout", false]);
+    assert.ok(Date.now() - t0 < 3_000);
+    assert.deepEqual(ends(s), [["error", "limit_hit"]]);
+  }
+});
+
+test("AT17 at max_turns a runtime that cannot be cancelled is left at once: no further turn is read", async () => {
+  for (const cancel of [async () => { throw new Error("launcher-down"); }, () => new Promise(() => {}), () => { throw new Error("sync"); }]) {
+    const s = storeWith(row({ maxTurns: 2, maxSeconds: 5 })); const a = runtime();
+    a.cancel = cancel;
+    a.events = async function* () { for (let turn = 1; ; turn++) { await new Promise((r) => setTimeout(r, 10)); yield { type: "usage", payload: { turn, ...ZERO, inputTokens: 1, contextTokens: 1 } }; } };
+    const t0 = Date.now();
+    const out = await run(s, a, policy(), { resultTimeoutMs: 100 });
+    assert.deepEqual([out.status, out.turns, s.telemetry.length, out.retryable], ["limit_hit", 2, 2, false]);
+    assert.equal(s.errors.at(-1).message, "max-turns");
+    assert.ok(Date.now() - t0 < 2_000);
+    assert.ok(out.costUsd > 0, "unreported spend is charged the whole reservation");
+  }
+});

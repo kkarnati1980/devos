@@ -322,6 +322,10 @@ export class RunEngine {
     const slot = { adapter, reason: null as "cancelled" | "limit" | null };
     this.active.set(run.id, slot);
     const endWatch = this.watchStop(run.id, slot);
+    // Bounded, and never the run's own failure (M1.5 AT17): a cancel that fails must not turn a limit into a retried error.
+    // Resolves whether the cancel succeeded: the event loop never waits on for a runtime it could not stop.
+    const cancelRuntime = (): Promise<boolean> =>
+      within((async () => adapter.cancel(run.id))(), this.opts.resultTimeoutMs ?? 15_000, "cancel").then(() => true, () => false);
     let startCalled = false;
     const started = this.now();
     const deadline = started + run.maxSeconds * 1000;
@@ -356,7 +360,7 @@ export class RunEngine {
           if (!(e instanceof Timeout)) throw e;
           limit = "timeout";
           slot.reason ??= "limit";
-          await adapter.cancel(run.id);
+          await cancelRuntime();
           break;
         }
         if (step.done) {
@@ -380,13 +384,13 @@ export class RunEngine {
           if (state.turn >= run.maxTurns && !limit) {
             limit = "internal"; // turn limit → limit_hit (recorded below as max-turns)
             slot.reason ??= "limit";
-            await adapter.cancel(run.id);
+            if (!(await cancelRuntime())) break;
           }
         }
         if (this.now() > deadline && !limit) {
           limit = "timeout";
           slot.reason ??= "limit";
-          await adapter.cancel(run.id);
+          if (!(await cancelRuntime())) break;
         }
       }
       result = await (limit ? within(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, "result") : withinDeadline(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, left(), "result")).catch(
@@ -394,7 +398,7 @@ export class RunEngine {
           if (!(e instanceof Timeout) || limit || !(e.deadlineCap || this.now() >= deadline)) throw e;
           limit = "timeout"; // max_seconds ran out while waiting for the result
           slot.reason ??= "limit";
-          await adapter.cancel(run.id);
+          await cancelRuntime();
           return within(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, "result");
         },
       );
@@ -408,7 +412,7 @@ export class RunEngine {
         limit = "timeout"; // the run's max_seconds, not just an adapter call, ran out
         slot.reason ??= "limit";
       }
-      if (!(e instanceof RunFailure && e.type === "sandbox_error")) await adapter.cancel(run.id).catch(() => undefined);
+      if (!(e instanceof RunFailure && e.type === "sandbox_error")) await cancelRuntime();
       // An adapter that was never started has no result to wait for.
       result = startCalled ? await within(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, "result").catch(() => null) : null;
       if (streamError.type === "internal" && !(e instanceof RunFailure)) {
