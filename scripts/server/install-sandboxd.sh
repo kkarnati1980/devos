@@ -371,7 +371,7 @@ bx() {
       done
       [ "$_sbd_k" = 012 ] || exit 0
       eval "exec 8>&- 9>&-$_sbd_c"
-      timeout -s KILL -k 1 "$bn" sh -c 'printf "r\n"; IFS= read -r g || exit 1; [ "$g" = go ] || exit 1; exec "$@" </dev/null '"$be" sh "$@" 2>/dev/null
+      timeout -s KILL -k 1 "$bn" sh -c 'printf "r\n"; IFS= read -r _sbd_g || exit 1; [ "$_sbd_g" = go ] || exit 1; exec "$@" </dev/null '"$be" sh "$@" 2>/dev/null
       printf '\ne%d\n' "$?"
     }
     bp="${_sbd_X_PID-}"
@@ -388,8 +388,9 @@ bx() {
     [ -n "$BXQ" ] && return 255
     { [ -z "$bk" ] || exec {bk}>&-; [ -z "$bq" ] || exec {bq}<&-; } 2>/dev/null
     return 255 ;; esac
-  { exec {bk}>&- {bq}<&-; } 2>/dev/null
+  # The result is proved, so the record goes first: a signal between the two lines must not find it naming a closed fd.
   BXQ="" BXK="" BXP="" BXD=0
+  { exec {bk}>&- {bq}<&-; } 2>/dev/null
   # Design note "A coproc is reaped before the next one starts" (CI on ubuntu-26.04, #501 `771c40e8`/`b182e999`): end-of-file
   # with the status line last means the coproc wrote its last byte and closed its end, so it has exited; waiting for that
   # pid returns at once and the next `coproc _sbd_X` never starts while this one exists. Never waited after a 255; a read

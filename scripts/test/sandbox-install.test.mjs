@@ -684,7 +684,7 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
       `      printf '\\ne%d\\n' "$?"`,
       `        printf 'go\\n' >&"$bk"`,
       // Codex PR503-r1 (1): the \`r\` (ready) line of the command's own \`sh\` goes only into the coproc's pipe.
-      `      timeout -s KILL -k 1 "$bn" sh -c 'printf "r\\n"; IFS= read -r g || exit 1; [ "$g" = go ] || exit 1; exec "$@" </dev/null '"$be" sh "$@" 2>/dev/null`,
+      `      timeout -s KILL -k 1 "$bn" sh -c 'printf "r\\n"; IFS= read -r _sbd_g || exit 1; [ "$_sbd_g" = go ] || exit 1; exec "$@" </dev/null '"$be" sh "$@" 2>/dev/null`,
       // The proof's expected cmdline, written by \`bx\`'s \`sh\` into its own pipe to \`cmp\`, and the proof drop-in into its own temp file.
       `  bx 10 sh -c 'printf "%s\\0%s\\0" "$1/node" "$1/app/dist/sandboxd-main.js" | cmp -s - "$2"' sh "$NEWB" "$PROC/$pid/cmdline"`,
     ].includes(l) || /^  \{ fsx sh -c 'set -C; printf "\[Service\]\\n.*> "\$1"' sh "\$DROPIN_TMP" "\$NEWB" \\$/.test(l);
@@ -2538,12 +2538,12 @@ test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r1): by source, the transaction and th
   assert.match(src, /^fsx\(\) \{ bx 30 "\$@"; \}$/m);
   // bx's coproc holds nothing of the run's lock, and the command waits for `go` inside its running `timeout` (PR503-r1).
   const bx = src.slice(src.indexOf("\nbx() {"), src.indexOf("\n}\n", src.indexOf("\nbx() {")));
-  assert.ok(bx.indexOf("exec 8>&- 9>&-") > 0 && bx.indexOf("exec 8>&- 9>&-") < bx.indexOf("timeout -s KILL -k 1") && bx.indexOf("timeout -s KILL -k 1") < bx.indexOf('[ "$g" = go ] || exit 1') && bx.indexOf('[ "$g" = go ] || exit 1') < bx.indexOf('exec "$@"'), "closes the lock, starts the timer, then waits for go");
+  assert.ok(bx.indexOf("exec 8>&- 9>&-") > 0 && bx.indexOf("exec 8>&- 9>&-") < bx.indexOf("timeout -s KILL -k 1") && bx.indexOf("timeout -s KILL -k 1") < bx.indexOf('[ "$_sbd_g" = go ] || exit 1') && bx.indexOf('[ "$_sbd_g" = go ] || exit 1') < bx.indexOf('exec "$@"'), "closes the lock, starts the timer, then waits for go");
   assert.match(bx, /read -r -d '' -t "\$bt" -u "\$bq" bo/);
   // Design note "A bx child inherits no fd above 2" (CI on #501 `2159d40b`, pre-review low): the coproc closes every fd
   // above 2 from its own /proc/self/fd listing, before it waits for `go`.
   assert.match(bx, /for _sbd_f in \/proc\/self\/fd\/\*; do\n\s+_sbd_f="\$\{_sbd_f##\*\/\}"\n\s+case "\$_sbd_f" in 0 \| 1 \| 2\) _sbd_k="\$_sbd_k\$_sbd_f" ;; "" \| \*\[!0-9\]\*\) ;; \*\) _sbd_c="\$_sbd_c \$_sbd_f>&-" ;; esac\n\s+done\n\s+\[ "\$_sbd_k" = 012 \] \|\| exit 0\n\s+eval "exec 8>&- 9>&-\$_sbd_c"\n/);
-  assert.ok(bx.indexOf('eval "exec 8>&- 9>&-$_sbd_c"') < bx.indexOf('[ "$g" = go ] || exit 1'), "closes every fd above 2, then waits for go");
+  assert.ok(bx.indexOf('eval "exec 8>&- 9>&-$_sbd_c"') < bx.indexOf('[ "$_sbd_g" = go ] || exit 1'), "closes every fd above 2, then waits for go");
   // The only wait in bx is on its own coproc, after the status line is proved (never after a 255).
   assert.ok(bx.indexOf("*) return 255 ;; esac") < bx.indexOf('wait "$bp"') && (bx.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n").match(/\bwait\b/g) || []).length === 1, "reaps its coproc only after a proved result");
 });
@@ -2601,7 +2601,7 @@ test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r2): by source, `bx` sends `go` only a
   const src = scriptSrc();
   const bx = src.slice(src.indexOf("\nbx() {"), src.indexOf("\n}\n", src.indexOf("\nbx() {")));
   const own = bx.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
-  const r = own.findIndex((l) => l.startsWith(`timeout -s KILL -k 1 "$bn" sh -c 'printf "r\\n"; IFS= read -r g || exit 1; [ "$g" = go ] || exit 1; exec "$@" </dev/null '"$be" sh "$@" 2>/dev/null`));
+  const r = own.findIndex((l) => l.startsWith(`timeout -s KILL -k 1 "$bn" sh -c 'printf "r\\n"; IFS= read -r _sbd_g || exit 1; [ "$_sbd_g" = go ] || exit 1; exec "$@" </dev/null '"$be" sh "$@" 2>/dev/null`));
   assert.ok(r > 0 && own[r - 1] === 'eval "exec 8>&- 9>&-$_sbd_c"' && own[r - 2] === '[ "$_sbd_k" = 012 ] || exit 0' && own[r + 1] === `printf '\\ne%d\\n' "$?"`, "after its fds are proved and closed the coproc starts the timer, whose sh prints r, waits for go and execs the command");
   const ready = own.indexOf('if IFS= read -r -t 10 -u "$bq" br && [ "$br" = r ]; then');
   // Codex PR501-r3 (1): the in-flight record is set right before `go`, so a trap that interrupts the result's read finds it.
@@ -2716,7 +2716,7 @@ test("w3-b2b-1 (AT16w-1, Codex PR481-r1 (4)): by source, every filesystem comman
   }
   // Codex PR501-r1: \`fsx\` is \`bx\`, whose command runs under \`timeout -s KILL -k 1\` and is read with a bound.
   assert.match(src, /\nfsx\(\) \{ bx 30 "\$@"; \}\n/);
-  assert.match(src, /timeout -s KILL -k 1 "\$bn" sh -c 'printf "r\\n"; IFS= read -r g \|\| exit 1; \[ "\$g" = go \] \|\| exit 1; exec "\$@" <\/dev\/null '"\$be" sh "\$@" 2>\/dev\/null/);
+  assert.match(src, /timeout -s KILL -k 1 "\$bn" sh -c 'printf "r\\n"; IFS= read -r _sbd_g \|\| exit 1; \[ "\$_sbd_g" = go \] \|\| exit 1; exec "\$@" <\/dev\/null '"\$be" sh "\$@" 2>\/dev\/null/);
   assert.match(src, /if \[ "\$1" = -e \]; then be='2>&1 >\/dev\/null'; shift; fi/, "the -e form captures only the command's stderr");
   assert.ok(!/\bsc disable\b/.test(src), "the halt sends no disable");
 });
