@@ -3,8 +3,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseVerdict } from "@devos/review";
-import { DISPUTE_CARD_ACTION } from "../dist/review-driver.js";
-import { MARKER_LEASE_MS } from "../dist/review-run.js";
+import { DISPUTE_CARD_ACTION, TIEBREAK_FAILED_ACTION } from "../dist/review-driver.js";
+import { MARKER_LEASE_MS, RESUME_LEASE_MS } from "../dist/review-run.js";
 import { NO_REASON, rulingsAsVerdict, tieBreakDeps, verdictAsRulings } from "../dist/review-tiebreak.js";
 import { PR, changes, finding, harness, keyOf, sha } from "./review-service-harness.mjs";
 
@@ -109,6 +109,30 @@ test("a lost reply of the log's write is recognised as stored; a different rulin
   other.rule = async (r) => { await other.log.append(PR, { kind: "ruling", round: 1, rulings: [{ finding: "F1", outcome: "dismissed" }, { finding: "F3", outcome: "dismissed" }] }); return rule(r); };
   assert.equal((await other.queue.deliver(other.key)).state, "failed");
   assert.equal(other.entry().rulings[0].outcome, "dismissed");
+});
+
+test("KK's retry stores a paid ruling that the log had refused, with no second call; a later attempt that still waits is then not paid for", async () => {
+  const h = await atTieBreak();
+  const { append } = h.log;
+  let refuse = true;
+  h.log.append = async (pr, e) => { if (refuse && e.kind === "ruling") throw Object.assign(new Error("x"), { code: "review-log-conflict" }); return append(pr, e); };
+  assert.equal((await h.queue.deliver(h.key)).state, "failed");
+  assert.deepEqual([h.entry(), h.ruled.length], [undefined, 1]);
+  // KK approves one more attempt; before it runs, his retry of the first one stores its ruling.
+  const [card] = await h.cardStore.list({ action: TIEBREAK_FAILED_ACTION });
+  await h.cardStore.decide(card.id, { status: "approved", by: "kk:test", at: new Date() }, { action: "approval.decided", summary: "t", details: {} });
+  await h.service.tick();
+  const second = h.keys().at(-1);
+  assert.equal(h.queue.jobs.get(second).data.req.tieBreak.attempt, 2);
+  refuse = false;
+  assert.equal(await h.service.retry(h.key), true);
+  h.clock = RESUME_LEASE_MS + 1; // the first delivery's hold on the run has passed
+  await h.queue.deliver(h.key);
+  assert.equal(h.entry().rulings.length, 2);
+  assert.equal((await h.queue.deliver(second)).state, "failed");
+  assert.equal(h.ruled.length, 1, "one paid call in all");
+  assert.equal(h.runs.costs.filter((c) => c.provider === "anthropic").length, 1);
+  assert.equal(await h.log.prBusy(PR), false);
 });
 
 test("rulings survive the trip through a verdict value, which obeys parseVerdict; anything else is refused", () => {
