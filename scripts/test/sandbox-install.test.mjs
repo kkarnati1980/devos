@@ -3169,7 +3169,8 @@ test("w3-c (AT16o): a good upgrade removes what older builds and killed runs lef
   // `current`), and with no forced image removal.
   const sweep = s.calls.findIndex((c) => c === "docker ps -a --format {{.Names}}");
   assert.ok(sweep > s.calls.findLastIndex((c) => /^(systemctl|busctl) /.test(c)) && s.calls.includes("systemctl enable --no-reload devos-sandboxd.service"));
-  assert.ok(!s.calls.some((c) => /^docker rmi .*(-f|--force)/.test(c)));
+  // No argument of any `rmi` is an option (a build id's random part can start with `f`, so `-f` is not searched inside one).
+  assert.ok(!s.calls.some((c) => /^docker rmi(?: \S+)*? -/.test(c)));
   assert.ok(s.wasAlive, "the launcher still runs");
 });
 
