@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { test } from "node:test";
 import { parse } from "yaml";
-import { LIVE_CHECKS, MAX_REPORT, readinessReport, reportText, ReadinessError } from "../dist/index.js";
+import { HALF_LIVE_CHECKS, LIVE_CHECKS, MAX_REPORT, provenBy, readinessReport, SCAN_CHECKS, reportText, ReadinessError } from "../dist/index.js";
 
 const catalogue = parse(fs.readFileSync(new URL("../../../docs/standards/build-standard.yaml", import.meta.url), "utf8"));
 const SHA = "a".repeat(40), OLD = "b".repeat(40);
@@ -58,8 +58,16 @@ test("AT3: what only Codex or a deployed stack can show is named as that, never 
   const add = (check, ok) => readinessReport({ ...i, results: [...all, { check, sha: SHA, ok, evidence: "x" }] });
   assert.deepEqual([state(add("F1-4", true), "F1-4"), add("F1-4", true).result], ["review", "green"]); // Codex's to judge
   assert.deepEqual([state(add("F1-4", false), "F1-4"), add("F1-4", false).result], ["fail", "red"]);
-  assert.deepEqual([state(add("F3-1", true), "F3-1"), add("F3-1", true).result], ["pass", "green"]);
-  assert.deepEqual([state(add("F3-1", false), "F3-1"), add("F3-1", false).result], ["fail", "red"]);
+  for (const ok of [true, false]) assert.throws(() => add("F3-1", ok), ReadinessError); // it belongs to the deploy
+  // A pass says who has still to speak.
+  const open = (rep, id) => rep.checks.find((c) => c.id === id).open;
+  assert.deepEqual(["F1-1", "F1-4", "F3-1", "SM-02-L1"].map((id) => [state(r, id), open(r, id)]), [["pass", []], ["review", ["codex"]], ["live", ["live"]], ["pass", ["codex"]]]);
+  const j = input({ "SM-08": "full" });
+  const purge = readinessReport({ ...j, results: passes(j) });
+  assert.deepEqual([state(purge, "SM-08-F1"), open(purge, "SM-08-F1"), purge.result], ["pass", ["live"], "green"]);
+  assert.equal(readinessReport({ ...j, results: passes(j).filter((x) => x.check !== "SM-08-F1") }).result, "red");
+  // Only these belong in the Tester's plan.
+  assert.deepEqual(i.checks.filter((c) => provenBy(c) === "test").map((c) => c.id), ["F2-2", "SM-02-L1", "SM-02-L2", "SM-02-F1", "SM-02-F2", "SM-03-L1", "SM-03-L2", "SM-03-F2"]);
 });
 
 test("AT4: a failure wins over a pass in either order, and a result nobody asked for is refused", () => {
@@ -73,7 +81,7 @@ test("AT4: a failure wins over a pass in either order, and a result nobody asked
   const refused = (o) => assert.throws(() => readinessReport({ ...i, ...o }), (e) => e instanceof ReadinessError && e.code === "bad_input");
   refused({ results: [{ check: "SM-17-L1", sha: SHA, ok: true, evidence: "x" }] });
   refused({ results: [{ check: "F1-1", sha: SHA, ok: "true", evidence: "x" }] });
-  for (const evidence of ["", "a b", "x".repeat(501), "é", undefined]) refused({ results: [{ check: "F1-1", sha: SHA, ok: true, evidence }] });
+  for (const evidence of ["", "a b", "x".repeat(501), "é", undefined, 5]) refused({ results: [{ check: "F1-1", sha: SHA, ok: true, evidence }] });
   refused({ sha: "main" });
   refused({ standard: "latest" });
   refused({ checks: [] });
@@ -84,15 +92,15 @@ test("AT4: a failure wins over a pass in either order, and a result nobody asked
 
 test("AT5: the same facts give the same bytes, the live list is the catalogue's, and the largest report fits", () => {
   const i = input();
-  const results = [...passes(i), { check: "F1-1", sha: SHA, ok: true, evidence: "artifact:0" }, { check: "F2-1", sha: SHA, ok: false, evidence: "b" }, { check: "F2-1", sha: SHA, ok: false, evidence: "a" }];
+  const results = [...passes(i), { check: "F1-1", sha: SHA, ok: true, evidence: "artifact:0" }, { check: "F1-2", sha: SHA, ok: true, evidence: null }, { check: "F2-1", sha: SHA, ok: false, evidence: "b" }, { check: "F2-1", sha: SHA, ok: false, evidence: "a" }];
   const text = reportText(readinessReport({ ...i, results }));
   assert.equal(reportText(readinessReport({ ...i, results: [...results].reverse() })), text);
   assert.deepEqual(JSON.parse(text), readinessReport({ ...i, results }));
 
   const full = input(Object.fromEntries(catalogue.modules.map((m) => [m.id, "full"])));
   const ids = full.checks.map((c) => c.id);
-  for (const id of LIVE_CHECKS) assert.ok(ids.includes(id), id);
-  const big = readinessReport({ ...full, results: ids.map((check) => ({ check, sha: SHA, ok: true, evidence: "x".repeat(500) })) });
+  for (const id of [...LIVE_CHECKS, ...HALF_LIVE_CHECKS, ...SCAN_CHECKS]) assert.ok(ids.includes(id), id);
+  const big = readinessReport({ ...full, results: ids.filter((id) => !LIVE_CHECKS.includes(id)).map((check) => ({ check, sha: SHA, ok: true, evidence: "x".repeat(500) })) });
   assert.ok(reportText(big).length < MAX_REPORT);
   const long = readinessReport({ ...i, unselected: [{ module: "SM-01", reason: "x".repeat(MAX_REPORT) }] });
   assert.throws(() => reportText(long), ReadinessError);
