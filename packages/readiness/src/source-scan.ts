@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { EDITED_CHECKS, provenBy, ReadinessError, type StandardCheck } from "./index.js";
 
 /** Where a finding is (`object`: the git blob, which may be an earlier version of `file`), and the rule that found it. Never the matched text: it can be the secret itself (decision 10). */
-export interface Finding { rule: string; file: string; line: number | null; object: string | null; package?: string }
+export interface Finding { rule: string; file: string; line: number | null; object: string | null; package?: string; /** F1-3: the variable. */ name?: string }
 export interface ScanResult { check: string; ok: boolean; total: number; findings: Finding[] }
 export interface SourceInput {
   /** A bare, complete clone made by DevOS. */
@@ -31,8 +31,8 @@ const RULES = "[extend]\nuseDefault = true\n";
  * go, begins with more empty lines than such a mark lies deep (below 300, or beyond 32,000), and overlaps the next one by
  * 6,600 bytes, more than a private key of 8,192 bits.
  */
-const LEAD = 512;
-const PIECE = 9_400;
+export const LEAD = 512;
+export const PIECE = 9_400;
 const STEP = 2_800;
 
 export const failed = (message: string): never => { throw new ReadinessError("scan_failed", message); };
@@ -113,7 +113,25 @@ async function notAsStored(src: SourceInput, files: Entry[]): Promise<Finding[]>
 }
 
 /** The few endings that some of gitleaks's rules ask for; none of them is on its list of paths to skip. */
-const RULE_ENDING = /(nuget\.config|\.(?:tf|hcl|php|ya?ml|p12|pfx))$/i;
+export const RULE_ENDING = /(nuget\.config|\.(?:tf|hcl|php|ya?ml|p12|pfx))$/i;
+
+export interface Leak { RuleID: string; File: string; StartLine: number; Secret: string }
+/** Gitleaks over the pieces in `dir`/blobs, with DevOS's settings only. `Secret` is the value when it is not redacted: it never leaves the scan. */
+export async function leaks(gitleaks: string, dir: string, timeoutMs?: number, redact = true): Promise<Leak[]> {
+  const config = join(dir, "rules.toml"), report = join(dir, "report.json"), none = join(dir, "none");
+  writeFileSync(config, RULES);
+  mkdirSync(none, { recursive: true });
+  rmSync(report, { force: true });
+  const r = await run(gitleaks, [
+    "dir", join(dir, "blobs"), "--config", config, "--gitleaks-ignore-path", none, "--ignore-gitleaks-allow", ...(redact ? ["--redact=100"] : []), "--no-banner", "--no-color",
+    "--exit-code", String(LEAKS), "--report-format", "json", "--report-path", report,
+  ], { timeoutMs });
+  // The scanner's own error code is 1; some read errors it only logs.
+  if ((r.code !== 0 && r.code !== LEAKS) || /\b(ERR|FTL)\b/.test(r.err) || !existsSync(report)) failed("gitleaks did not finish");
+  const found = JSON.parse(readFileSync(report, "utf8")) as Leak[];
+  if ((r.code === LEAKS) !== found.length > 0) failed("gitleaks's report does not match its exit code");
+  return found;
+}
 
 /**
  * F1-1: gitleaks over every version of every file that any commit up to `sha` held, each as a whole file under a name that
@@ -123,9 +141,7 @@ export async function secretScan(src: SourceInput, gitleaks: string): Promise<Sc
   const files = await tree(src);
   const dir = mkdtempSync(join(tmpdir(), "s6-secrets-"));
   try {
-    const config = join(dir, "rules.toml"), report = join(dir, "report.json"), none = join(dir, "none"), blobs = join(dir, "blobs");
-    writeFileSync(config, RULES);
-    mkdirSync(none);
+    const blobs = join(dir, "blobs");
     mkdirSync(blobs);
     // Every name a version ever had: some rules look at the ending only.
     const names = new Map<string, Set<string>>();
@@ -149,14 +165,7 @@ export async function secretScan(src: SourceInput, gitleaks: string): Promise<Sc
       starts.set(id, lines);
     });
     if (count === 0 && files.some((f) => f.mode !== "160000")) failed("no file of the commit was read");
-    const r = await run(gitleaks, [
-      "dir", blobs, "--config", config, "--gitleaks-ignore-path", none, "--ignore-gitleaks-allow", "--redact=100", "--no-banner", "--no-color",
-      "--exit-code", String(LEAKS), "--report-format", "json", "--report-path", report,
-    ], { timeoutMs: src.timeoutMs });
-    // The scanner's own error code is 1; some read errors it only logs.
-    if ((r.code !== 0 && r.code !== LEAKS) || /\b(ERR|FTL)\b/.test(r.err) || !existsSync(report)) failed("gitleaks did not finish");
-    const found = JSON.parse(readFileSync(report, "utf8")) as { RuleID: string; File: string; StartLine: number }[];
-    if ((r.code === LEAKS) !== found.length > 0) failed("gitleaks's report does not match its exit code");
+    const found = await leaks(gitleaks, dir, src.timeoutMs);
     const now = new Map(files.map((f) => [f.id, f.path]));
     const seen = new Map<string, Finding>(); // pieces overlap, and one version can have several names
     for (const f of found) {
