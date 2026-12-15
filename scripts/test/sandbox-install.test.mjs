@@ -58,6 +58,14 @@ case "$*" in
   "inspect --type container --format "*|"network inspect --format "*) for id in "$@"; do :; done; echo "$id 11111111-1111-4111-8111-111111111111 \\"2026-12-01T00:00:00Z\\""; exit 0 ;;
 esac
 if [ -f "${dir}/orphans" ]; then for id in "$@"; do :; done; case "$*" in "rm -f $id"|"network rm -f $id") grep -qF " $id" "${dir}/orphans" && reap "$id" ;; esac; fi
+# AT16o: \`images\` and \`extracts\` (files) are what Docker lists, one name per line, until a removal takes a name out;
+# \`stuck\` names those whose removal fails. FAIL_LS: the two listings fail.
+case "$*" in
+  "image ls --format {{.Repository}}:{{.Tag}}") [ -n "$FAIL_LS" ] && exit 1; [ ! -f "${dir}/images" ] || cat "${dir}/images"; exit 0 ;;
+  "ps -a --format {{.Names}}") [ -n "$FAIL_LS" ] && exit 1; [ ! -f "${dir}/extracts" ] || cat "${dir}/extracts"; exit 0 ;;
+esac
+for id in "$@"; do :; done
+for f in images extracts; do if [ -f "${dir}/$f" ] && grep -qxF -- "$id" "${dir}/$f"; then case "$*" in "rmi $id"|"rm -f $id") grep -qsxF -- "$id" "${dir}/stuck" && exit 1; grep -vxF -- "$id" "${dir}/$f" > "${dir}/$f.new"; mv "${dir}/$f.new" "${dir}/$f"; exit 0 ;; esac; fi; done
 # FAIL_RMI: \`rmi\` fails (a daemon outage at cleanup, Codex PR431-r1 (1)).
 [ "$1" = rmi ] && [ -n "$FAIL_RMI" ] && exit 1
 # FAIL_RMI_TAGS: only the \`rmi\` that names the agent tag fails (the release after a halt, Codex PR481-r1 (3)).
@@ -3054,4 +3062,70 @@ test("c2-b-ii-a-1b-ii (AT16x): a first install that halts after its start sweeps
   const s = install({ SD_FAIL: "enable" }, seedOrphans);
   assert.equal(s.r.stderr, HALTED_AFTER("enable"));
   assert.deepEqual(orphansLeft(s), []);
+});
+
+// M3.1 w3-c (AT16o), design note "Old builds go only after a good install, by this installer's own names".
+const OLD_ID = "i-20260101000000-0a0b0c0d";
+const OLD_ID2 = "i-20260202000000-1a1b1c1d";
+const TAGS = ["devos-sandboxd-build", "ghcr.io/devos/sandbox-agent", "ghcr.io/devos/sandbox-egress"];
+/** What older builds and killed runs leave, beside things that only look like it. */
+const clutter = (p) => {
+  noteOld(p);
+  const dir = path.dirname(p);
+  const root = path.join(p, "root/.devos/sandbox");
+  const prev = readFileSync(path.join(dir, "old"), "utf8").slice("builds/".length);
+  writeFileSync(path.join(dir, "images"), [...[OLD_ID, OLD_ID2, prev].flatMap((b) => TAGS.map((t) => `${t}:${b}`)), ...OTHERS].join("\n") + "\n");
+  writeFileSync(path.join(dir, "extracts"), [`devos-sandboxd-extract-${OLD_ID}`, `devos-sandboxd-extract-${prev}`, `my-devos-sandboxd-extract-${OLD_ID}`, `devos-sandboxd-extract-${OLD_ID}-x`].join("\n") + "\n");
+  for (const b of [OLD_ID, "i-mine", `${OLD_ID}.bak`]) { mkdirSync(path.join(root, "builds", b, "app"), { recursive: true }); writeFileSync(path.join(root, "builds", b, "app", "x"), "x"); }
+  mkdirSync(path.join(dir, "outside"));
+  writeFileSync(path.join(dir, "outside", "keep"), "x");
+  symlinkSync(path.join(dir, "outside"), path.join(root, "builds", OLD_ID2));
+  symlinkSync(`builds/${OLD_ID}`, path.join(root, `current.${OLD_ID}.tmp`));
+  writeFileSync(path.join(root, "current.mine.tmp"), "x");
+  writeFileSync(`${path.join(p, "etc/systemd/system/devos-sandboxd.service")}.${OLD_ID}.tmp`, "x");
+};
+const OTHERS = ["<none>:<none>", "ghcr.io/devos/sandbox-agent:latest", "ghcr.io/devos/sandbox-agent:i-mine", `ghcr.io/devos/sandbox-agent:${OLD_ID}-x`, `ghcr.io/devos/sandbox-agent-x:${OLD_ID}`, `example.org/ghcr.io/devos/sandbox-agent:${OLD_ID}`];
+const listed = (s, f) => readFileSync(path.join(s.dir, f), "utf8").trim().split("\n");
+const idOf = (b) => b.slice("builds/".length);
+
+test("w3-c (AT16o): a good upgrade removes what older builds and killed runs left, and keeps this build, the previous one and everything not named by this installer", { timeout: 120_000 }, () => {
+  const s = upgrade({}, clutter);
+  assert.equal(s.r.status, 0, s.r.stderr);
+  assert.equal(s.r.stderr, "");
+  assert.ok(s.r.stdout.startsWith("sandboxd-install-ok "));
+  const prev = idOf(oldOf(s));
+  assert.deepEqual(listed(s, "images"), [...TAGS.map((t) => `${t}:${prev}`), ...OTHERS], "only the old builds' own tags went");
+  assert.deepEqual(listed(s, "extracts"), [`devos-sandboxd-extract-${prev}`, `my-devos-sandboxd-extract-${OLD_ID}`, `devos-sandboxd-extract-${OLD_ID}-x`]);
+  assert.deepEqual(readdir(path.join(s.root, "builds")).sort(), [idOf(currentOf(s)), prev, "i-mine", `${OLD_ID}.bak`, OLD_ID2].sort(), "a link of an old build's name is left alone");
+  assert.ok(existsSync(path.join(s.dir, "outside", "keep")), "nothing behind a link is removed");
+  assert.deepEqual(readdir(s.root).sort(), ["builds", "current", "current.mine.tmp"]);
+  assert.ok(!existsSync(`${unitPath(s)}.${OLD_ID}.tmp`));
+  // Only once the install stands: after the last switch to the new build, and with no forced image removal.
+  const sweep = s.calls.findIndex((c) => c === "docker ps -a --format {{.Names}}");
+  assert.ok(sweep > s.calls.indexOf("systemctl enable --no-reload devos-sandboxd.service"));
+  assert.ok(!s.calls.some((c) => /^docker rmi .*(-f|--force)/.test(c)));
+  assert.ok(s.wasAlive, "the launcher still runs");
+});
+
+test("w3-c (AT16o): what cannot be removed is reported, never stops the rest and never fails the install", { timeout: 180_000 }, () => {
+  const stuck = upgrade({ FAIL_RM_BUILD: "1" }, (p) => { clutter(p); writeFileSync(path.join(path.dirname(p), "stuck"), `devos-sandboxd-extract-${OLD_ID}\n${TAGS[1]}:${OLD_ID}\n`); });
+  assert.equal(stuck.r.status, 0, stuck.r.stderr);
+  assert.equal(stuck.r.stderr, "sandboxd-install-old-left\n");
+  assert.ok(stuck.r.stdout.startsWith("sandboxd-install-ok "));
+  const tags = listed(stuck, "images");
+  assert.ok(tags.includes(`${TAGS[1]}:${OLD_ID}`) && !tags.includes(`${TAGS[0]}:${OLD_ID}`) && !tags.includes(`${TAGS[2]}:${OLD_ID}`) && !tags.some((t) => TAGS.some((r) => t === `${r}:${OLD_ID2}`)));
+  assert.ok(existsSync(path.join(stuck.root, "builds", OLD_ID)));
+  assert.deepEqual(readdir(stuck.root).sort(), ["builds", "current", "current.mine.tmp"], "the temp names still went");
+  const blind = upgrade({ FAIL_LS: "1" }, clutter);
+  assert.equal(blind.r.status, 0, blind.r.stderr);
+  assert.equal(blind.r.stderr, "sandboxd-install-old-left\n");
+  assert.ok(!existsSync(path.join(blind.root, "builds", OLD_ID)), "the build directory went although Docker listed nothing");
+  assert.ok(listed(blind, "images").includes(`${TAGS[1]}:${OLD_ID}`));
+});
+
+test("w3-c (AT16o): an upgrade that fails sweeps nothing", { timeout: 120_000 }, () => {
+  const s = upgrade({ SD_FAIL: "enable" }, clutter);
+  assert.equal(s.r.status, 1);
+  assert.ok(listed(s, "images").includes(`${TAGS[1]}:${OLD_ID}`) && existsSync(path.join(s.root, "builds", OLD_ID)));
+  assert.equal(currentOf(s), oldOf(s));
 });
