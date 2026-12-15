@@ -600,7 +600,8 @@ is_old() { [[ "$1" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] && [ "$1" != "${NEWB##*/}" ] 
 # tags, build directories and temp names. Called once the install stands, with the install lock still held, so no other run
 # owns any of it. Each name must be a fixed prefix and an old build id in full; anything else is left alone. Every step is a
 # `bx` call and none starts after 120 s, so the lock is held for a bounded time. A step that fails never stops the next and
-# never fails the install: it returns 1, and the next good install tries again. Tags are removed without `-f`, so an image
+# never fails the install: it returns 1, and the next good install tries again. The one exception is a step not proved ended
+# (a child the KILL could not end): `bx` then starts nothing more, so the rest is left too. Tags are removed without `-f`, so an image
 # a container still uses is kept.
 sweep_old() {
   local n t bad=0 end=$((SECONDS + 120))
@@ -610,7 +611,7 @@ sweep_old() {
     is_old "${n#devos-sandboxd-extract-}" || continue
     { [ "$SECONDS" -lt "$end" ] && bx 70 "$DOCKER" rm -f "$n"; } || bad=1
   done
-  bx 70 "$DOCKER" image ls --format '{{.Repository}}:{{.Tag}}' || { bad=1; BX_OUT=""; }
+  { [ "$SECONDS" -lt "$end" ] && bx 70 "$DOCKER" image ls --format '{{.Repository}}:{{.Tag}}'; } || { bad=1; BX_OUT=""; }
   for n in $BX_OUT; do
     case "${n%:*}" in devos-sandboxd-build | ghcr.io/devos/sandbox-agent | ghcr.io/devos/sandbox-egress) ;; *) continue ;; esac
     is_old "${n##*:}" || continue

@@ -3100,14 +3100,15 @@ test("w3-c (AT16o): a good upgrade removes what older builds and killed runs lef
   assert.ok(existsSync(path.join(s.dir, "outside", "keep")), "nothing behind a link is removed");
   assert.deepEqual(readdir(s.root).sort(), ["builds", "current", "current.mine.tmp"]);
   assert.ok(!existsSync(`${unitPath(s)}.${OLD_ID}.tmp`));
-  // Only once the install stands: after the last switch to the new build, and with no forced image removal.
+  // Only once the install stands: after the last proof (the last systemctl or busctl call, which follows the switch of
+  // `current`), and with no forced image removal.
   const sweep = s.calls.findIndex((c) => c === "docker ps -a --format {{.Names}}");
-  assert.ok(sweep > s.calls.indexOf("systemctl enable --no-reload devos-sandboxd.service"));
+  assert.ok(sweep > s.calls.findLastIndex((c) => /^(systemctl|busctl) /.test(c)) && s.calls.includes("systemctl enable --no-reload devos-sandboxd.service"));
   assert.ok(!s.calls.some((c) => /^docker rmi .*(-f|--force)/.test(c)));
   assert.ok(s.wasAlive, "the launcher still runs");
 });
 
-test("w3-c (AT16o): what cannot be removed is reported, never stops the rest and never fails the install", { timeout: 180_000 }, () => {
+test("w3-c (AT16o): what cannot be removed is reported, never stops the rest and never fails the install", { timeout: 120_000 }, () => {
   const stuck = upgrade({ FAIL_RM_BUILD: "1" }, (p) => { clutter(p); writeFileSync(path.join(path.dirname(p), "stuck"), `devos-sandboxd-extract-${OLD_ID}\n${TAGS[1]}:${OLD_ID}\n`); });
   assert.equal(stuck.r.status, 0, stuck.r.stderr);
   assert.equal(stuck.r.stderr, "sandboxd-install-old-left\n");
@@ -3128,4 +3129,39 @@ test("w3-c (AT16o): an upgrade that fails sweeps nothing", { timeout: 120_000 },
   assert.equal(s.r.status, 1);
   assert.ok(listed(s, "images").includes(`${TAGS[1]}:${OLD_ID}`) && existsSync(path.join(s.root, "builds", OLD_ID)));
   assert.equal(currentOf(s), oldOf(s));
+});
+
+test("w3-c (AT16o): a first install sweeps too, and a staging run sweeps nothing", { timeout: 120_000 }, () => {
+  const seed = (p) => {
+    const dir = path.dirname(p);
+    writeFileSync(path.join(dir, "images"), `${TAGS[1]}:${OLD_ID}\nghcr.io/devos/sandbox-agent:latest\n`);
+    mkdirSync(path.join(p, "root/.devos/sandbox/builds", OLD_ID), { recursive: true, mode: 0o700 });
+  };
+  const first = install({}, seed);
+  assert.equal(first.r.status, 0, first.r.stderr);
+  assert.equal(first.r.stderr, "");
+  assert.deepEqual(listed(first, "images"), ["ghcr.io/devos/sandbox-agent:latest"]);
+  assert.deepEqual(buildsOf(first), [currentOf(first)]);
+  const run = setup({}, seed);
+  assert.equal(run.r.status, 0, run.r.stderr);
+  assert.ok(run.r.stdout.startsWith("sandboxd-install-staged "));
+  assert.deepEqual(listed(run, "images"), [`${TAGS[1]}:${OLD_ID}`, "ghcr.io/devos/sandbox-agent:latest"]);
+  assert.deepEqual(buildsOf(run), [`builds/${OLD_ID}`]);
+});
+
+test("w3-c (AT16o): no step of the sweep starts after 120 s, the listings included", { timeout: 30_000 }, () => {
+  // The script's own two functions, with a `bx` that only logs when it was started and moves bash's clock on 70 s a call.
+  const src = readFileSync(SCRIPT, "utf8");
+  const fn = (f) => { const i = src.indexOf(`\n${f}() {`); return src.slice(i, src.indexOf(f === "is_old" ? "}\n" : "\n}\n", i) + 3); };
+  const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-sweep-")));
+  made.push(root);
+  mkdirSync(path.join(root, "builds", OLD_ID), { recursive: true });
+  const go = (extracts) => spawnSync(REAL_BASH, ["-c", `${fn("is_old")}\n${fn("sweep_old")}
+bx() { echo "$SECONDS $3" ; BX_OUT=""; [ "$3" != ps ] || BX_OUT="$EXTRACTS"; SECONDS=$((SECONDS + 70)); }
+fsx() { bx 30 docker "$1"; }
+SECONDS=0 ROOT="$R" CUR="$R/current" UNIT="$R/unit" DROPIN="$R/dropin" NEWB=/b/i-20260303000000-2a2b2c2d PREV="" DOCKER=docker
+sweep_old; echo "rc $?"`], { encoding: "utf8", env: { PATH: process.env.PATH, R: root, EXTRACTS: extracts } }).stdout.trim().split("\n");
+  const x = (id) => `devos-sandboxd-extract-${id}`;
+  assert.deepEqual(go(x(OLD_ID)), ["0 ps", "70 rm", "rc 1"], "at 140 s neither the image listing nor a removal starts");
+  assert.deepEqual(go(""), ["0 ps", "70 image", "rc 1"]);
 });
