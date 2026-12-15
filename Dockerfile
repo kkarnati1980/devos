@@ -24,6 +24,7 @@ COPY packages/linear-sync/package.json packages/linear-sync/
 COPY packages/model-router/package.json packages/model-router/
 COPY packages/policy/package.json packages/policy/
 COPY packages/provision/package.json packages/provision/
+COPY packages/readiness/package.json packages/readiness/
 COPY packages/review/package.json packages/review/
 COPY packages/run-engine/package.json packages/run-engine/
 COPY packages/shared/package.json packages/shared/
