@@ -75,6 +75,14 @@ case "$*" in
   "inspect --type container --format "*|"network inspect --format "*) for id in "$@"; do :; done; echo "$id 11111111-1111-4111-8111-111111111111 \\"2026-12-01T00:00:00Z\\""; exit 0 ;;
 esac
 if [ -f "${dir}/orphans" ]; then for id in "$@"; do :; done; case "$*" in "rm -f $id"|"network rm -f $id") grep -qF " $id" "${dir}/orphans" && reap "$id" ;; esac; fi
+# AT16o: \`images\` and \`extracts\` (files) are what Docker lists, one name per line, until a removal takes a name out;
+# \`stuck\` names those whose removal fails. FAIL_LS: the two listings fail.
+case "$*" in
+  "image ls --format {{.Repository}}:{{.Tag}}") [ -n "$FAIL_LS" ] && exit 1; [ ! -f "${dir}/images" ] || cat "${dir}/images"; exit 0 ;;
+  "ps -a --format {{.Names}}") [ -n "$FAIL_LS" ] && exit 1; [ ! -f "${dir}/extracts" ] || cat "${dir}/extracts"; exit 0 ;;
+esac
+for id in "$@"; do :; done
+for f in images extracts; do if [ -f "${dir}/$f" ] && grep -qxF -- "$id" "${dir}/$f"; then case "$*" in "rmi $id"|"rm -f $id") grep -qsxF -- "$id" "${dir}/stuck" && exit 1; grep -vxF -- "$id" "${dir}/$f" > "${dir}/$f.new"; mv "${dir}/$f.new" "${dir}/$f"; exit 0 ;; esac; fi; done
 # FAIL_RMI: \`rmi\` fails (a daemon outage at cleanup, Codex PR431-r1 (1)).
 [ "$1" = rmi ] && [ -n "$FAIL_RMI" ] && exit 1
 # FAIL_RMI_TAGS: only the \`rmi\` that names the agent tag fails (the release after a halt, Codex PR481-r1 (3)).
@@ -840,7 +848,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
-  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${CUR_MADE@a}${WANTS_MADE@a}${WDIR_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}${BX_RAW@a}${bp@a}${br@a}${BXQ@a}${BXK@a}${BXP@a}${BXD@a}${bw@a}${PREV@a}${OLD@a}${CUR_TMP@a}${b@a}${RAN@a}${SWEEP_DOCKER@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${CUR_MADE@a}${WANTS_MADE@a}${WDIR_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${end@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${bad@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}${BX_RAW@a}${bp@a}${br@a}${BXQ@a}${BXK@a}${BXP@a}${BXD@a}${bw@a}${PREV@a}${OLD@a}${CUR_TMP@a}${b@a}${RAN@a}${SWEEP_DOCKER@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
   assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; exec \{_sbd_err\}>&\"\$_sbd_err\"; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
@@ -3119,4 +3127,106 @@ test("c2-b-ii-a-1b-ii (AT16x): a first install that halts after its start sweeps
   const s = install({ SD_FAIL: "enable" }, seedOrphans);
   assert.equal(s.r.stderr, HALTED_AFTER("enable"));
   assert.deepEqual(orphansLeft(s), []);
+});
+
+// M3.1 w3-c (AT16o), design note "Old builds go only after a good install, by this installer's own names".
+const OLD_ID = "i-20260101000000-0a0b0c0d";
+const OLD_ID2 = "i-20260202000000-1a1b1c1d";
+const TAGS = ["devos-sandboxd-build", "ghcr.io/devos/sandbox-agent", "ghcr.io/devos/sandbox-egress"];
+/** What older builds and killed runs leave, beside things that only look like it. */
+const clutter = (p) => {
+  noteOld(p);
+  const dir = path.dirname(p);
+  const root = path.join(p, "root/.devos/sandbox");
+  const prev = readFileSync(path.join(dir, "old"), "utf8").slice("builds/".length);
+  writeFileSync(path.join(dir, "images"), [...[OLD_ID, OLD_ID2, prev].flatMap((b) => TAGS.map((t) => `${t}:${b}`)), ...OTHERS].join("\n") + "\n");
+  writeFileSync(path.join(dir, "extracts"), [`devos-sandboxd-extract-${OLD_ID}`, `devos-sandboxd-extract-${prev}`, `my-devos-sandboxd-extract-${OLD_ID}`, `devos-sandboxd-extract-${OLD_ID}-x`].join("\n") + "\n");
+  for (const b of [OLD_ID, "i-mine", `${OLD_ID}.bak`]) { mkdirSync(path.join(root, "builds", b, "app"), { recursive: true }); writeFileSync(path.join(root, "builds", b, "app", "x"), "x"); }
+  mkdirSync(path.join(dir, "outside"));
+  writeFileSync(path.join(dir, "outside", "keep"), "x");
+  symlinkSync(path.join(dir, "outside"), path.join(root, "builds", OLD_ID2));
+  symlinkSync(`builds/${OLD_ID}`, path.join(root, `current.${OLD_ID}.tmp`));
+  writeFileSync(path.join(root, "current.mine.tmp"), "x");
+  writeFileSync(`${path.join(p, "etc/systemd/system/devos-sandboxd.service")}.${OLD_ID}.tmp`, "x");
+};
+const OTHERS = ["<none>:<none>", "ghcr.io/devos/sandbox-agent:latest", "ghcr.io/devos/sandbox-agent:i-mine", `ghcr.io/devos/sandbox-agent:${OLD_ID}-x`, `ghcr.io/devos/sandbox-agent-x:${OLD_ID}`, `example.org/ghcr.io/devos/sandbox-agent:${OLD_ID}`];
+const listed = (s, f) => readFileSync(path.join(s.dir, f), "utf8").trim().split("\n");
+const idOf = (b) => b.slice("builds/".length);
+
+test("w3-c (AT16o): a good upgrade removes what older builds and killed runs left, and keeps this build, the previous one and everything not named by this installer", { timeout: 120_000 }, () => {
+  const s = upgrade({}, clutter);
+  assert.equal(s.r.status, 0, s.r.stderr);
+  assert.equal(s.r.stderr, "");
+  assert.ok(s.r.stdout.startsWith("sandboxd-install-ok "));
+  const prev = idOf(oldOf(s));
+  assert.deepEqual(listed(s, "images"), [...TAGS.map((t) => `${t}:${prev}`), ...OTHERS], "only the old builds' own tags went");
+  assert.deepEqual(listed(s, "extracts"), [`devos-sandboxd-extract-${prev}`, `my-devos-sandboxd-extract-${OLD_ID}`, `devos-sandboxd-extract-${OLD_ID}-x`]);
+  assert.deepEqual(readdir(path.join(s.root, "builds")).sort(), [idOf(currentOf(s)), prev, "i-mine", `${OLD_ID}.bak`, OLD_ID2].sort(), "a link of an old build's name is left alone");
+  assert.ok(existsSync(path.join(s.dir, "outside", "keep")), "nothing behind a link is removed");
+  assert.deepEqual(readdir(s.root).sort(), ["builds", "current", "current.mine.tmp"]);
+  assert.ok(!existsSync(`${unitPath(s)}.${OLD_ID}.tmp`));
+  // Only once the install stands: after the last proof (the last systemctl or busctl call, which follows the switch of
+  // `current`), and with no forced image removal.
+  const sweep = s.calls.findIndex((c) => c === "docker ps -a --format {{.Names}}");
+  assert.ok(sweep > s.calls.findLastIndex((c) => /^(systemctl|busctl) /.test(c)) && s.calls.includes("systemctl enable --no-reload devos-sandboxd.service"));
+  assert.ok(!s.calls.some((c) => /^docker rmi .*(-f|--force)/.test(c)));
+  assert.ok(s.wasAlive, "the launcher still runs");
+});
+
+test("w3-c (AT16o): what cannot be removed is reported, never stops the rest and never fails the install", { timeout: 120_000 }, () => {
+  const stuck = upgrade({ FAIL_RM_BUILD: "1" }, (p) => { clutter(p); writeFileSync(path.join(path.dirname(p), "stuck"), `devos-sandboxd-extract-${OLD_ID}\n${TAGS[1]}:${OLD_ID}\n`); });
+  assert.equal(stuck.r.status, 0, stuck.r.stderr);
+  assert.equal(stuck.r.stderr, "sandboxd-install-old-left\n");
+  assert.ok(stuck.r.stdout.startsWith("sandboxd-install-ok "));
+  const tags = listed(stuck, "images");
+  assert.ok(tags.includes(`${TAGS[1]}:${OLD_ID}`) && !tags.includes(`${TAGS[0]}:${OLD_ID}`) && !tags.includes(`${TAGS[2]}:${OLD_ID}`) && !tags.some((t) => TAGS.some((r) => t === `${r}:${OLD_ID2}`)));
+  assert.ok(existsSync(path.join(stuck.root, "builds", OLD_ID)));
+  assert.deepEqual(readdir(stuck.root).sort(), ["builds", "current", "current.mine.tmp"], "the temp names still went");
+  const blind = upgrade({ FAIL_LS: "1" }, clutter);
+  assert.equal(blind.r.status, 0, blind.r.stderr);
+  assert.equal(blind.r.stderr, "sandboxd-install-old-left\n");
+  assert.ok(!existsSync(path.join(blind.root, "builds", OLD_ID)), "the build directory went although Docker listed nothing");
+  assert.ok(listed(blind, "images").includes(`${TAGS[1]}:${OLD_ID}`));
+});
+
+test("w3-c (AT16o): an upgrade that fails sweeps nothing", { timeout: 120_000 }, () => {
+  const s = upgrade({ SD_FAIL: "enable" }, clutter);
+  assert.equal(s.r.status, 1);
+  assert.ok(listed(s, "images").includes(`${TAGS[1]}:${OLD_ID}`) && existsSync(path.join(s.root, "builds", OLD_ID)));
+  assert.equal(currentOf(s), oldOf(s));
+});
+
+test("w3-c (AT16o): a first install sweeps too, and a staging run sweeps nothing", { timeout: 120_000 }, () => {
+  const seed = (p) => {
+    const dir = path.dirname(p);
+    writeFileSync(path.join(dir, "images"), `${TAGS[1]}:${OLD_ID}\nghcr.io/devos/sandbox-agent:latest\n`);
+    mkdirSync(path.join(p, "root/.devos/sandbox/builds", OLD_ID), { recursive: true, mode: 0o700 });
+  };
+  const first = install({}, seed);
+  assert.equal(first.r.status, 0, first.r.stderr);
+  assert.equal(first.r.stderr, "");
+  assert.deepEqual(listed(first, "images"), ["ghcr.io/devos/sandbox-agent:latest"]);
+  assert.deepEqual(buildsOf(first), [currentOf(first)]);
+  const run = setup({}, seed);
+  assert.equal(run.r.status, 0, run.r.stderr);
+  assert.ok(run.r.stdout.startsWith("sandboxd-install-staged "));
+  assert.deepEqual(listed(run, "images"), [`${TAGS[1]}:${OLD_ID}`, "ghcr.io/devos/sandbox-agent:latest"]);
+  assert.deepEqual(buildsOf(run), [`builds/${OLD_ID}`]);
+});
+
+test("w3-c (AT16o): no step of the sweep starts after 120 s, the listings included", { timeout: 30_000 }, () => {
+  // The script's own two functions, with a `bx` that only logs when it was started and moves bash's clock on 70 s a call.
+  const src = readFileSync(SCRIPT, "utf8");
+  const fn = (f) => { const i = src.indexOf(`\n${f}() {`); return src.slice(i, src.indexOf(f === "is_old" ? "}\n" : "\n}\n", i) + 3); };
+  const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-sweep-")));
+  made.push(root);
+  mkdirSync(path.join(root, "builds", OLD_ID), { recursive: true });
+  const go = (extracts) => spawnSync(REAL_BASH, ["-c", `${fn("is_old")}\n${fn("sweep_old")}
+bx() { echo "$SECONDS $3" ; BX_OUT=""; [ "$3" != ps ] || BX_OUT="$EXTRACTS"; SECONDS=$((SECONDS + 70)); }
+fsx() { bx 30 docker "$1"; }
+SECONDS=0 ROOT="$R" CUR="$R/current" UNIT="$R/unit" DROPIN="$R/dropin" NEWB=/b/i-20260303000000-2a2b2c2d PREV="" DOCKER=docker
+sweep_old; echo "rc $?"`], { encoding: "utf8", env: { PATH: process.env.PATH, R: root, EXTRACTS: extracts } }).stdout.trim().split("\n");
+  const x = (id) => `devos-sandboxd-extract-${id}`;
+  assert.deepEqual(go(x(OLD_ID)), ["0 ps", "70 rm", "rc 1"], "at 140 s neither the image listing nor a removal starts");
+  assert.deepEqual(go(""), ["0 ps", "70 image", "rc 1"]);
 });

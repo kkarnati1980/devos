@@ -120,7 +120,7 @@
 # `_sbd_L_PID`, `_sbd_R_PID` and `_sbd_r_PID` are assigned by `coproc` inside `release`; this check only reads their
 # attributes (Codex PR499-r3 low, ShellCheck SC2154).
 # shellcheck disable=SC2154
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${CUR_MADE@a}${WANTS_MADE@a}${WDIR_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}${BX_RAW@a}${bp@a}${br@a}${BXQ@a}${BXK@a}${BXP@a}${BXD@a}${bw@a}${PREV@a}${OLD@a}${CUR_TMP@a}${b@a}${RAN@a}${SWEEP_DOCKER@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${CUR_MADE@a}${WANTS_MADE@a}${WDIR_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${end@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${bad@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}${BX_RAW@a}${bp@a}${br@a}${BXQ@a}${BXK@a}${BXP@a}${BXD@a}${bw@a}${PREV@a}${OLD@a}${CUR_TMP@a}${b@a}${RAN@a}${SWEEP_DOCKER@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -598,6 +598,41 @@ sweep_runs() {
     const r = await restartSweep({ docker: dockerCli(bin), sweepDocker: dockerCli(bin, SWEEP_LISTING_OUTPUT), log: () => {} });
     process.exit(r.failed === 0 ? 0 : 1);
   ' "$STAGE/app/dist"
+}
+# M3.1 w3-c (AT16o), design note "Old builds go only after a good install, by this installer's own names": whether `$1` is a
+# build id of this script's form that is neither the build just installed nor the one it replaced.
+is_old() { [[ "$1" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] && [ "$1" != "${NEWB##*/}" ] && [ "builds/$1" != "$PREV" ]; }
+# Removes what older builds, and runs that a SIGKILL or a power cut ended, left behind: their extraction containers, image
+# tags, build directories and temp names. Called once the install stands, with the install lock still held, so no other run
+# owns any of it. Each name must be a fixed prefix and an old build id in full; anything else is left alone. Every step is a
+# `bx` call and none starts after 120 s, so the lock is held for a bounded time. A step that fails never stops the next and
+# never fails the install: it returns 1, and the next good install tries again. The one exception is a step not proved ended
+# (a child the KILL could not end): `bx` then starts nothing more, so the rest is left too. Tags are removed without `-f`, so an image
+# a container still uses is kept.
+sweep_old() {
+  local n t bad=0 end=$((SECONDS + 120))
+  bx 70 "$DOCKER" ps -a --format '{{.Names}}' || { bad=1; BX_OUT=""; }
+  for n in $BX_OUT; do
+    case "$n" in devos-sandboxd-extract-*) ;; *) continue ;; esac
+    is_old "${n#devos-sandboxd-extract-}" || continue
+    { [ "$SECONDS" -lt "$end" ] && bx 70 "$DOCKER" rm -f "$n"; } || bad=1
+  done
+  { [ "$SECONDS" -lt "$end" ] && bx 70 "$DOCKER" image ls --format '{{.Repository}}:{{.Tag}}'; } || { bad=1; BX_OUT=""; }
+  for n in $BX_OUT; do
+    case "${n%:*}" in devos-sandboxd-build | ghcr.io/devos/sandbox-agent | ghcr.io/devos/sandbox-egress) ;; *) continue ;; esac
+    is_old "${n##*:}" || continue
+    { [ "$SECONDS" -lt "$end" ] && bx 70 "$DOCKER" rmi "$n"; } || bad=1
+  done
+  for n in "$ROOT"/builds/i-*; do
+    is_old "${n##*/}" && [ -d "$n" ] && [ ! -L "$n" ] || continue
+    { [ "$SECONDS" -lt "$end" ] && fsx rm -rf -- "$n" && [ ! -e "$n" ]; } || bad=1
+  done
+  for n in "$CUR".i-*.tmp "$UNIT".i-*.tmp "$DROPIN".i-*.tmp; do
+    t="${n%.tmp}"
+    is_old "${t##*.}" && { [ -f "$n" ] || [ -L "$n" ]; } || continue
+    { [ "$SECONDS" -lt "$end" ] && fsx rm -f -- "$n" && [ ! -e "$n" ] && [ ! -L "$n" ]; } || bad=1
+  done
+  return "$bad"
 }
 # The halt (design note "The halt proves the refusal's state again, by reads, not by command results"):
 # it stops only a unit proved ours and removes only what this run made; a command's exit status decides only whether to
@@ -1237,6 +1272,8 @@ if [ "$MODE" = install ]; then
   # directory and the agent and egress tags stay (the catalogue pins their digests), so this run never reaches the tail.
   trap '' INT TERM HUP
   HALT=0 BUILD="" STAGE=""
+  # AT16o: bounded, with the lock still held; what it could not remove is reported and left to the next good install.
+  sweep_old || say "sandboxd-install-old-left"
   # Codex PR444-r1, as in the tail: the lock first, then the success line under a limit.
   exec 9>&- || true
   { timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-ok agent=${AGENT#*@} egress=${EGRESS#*@}"; } 2>/dev/null || true
