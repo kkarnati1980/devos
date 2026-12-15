@@ -11,3 +11,4 @@ export * from "./start-proxy.js";
 export * from "./launcher.js";
 export * from "./host.js";
 export * from "./probe.js";
+export * from "./output-archive.js";
