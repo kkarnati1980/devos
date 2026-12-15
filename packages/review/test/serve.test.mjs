@@ -1,6 +1,6 @@
 // M3.4-c3-a (docs/modules/M3.4.md, design note "The host service answers once and says when nothing started"): the host
 // service's socket side, asked by the real clients (`requestReview`, `requestTieBreak`) with fake model runners.
-import { afterEach, test } from "node:test";
+import { afterEach, test as nodeTest } from "node:test";
 import assert from "node:assert/strict";
 import { createConnection } from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -17,6 +17,8 @@ const PASS = { verdict: "PASS", sha: HEAD, summary: "ok", findings: [] };
 const later = () => Date.now() + 60_000;
 const error = (reason) => ({ status: "error", reason });
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+/** A reply or a close that never comes fails its test, instead of holding the run. */
+const test = (name, fn) => nodeTest(name, { timeout: 60_000 }, fn);
 /** Waits for a state instead of a time a busy host may miss; a state that never comes fails the test. */
 const reached = async (what, cond) => { for (const end = Date.now() + 20_000; !cond(); await wait(5)) assert.ok(Date.now() < end, `never reached: ${what}`); };
 
