@@ -2936,6 +2936,13 @@ for (const [env, reason, between] of [
   haltedUpgrade(upgrade(env, (p) => { noteOld(p); between?.(p); }), reason);
 });
 
+test("w3-b2b-2 (AT16w-2, AT16b): the halt stops and removes the unit before it renames `current` back", { timeout: 60_000 }, () => {
+  // Each rename of `current` notes whether the unit file is there and whether the new launcher runs; the first is reported failed.
+  const s = upgrade({}, (p) => { noteOld(p); const d = path.dirname(p); writeFileSync(path.join(d, "bin/mv"), `#!/bin/sh\ncase "$*" in *current.i-*) u=gone; [ -e "${p}/etc/systemd/system/devos-sandboxd.service" ] && u=unit; l=down; [ -f "${SD_PID(p)}" ] && kill -0 "$(cat "${SD_PID(p)}")" 2>/dev/null && l=up; echo "$u $l" >> "${d}/renames" ;; esac\n/bin/mv "$@" || exit $?\ncase "$*" in *current.i-*) [ -e "${d}/cut" ] || { : > "${d}/cut"; exit 1; } ;; esac\n`, { mode: 0o755 }); });
+  haltedUpgrade(s, "current");
+  assert.equal(readFileSync(path.join(s.dir, "renames"), "utf8"), "unit up\ngone down\n");
+});
+
 test("w3-b2b-2 (AT16w-2): `current` is switched only while it still names the previous build", { timeout: 60_000 }, () => {
   // `current` is pointed elsewhere between the temp link and the rename: it is not replaced, and the halt cannot prove it.
   const s = upgrade({}, (p) => { noteOld(p); writeFileSync(path.join(path.dirname(p), "bin/ln"), `#!/bin/sh\n/bin/ln "$@" || exit $?\ncase "$*" in *current.i-*) /bin/ln -sfnT builds/elsewhere "${p}/root/.devos/sandbox/current" ;; esac\n`, { mode: 0o755 }); });
