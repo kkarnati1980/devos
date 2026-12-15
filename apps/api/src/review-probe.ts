@@ -42,8 +42,13 @@ export const probeBase = (selection: string): Record<string, string> => ({
 });
 /** What each case's commit adds to the base: one file. The two differ in one character. */
 export const probeChange = (c: ProbeCase): Record<string, string> => ({ [FILE]: `${(c === "bug" ? BUG : source("  return balance - amount;")).join("\n")}\n` });
-/** The commit message holds the service's build, so each installed build has commits, and so reviews, of its own. */
-export const probeMessage = (c: ProbeCase | "base", build: string): string => `M1: withdraw (review probe, ${c}, service ${build})`;
+/**
+ * The one message of both cases' commits: the reviewer's git can read it, so it must not say which case this is. It holds
+ * the service's build, so each installed build has commits, and so reviews, of its own.
+ */
+export const probeMessage = (build: string): string => `M1: withdraw (${build})`;
+/** The base commit is the same for every build. */
+export const PROBE_BASE_MESSAGE = "M1: contract and test";
 
 export interface ProbePorts {
   /** The commits of this build's probe, made on the first call and the same ones ever after. */
@@ -70,7 +75,7 @@ export function judge(c: ProbeCase, head: string, stored: unknown): "ok" | "verd
 
 /**
  * One step: it starts at most one review and waits for none. The clean commit is asked about only once the planted bug was
- * found, so a service that fails is paid once. A build's probe has one outcome: nothing here asks a second time.
+ * found, so a service that fails is paid once. Nothing here asks a second time; only a late run can still change its outcome.
  */
 export async function probeStep(p: ProbePorts, build: string): Promise<ProbeReport> {
   if (!BUILD_RE.test(build)) return { build: "", code: "bad-build", exit: 1, heads: {} };

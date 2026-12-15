@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-const { PROBE_BUG, PROBE_CONTRACT, PROBE_LATE_MS, judge, probeBase, probeChange, probeMessage, probeStep } = await import("../dist/review-probe.js");
+const { PROBE_BASE_MESSAGE, PROBE_BUG, PROBE_CONTRACT, PROBE_LATE_MS, judge, probeBase, probeChange, probeMessage, probeStep } = await import("../dist/review-probe.js");
 const { parseReviewRequest } = await import("@devos/review");
 
 const BUILD = "0123456789ab-1700000000";
@@ -29,9 +29,11 @@ test("the commits are real: the base's own test passes on the clean commit and f
   assert.deepEqual(bug.flatMap((l, i) => (l === clean[i] ? [] : [i + 1])), [PROBE_BUG.line]);
   assert.equal(probeBase("sel\n")["docs/standards/selection.md"], "sel\n");
   assert.ok(probeBase("")[PROBE_CONTRACT].includes("minus"));
-  // Nothing in the commit tells the reviewer which case it is, but its message, which no review is given.
+  // Nothing in the commit tells the reviewer which case it is. Its message is the same for both: the reviewer's git reads it.
+  assert.equal(probeMessage.length, 1);
+  assert.doesNotMatch(probeMessage(BUILD) + PROBE_BASE_MESSAGE, /bug|clean|probe/i);
   for (const c of ["bug", "clean"]) assert.doesNotMatch(probeChange(c)[PROBE_BUG.file], /bug|clean|probe/i);
-  assert.notEqual(probeMessage("bug", BUILD), probeMessage("bug", "0123456789ab-1700000001"));
+  assert.notEqual(probeMessage(BUILD), probeMessage("0123456789ab-1700000001"));
 });
 
 test("a verdict is judged for exactly its commit, its severity and the line of the bug", () => {
@@ -74,7 +76,7 @@ test("the bug first, then the clean commit, each asked once; the outcome stays",
   for (const r of w.started) assert.equal(parseReviewRequest({ projectSlug: "review-probe", kind: "review", ...r }).head, r.head);
 });
 
-test("a failure is final and nothing more is paid: a missed bug, a run without a verdict, a run that never ends", async () => {
+test("a failed probe pays for nothing more: a missed bug, a run without a verdict, a run that never ends", async () => {
   for (const [spoil, code] of [
     [(w) => w.store("bug", pass(SHA.bug)), "bug-missed"],
     [(w) => { w.runs[SHA.bug].state = "ended"; }, "bug-no-verdict"],
@@ -90,6 +92,11 @@ test("a failure is final and nothing more is paid: a missed bug, a run without a
   await w.step();
   w.time += PROBE_LATE_MS;
   assert.deepEqual(await w.step(), ["bug-running", 3]);
+  // A late run that stores its verdict after all is judged as any other.
+  w.time += 1;
+  assert.deepEqual(await w.step(), ["bug-late", 1]);
+  w.store("bug", found());
+  assert.deepEqual(await w.step(), ["clean-started", 3]);
 });
 
 test("only an installed build's name makes commits", async () => {
