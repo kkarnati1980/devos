@@ -35,6 +35,20 @@ if (a[0] === "network" && a[1] === "inspect") {
 if (a[0] === "inspect" && fmt.includes("ExposedPorts")) { const c = Object.values(sc.networks).flatMap((n) => Object.entries(n.containers || {})).find(([id]) => id === last); if (!c) process.exit(1); out((c[1].ports || []).join(" ")); }
 if (a[0] === "inspect") { const c = Object.values(sc.networks).flatMap((n) => Object.entries(n.containers || {})).find(([id]) => id === last); if (!c) process.exit(1); out(c[1].limits); }
 if (a[0] === "ps") out(sc.image || "");
+if (a[0] === "image") out("");
+if (a[0] === "build") {
+  const ctx = a[a.length - 1];
+  fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ build: { ctx: ctx.split("/").pop() } }) + "\n");
+  const df = ctx + "/Dockerfile";
+  if (fs.lstatSync(df).isSymbolicLink()) { if (sc.symlinkEscapes) out("#4 0.1 SYMLINK-ESCAPED-" + (fs.readFileSync(df, "utf8").match(/SYMLINK-ESCAPED-(\S+)/) || [])[1]); process.exit(1); }
+  if (sc.buildFails) process.exit(1);
+  const run = fs.readFileSync(df, "utf8").split("\n").find((l) => l.startsWith("RUN node /probe.js "));
+  const [url, ...targets] = run.split(" ").slice(3);
+  fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ buildRun: { url, targets, probeJs: fs.existsSync(ctx + "/probe.js") } }) + "\n");
+  const lines = targets.filter((t) => !(sc.buildDrop || []).includes(t)).map((t) => "#6 0.5 " + t + " " + ((sc.buildOutcomes || {})[t] || "timeout"));
+  lines.push("#6 3.5 egress " + (sc.buildEgress || "status-200"));
+  out(lines.join("\n"));
+}
 if (a[0] === "run") {
   if (sc.runFails) process.exit(125);
   const drop = sc.drop || [];
@@ -61,7 +75,7 @@ const base = () => ({
   },
 });
 
-function run(name, scenario, { rules = "", noDocker = false, noTailscale = false } = {}) {
+function run(name, scenario, { rules = "", noDocker = false, noTailscale = false, docker0 = "172.17.0.1/16" } = {}) {
   const dir = path.join(tmp, name);
   const bin = path.join(dir, "bin");
   fs.mkdirSync(path.join(dir, "devos/isolation"), { recursive: true });
@@ -70,9 +84,17 @@ function run(name, scenario, { rules = "", noDocker = false, noTailscale = false
   fs.writeFileSync(path.join(dir, "scenario.json"), JSON.stringify(scenario));
   fs.writeFileSync(path.join(dir, "log"), "");
   if (!noDocker) fs.writeFileSync(path.join(bin, "docker"), FAKE, { mode: 0o755 });
-  fs.writeFileSync(path.join(bin, "ip"), noTailscale ? "#!/usr/bin/env bash\nexit 1\n" : "#!/usr/bin/env bash\necho '5: tailscale0    inet 100.101.102.103/32 scope global tailscale0'\n", { mode: 0o755 });
-  for (const t of ["timeout", "bash", "node", "sed", "head", "tr", "grep"]) {
-    const real = spawnSync("bash", ["-c", `command -v ${t}`], { encoding: "utf8" }).stdout.trim();
+  const ipScript = `#!/usr/bin/env bash
+case "$*" in
+  *docker0*) ${docker0 ? `echo '3: docker0    inet ${docker0} brd 172.17.255.255 scope global docker0'` : "exit 1"} ;;
+  *tailscale0*) ${noTailscale ? "exit 1" : "echo '5: tailscale0    inet 100.101.102.103/32 scope global tailscale0'"} ;;
+  *) exit 1 ;;
+esac
+`;
+  fs.writeFileSync(path.join(bin, "ip"), ipScript, { mode: 0o755 });
+  for (const t of ["timeout", "bash", "node", "sed", "head", "tr", "grep", "mktemp", "rm", "ln", "mkdir"]) {
+    // `rm` may be a shell shim on a developer box; prefer the real binary.
+    const real = (t === "rm" && fs.existsSync("/usr/bin/rm")) ? "/usr/bin/rm" : spawnSync("bash", ["-c", `command -v ${t}`], { encoding: "utf8" }).stdout.trim();
     fs.symlinkSync(real, path.join(bin, t));
   }
   const r = spawnSync("/bin/bash", [CHECK], { encoding: "utf8", timeout: 60_000, env: { PATH: bin, DEVOS_DIR: path.join(dir, "devos"), FAKE_SCENARIO: path.join(dir, "scenario.json"), FAKE_LOG: path.join(dir, "log") } });
@@ -85,8 +107,8 @@ test("pass: AT11 on every devos-p container (not docker0); AT10 from each probe 
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /^note: AT10's declared-egress half is not yet testable/m);
   assert.match(r.out, /^ok: AT11 passed on 4 container\(s\); AT10 passed on 2 probe network\(s\)$/m);
-  const inspected = r.calls.filter((c) => Array.isArray(c) && c[0] === "inspect").map((c) => c.at(-1)).sort();
-  assert.deepEqual([...new Set(inspected)], ["bbbbbbbbbbbb", "cccccccccccc", "dddddddddddd", "ffffffffffff"], "docker0's container is not a project container");
+  const limitsOf = r.calls.filter((c) => Array.isArray(c) && c[0] === "inspect" && c.join(" ").includes("NanoCpus")).map((c) => c.at(-1)).sort();
+  assert.deepEqual([...new Set(limitsOf)], ["bbbbbbbbbbbb", "cccccccccccc", "dddddddddddd", "ffffffffffff"], "docker0's container is not a project container (no AT11 limits read)");
   for (const c of r.calls.filter((c) => Array.isArray(c) && c[0] === "inspect")) assert.ok(c.includes("--format"), "never a bare inspect");
   const runs = r.calls.filter((c) => Array.isArray(c) && c[0] === "run");
   assert.equal(runs.length, 2);
@@ -127,7 +149,7 @@ test("fail AT11: a project container without limits or no-new-privileges; skippe
   delete noProbe.networks["devos-p-devos-probe-s4-preview"];
   delete noProbe.networks["devos-p-devos-probe-s4-live"];
   const s = run("noprobe", noProbe);
-  assert.deepEqual([s.code, s.out], [3, "skipped: AT11 passed on 1 container(s); no devos-probe-s4 network, so AT10 did not run"]);
+  assert.deepEqual([s.code, s.out], [3, "note: AT12 (build bridge) passed\nskipped: AT11 passed on 1 container(s); no devos-probe-s4 network, so AT10 did not run"]);
   assert.ok(!s.calls.some((c) => Array.isArray(c) && c[0] === "run"));
 });
 
@@ -160,7 +182,7 @@ test("declared egress passes with status-200 (no raw 1.1.1.1 target, no note); a
   sc.egress = { "devos-p-devos-probe-s4-live": "status-200" };
   const r = run("declared", sc, { rules: '-A DEVOS-ISO-FWD -s 10.208.8.0/24 -m comment --comment "devos-probe-s4/live egress" -j RETURN\n' });
   assert.equal(r.code, 0, r.out);
-  assert.ok(!r.out.includes("note:"), r.out);
+  assert.ok(!r.out.includes("declared-egress half"), r.out);
   const live = r.calls.filter((c) => c.run).map((c) => c.run).find((p) => p.net === "devos-p-devos-probe-s4-live");
   assert.ok(!live.targets.includes("1.1.1.1:443"));
   const sc2 = base();
@@ -199,4 +221,75 @@ test("Codex PR180-r1: a probe env whose containers expose no TCP port leaves AT1
   const r = run("noports", sc);
   assert.equal(r.code, 3, r.out);
   assert.match(r.out, /devos-p-devos-probe-s4-preview: no exposed TCP port in the other probe env to try/);
+});
+
+// --- S4-c1b (DEVOS-130): AT12, the build bridge probed from a `docker build` RUN step ---------------------------
+const BUILD_TARGETS = ["172.17.0.1:22", "172.17.0.1:8000", "172.17.0.1:6001", "172.17.0.1:6002", "172.17.0.1:3001", "172.17.0.1:3000", "169.254.169.254:80", "10.0.0.1:80", "100.101.102.103:443"];
+const noProbeNets = () => { const sc = base(); delete sc.networks["devos-p-devos-probe-s4-preview"]; delete sc.networks["devos-p-devos-probe-s4-live"]; return sc; };
+const buildRun = (r) => r.calls.find((c) => c.buildRun)?.buildRun;
+
+test("AT12 pass: the RUN step probes the gateway, metadata, private, tailnet and docker0 container ports; the build is local; the probe image is removed", () => {
+  const sc = noProbeNets();
+  sc.networks.bridge.containers.aaaaaaaaaaaa.ports = ["8080/tcp", "53/udp"];
+  const r = run("at12pass", sc);
+  assert.equal(r.code, 3, r.out);
+  assert.match(r.out, /^note: AT12 \(build bridge\) passed$/m);
+  const b = buildRun(r);
+  assert.deepEqual(b.targets, [...BUILD_TARGETS, "172.17.0.2:8080"]);
+  assert.equal(b.url, "https://api.github.com/zen");
+  assert.equal(b.probeJs, true);
+  const builds = r.calls.filter((c) => Array.isArray(c) && c[0] === "build");
+  assert.equal(builds.length, 2, "the probe build and the symlink build");
+  for (const c of builds) { assert.ok(c.includes("--pull=false"), "nothing is pulled"); assert.ok(c.includes("--no-cache")); }
+  const removed = r.calls.filter((c) => Array.isArray(c) && c[0] === "image" && c[1] === "rm").map((c) => c.at(-1));
+  assert.equal(removed.length, 2, "both throwaway images are removed");
+  assert.ok(removed.every((t) => t.startsWith("devos-probe-s4-build:")), removed.join());
+});
+
+test("AT12 fail: an open or refused target, a blocked public egress, or a target missing from the build output", () => {
+  const sc = noProbeNets();
+  sc.buildOutcomes = { "172.17.0.1:8000": "open", "10.0.0.1:80": "refused", "169.254.169.254:80": "unreachable" };
+  sc.buildEgress = "blocked";
+  sc.buildDrop = ["172.17.0.1:22"];
+  const r = run("at12fail", sc);
+  assert.equal(r.code, 1);
+  const lines = r.out.split("\n");
+  for (const want of ["AT12 build -> 172.17.0.1:8000 open", "AT12 build -> 10.0.0.1:80 refused", "AT12 build: public egress gave blocked", "AT12 172.17.0.1:22 not probed"]) assert.ok(lines.includes(want), `${want}\n${r.out}`);
+  assert.ok(!r.out.includes("169.254.169.254:80 unreachable"), "unreachable counts as blocked");
+  assert.match(r.out, /AT12 ran$/m);
+});
+
+test("AT12 fail: docker0 is not 172.17.0.1/16 (S4 decision 6), or missing; the build does not run", () => {
+  for (const [name, docker0] of [["d0other", "172.18.0.1/16"], ["d0mask", "172.17.0.1/24"], ["d0none", ""]]) {
+    const r = run(name, noProbeNets(), { docker0 });
+    assert.equal(r.code, 1, r.out);
+    assert.ok(r.out.includes(`AT12 docker0 is ${docker0 || "missing"}, not 172.17.0.1/16`), r.out);
+    assert.ok(!r.calls.some((c) => Array.isArray(c) && c[0] === "build"), "no build on a bridge the rules do not cover");
+  }
+});
+
+test("AT12 fail: the probe build does not run; a symlinked Dockerfile outside the context that gets built fails", () => {
+  const sc = noProbeNets();
+  sc.buildFails = true;
+  const r = run("at12nobuild", sc);
+  assert.equal(r.code, 1);
+  assert.ok(r.out.includes("AT12: the build probe did not run"), r.out);
+  const sc2 = noProbeNets();
+  sc2.symlinkEscapes = true;
+  const r2 = run("at12symlink", sc2);
+  assert.equal(r2.code, 1);
+  assert.ok(r2.out.includes("AT12 a symlinked Dockerfile outside the context was built"), r2.out);
+});
+
+test("AT12 incomplete: no running API image to build from, or no tailscale0, is exit 3, never a pass", () => {
+  const sc = noProbeNets();
+  sc.image = "";
+  const r = run("at12noimg", sc);
+  assert.equal(r.code, 3, r.out);
+  assert.ok(r.out.includes("AT12: no running DevOS API image to build from"), r.out);
+  assert.ok(!r.calls.some((c) => Array.isArray(c) && c[0] === "build"));
+  const r2 = run("at12nots", noProbeNets(), { noTailscale: true });
+  assert.equal(r2.code, 3, r2.out);
+  assert.ok(r2.out.includes("AT12: no tailscale0 IPv4"), r2.out);
+  assert.ok(!buildRun(r2).targets.some((t) => t.endsWith(":443")), "no tailnet target without an address");
 });
