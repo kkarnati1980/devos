@@ -247,7 +247,7 @@ function sameJson(a: unknown, b: unknown): boolean {
  * own store only when the stored verdict is the very verdict paid for (Codex PR403-r1 (3), PR403-r2 (1): an earlier
  * store that committed but lost its reply, or whose event failed, is recognised; another run's different verdict is not).
  */
-async function storeVerdict(deps: ReviewRunDeps, u: Unstored): Promise<boolean | null> {
+export async function storeVerdict(deps: ReviewRunDeps, u: Unstored): Promise<boolean | null> {
   let code: unknown;
   try { await deps.record(rowCopy(u)); return true; } catch (e) {
     try { code = (e as { code?: unknown } | null)?.code; } catch { code = undefined; }

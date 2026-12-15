@@ -26,7 +26,7 @@ const TB = { kind: "tie-break", round: 2, tieBreak: { round: 1, findings: ["F1"]
 function harness({ answer = async () => ({ status: "verdict", verdict: PASS, usage: U }), history = PASSED, tieBreak, project = P } = {}) {
   const store = new MemoryRunStore();
   store.runs.set("run-1", { id: "run-1", taskId: "t", projectId: project, role: "reviewer", model: "gpt-5-codex", attempt: 1, status: "queued", maxTurns: 1, maxSeconds: 900, maxCostUsd: 5, turns: 0 });
-  const h = { store, calls: [], advances: [], feed: [], saved: [], stored: new Map(), clock: 0, history };
+  const h = { store, calls: [], advances: [], feed: [], saved: [], flags: [], stored: new Map(), clock: 0, history };
   h.deps = {
     run: {
       store, prices: {}, estimateUsd: 0.12, slugOf: async () => "acme", now: () => Date.now() + h.clock,
@@ -51,7 +51,7 @@ function harness({ answer = async () => ({ status: "verdict", verdict: PASS, usa
       cards: { list: async () => [], raiseCard: async () => ({}) },
     },
     tieBreak: tieBreak ?? (async () => { throw new Error("no tie-break expected"); }),
-    saveResult: async (s) => { h.saved.push(s); },
+    save: async (s) => { if (s.saved) h.saved.push(s.saved); else h.flags.push(s); },
     feed: async (n) => { h.feed.push(n); },
   };
   h.status = () => store.runs.get("run-1").status;
@@ -88,8 +88,17 @@ test("a paused project or a failed lookup defers the job with the run open and n
   const out = await handleReviewJob(h.deps, makeJob());
   assert.deepEqual(out, { status: "deferred", reason: "paused", afterMs: RESUME_LEASE_MS, feedErrors: 0 });
   assert.match(h.feed[0].body, /project is paused/);
-  await handleReviewJob(h.deps, makeJob(), 2);
+  assert.deepEqual(h.flags, [{ pauseSaid: true }]);
+  await handleReviewJob(h.deps, makeJob(h.flags[0]), 2);
   assert.equal(h.feed.length, 1, "said once");
+  // A pause that begins after the first delivery is said too, and one that could not be written is not marked as said.
+  const late = harness();
+  await late.store.pauseProject(P, "budget");
+  await handleReviewJob(late.deps, makeJob(), 5);
+  assert.match(late.feed[0].body, /project is paused/);
+  late.deps.feed = async () => { throw new Error("feed down"); };
+  assert.equal((await handleReviewJob(late.deps, makeJob(), 6)).feedErrors, 1);
+  assert.equal(late.flags.length, 1);
   assert.deepEqual([h.status(), h.calls.length, h.advances.length], ["queued", 0, 0]);
 
   const g = harness();
@@ -132,6 +141,36 @@ test("a fault in the worker's own settings leaves the run open, so the job waits
   assert.equal(h.status(), "queued");
   h.deps.run.estimateUsd = 0.12;
   assert.equal((await handleReviewJob(h.deps, makeJob(), 2)).status, "succeeded");
+  // The same fault on a redelivery of an ended run never reports that run as failed.
+  h.deps.run.estimateUsd = 0;
+  assert.equal((await handleReviewJob(h.deps, makeJob(), 3)).status, "deferred");
+  assert.equal(h.feed.filter((n) => /failed/.test(n.title)).length, 0);
+});
+
+test("a pause the send claim refused leaves the run running; the job comes back and the one call is made after the resume", async () => {
+  const h = harness();
+  const claim = h.store.claimSend.bind(h.store);
+  let first = true;
+  h.store.claimSend = async (...a) => { if (first) { first = false; await h.store.pauseProject(P, "budget"); } return claim(...a); };
+  const out = await handleReviewJob(h.deps, makeJob());
+  assert.deepEqual([out.status, out.reason, h.status(), h.calls.length], ["deferred", "paused", "running", 0]);
+  h.store.paused.delete(P);
+  assert.equal((await handleReviewJob(h.deps, makeJob({ pauseSaid: true }), 2)).status, "succeeded");
+  assert.equal(h.calls.length, 1);
+});
+
+test("a driver that fails after the run ended defers the job, so the next step is not lost; it is said when it goes on", async () => {
+  for (const answer of [undefined, async () => ({ status: "error", reason: "timeout" })]) {
+    const h = harness({ answer, history: new Error("db") });
+    for (const n of [1, 2]) assert.equal((await handleReviewJob(h.deps, makeJob(), n)).reason, "review-driver_failed");
+    assert.equal(h.feed.length, 0);
+    await handleReviewJob(h.deps, makeJob(), 3);
+    assert.match(h.feed[0].title, /Review delayed/);
+    h.history = PASSED;
+    if (answer) await assert.rejects(handleReviewJob(h.deps, makeJob(), 4), unrecoverable);
+    else assert.equal((await handleReviewJob(h.deps, makeJob(), 4)).next.step, "wait-ci");
+    assert.equal(h.calls.length, 1);
+  }
 });
 
 test("a row that cannot be read after the run counts as open; a throw from the run or the port is deferred too", async () => {
@@ -155,6 +194,8 @@ test("both stores down after the call: the paid verdict is saved into the job an
   let down = false;
   h.deps.run.call = async (r, o) => { await o.beforeSend(); h.calls.push(r); down = true; return { status: "verdict", verdict: PASS, usage: U }; };
   h.deps.run.record = async (r) => { if (down) throw new Error("db down"); return record(r); };
+  const { verdictAt } = h.deps.run;
+  h.deps.run.verdictAt = async (...a) => { if (down) throw new Error("db down"); return verdictAt(...a); };
   h.store.appendEvent = async (e) => { if (down) throw new Error("db down"); return append(e); };
   assert.equal((await handleReviewJob(h.deps, makeJob())).status, "deferred");
   assert.equal(h.saved.length, 1);
@@ -172,14 +213,29 @@ test("both stores down after the call: the paid verdict is saved into the job an
   assert.equal(h.calls.length, 1);
 });
 
-test("a saved verdict is kept while the store is down, and is final only when the store says it is not a verdict", async () => {
-  for (const [err, want] of [[new Error("db down"), "deferred"], [Object.assign(new Error("x"), { code: "review-verdict-invalid" }), "already_finished"]]) {
-    const h = harness();
-    await h.store.finishRun("run-1", "cancelled", 0);
-    h.deps.run.record = async () => { throw err; };
-    const out = await handleReviewJob(h.deps, makeJob({ saved: { unstored: { projectId: P, headSha: HEAD, round: 0, verdict: PASS } } }));
-    assert.equal(out.status, want);
-  }
+test("a saved verdict waits for a store that is down; refused, or behind a different stored verdict, the job fails and says so", async () => {
+  const saved = { unstored: { projectId: P, headSha: HEAD, round: 0, verdict: PASS } };
+  const ended = async () => { const h = harness(); await h.store.finishRun("run-1", "cancelled", 0); return h; };
+  const down = await ended();
+  down.deps.run.record = async () => { throw new Error("db down"); };
+  down.deps.run.verdictAt = async () => { throw new Error("db down"); };
+  assert.equal((await handleReviewJob(down.deps, makeJob({ saved }))).reason, "review-store_failed");
+
+  const other = await ended();
+  const theirs = { ...PASS, verdict: "CHANGES_REQUESTED" };
+  other.stored.set(`${HEAD}#0`, theirs);
+  await assert.rejects(handleReviewJob(other.deps, makeJob({ saved })), unrecoverable);
+  assert.equal(other.stored.get(`${HEAD}#0`), theirs);
+  assert.match(other.feed[0].title, /Paid review verdict not stored/);
+
+  const invalid = await ended();
+  invalid.deps.run.record = async () => { throw Object.assign(new Error("x"), { code: "review-verdict-invalid" }); };
+  await assert.rejects(handleReviewJob(invalid.deps, makeJob({ saved })), unrecoverable);
+  assert.equal(invalid.feed.length, 1);
+
+  const lostReply = await ended();
+  lostReply.stored.set(`${HEAD}#0`, structuredClone(PASS));
+  assert.equal((await handleReviewJob(lostReply.deps, makeJob({ saved }))).status, "recovered");
 });
 
 test("a verdict that cannot be saved with the job is said in the feed at once", async () => {
@@ -187,7 +243,8 @@ test("a verdict that cannot be saved with the job is said in the feed at once", 
   const append = h.store.appendEvent.bind(h.store);
   h.store.appendEvent = async (e) => { if (h.calls.length > 0) throw new Error("db down"); return append(e); };
   h.deps.run.record = async () => { throw new Error("db down"); };
-  h.deps.saveResult = async () => { throw new Error("redis down"); };
+  h.deps.run.verdictAt = async () => { throw new Error("db down"); };
+  h.deps.save = async () => { throw new Error("redis down"); };
   assert.equal((await handleReviewJob(h.deps, makeJob())).status, "deferred");
   assert.match(h.feed[0].title, /Paid review verdict at risk/);
 });
@@ -216,16 +273,22 @@ test("a job that contradicts itself is refused before any call and its unstarted
     const h = harness();
     await assert.rejects(handleReviewJob(h.deps, job), unrecoverable);
     assert.deepEqual([h.status(), h.calls.length, h.feed.length], ["failed", 0, 1]);
-    assert.match(h.feed[0].body, /Nothing was spent/);
+    assert.match(h.feed[0].body, /nothing was spent/);
   }
   const foreign = harness({ project: OTHER });
   await assert.rejects(handleReviewJob(foreign.deps, makeJob({ jobKey: "0".repeat(64) })), unrecoverable);
   assert.equal(foreign.status(), "queued");
+  // A bad PR number still ends its own unstarted run.
+  const nr = harness();
+  await assert.rejects(handleReviewJob(nr.deps, { ...makeJob(), req: { ...makeJob().req, prNumber: "7" } }), unrecoverable);
+  assert.deepEqual([nr.status(), nr.feed.length], ["failed", 1]);
   // A run that already started belongs to the job that started it.
   const started = harness();
   await started.store.appendEvent({ runId: "run-1", seq: 1, ts: Date.now(), type: "status", payload: { status: "review-calling" } });
   await assert.rejects(handleReviewJob(started.deps, makeJob({ jobKey: "0".repeat(64) })), unrecoverable);
   assert.equal(started.status(), "queued");
+  assert.match(started.feed[0].body, /already started/);
+  assert.doesNotMatch(started.feed[0].body, /nothing was spent/i);
   // A good job that names another project's run ends for good and leaves that run alone.
   const mismatch = harness({ project: OTHER });
   await assert.rejects(handleReviewJob(mismatch.deps, makeJob()), unrecoverable);
