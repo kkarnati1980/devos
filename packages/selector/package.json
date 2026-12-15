@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "DevOS standard selector core (S5-a): the selection.md format and the mid-build signal detector. No IO, no model call.",
+  "description": "DevOS standard selector core (S5): the selection.md format, the mid-build signal detector, the challenge loop and its driver over a model port.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
@@ -16,6 +16,9 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "tsc -p tsconfig.json && node --test \"test/*.test.mjs\""
+  },
+  "dependencies": {
+    "@devos/review": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^22.7.0",
