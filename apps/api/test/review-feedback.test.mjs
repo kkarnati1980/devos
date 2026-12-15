@@ -215,11 +215,13 @@ test("syncReviewCards follows the driver's rule when two cards share a target: t
     [card("a", "rejected", 60_000), card("b", "approved", 1000), "fix"],
     [card("a", "approved", 60_000), card("b", "pending", 1000), null],
     [card("a", "approved", 1000), card("b", "rejected", 1000), "dismiss"],
+    // Another project's card on the same target never decides.
+    [card("a", "approved", 60_000), { ...card("foreign", "rejected", 1000), projectId: "22222222-2222-4222-8222-222222222222" }, "fix"],
   ]) {
-    const list = async (f) => (f.action === DISPUTE_CARD_ACTION ? [newer, older].filter((c) => !f.status || c.status === f.status) : []);
+    const list = async (f) => (f.action === DISPUTE_CARD_ACTION ? [newer, older].filter((c) => (!f.status || c.status === f.status) && (!f.projectId || c.projectId === f.projectId)) : []);
     const { deps, appended } = feedback(list, { now: () => now });
     const r = await syncReviewCards(deps);
-    assert.deepEqual(r.failed, []);
+    assert.deepEqual(r.failed, newer.id === "foreign" ? [{ id: "foreign", code: "review-feedback-bad_target" }] : []);
     assert.deepEqual([...new Set(appended.map((k) => JSON.parse(k)[1].decision))], want ? [want] : [], `${older.status} then ${newer.status}`);
     assert.equal(r.recorded, want ? 1 : 0);
   }

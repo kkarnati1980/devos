@@ -138,7 +138,7 @@ export async function syncReviewCards(deps: ReviewFeedbackDeps): Promise<SyncRes
             try {
               // The driver's own rule for one target (its newest card decides), never this card's status alone: the log
               // is append-only, so an older card's answer written first would be final.
-              const answer = await cardDecision(deps, action, card.target);
+              const answer = await cardDecision(deps, t.pr.projectId, action, card.target);
               if (answer === "approved" || answer === "rejected") {
                 const r = await deps.log.append(t.pr, { kind: "kk_decision", round: t.round, finding: t.finding, decision: answer === "approved" ? "fix" : "dismiss" });
                 if (r === "inserted") out.recorded++; else out.existing++;

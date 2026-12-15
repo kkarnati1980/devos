@@ -80,9 +80,9 @@ export type CardOutcome = "raised" | "existing" | { failed: string };
 /** At most this many tie-break attempts per ruled round: the first, plus one per card KK approves (each is paid). */
 export const MAX_TIEBREAK_ATTEMPTS = 3;
 
-/** KK's answer on the card for (action, target): the newest card that did not expire, or null when there is none. */
-export async function cardDecision(deps: { cards: Pick<DriverDeps["cards"], "list"> }, action: string, target: string): Promise<"pending" | "approved" | "rejected" | null> {
-  const found = await deps.cards.list({ action, target, limit: 50 });
+/** KK's answer on this project's card for (action, target): the newest card that did not expire, or null when there is none. */
+export async function cardDecision(deps: { cards: Pick<DriverDeps["cards"], "list"> }, projectId: string, action: string, target: string): Promise<"pending" | "approved" | "rejected" | null> {
+  const found = await deps.cards.list({ projectId, action, target, limit: 50 });
   const items = (Array.isArray(found) ? found : found.items).filter((c) => c.status !== "expired");
   if (items.length === 0) return null;
   // Pre-review r3 L3: the newest card decides; on a tie the answer that spends nothing (rejected) wins.
@@ -103,8 +103,8 @@ export function tieBreakFailedTarget(pr: PrRef, roundSha: string, roundIndex: nu
  * Raises one card for (action, target) unless KK already has one: a pending, approved or rejected card counts; an
  * expired card (KK never decided) does not, so the question is asked again. A refused raise is reported, never thrown.
  */
-async function ensureCard(deps: DriverDeps, input: CardInput): Promise<CardOutcome> {
-  const found = await deps.cards.list({ action: input.action, target: input.target, limit: 50 });
+async function ensureCard(deps: DriverDeps, input: CardInput & { projectId: string }): Promise<CardOutcome> {
+  const found = await deps.cards.list({ projectId: input.projectId, action: input.action, target: input.target, limit: 50 });
   const items = Array.isArray(found) ? found : found.items;
   if (items.some((c) => c.status !== "expired")) return "existing";
   try {
@@ -208,7 +208,7 @@ export async function advance(deps: DriverDeps, prIn: PrRef): Promise<AdvanceRes
       const attempt = req.tieBreak.attempt ?? 1;
       const target = tieBreakFailedTarget(pr, req.head, req.tieBreak.round, attempt);
       if (attempt >= MAX_TIEBREAK_ATTEMPTS) return { step, enqueued: false, jobKey, blocked: "attempts_exhausted" };
-      const decided = await cardDecision(deps, TIEBREAK_FAILED_ACTION, target);
+      const decided = await cardDecision(deps, pr.projectId, TIEBREAK_FAILED_ACTION, target);
       if (decided === "rejected") return { step, enqueued: false, jobKey, blocked: "kk_rejected" };
       if (decided === "approved") {
         req.tieBreak = { ...req.tieBreak, attempt: attempt + 1 };
@@ -247,7 +247,7 @@ export async function advance(deps: DriverDeps, prIn: PrRef): Promise<AdvanceRes
     const failed: { finding: string; code: string }[] = [];
     for (const finding of findings) {
       const target = disputeTarget(pr, roundSha, tb.round, finding);
-      const answer = await cardDecision(deps, DISPUTE_CARD_ACTION, target);
+      const answer = await cardDecision(deps, pr.projectId, DISPUTE_CARD_ACTION, target);
       if (answer === "approved" || answer === "rejected") {
         // KK answered but the log does not show it yet (the sweep has not run, or missed the card): write it here.
         try {
