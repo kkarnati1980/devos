@@ -280,6 +280,9 @@ importers:
       '@devos/review':
         specifier: workspace:*
         version: link:../review
+      '@devos/sandbox':
+        specifier: workspace:*
+        version: link:../sandbox
     devDependencies:
       '@types/node':
         specifier: ^22.7.0
