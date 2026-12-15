@@ -27,6 +27,8 @@ const TABLES = [
   "runner_watchdog_state",
   // M3.4-c2-b-2b-1 (docs/modules/M3.4.md)
   "review_log",
+  // M3.5-c2 (docs/modules/M3.5.md)
+  "release_merge", "release_plan",
 ];
 
 // Unique keys the contract names (table -> column lists).
@@ -55,6 +57,9 @@ const UNIQUES = {
   project_decision: [["approval_id", "item_id"], ["comment_id", "item_id"]],
   card_batch: [["project_id", "ist_day"]],
   runner_watchdog_state: [["name"]],
+  release_merge: [["project_id"]], // partial: the open one
+  release_plan: [["commit_id"]],
+  deploy: [["project_id", "environment"]], // partial: the running one
   mechanism_flag: [["role", "mechanism"]],
   review_log: [["project_id", "pr_number", "kind", "round", "finding"], ["job_key"], ["run_id"]],
 };
@@ -74,6 +79,7 @@ const CHECKS = [
   "queued_question_values_valid", "card_batch_ist_day_valid", "card_batch_state_valid", "card_batch_steps_valid",
   "review_log_pr_number_check", "review_log_round_check", "review_log_kind_check", "review_log_run_check", "review_log_run_null_check",
   "review_log_job_key_check", "review_log_finding_check", "review_log_payload_check",
+  "release_merge_status_valid", "release_merge_closed_with_status", "release_merge_from_sha_valid", "release_plan_plan_size",
 ];
 const TRIGGERS = [
   "requirements_doc_one_approved", "vault_secret_global_unique", "deploy_requires_pass",
@@ -85,6 +91,7 @@ const TRIGGERS = [
   "milestone_gate_approved", "approval_keeps_closed_gate",
   "capability_envelope_no_delete", "capability_envelope_no_truncate",
   "review_log_no_update", "review_log_no_delete", "review_log_no_truncate",
+  "release_merge_guard", "release_plan_immutable", "release_plan_no_delete",
 ];
 
 test("AT4 every contract table exists, and no others", async () => {
