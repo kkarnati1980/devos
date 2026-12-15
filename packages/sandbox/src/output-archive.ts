@@ -104,9 +104,9 @@ export class OutputArchive {
       for (let i = all.indexOf(0x0a, counted); i !== -1 && i < start; i = all.indexOf(0x0a, i + 1)) line++;
       counted = start;
       const cut = end - start > MAX_LINE;
-      // A cut starts and ends between characters: it never falls on a UTF-8 continuation byte (at most 3 in a row).
+      // A cut starts and ends between characters, and moves inwards, so it never loses the match: it never falls on a UTF-8 continuation byte (at most 3 in a row).
       const edge = (i: number, step: number): number => { for (let n = 0; n < 3 && i > start && i < end && ((all[i] as number) & 0xc0) === 0x80; n++) i += step; return i; };
-      const from = cut ? edge(Math.max(start, Math.min(at, end - MAX_LINE)), -1) : start;
+      const from = cut ? edge(Math.max(start, Math.min(at, end - MAX_LINE)), 1) : start;
       const to = cut ? edge(Math.min(end, from + MAX_LINE), -1) : end;
       matches.push({ offset: start, line, bytes: end - start, at, cut, text: all.subarray(from, to).toString("utf8") });
       at = nl === -1 ? -1 : all.indexOf(want, end + 1);

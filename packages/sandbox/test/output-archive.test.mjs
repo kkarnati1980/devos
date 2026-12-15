@@ -88,8 +88,12 @@ test("AT13: grep returns the matching lines with their byte offsets", () => with
   assert.deepEqual([l.offset, l.line, l.at, l.bytes, l.cut], [6, 2, 180_006, 240_013, true]);
   assert.equal(a.page(long.handle, l.at, 6).data.toString(), "NEEDLE");
   assert.ok(l.text.startsWith("NEEDLE本") && Buffer.byteLength(l.text) <= 500 && !l.text.includes("\ufffd"));
-  const [e] = a.grep(long.handle, "exit 1").matches;
-  assert.ok(e.cut && e.text.endsWith("本 exit 1") && !e.text.includes("\ufffd"), "a match near the end keeps the text before it");
+  // A match near the end keeps the text before it, wherever the cut falls in a character.
+  for (const pad of ["", "a", "ab", "abc"]) {
+    const near = a.put(Buffer.from(`${"日".repeat(9000)}${pad} exit 1`));
+    const [e] = a.grep(near.handle, "exit 1").matches;
+    assert.ok(e.cut && e.text.endsWith(`日${pad} exit 1`) && Buffer.byteLength(e.text) <= 500 && !e.text.includes("\ufffd"), `pad ${pad.length}: ${e.text.slice(-12)}`);
+  }
 }));
 
 const out = Buffer.from(`START ${"日本 line\n".repeat(2000)}END 😀`);
