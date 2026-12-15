@@ -47,7 +47,9 @@ export interface ReleaseProject {
   /** Modules merged by earlier plans first (M3.2's `done`), then this plan's, in plan order (M3.2 `planModules`). */
   modules: readonly ReleaseModule[];
   evidence(sha: string): Results;
-  /** The newest preview deploy. `attempts`: how often that commit was submitted, over all its deploys (decision 7). */
+  /** The merge stored before `main` is moved, and cleared with its outcome (decision 12). */
+  merging: { module: string; sha: string } | null;
+  /** The newest preview deploy. `attempts`: submissions of that commit, over all its deploys, since the last grant. */
   preview: { sha: string; status: "running" | "succeeded" | "failed"; attempts: number } | null;
 }
 
@@ -55,7 +57,7 @@ export type Step =
   | { step: "idle" }
   | { step: "wait"; for: ProofName | "preview" | "module"; sha: string }
   | { step: "deploy"; sha: string }
-  | { step: "fix"; module: string; sha: string; reason: ProofName | "preview" }
+  | { step: "fix"; module: string; sha: string; reason: ProofName | "preview" | "no_commit" }
   | { step: "update"; module: string; head: string }
   | { step: "test" | "readiness" | "review" | "merge"; module: string; sha: string };
 
@@ -73,28 +75,16 @@ function check(p: ReleaseProject): Map<string, ReleaseModule> {
     byId.set(m.id, m);
   }
   for (const m of p.modules) if (m.dependsOn.some((d) => !byId.has(d))) bad("a module depends on one that is not in the plan");
+  if (p.merging !== null && (!byId.has(p.merging.module) || !SHA.test(p.merging.sha))) bad("the open merge is not of this plan");
   return byId;
-}
-
-/** What a head that contains `main` still needs: the first proof it lacks, or the merge. */
-function prove(p: ReleaseProject, module: string, head: string): Step {
-  const r = p.evidence(head);
-  for (const [name, step] of PROOFS) {
-    if (r[name] === "none") return { step, module, sha: head };
-    if (r[name] === "running") return { step: "wait", for: name, sha: head };
-    if (r[name] !== "green") return { step: "fix", module, sha: head, reason: name };
-  }
-  return { step: "merge", module, sha: head };
 }
 
 /** The one next step of a project (contract, "Behaviour of `releaseStep`"). */
 export function releaseStep(p: ReleaseProject): Step {
   const byId = check(p);
   const sha = p.main;
-  // Decision 12: `main` was moved and the crash came before the record. Nothing else is right until that is written. Its
-  // proofs are read like any head's, so a `main` moved by hand is never recorded as merged without them.
-  const unrecorded = p.modules.find((m) => m.status === "handed_off" && m.head === sha && m.mergedSha !== sha);
-  if (unrecorded) return prove(p, unrecorded.id, sha);
+  // Decision 12: a merge that was started is finished or given up before anything else, whatever has changed since.
+  if (p.merging !== null) return { step: "merge", module: p.merging.module, sha: p.merging.sha };
   if (p.preview?.status === "running") return { step: "wait", for: "preview", sha: p.preview.sha };
 
   // The module whose commit broke preview; only it may take the turn until `main` is good again (decision 11).
@@ -105,10 +95,10 @@ export function releaseStep(p: ReleaseProject): Step {
     // `main` without all three is the template's commit (decision 1): nothing to deploy yet.
     if (PROOFS.every(([name]) => r[name] === "green")) {
       if (onPreview === null || onPreview.attempts < MAX_DEPLOY_ATTEMPTS) return { step: "deploy", sha };
-      broke = p.modules.find((m) => m.mergedSha === sha) ?? bad("a proven main commit belongs to no module");
+      broke = p.modules.find((m) => m.mergedSha === sha) ?? null;
       // Handed off again without a new commit is not a fix.
-      if (broke.status === "merged" || broke.head === sha && broke.status === "handed_off") return { step: "fix", module: broke.id, sha, reason: "preview" };
-      if (broke.status !== "handed_off") return { step: "wait", for: "module", sha };
+      if (broke?.status === "merged" || (broke?.status === "handed_off" && broke.head === sha)) return { step: "fix", module: broke.id, sha, reason: "preview" };
+      if (broke !== null && broke.status !== "handed_off") return { step: "wait", for: "module", sha };
     }
   }
 
@@ -117,6 +107,14 @@ export function releaseStep(p: ReleaseProject): Step {
   if (!turn) return { step: "idle" };
   const module = turn.id;
   const head = turn.head as string;
+  // `main`'s own commit carries nothing of this module, and its proofs are another module's.
+  if (head === sha) return { step: "fix", module, sha, reason: "no_commit" };
   if (!turn.hasMain) return { step: "update", module, head };
-  return prove(p, module, head);
+  const r = p.evidence(head);
+  for (const [name, step] of PROOFS) {
+    if (r[name] === "none") return { step, module, sha: head };
+    if (r[name] === "running") return { step: "wait", for: name, sha: head };
+    if (r[name] !== "green") return { step: "fix", module, sha: head, reason: name };
+  }
+  return { step: "merge", module, sha: head };
 }

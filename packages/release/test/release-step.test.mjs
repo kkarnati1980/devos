@@ -8,8 +8,8 @@ const CORE = sha("0"), A = sha("a"), A2 = sha("e"), B = sha("b"), C = sha("c");
 const NONE = { tests: "none", readiness: "none", review: "none" };
 const GREEN = { tests: "green", readiness: "green", review: "green" };
 const mod = (id, o = {}) => ({ id, dependsOn: [], status: "handed_off", head: A, hasMain: true, mergedSha: null, ...o });
-const project = ({ main = CORE, modules = [], results = {}, preview = null }) =>
-  ({ main, modules, preview, evidence: (s) => results[s] ?? NONE });
+const project = ({ main = CORE, modules = [], results = {}, preview = null, merging = null }) =>
+  ({ main, modules, preview, merging, evidence: (s) => results[s] ?? NONE });
 
 test("AT1: preview needs tests, review and readiness, each ok on that very commit", () => {
   const ok = { tests: { sha: A, ok: true }, review: { sha: A, ok: true }, readiness: { sha: A, ok: true } };
@@ -90,23 +90,33 @@ test("AT5: a main that failed preview twice goes back to its module, and nobody 
   assert.deepEqual(at({ status: "merged", head: A2, mergedSha: A2 }, { ...fixed, preview: { sha: A2, status: "succeeded", attempts: 1 } }), { step: "test", module: "b", sha: B });
 });
 
-test("AT5b: a merge whose record was lost in a crash is recorded first, with no second review and no wrong module", () => {
-  const a = mod("a"); // main is at its head, but its merge was never written down
-  const c = mod("c", { head: C, hasMain: false });
+test("AT5b: a started merge is finished first, whatever changed since the crash", () => {
   const z = mod("z", { status: "merged", head: B, mergedSha: B });
-  const record = { step: "merge", module: "a", sha: A };
-  const previews = [null, { sha: B, status: "succeeded", attempts: 1 }, { sha: A, status: "running", attempts: 1 },
-    { sha: A, status: "succeeded", attempts: 1 }, { sha: A, status: "failed", attempts: 2 }];
-  for (const preview of previews) {
-    for (const modules of [[a], [z, c, a]]) {
-      assert.deepEqual(releaseStep(project({ main: A, modules, preview, results: { [A]: GREEN, [B]: GREEN } })), record);
+  const c = mod("c", { head: C, hasMain: false });
+  const merging = { module: "a", sha: A };
+  const previews = [null, { sha: B, status: "succeeded", attempts: 1 }, { sha: A, status: "running", attempts: 1 }, { sha: A, status: "failed", attempts: 2 }];
+  for (const main of [A, B]) for (const preview of previews) {
+    for (const a of [{}, { status: "building" }, { status: "deadlocked" }, { head: A2 }]) {
+      const s = releaseStep(project({ main, modules: [z, c, mod("a", a)], preview, merging, results: { [A]: GREEN, [B]: GREEN } }));
+      assert.deepEqual(s, { step: "merge", module: "a", sha: A });
     }
   }
-  // Moved by hand to a head without its proofs: it is proven first, never just recorded.
-  assert.deepEqual(releaseStep(project({ main: A, modules: [z, c, a] })), { step: "test", module: "a", sha: A });
-  assert.deepEqual(releaseStep(project({ main: A, modules: [z, c, a], results: { [A]: { ...GREEN, review: "red" } } })), { step: "fix", module: "a", sha: A, reason: "review" });
-  const recorded = { ...a, status: "merged", mergedSha: A };
-  assert.deepEqual(releaseStep(project({ main: A, modules: [z, c, recorded], preview: previews[3], results: { [A]: GREEN } })), { step: "update", module: "c", head: C });
+  const recorded = mod("a", { status: "merged", mergedSha: A });
+  const next = releaseStep(project({ main: A, modules: [z, c, recorded], preview: { sha: A, status: "succeeded", attempts: 1 }, results: { [A]: GREEN } }));
+  assert.deepEqual(next, { step: "update", module: "c", head: C });
+});
+
+test("AT5c: a module handed off at main's own commit is never merged on another module's proofs", () => {
+  const a = mod("a", { status: "merged", mergedSha: A });
+  const preview = { sha: A, status: "succeeded", attempts: 1 };
+  const at = (modules, o) => releaseStep(project({ main: A, modules, preview, results: { [A]: GREEN }, ...o }));
+  const none = { step: "fix", module: "b", sha: A, reason: "no_commit" };
+  assert.deepEqual(at([a, mod("b")]), none);
+  assert.deepEqual(at([mod("b"), a]), none);
+  assert.deepEqual(at([a, mod("b", { dependsOn: ["x"] }), mod("x", { status: "building" })]), { step: "idle" });
+  assert.deepEqual(at([mod("b"), a], { preview: { ...preview, status: "failed", attempts: 2 } }), { step: "fix", module: "a", sha: A, reason: "preview" });
+  // A main moved by hand belongs to no module: nothing throws, and nothing is recorded as merged.
+  assert.deepEqual(at([mod("b")], { preview: { ...preview, status: "failed", attempts: 2 } }), none);
 });
 
 test("AT2b: a module merged by an earlier plan satisfies a dependency and owns its commit", () => {
@@ -126,5 +136,6 @@ test("a project the plan could not have made is refused", () => {
   refused({ modules: [mod("a", { mergedSha: "HEAD" })] });
   refused({ modules: [mod("a", { dependsOn: ["x"] })] });
   refused({ modules: Array.from({ length: 5501 }, (_, i) => mod(`m${i}`)) });
-  refused({ main: A, results: { [A]: GREEN }, preview: { sha: A, status: "failed", attempts: 2 } });
+  refused({ modules: [mod("a")], merging: { module: "x", sha: A } });
+  refused({ modules: [mod("a")], merging: { module: "a", sha: "HEAD" } });
 });
