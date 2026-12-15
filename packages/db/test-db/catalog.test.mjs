@@ -42,6 +42,7 @@ const UNIQUES = {
   checkpoint: [["run_id", "seq"]],
   commit: [["project_id", "sha"]],
   review_verdict: [["commit_id", "round"]],
+  test_evidence: [["commit_id", "test_id"]],
   resource: [["provider", "kind", "external_id"]],
   role_model: [["role"]],
   notification_channel: [["kind"]],
@@ -80,6 +81,8 @@ const CHECKS = [
   "release_merge_status_valid", "release_merge_closed_with_status", "release_merge_from_sha_valid", "release_plan_plan_size",
   "review_log_pr_number_check", "review_log_round_check", "review_log_kind_check", "review_log_run_check", "review_log_run_null_check",
   "review_log_job_key_check", "review_log_finding_check", "review_log_payload_check",
+  // M3.3-c1 (docs/modules/M3.3.md)
+  "test_evidence_exit_code_known", "test_evidence_tester_row",
 ];
 const TRIGGERS = [
   "requirements_doc_one_approved", "vault_secret_global_unique", "deploy_requires_pass",
@@ -94,6 +97,8 @@ const TRIGGERS = [
   "release_plan_immutable", "release_plan_no_delete", "release_plan_no_truncate",
   "requirements_doc_content_fixed",
   "review_log_no_update", "review_log_no_delete", "review_log_no_truncate",
+  // M3.3-c1 (docs/modules/M3.3.md)
+  "test_evidence_tester_immutable", "test_evidence_tester_no_delete", "test_evidence_no_truncate",
 ];
 
 test("AT4 every contract table exists, and no others", async () => {
