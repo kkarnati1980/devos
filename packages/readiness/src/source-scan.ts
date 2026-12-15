@@ -131,23 +131,25 @@ async function notAsStored(src: SourceInput, files: Entry[]): Promise<Finding[]>
  * Private keys, by DevOS's own rule, beside gitleaks's. Gitleaks reads from a BEGIN line to the next END or BEGIN line and
  * drops what it read when the word "false" is in it, so a line of code before a key could hide the key. Here each BEGIN
  * line is judged by what follows it up to the next BEGIN or END: a run of 40 base64 characters, which every line but the
- * last of a key has, also when the key is written as a string. Returns the line of each.
+ * last of a key has, also when the key is written as a string. The run begins within 400 characters (an encrypted or a PGP
+ * key has some lines of its own first), so a library that holds both a marker and the base64 alphabet is no key.
  */
-function privateKeys(bytes: Buffer): number[] {
+export function privateKeys(bytes: Buffer): { line: number; text: string }[] {
   if (!bytes.includes("PRIVATE KEY")) return [];
   const s = bytes.toString("latin1");
-  const lines: number[] = [];
+  const keys: { line: number; text: string }[] = [];
   let line = 1, counted = 0;
   for (const m of s.matchAll(/-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----/gi)) {
     const from = m.index + m[0].length;
     const next = /-----(?:BEGIN|END)/gi;
     next.lastIndex = from;
     const end = next.exec(s)?.index;
-    if (end === undefined || !/[A-Za-z0-9+/=]{40}/.test(s.slice(from, end))) continue;
+    if (end === undefined || !/[A-Za-z0-9+/=]{40}/.test(s.slice(from, Math.min(end, from + 440)))) continue;
     for (; counted < m.index; counted++) if (s.charCodeAt(counted) === 10) line += 1;
-    lines.push(line);
+    // As gitleaks gives it: with the whole END line.
+    keys.push({ line, text: s.slice(m.index, end) + (/^-----END[ A-Z0-9_-]{0,100}-----/i.exec(s.slice(end, end + 120))?.[0] ?? "") });
   }
-  return lines;
+  return keys;
 }
 
 /** The few endings that some of gitleaks's rules ask for; none of them is on its list of paths to skip. */
@@ -182,7 +184,7 @@ export async function secretScan(src: SourceInput, gitleaks: string): Promise<Sc
     const inTime = deadline(src);
     const count = await eachBlob(src, [...names.keys()], (id, bytes) => {
       const endings = endingsOf(id);
-      const found = privateKeys(bytes);
+      const found = privateKeys(bytes).map((k) => k.line);
       if (found.length > 0) keys.set(id, found);
       const lines: number[] = [];
       for (let from = 0, line = 1; ; from += STEP) {

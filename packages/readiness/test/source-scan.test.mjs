@@ -132,6 +132,10 @@ test("AT7: no text before a private key hides it, and a key written as a string 
   // Words and code between two markers are no key. (With "false" in them gitleaks says nothing, so this is the own rule.)
   const words = `${begin} is false here and then follows the base64 text of the key and it ends with -----END ${"PRIVATE"} KEY-----\nconst body = pem.replace("${begin}", false).replace(/\\s+/g, "").slice(0, -24);\n// -----END ${"PRIVATE"} KEY-----\n`;
   assert.deepEqual((await secrets(project({ steps: [(s) => s.put("README.md", words)] }))).findings, []);
+  const library = `const head = "${begin}"; // false\n${"let a = b(c, 1);\n".repeat(30)}const abc = "${"ABCDEFGHIJKLMNOPQRSTUVWXYZ"}${"abcdefghijklmnopqrstuvwxyz"}0123456789+/";\nconst foot = "-----END ${"PRIVATE"} KEY-----";\n`;
+  assert.deepEqual((await secrets(project({ steps: [(s) => s.put("src/pem.mjs", library)] }))).findings, []);
+  const locked = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem", cipher: "aes-256-cbc", passphrase: "x" });
+  assert.equal((await secrets(project({ steps: [(s) => s.put("src/k.mjs", `// ${begin} false\n${locked}`)] }))).ok, false);
 });
 
 test("what a scan writes is bounded before it writes: a small clone can hold far more than its size", async () => {
