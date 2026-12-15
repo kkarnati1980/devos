@@ -47,7 +47,7 @@ export interface RunQueueOptions {
 }
 
 /** Reject after `ms` (the Redis call itself is abandoned; ioredis keeps the socket). */
-function deadline<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+export function deadline<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   let t: NodeJS.Timeout;
   return Promise.race([
     p.finally(() => clearTimeout(t)),
