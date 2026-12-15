@@ -7,8 +7,8 @@ const sha = (c) => c.repeat(40);
 const CORE = sha("0"), A = sha("a"), A2 = sha("e"), B = sha("b"), C = sha("c");
 const NONE = { tests: "none", readiness: "none", review: "none" };
 const GREEN = { tests: "green", readiness: "green", review: "green" };
-const mod = (id, o = {}) => ({ id, dependsOn: [], status: "handed_off", head: A, hasMain: true, ...o });
-const project = ({ main = { sha: CORE, module: null }, modules = [], results = {}, preview = null }) =>
+const mod = (id, o = {}) => ({ id, dependsOn: [], status: "handed_off", head: A, hasMain: true, mergedSha: null, ...o });
+const project = ({ main = CORE, modules = [], results = {}, preview = null }) =>
   ({ main, modules, preview, evidence: (s) => results[s] ?? NONE });
 
 test("AT1: preview needs tests, review and readiness, each ok on that very commit", () => {
@@ -58,8 +58,8 @@ test("AT3: main goes in first, then tests, readiness and review, and only a head
 });
 
 test("AT4: a proven main goes to preview before any module gets the turn; the template's commit never does", () => {
-  const modules = [mod("a", { status: "merged" }), mod("b", { head: B })];
-  const main = { sha: A, module: "a" };
+  const modules = [mod("a", { status: "merged", mergedSha: A }), mod("b", { head: B })];
+  const main = A;
   const at = (preview, r = GREEN) => releaseStep(project({ main, modules, preview, results: { [A]: r } }));
   assert.deepEqual(at(null), { step: "deploy", sha: A });
   assert.deepEqual(at({ sha: CORE, status: "succeeded", attempts: 1 }), { step: "deploy", sha: A });
@@ -76,27 +76,55 @@ test("AT4: a proven main goes to preview before any module gets the turn; the te
 test("AT5: a main that failed preview twice goes back to its module, and nobody else gets the turn until it is fixed", () => {
   const b = mod("b", { head: B });
   const failed = { sha: A, status: "failed", attempts: 2 };
-  const main = { sha: A, module: "a" };
-  const at = (a, o = {}) => releaseStep(project({ main, modules: [b, mod("a", a)], preview: failed, results: { [A]: GREEN }, ...o }));
+  const main = A;
+  const at = (a, o = {}) => releaseStep(project({ main, modules: [b, mod("a", { mergedSha: A, ...a })], preview: failed, results: { [A]: GREEN }, ...o }));
   assert.deepEqual(at({ status: "merged" }), { step: "fix", module: "a", sha: A, reason: "preview" });
+  assert.deepEqual(at({}), { step: "fix", module: "a", sha: A, reason: "preview" }); // handed off again, same commit
   assert.deepEqual(at({ status: "building" }), { step: "wait", for: "module", sha: A });
   assert.deepEqual(at({ status: "deadlocked" }), { step: "wait", for: "module", sha: A });
   assert.deepEqual(at({ head: A2 }), { step: "test", module: "a", sha: A2 });
   assert.deepEqual(at({ head: A2 }, { results: { [A]: GREEN, [A2]: GREEN } }), { step: "merge", module: "a", sha: A2 });
   // The fix is on main: it is deployed, and only then does b get its turn.
-  const fixed = { main: { sha: A2, module: "a" }, results: { [A2]: GREEN } };
-  assert.deepEqual(at({ status: "merged", head: A2 }, fixed), { step: "deploy", sha: A2 });
-  assert.deepEqual(at({ status: "merged", head: A2 }, { ...fixed, preview: { sha: A2, status: "succeeded", attempts: 1 } }), { step: "test", module: "b", sha: B });
+  const fixed = { main: A2, results: { [A2]: GREEN } };
+  assert.deepEqual(at({ status: "merged", head: A2, mergedSha: A2 }, fixed), { step: "deploy", sha: A2 });
+  assert.deepEqual(at({ status: "merged", head: A2, mergedSha: A2 }, { ...fixed, preview: { sha: A2, status: "succeeded", attempts: 1 } }), { step: "test", module: "b", sha: B });
+});
+
+test("AT5b: a merge whose record was lost in a crash is recorded first, with no second review and no wrong module", () => {
+  const a = mod("a"); // main is at its head, but its merge was never written down
+  const c = mod("c", { head: C, hasMain: false });
+  const z = mod("z", { status: "merged", head: B, mergedSha: B });
+  const record = { step: "merge", module: "a", sha: A };
+  const previews = [null, { sha: B, status: "succeeded", attempts: 1 }, { sha: A, status: "running", attempts: 1 },
+    { sha: A, status: "succeeded", attempts: 1 }, { sha: A, status: "failed", attempts: 2 }];
+  for (const preview of previews) {
+    for (const modules of [[a], [z, c, a]]) {
+      assert.deepEqual(releaseStep(project({ main: A, modules, preview, results: { [A]: GREEN, [B]: GREEN } })), record);
+    }
+  }
+  // Moved by hand to a head without its proofs: it is proven first, never just recorded.
+  assert.deepEqual(releaseStep(project({ main: A, modules: [z, c, a] })), { step: "test", module: "a", sha: A });
+  assert.deepEqual(releaseStep(project({ main: A, modules: [z, c, a], results: { [A]: { ...GREEN, review: "red" } } })), { step: "fix", module: "a", sha: A, reason: "review" });
+  const recorded = { ...a, status: "merged", mergedSha: A };
+  assert.deepEqual(releaseStep(project({ main: A, modules: [z, c, recorded], preview: previews[3], results: { [A]: GREEN } })), { step: "update", module: "c", head: C });
+});
+
+test("AT2b: a module merged by an earlier plan satisfies a dependency and owns its commit", () => {
+  const old = mod("old", { status: "merged", head: B, mergedSha: B });
+  const a = mod("a", { dependsOn: ["old"] });
+  const at = (preview) => releaseStep(project({ main: B, modules: [old, a], preview, results: { [B]: GREEN } }));
+  assert.deepEqual(at({ sha: B, status: "succeeded", attempts: 1 }), { step: "test", module: "a", sha: A });
+  assert.deepEqual(at({ sha: B, status: "failed", attempts: 2 }), { step: "fix", module: "old", sha: B, reason: "preview" });
 });
 
 test("a project the plan could not have made is refused", () => {
   const refused = (o) => assert.throws(() => releaseStep(project(o)), (e) => e instanceof ReleaseError && e.code === "bad_input");
-  refused({ main: { sha: "main", module: null } });
-  refused({ main: { sha: A, module: "x" } });
+  refused({ main: "main" });
   refused({ modules: [mod("a"), mod("a")] });
   refused({ modules: [mod("a", { head: null })] });
   refused({ modules: [mod("a", { head: "HEAD" })] });
+  refused({ modules: [mod("a", { mergedSha: "HEAD" })] });
   refused({ modules: [mod("a", { dependsOn: ["x"] })] });
-  refused({ modules: Array.from({ length: 501 }, (_, i) => mod(`m${i}`)) });
-  refused({ main: { sha: A, module: null }, results: { [A]: GREEN }, preview: { sha: A, status: "failed", attempts: 2 } });
+  refused({ modules: Array.from({ length: 5501 }, (_, i) => mod(`m${i}`)) });
+  refused({ main: A, results: { [A]: GREEN }, preview: { sha: A, status: "failed", attempts: 2 } });
 });

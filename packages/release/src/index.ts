@@ -7,8 +7,8 @@ export class ReleaseError extends Error {
 const bad = (message: string): never => { throw new ReleaseError("bad_input", message); };
 
 const SHA = /^[0-9a-f]{40}$/;
-/** M3.2's `planModules` takes at most this many modules. */
-const MAX_MODULES = 500;
+/** M3.2's bounds: one plan of 500 modules, and 5,000 merged before it. */
+const MAX_MODULES = 5_500;
 /** Decision 7: the same SHA is submitted at most twice. */
 export const MAX_DEPLOY_ATTEMPTS = 2;
 
@@ -35,17 +35,19 @@ export interface ReleaseModule {
   /** `building`: with its Builder, first time or for a fix. `handed_off`: its PR head is the Builder's finished work. */
   status: "building" | "handed_off" | "merged" | "deadlocked";
   head: string | null;
-  /** `main`'s commit is an ancestor of `head`. */
+  /** `main`'s commit is an ancestor of `head` (or is `head`). */
   hasMain: boolean;
+  /** The newest head of this module that a finished `merge` step recorded. It stays when the module is reopened. */
+  mergedSha: string | null;
 }
 
 export interface ReleaseProject {
-  /** `module`: whose head `main` was moved to; null for the template's own commit. */
-  main: { sha: string; module: string | null };
-  /** In plan order (M3.2 `planModules`). */
+  /** `main`'s commit, read from GitHub. */
+  main: string;
+  /** Modules merged by earlier plans first (M3.2's `done`), then this plan's, in plan order (M3.2 `planModules`). */
   modules: readonly ReleaseModule[];
   evidence(sha: string): Results;
-  /** The newest preview deploy. `attempts`: how often that commit was submitted. */
+  /** The newest preview deploy. `attempts`: how often that commit was submitted, over all its deploys (decision 7). */
   preview: { sha: string; status: "running" | "succeeded" | "failed"; attempts: number } | null;
 }
 
@@ -61,24 +63,38 @@ export type Step =
 const PROOFS: readonly [ProofName, "test" | "readiness" | "review"][] = [["tests", "test"], ["readiness", "readiness"], ["review", "review"]];
 
 function check(p: ReleaseProject): Map<string, ReleaseModule> {
-  if (!SHA.test(p.main.sha)) bad("main.sha must be 40 lower-case hex characters");
+  if (!SHA.test(p.main)) bad("main must be 40 lower-case hex characters");
   if (p.modules.length > MAX_MODULES) bad(`at most ${MAX_MODULES} modules`);
   const byId = new Map<string, ReleaseModule>();
   for (const m of p.modules) {
     if (byId.has(m.id)) bad("a module is listed twice");
-    if (m.head !== null && !SHA.test(m.head)) bad("a module head must be 40 lower-case hex characters");
+    if ([m.head, m.mergedSha].some((s) => s !== null && !SHA.test(s))) bad("a module's commits must be 40 lower-case hex characters");
     if (m.status === "handed_off" && m.head === null) bad("a handed-off module has no head");
     byId.set(m.id, m);
   }
   for (const m of p.modules) if (m.dependsOn.some((d) => !byId.has(d))) bad("a module depends on one that is not in the plan");
-  if (p.main.module !== null && !byId.has(p.main.module)) bad("main.module is not in the plan");
   return byId;
+}
+
+/** What a head that contains `main` still needs: the first proof it lacks, or the merge. */
+function prove(p: ReleaseProject, module: string, head: string): Step {
+  const r = p.evidence(head);
+  for (const [name, step] of PROOFS) {
+    if (r[name] === "none") return { step, module, sha: head };
+    if (r[name] === "running") return { step: "wait", for: name, sha: head };
+    if (r[name] !== "green") return { step: "fix", module, sha: head, reason: name };
+  }
+  return { step: "merge", module, sha: head };
 }
 
 /** The one next step of a project (contract, "Behaviour of `releaseStep`"). */
 export function releaseStep(p: ReleaseProject): Step {
   const byId = check(p);
-  const { sha } = p.main;
+  const sha = p.main;
+  // Decision 12: `main` was moved and the crash came before the record. Nothing else is right until that is written. Its
+  // proofs are read like any head's, so a `main` moved by hand is never recorded as merged without them.
+  const unrecorded = p.modules.find((m) => m.status === "handed_off" && m.head === sha && m.mergedSha !== sha);
+  if (unrecorded) return prove(p, unrecorded.id, sha);
   if (p.preview?.status === "running") return { step: "wait", for: "preview", sha: p.preview.sha };
 
   // The module whose commit broke preview; only it may take the turn until `main` is good again (decision 11).
@@ -89,9 +105,9 @@ export function releaseStep(p: ReleaseProject): Step {
     // `main` without all three is the template's commit (decision 1): nothing to deploy yet.
     if (PROOFS.every(([name]) => r[name] === "green")) {
       if (onPreview === null || onPreview.attempts < MAX_DEPLOY_ATTEMPTS) return { step: "deploy", sha };
-      if (p.main.module === null) return bad("a proven main commit names no module");
-      broke = byId.get(p.main.module) as ReleaseModule;
-      if (broke.status === "merged") return { step: "fix", module: broke.id, sha, reason: "preview" };
+      broke = p.modules.find((m) => m.mergedSha === sha) ?? bad("a proven main commit belongs to no module");
+      // Handed off again without a new commit is not a fix.
+      if (broke.status === "merged" || broke.head === sha && broke.status === "handed_off") return { step: "fix", module: broke.id, sha, reason: "preview" };
       if (broke.status !== "handed_off") return { step: "wait", for: "module", sha };
     }
   }
@@ -102,11 +118,5 @@ export function releaseStep(p: ReleaseProject): Step {
   const module = turn.id;
   const head = turn.head as string;
   if (!turn.hasMain) return { step: "update", module, head };
-  const r = p.evidence(head);
-  for (const [name, step] of PROOFS) {
-    if (r[name] === "none") return { step, module, sha: head };
-    if (r[name] === "running") return { step: "wait", for: name, sha: head };
-    if (r[name] !== "green") return { step: "fix", module, sha: head, reason: name };
-  }
-  return { step: "merge", module, sha: head };
+  return prove(p, module, head);
 }
