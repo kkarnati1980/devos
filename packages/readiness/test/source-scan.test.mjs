@@ -1,0 +1,128 @@
+// S6-b-1 acceptance tests AT6 (F1-1, F2-1), AT7 and AT8 (docs/modules/S6.md): real git, the gitleaks that CI pins, and
+// projects made by S3's `apply`.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, before, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { install } from "../../../scripts/security/install-gitleaks.mjs";
+import { apply } from "../../../scripts/template/apply.mjs";
+import { floorCheck } from "../../../scripts/template/floor-check.mjs";
+import { rawClientScan, secretScan, templateTests } from "../dist/source-scan.js";
+
+const TEMPLATE = fileURLToPath(new URL("../../../templates/golden-path", import.meta.url));
+// Built at run time, so the repo's own secret scan never meets it (decision 0024).
+const letters = (n, seed) => Array.from({ length: n }, (_, i) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[(seed * (i + 3) * 7 + i * i) % 32]).join("");
+const SECRET = `${"AK"}${"IA"}${letters(16, 5)}`;
+const LINE = `const k = "${SECRET}";\n`;
+
+const root = mkdtempSync(join(tmpdir(), "s6b-"));
+after(() => rmSync(root, { recursive: true, force: true }));
+let gitleaks;
+before(async () => { gitleaks = await install(); });
+
+let n = 0;
+/** A project from the template; `steps` change it, one commit each. Returns a bare clone and the newest commit. */
+function project({ select = [], steps = [] } = {}) {
+  const dir = join(root, `p${n += 1}`), bare = `${dir}.git`;
+  const r = apply({ out: dir, select, sha: "test" });
+  assert.equal(r.code, 0, r.error);
+  const git = (...a) => execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", ...a], { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const commit = () => { git("add", "-A", "-f"); if (git("diff", "--cached", "--name-only")) git("commit", "-qm", "step"); };
+  git("init", "-q", "-b", "main");
+  commit();
+  const put = (f, s) => { mkdirSync(dirname(join(dir, f)), { recursive: true }); writeFileSync(join(dir, f), s); };
+  for (const s of steps) { s({ dir, put, git, commit, drop: (f) => rmSync(join(dir, f), { recursive: true }) }); commit(); }
+  execFileSync("git", ["clone", "-q", "--bare", dir, bare], { timeout: 30_000 });
+  return { repo: bare, sha: git("rev-parse", "HEAD"), dir };
+}
+const secrets = (p) => secretScan(p, gitleaks);
+const clients = (p) => rawClientScan(p, floorCheck);
+
+test("AT6: a project made from the template passes F1-1 and F2-1", async () => {
+  const p = project({ select: ["SM-02", "SM-06", "SM-14"] });
+  assert.deepEqual(await secrets(p), { check: "F1-1", ok: true, total: 0, findings: [] });
+  assert.deepEqual(await clients(p), { check: "F2-1", ok: true, total: 0, findings: [] });
+});
+
+test("AT6: a secret in the tree fails F1-1, and so does one that an earlier commit held; neither is in the result", async () => {
+  const tree = await secrets(project({ steps: [(s) => s.put("src/pay.mjs", LINE)] }));
+  assert.equal(tree.ok, false);
+  assert.deepEqual([tree.findings[0].file, tree.findings[0].line], ["src/pay.mjs", 1]);
+  const past = await secrets(project({ steps: [(s) => s.put("src/pay.mjs", LINE), (s) => s.drop("src/pay.mjs")] }));
+  assert.equal(past.ok, false);
+  assert.match(past.findings[0].commit, /^[0-9a-f]{40}$/);
+  assert.equal(JSON.stringify([tree, past]).includes(SECRET), false);
+});
+
+test("AT7: nothing in the app's repo hides a secret from F1-1", async () => {
+  const cases = {
+    "an ignore file": [(s) => s.put("src/pay.mjs", LINE), (s) => s.put(".gitleaksignore", `${s.git("rev-parse", "HEAD")}:src/pay.mjs:aws-access-token:1\nsrc/pay.mjs:aws-access-token:1\n`)],
+    "a config file": [(s) => { s.put("src/pay.mjs", LINE); s.put(".gitleaks.toml", "[allowlist]\npaths = ['''.*''']\n"); }],
+    "an inline comment": [(s) => s.put("src/pay.mjs", LINE.replace("\n", " // gitleaks:allow\n"))],
+    "a git attribute": [(s) => { s.put("src/pay.mjs", LINE); s.put(".gitattributes", "* -diff binary\n"); }],
+    "a rename from a path the rules skip": [(s) => s.put("logo.png", LINE), (s) => { s.drop("logo.png"); s.put("src/pay.mjs", LINE); }],
+    "a merge commit": [(s) => {
+      s.git("switch", "-qc", "side"); s.put("a.txt", "a\n"); s.commit();
+      s.git("switch", "-q", "main"); s.put("b.txt", "b\n"); s.commit();
+      s.git("merge", "-q", "--no-commit", "--no-ff", "side"); s.put("src/pay.mjs", LINE); s.commit();
+    }],
+  };
+  for (const [name, steps] of Object.entries(cases)) {
+    const r = await secrets(project({ steps }));
+    assert.equal(r.ok, false, name);
+    assert.ok(r.findings.some((f) => f.file === "src/pay.mjs"), name);
+  }
+});
+
+test("AT6: a raw HTTP client fails F2-1, also in a folder that the static check takes for build output", async () => {
+  const raw = await clients(project({ steps: [(s) => s.put("src/x.mjs", 'export const x = () => fetch("http://10.0.0.1");\n')] }));
+  assert.equal(raw.ok, false);
+  assert.ok(raw.findings.every((f) => f.file === "src/x.mjs" && f.rule === "raw_http_client"));
+  for (const file of ["dist/x.mjs", "node_modules/a/x.mjs", "src/node_modules/a/x.mjs"]) {
+    const r = await clients(project({ steps: [(s) => s.put(file, "fetch(1);\n")] }));
+    assert.deepEqual(r.findings, [{ rule: "not_scanned", file, line: null, commit: null }]);
+  }
+});
+
+test("a link in the app's repo never leads the check out of the checkout", async () => {
+  const r = await clients(project({ steps: [(s) => symlinkSync("/dev/zero", join(s.dir, "src/zero.mjs"))] }));
+  assert.equal(r.ok, true);
+});
+
+test("a submodule was read by no scan, so it fails both", async () => {
+  const p = project({ steps: [(s) => { s.git("update-index", "--add", "--cacheinfo", `160000,${"c".repeat(40)},vendor/lib`); s.git("commit", "-qm", "sub"); s.git("reset", "-q", "--hard"); }] });
+  for (const r of [await secrets(p), await clients(p)]) assert.deepEqual(r.findings, [{ rule: "submodule", file: "vendor/lib", line: null, commit: null }]);
+});
+
+test("a scan that could not run is no result: a work tree, a shallow clone, a commit that is not there, a broken scanner", async () => {
+  const p = project({ steps: [(s) => s.put("a.txt", "a\n")] });
+  const refused = { name: "ReadinessError", code: "scan_failed" };
+  await assert.rejects(secrets({ ...p, repo: join(p.dir, ".git") }), refused);
+  const shallow = join(root, "shallow.git");
+  execFileSync("git", ["clone", "-q", "--bare", "--depth", "1", `file://${p.dir}`, shallow], { timeout: 30_000 });
+  await assert.rejects(secrets({ repo: shallow, sha: p.sha }), refused);
+  await assert.rejects(clients({ ...p, sha: "d".repeat(40) }), refused);
+  await assert.rejects(secretScan(p, "/bin/true"), refused);
+  await assert.rejects(secretScan(p, "/bin/false"), refused);
+  await assert.rejects(secretScan(p, join(root, "absent")), refused);
+  await assert.rejects(secrets({ ...p, sha: "main" }), { code: "bad_input" });
+});
+
+const c = (id, how = "auto") => ({ id, module: id.split("-").slice(0, id.startsWith("F") ? 1 : 2).join("-"), how });
+test("AT8: a template test counts only as the template's own bytes; the three that apps edit may differ", async () => {
+  const select = ["SM-01", "SM-06", "SM-11", "SM-14", "SM-16"];
+  const checks = [c("F1-1"), c("F2-2"), c("SM-01-L1"), c("SM-01-F1"), c("SM-06-L1"), c("SM-06-L2"), c("SM-11-L1"), c("SM-14-L1"), c("SM-16-L1")];
+  const at = (steps) => templateTests(project({ select, steps }), TEMPLATE, checks);
+  const demo = { check: "SM-11-L1", reason: "demo_unchanged" }, changed = (check) => ({ check, reason: "test_changed" });
+  assert.deepEqual(await at([]), [demo]);
+  const add = (f) => (s) => appendFileSync(join(s.dir, f), "\n");
+  const journey = "test/e2e/main-journey.e2e.mjs";
+  assert.deepEqual(await at([add(journey), add("test/sm-16-ai.test.mjs"), add("test/sm-14-deps.test.mjs")]), []);
+  assert.deepEqual(await at([add(journey), add("test/safe-fetch.test.mjs"), add("test/sm-01-validate.test.mjs")]), [changed("F2-2"), changed("SM-01-L1")]);
+  assert.deepEqual(await at([(s) => { s.drop(journey); s.drop("test/sm-06-data.test.mjs"); s.drop("test/sm-16-ai.test.mjs"); }]), [changed("SM-06-L1"), changed("SM-11-L1"), changed("SM-16-L1")]);
+  const linked = await at([add(journey), (s) => { cpSync(join(s.dir, "test/sm-01-validate.test.mjs"), join(s.dir, "copy.mjs")); s.drop("test/sm-01-validate.test.mjs"); symlinkSync("../copy.mjs", join(s.dir, "test/sm-01-validate.test.mjs")); }]);
+  assert.deepEqual(linked, [changed("SM-01-L1")]);
+});

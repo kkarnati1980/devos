@@ -2,7 +2,7 @@
 // their results prove and, as plainly, what they do not.
 
 export class ReadinessError extends Error {
-  constructor(readonly code: "bad_input", message: string) { super(message); this.name = "ReadinessError"; }
+  constructor(readonly code: "bad_input" | "scan_failed", message: string) { super(message); this.name = "ReadinessError"; }
 }
 const bad = (message: string): never => { throw new ReadinessError("bad_input", message); };
 

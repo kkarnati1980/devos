@@ -10,6 +10,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./source-scan": {
+      "types": "./dist/source-scan.d.ts",
+      "default": "./dist/source-scan.js"
     }
   },
   "scripts": {
