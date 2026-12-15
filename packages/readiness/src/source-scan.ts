@@ -77,8 +77,11 @@ async function tree(src: SourceInput): Promise<Entry[]> {
 const shown = (path: string): string => Buffer.from(path, "latin1").toString("utf8");
 
 const MAX_BATCH = 32 * 1024 * 1024;
-/** The most that one scan writes to the host's disk. A small clone can hold far more than its size. */
+/** The most that a scan itself writes to the disk. A small clone can hold far more than its size. What gitleaks takes is for the caller to limit (decision 12). */
 export const MAX_WRITTEN = 2 * 1024 ** 3;
+const BLOCK = 4_096;
+/** A file takes whole blocks, and one more for its entry. */
+const onDisk = (size: number): number => (Math.ceil(size / BLOCK) + 1) * BLOCK;
 /** Throws once `timeoutMs` is over: writing has its own deadline, like each program. */
 function deadline({ timeoutMs = TIMEOUT_MS }: SourceInput): () => void {
   const until = performance.now() + timeoutMs;
@@ -127,8 +130,8 @@ async function notAsStored(src: SourceInput, files: Entry[]): Promise<Finding[]>
 /**
  * Private keys, by DevOS's own rule, beside gitleaks's. Gitleaks reads from a BEGIN line to the next END or BEGIN line and
  * drops what it read when the word "false" is in it, so a line of code before a key could hide the key. Here each BEGIN
- * line is judged by what follows it up to the next marker: a run of 40 base64 characters, also when the key is written
- * as a string with `\\n`, quotes or pluses between its lines. Returns the line of each.
+ * line is judged by what follows it up to the next BEGIN or END: a run of 40 base64 characters, which every line but the
+ * last of a key has, also when the key is written as a string. Returns the line of each.
  */
 function privateKeys(bytes: Buffer): number[] {
   if (!bytes.includes("PRIVATE KEY")) return [];
@@ -137,10 +140,10 @@ function privateKeys(bytes: Buffer): number[] {
   let line = 1, counted = 0;
   for (const m of s.matchAll(/-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----/gi)) {
     const from = m.index + m[0].length;
-    const next = /KEY(?: BLOCK)?-----/gi;
+    const next = /-----(?:BEGIN|END)/gi;
     next.lastIndex = from;
     const end = next.exec(s)?.index;
-    if (end === undefined || !/[A-Za-z0-9/=]{40}/.test(s.slice(from, end).replace(/\\[nrt]|[\s"'`+,\\]/g, ""))) continue;
+    if (end === undefined || !/[A-Za-z0-9+/=]{40}/.test(s.slice(from, end))) continue;
     for (; counted < m.index; counted++) if (s.charCodeAt(counted) === 10) line += 1;
     lines.push(line);
   }
@@ -190,7 +193,7 @@ export async function secretScan(src: SourceInput, gitleaks: string): Promise<Sc
         for (const b of bytes.subarray(from, from + STEP)) if (b === 10) line += 1;
       }
       starts.set(id, lines);
-    }, (id, size) => (Math.ceil(Math.max(0, size - PIECE) / STEP) + 1) * (LEAD + PIECE) * endingsOf(id).size);
+    }, (id, size) => (Math.ceil(Math.max(0, size - PIECE) / STEP) + 1) * onDisk(LEAD + PIECE) * endingsOf(id).size);
     if (count === 0 && files.some((f) => f.mode !== "160000")) failed("no file of the commit was read");
     const r = await run(gitleaks, [
       "dir", blobs, "--config", config, "--gitleaks-ignore-path", none, "--ignore-gitleaks-allow", "--redact=100", "--no-banner", "--no-color",
@@ -256,7 +259,7 @@ export async function rawClientScan(src: SourceInput, floorCheck: string): Promi
         mkdirSync(dirname(to), { recursive: true });
         writeFileSync(to, bytes, { flag: "wx" });
       }
-    }, (id, size) => size * byId.get(id)!.length);
+    }, (id, size) => byId.get(id)!.reduce((sum, f) => sum + onDisk(size) + BLOCK * f.path.split("/").length, 0));
     const r = await run(process.execPath, ["--input-type=module", "-e", CHECK, work, report, floorCheck], { timeoutMs: src.timeoutMs });
     if (r.code !== 0 || !existsSync(report)) failed("floor-check did not finish");
     const { fails } = JSON.parse(readFileSync(report, "utf8")) as { fails: string[] };

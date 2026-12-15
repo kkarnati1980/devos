@@ -126,27 +126,31 @@ test("AT7: no text before a private key hides it, and a key written as a string 
   for (const text of [JSON.stringify({ false: 1, key: rsa }), lines.map((l) => `  "${l}\\n"`).join(" +\n")]) {
     assert.equal((await secrets(project({ steps: [(s) => s.put("src/k.mjs", `// ${begin} false\n${text}\n`)] }))).ok, false);
   }
-  const talk = await secrets(project({ steps: [(s) => s.put("README.md", `A key begins with ${begin} and ends with -----END ${"PRIVATE"} KEY-----, with "..." between.\n`)] }));
-  assert.ok(!talk.findings.some((f) => f.line === 1 && f.rule !== "private-key"));
+  // A marker inside the key, in a comment, ends nothing.
+  const list = `const key = [\n  "${begin}", // false KEY-----\n${lines.slice(1).map((l) => `  "${l}",`).join("\n")}\n].join("\\n");\n`;
+  assert.equal((await secrets(project({ steps: [(s) => s.put("src/k.mjs", list)] }))).ok, false);
+  // Words and code between two markers are no key. (With "false" in them gitleaks says nothing, so this is the own rule.)
+  const words = `${begin} is false here and then follows the base64 text of the key and it ends with -----END ${"PRIVATE"} KEY-----\nconst body = pem.replace("${begin}", false).replace(/\\s+/g, "").slice(0, -24);\n// -----END ${"PRIVATE"} KEY-----\n`;
+  assert.deepEqual((await secrets(project({ steps: [(s) => s.put("README.md", words)] }))).findings, []);
 });
 
 test("what a scan writes is bounded before it writes: a small clone can hold far more than its size", async () => {
   const big = "0123456789abcde\n".repeat(64 * 1024); // 1 MiB
   const tooLarge = (e) => e.code === "scan_failed" && /too large/.test(e.message);
-  // One blob under 20 names is 20 MiB as files; one version is about 3.5 MiB in pieces, and six of them 21 MiB.
+  // One blob under 20 names is a little over 20 MiB as files; one version is about 6 MiB in pieces (4 blocks each), and six of them 36 MiB.
   const names = project({ steps: [(s) => { for (let i = 0; i < 20; i += 1) s.put(`copies/${i}.txt`, big); }] });
   await assert.rejects(clients({ ...names, maxWritten: 20 * 2 ** 20 }), tooLarge);
   assert.equal((await clients({ ...names, maxWritten: 22 * 2 ** 20 })).ok, true);
   assert.equal((await secrets({ ...names, maxWritten: 22 * 2 ** 20 })).ok, true);
   const versions = project({ steps: Array.from({ length: 6 }, (_, i) => (s) => s.put("big.txt", `${i}${big}`)) });
-  await assert.rejects(secrets({ ...versions, maxWritten: 20 * 2 ** 20 }), tooLarge);
-  assert.equal((await clients({ ...versions, maxWritten: 20 * 2 ** 20 })).ok, true);
+  await assert.rejects(secrets({ ...versions, maxWritten: 30 * 2 ** 20 }), tooLarge);
+  assert.equal((await clients({ ...versions, maxWritten: 30 * 2 ** 20 })).ok, true);
   assert.ok(MAX_WRITTEN <= 2 * 1024 ** 3);
 });
 
 test("writing has a deadline of its own", async () => {
   const p = project({ steps: [(s) => s.put("big.txt", "0123456789abcde\n".repeat(4 * 1024 * 1024))] });
-  await assert.rejects(secrets({ ...p, timeoutMs: 500 }), (e) => e.code === "scan_failed" && /in time|did not finish/.test(e.message));
+  await assert.rejects(secrets({ ...p, timeoutMs: 500 }), (e) => e.code === "scan_failed" && /in time/.test(e.message));
 });
 
 test("a file that checkout would rewrite fails both scans: the bytes that were read are not the ones that are built", async () => {
