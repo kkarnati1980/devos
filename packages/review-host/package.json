@@ -14,8 +14,8 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "pnpm --filter @devos/review --filter @devos/sandbox run build && tsc -p tsconfig.json --noEmit",
-    "test": "pnpm --filter @devos/review --filter @devos/sandbox run build && tsc -p tsconfig.json && node --test \"test/*.test.mjs\""
+    "typecheck": "pnpm --filter \"@devos/review-host^...\" run build && tsc -p tsconfig.json --noEmit",
+    "test": "pnpm --filter \"@devos/review-host^...\" run build && tsc -p tsconfig.json && node --test \"test/*.test.mjs\""
   },
   "devDependencies": {
     "@types/node": "^22.7.0",
