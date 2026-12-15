@@ -23,7 +23,7 @@ export interface ImageInput {
   /** The deadline of each step (default 5 minutes). */
   timeoutMs?: number;
 }
-export interface ImageTools { gitleaks: string; /** For tests. */ docker?: string; fetch?: typeof fetch; /** Text that is read at most. */ maxText?: number }
+export interface ImageTools { gitleaks: string; /** For tests. */ docker?: string; fetch?: typeof fetch; /** Text that is read at most. */ maxText?: number; /** Bytes that one package's archive unpacks to at most. */ maxUnpacked?: number }
 /** F1-2 and F1-3. */
 export interface ImageScans { image: ScanResult; bundle: ScanResult }
 
@@ -36,6 +36,8 @@ const BATCH = 10_000;
 const MAX_TEXT = 1024 * 1024 * 1024;
 const MAX_JSON = 16 * 1024 * 1024;
 const MAX_TARBALL = 256 * 1024 * 1024;
+/** A package that unpacks to more proves nothing. */
+const MAX_UNPACKED = 2 * 1024 * 1024 * 1024;
 /** Shorter runs of printable bytes in a program hold no secret. */
 const MIN_RUN = 6;
 /** Files and links of an image, and findings that are counted: what the image holds must not fill this process. */
@@ -232,12 +234,20 @@ async function published(files: readonly Seen[], manifests: ReadonlyMap<string, 
     }
     const [algorithm = "", sum] = doc.integrity.split(" ")[0]!.split(/-(.*)/s);
     if (tarball === null || !["sha512", "sha1"].includes(algorithm) || createHash(algorithm).update(tarball).digest("base64") !== sum) continue;
-    const sums = new Map<string, string>();
-    await entries(Readable.from([tarball]).pipe(createGunzip()), async (e) => {
-      const hash = createHash("sha256");
-      for await (const c of e) hash.update(c as Buffer);
-      sums.set(e.header.name.replace(/^[^/]*\//, ""), hash.digest("hex"));
-    });
+    const sums = new Map<string, string>(), max = tools.maxUnpacked ?? MAX_UNPACKED;
+    let size = 0;
+    try {
+      await entries(Readable.from([tarball]).pipe(createGunzip()), async (e) => {
+        const hash = createHash("sha256");
+        for await (const c of e) {
+          if (deadline.aborted) failed("a package was not unpacked in time");
+          size += (c as Buffer).length;
+          if (size > max) throw new Error("too large");
+          hash.update(c as Buffer);
+        }
+        sums.set(e.header.name.replace(/^[^/]*\//, ""), hash.digest("hex"));
+      });
+    } catch (e) { if (size > max) continue; throw e; }
     for (const { inside, file } of by.get(id)!) if (sums.get(inside) === file.sha256) out.add(file);
   }
   return out;
@@ -263,6 +273,9 @@ function bundleOf(files: readonly Seen[], links: readonly { path: string; to: st
     // The index.html beside a package.json is a build tool's source.
     if (/^index\.html?$/i.test(posix.basename(p)) && !all.has(posix.join(folder, "package.json"))) pages.add(folder);
   }
+  // Prisma names the folder of its database client, which only the server runs, `client`; its schema lies in it, or it is
+  // the default one. It names the variable of the database, and is made for the app, so it is never the registry's.
+  const prisma = (folder: string): boolean => /\/client$/.test(folder) && (folder.endsWith("/node_modules/.prisma/client") || all.has(`${folder}/schema.prisma`));
   const inside = (path: string): boolean => {
     if (!path.startsWith("/")) return false; // the configuration is no file
     const parts = path.split("/").slice(1);
@@ -273,7 +286,7 @@ function bundleOf(files: readonly Seen[], links: readonly { path: string; to: st
     for (const name of parts.slice(0, -1)) {
       folder += `/${name}`;
       if (linked.has(folder)) return true;
-      if (CLIENT.test(name) && folder !== "/var/www") client = true; // there it is only where apps live
+      if (CLIENT.test(name) && folder !== "/var/www" && !prisma(folder)) client = true; // /var/www is only where apps live
       server ||= SERVER.test(name);
       page = pages.has(folder) || (ASSETS.test(name) && !server) || (page && !SERVER.test(name));
     }
@@ -302,7 +315,9 @@ function bundleOf(files: readonly Seen[], links: readonly { path: string; to: st
  * Keys that `next build` makes afresh for the image and writes into its own manifests, on the server side only. The app
  * cannot leave them out. Only these fields of these files, and only a value of the form that Next.js makes.
  */
-const NEXT_MANIFEST = /\/\.next\/(?:prerender-manifest\.json|server\/(?:server-reference-manifest\.(?:json|js)|middleware-manifest\.json)|cache\/\.(?:previewinfo|rscinfo))$/;
+const NEXT_MANIFEST = /^(?:prerender-manifest\.json|server\/(?:server-reference-manifest\.(?:json|js)|(?:.*\/)?middleware-manifest\.json)|cache\/\.(?:previewinfo|rscinfo))$/;
+/** Turbopack writes one middleware manifest for each edge entry, in the folder of its route. */
+const nextManifest = (path: string): boolean => { const at = path.lastIndexOf("/.next/"); return at >= 0 && NEXT_MANIFEST.test(path.slice(at + 7)); };
 const NEXT_FIELDS = ["encryptionKey", "previewModeId", "previewModeSigningKey", "previewModeEncryptionKey", "encryption.key",
   "__NEXT_PREVIEW_MODE_ID", "__NEXT_PREVIEW_MODE_SIGNING_KEY", "__NEXT_PREVIEW_MODE_ENCRYPTION_KEY", "NEXT_SERVER_ACTIONS_ENCRYPTION_KEY"];
 const NEXT_VALUE = /^["'\\]*([A-Za-z_.]{3,})["'\\]*\s*:\s*["'\\]*(?:[0-9a-f]{32}|[0-9a-f]{64}|[A-Za-z0-9+/]{43}=)["'\\]*$/;
@@ -373,7 +388,7 @@ export async function imageScan(input: ImageInput, tools: ImageTools): Promise<I
       const others = new Set(left.filter((h) => h.rule !== "generic-api-key" || !nextKey(h.match)).map((h) => h.rule));
       for (const f of holders[p]!) {
         const { path } = files[f]!, shows = served(path);
-        for (const rule of NEXT_MANIFEST.test(path) && !shows ? others : rules) {
+        for (const rule of nextManifest(path) && !shows ? others : rules) {
           put(secrets, rule, path);
           if (shows) put(bundle, rule, path);
         }

@@ -94,9 +94,14 @@ test("AT14: a server-only name in what the browser gets fails F1-3, and nowhere 
   const at = async (files, links) => { const r = (await scan(image(files, undefined, links))).bundle; return r.findings.map((f) => [f.rule, f.name, f.file]); };
   const hit = (f) => [["server_env_name", "DATABASE_URL", `/app/${f}`]];
   for (const f of ["public/a.js", "dist/client/a.js", "build/static/js/a.js.map", ".next/static/chunks/a.js", ".output/public/_nuxt/a.js", "server/public/a.js", ".next/server/app/page.html", ".next/static/chunks/app/server/page.js", "public/server/a.js", "dist/assets/a.js", "dist/server/public/assets/a.js", "public/node_modules/v/a.js"]) assert.deepEqual(await at({ [f]: code }), hit(f), f);
-  for (const f of ["src/db.js", "dist/server/a.js", ".next/server/app/a.js", ".next/server/app/assets/page.js", ".next/server/app/client/route.js", "dist/server/assets/db.js", "node_modules/a/index.js"]) assert.deepEqual(await at({ [f]: code, "dist/index.html": "<p>", ".next/server/app/index.html": "<p>" }), [], f);
+  for (const f of ["src/db.js", "dist/server/a.js", ".next/server/app/a.js", ".next/server/app/assets/page.js", ".next/server/app/client/route.js", "dist/server/assets/db.js", "node_modules/a/index.js", "node_modules/.prisma/client/index.js", ".next/standalone/node_modules/.prisma/client/schema.prisma"]) assert.deepEqual(await at({ [f]: code, "dist/index.html": "<p>", ".next/server/app/index.html": "<p>" }), [], f);
   assert.deepEqual(await at({ "web/index.html": "<p>", "web/a.js": code }), hit("web/a.js"));
   assert.deepEqual(await at({ "index.html": "<p>", "package.json": "{}", "src/db.js": code }), [], "a build tool's source page");
+  // Prisma's client for the server, where the app's own setting puts it; beside no schema, or in a served folder, it is one like any other.
+  assert.deepEqual(await at({ "src/generated/client/schema.prisma": code, "src/generated/client/index.js": code }), []);
+  assert.deepEqual(await at({ "src/client/a.js": code, "schema.prisma": code }), hit("src/client/a.js"));
+  assert.deepEqual(await at({ "public/client/schema.prisma": code }), hit("public/client/schema.prisma"));
+  assert.deepEqual(await at({ "node_modules/.prisma/client/index.js": code }, { "public/db": "../node_modules/.prisma/client" }), hit("node_modules/.prisma/client/index.js"));
   assert.deepEqual(await at({ "made/a.js": code }, { public: "made" }), hit("made/a.js"));
   assert.deepEqual(await at({ "made/b/a.js": code, "x/y.js": code }, { "public/l": "../one", one: "two", two: "made/b" }), hit("made/b/a.js"), "links in a row");
   assert.deepEqual(await at({ "public/a.js": "process.env.NODE_ENV; PORT; VITE_NAME; MY_DATABASE_URL; DATABASE_URL_2;\n" }), []);
@@ -122,6 +127,7 @@ test("AT14: a file that is the npm registry's own is no finding; one changed byt
     assert.deepEqual([...new Set(r.image.findings.map((f) => f.file))], [readme], pkg);
   }
   // An archive that is not the one the registry's document names proves nothing.
+  assert.equal((await scan(image(files), {}, { maxUnpacked: 1_000 })).image.ok, false, "nor does one that unpacks to too much");
   const other = async (url, o) => (url.endsWith(".tgz") ? new Response("x") : fetch(url, o));
   assert.equal((await scan(image(files), {}, { fetch: other })).image.ok, false);
   await assert.rejects(scan(image(files), {}, { fetch: async () => new Response("", { status: 503 }) }), { code: "scan_failed" });
@@ -134,10 +140,12 @@ test("AT14: the keys that Next.js makes for each build are no finding in its own
   const own = all((d, k, e) => [[`${d}/.next/prerender-manifest.json`, JSON.stringify({ version: 4, preview: k })], [`${d}/.next/server/server-reference-manifest.json`, JSON.stringify({ node: {}, encryptionKey: e }, null, 2)], [`${d}/.next/server/server-reference-manifest.js`, `self.__RSC_SERVER_MANIFEST=${JSON.stringify(JSON.stringify({ encryptionKey: e }))}`]]);
   assert.deepEqual((await scan(image(own))).image.findings, []);
   const edge = all((d, k, e) => [
-    [`${d}/.next/server/middleware-manifest.json`, JSON.stringify({ version: 3, middleware: { "/": { env: { __NEXT_PREVIEW_MODE_ID: k.previewModeId, NEXT_SERVER_ACTIONS_ENCRYPTION_KEY: e, __NEXT_PREVIEW_MODE_SIGNING_KEY: k.previewModeSigningKey, __NEXT_PREVIEW_MODE_ENCRYPTION_KEY: k.previewModeEncryptionKey } } } }, null, 2)],
+    ...["", "middleware/", "app/api/[id]/route/"].map((at) => [`${d}/.next/server/${at}middleware-manifest.json`, JSON.stringify({ version: 3, middleware: { "/": { env: { __NEXT_PREVIEW_MODE_ID: k.previewModeId, NEXT_SERVER_ACTIONS_ENCRYPTION_KEY: e, __NEXT_PREVIEW_MODE_SIGNING_KEY: k.previewModeSigningKey, __NEXT_PREVIEW_MODE_ENCRYPTION_KEY: k.previewModeEncryptionKey } } } }, null, 2)]),
     [`${d}/.next/cache/.rscinfo`, JSON.stringify({ "encryption.key": e, "encryption.expire_at": 1797337111878 })],
   ]);
   assert.deepEqual((await scan(image(edge))).image.findings, []);
+  const route = await scan(image(all((d, k) => [[`${d}/.next/server/app/a.json`, JSON.stringify({ preview: k })]])));
+  assert.ok(route.image.findings.length > 0, "another file of the same folder");
   const r = await scan(image(all((d, k, e) => [[`${d}/a.json`, JSON.stringify({ preview: k })], [`public/${d}/.next/prerender-manifest.json`, JSON.stringify({ preview: k, encryptionKey: e })]])));
   for (const part of ["/a.json", "/app/public/"]) assert.ok(r.image.findings.some((f) => f.file.includes(part)), part);
   assert.ok(r.bundle.findings.length > 0);
