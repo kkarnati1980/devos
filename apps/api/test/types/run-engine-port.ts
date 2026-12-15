@@ -11,6 +11,7 @@ same<Same<Port.RunErrorType, Real.RunErrorType>>(true);
 same<Same<Port.RunStatus, Real.RunStatus>>(true);
 same<Same<Port.ClaimResult, Real.ClaimResult>>(true);
 same<Same<Flat<Port.RunEvent>, Flat<Real.RunEvent>>>(true);
+same<Same<Flat<Port.ClaimOwner>, Flat<Real.ClaimOwner>>>(true);
 same<Same<Flat<Port.CodexPrice>, Flat<Real.CodexPrice>>>(true);
 same<Same<Flat<Port.RunRow>, Flat<Real.RunRow>>>(true);
 same<Same<Flat<Port.TurnUsage>, Flat<Real.TurnUsage>>>(true);

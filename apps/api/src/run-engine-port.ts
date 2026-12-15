@@ -11,6 +11,7 @@ export type RunStatus = "queued" | "running" | "succeeded" | "failed" | "limit_h
 export type ClaimResult = "claimed" | "stopped" | "paused" | "not_owner" | "missing";
 
 export interface RunEvent { runId: string; seq: number; ts: number; type: RunEventType; payload: Record<string, unknown> }
+export interface ClaimOwner { key: string; token: string }
 /** USD per million tokens. */
 export interface CodexPrice { input: number; cachedInput: number; output: number }
 
@@ -36,7 +37,7 @@ export interface RunStore {
   addCostOnce(row: CostRow): Promise<boolean>;
   addTelemetryOnce(runId: string, usage: TurnUsage): Promise<boolean>;
   recordErrorOnce(runId: string, type: RunErrorType, message: string, retryable: boolean, countsAsAttempt: boolean): Promise<boolean>;
-  claimSend(event: RunEvent, owner: { key: string; token: string }): Promise<ClaimResult>;
+  claimSend(event: RunEvent, owner: ClaimOwner): Promise<ClaimResult>;
   finishOpenRun(runId: string, status: RunStatus, turns: number, error?: string): Promise<boolean>;
   markRunningIfOpen(runId: string): Promise<boolean>;
   isProjectPaused(projectId: string): Promise<boolean>;
