@@ -7,12 +7,14 @@ import type { PlanEntry, TestPlan } from "./plan.js";
 import { EvidenceStoreError, type EvidenceStore } from "./store.js";
 
 /**
- * How one sandbox run ended. `ended`: the command ran and its end is known (a timeout has no exit code). `no_result`:
- * nothing is known about the code under test (the launcher was busy or unreachable, or the run was lost), so no row is
- * written: a row on a SHA is final (decision 10), and a fault of the server is not the commit's.
+ * How one sandbox run ended. `ended`: the command ran and its end is known; a timeout has no exit code, and a run
+ * that ended with a signal or a sandbox error names it, so it is never a pass (decision 4). `no_result`: nothing is known
+ * about the code under test (the launcher was busy or unreachable, the run was lost, or the port stopped it on `signal`,
+ * reason `cancelled`), so no row is written: a row on a SHA is final (decision 10). Only the port knows whether it stopped
+ * the run itself, so a test that ended on its own is `ended`, also when the job was cancelled meanwhile.
  */
 export type SandboxEnd =
-  | { kind: "ended"; exitCode: number | null; timedOut: boolean; outputRef?: string | null }
+  | { kind: "ended"; exitCode: number | null; timedOut: boolean; signal?: string | null; error?: string | null; outputRef?: string | null }
   | { kind: "no_result"; reason: string };
 
 /** Runs one test's declared command in a fresh sandbox on a fresh checkout of `sha`. */
@@ -40,13 +42,12 @@ export async function runPlan(job: { projectId: string; sha: string; plan: strin
     if (deps.signal?.aborted) return stop("cancelled");
     const end = await deps.sandbox(sha, Object.freeze(entry), deps.signal);
     if (end.kind !== "ended") return stop(end.reason);
-    // A cancelled run was ended by us, so its exit says nothing about the commit.
-    if (deps.signal?.aborted) return stop("cancelled");
-    const result = JSON.stringify({ exitCode: end.exitCode, timedOut: end.timedOut, outputRef: end.outputRef ?? null });
+    const result = JSON.stringify({ exitCode: end.exitCode, timedOut: end.timedOut, signal: end.signal ?? null, error: end.error ?? null, outputRef: end.outputRef ?? null });
     try {
       await deps.store.record(projectId, JSON.stringify(evidenceFor(sha, JSON.stringify(entry), result)));
     } catch (e) {
-      // Another delivery of the job stored this test first: its row stands (decision 6).
+      // Another delivery of the job stored this test first, and the first row stands (AT8). c2 allows one running job per
+      // commit, so two results of one test do not happen there (decision 12).
       if (!(e instanceof EvidenceStoreError) || e.code !== "evidence-exists") throw e;
     }
   }
