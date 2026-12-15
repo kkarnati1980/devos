@@ -131,7 +131,7 @@ test("AT15b a cancel that overtakes this client's own start still ends the run",
   assert.equal(l.runs.get(id(1)).state, "ended");
 });
 
-test("AT15b one client: repeated cancels share one connection, a start made during a cancel is ended too, a repeated start is refused", { timeout: 30_000 }, async (t) => {
+test("AT15b one client: repeated cancels share one connection, a repeated start is refused", { timeout: 30_000 }, async (t) => {
   let go; const gate = new Promise((r) => (go = r));
   const { seen, client } = await fake(t, (r, c) => {
     if (r.op === "cancel" && seen.length === 1) { void gate.then(() => c.end(line({ ok: true, runId: id(1) }))); return undefined; }
@@ -149,6 +149,29 @@ test("AT15b one client: repeated cancels share one connection, a start made duri
   const before = seen.length;
   await client.cancel(id(1));
   assert.equal(seen.length, before + 1, "a finished cancel is not remembered");
+});
+
+test("AT15b a start made during a cancel, which reaches the launcher after it, is ended too", { timeout: 30_000 }, async (t) => {
+  const { l, sock } = await real(t);
+  const front = tmp(t); const held = { start: null, cancel: null }; let cancels = 0;
+  await listen(t, net.createServer({ allowHalfOpen: true }, (c) => c.once("data", (d) => {
+    const go = () => { const up = net.connect(sock); up.on("error", () => {}); up.on("data", (x) => c.write(x)); up.on("end", () => c.end()); up.write(d); };
+    if (d.toString().includes('"start"')) held.start = go;
+    else if (++cancels === 1) held.cancel = go;
+    else go();
+  })), front);
+  const client = new LauncherClient(front, FAST);
+  const cancelled = client.cancel(id(1));
+  await until(() => held.cancel !== null);
+  const started = client.start(req(1));
+  await until(() => held.start !== null);
+  held.cancel();
+  await new Promise((r) => setTimeout(r, 50));
+  held.start();
+  assert.deepEqual(await started, { ok: true });
+  await cancelled;
+  assert.equal(cancels, 2);
+  assert.equal(l.runs.get(id(1)).state, "ended");
 });
 
 test("AT15b a cancel survives a launcher that is away for a while, and gives up at its limit", { timeout: 30_000 }, async (t) => {
