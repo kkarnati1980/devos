@@ -2448,3 +2448,53 @@ test("v6-2-i-b: a resumed run's refused job is logged at the run's next seq and 
   assert.equal(store.costs.length, 0);
   assert.equal(store.runs.get("run-1").status, "failed");
 });
+
+test("v6-2-i-b: a resumed run whose start cannot be read logs review-not-called after its own marker and ends unbilled", async () => {
+  const store = seeded();
+  await pausedInFlight(store, async () => VERDICT);
+  store.paused.delete(PID);
+  const load = store.loadRun.bind(store);
+  const start = store.markRunningIfOpen.bind(store);
+  let down = false;
+  store.markRunningIfOpen = async () => { down = true; throw new Error("store-down"); };
+  store.loadRun = async (id) => { if (down) throw new Error("store-down"); return load(id); };
+  let calls = 0;
+  const call = async () => { calls++; return VERDICT; };
+  const out = await runReview(deps(store, call), job());
+  assert.equal(out.status, "incomplete");
+  assert.deepEqual(statusesOf(store).slice(2), [[3, "review-calling"], [4, "review-not-called"]]);
+  // Not a pause's event: the next delivery ends the run, with no call and no charge.
+  store.markRunningIfOpen = start;
+  store.loadRun = load;
+  const next = await runReview(deps(store, call), job());
+  assert.equal(next.reason, "review-not_called");
+  assert.equal(calls + store.costs.length, 0);
+  assert.equal(store.runs.get("run-1").status, "failed");
+});
+
+test("v6-2-i-b: on a resumed run, a claim whose reply and read-back are both lost sends nothing and is not billed", async () => {
+  const store = seeded();
+  await pausedInFlight(store, async () => VERDICT);
+  store.paused.delete(PID);
+  const claim = store.claimSend.bind(store);
+  const last = store.lastEvent.bind(store);
+  let failReads = 0;
+  store.lastEvent = async (id) => { if (failReads > 0) { failReads--; throw new Error("db down"); } return last(id); };
+  store.claimSend = async (...a) => { await claim(...a); failReads = 1; throw new Error("reply lost"); };
+  let sent = 0;
+  const out = await runReview(deps(store, gated(async () => { sent++; return VERDICT; })), job());
+  assert.equal(sent, 0);
+  assert.equal(out.reason, "review-not_sent");
+  assert.deepEqual(statusesOf(store).slice(2, 5), [[3, "review-calling"], [4, SENDING], [5, "review-not_sent"]]);
+  assert.equal(store.costs.length, 0);
+});
+
+test("v6-2-i-b: the paused event is tried a second time when its first append fails", async () => {
+  const store = seeded();
+  const append = store.appendEvent.bind(store);
+  let failed = 0;
+  store.appendEvent = async (e) => { if (e.payload.paused && failed++ === 0) throw new Error("store-down"); return append(e); };
+  assert.deepEqual(await pausedInFlight(store, async () => VERDICT), { status: "paused" });
+  assert.equal(failed, 2);
+  assert.deepEqual(statusesOf(store), [[1, "review-calling"], [2, "review-not-called"]]);
+});

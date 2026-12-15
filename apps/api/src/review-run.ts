@@ -77,7 +77,7 @@ export type ReviewRunResult =
    */
   | { status: "paused" }
   /**
-   * The project lookup (`deps.slugOf`) failed before the marker: nothing written, nothing sent, the run stays queued and
+   * The project lookup (`deps.slugOf`) failed before the marker: nothing written, nothing sent, the run stays open and
    * a later delivery may try again at no cost (design note "One project identity per job", c1 v4's `lookup_failed`).
    */
   | { status: "lookup_failed" }
@@ -111,7 +111,7 @@ function copyRequest(request: unknown): Record<string, unknown> | null {
   if (Object.getOwnPropertySymbols(request).length > 0) return null;
   return Object.freeze(out);
 }
-/** The event a run writes before its one call; a run that already has events never calls again (worker crash, stall). */
+/** The event a run writes before its one call; a run whose newest event is any but a pause's `review-not-called` never calls again (worker crash, stall). */
 export const CALL_STARTED = "review-calling";
 /** The event a run writes once its verdict is stored (main path or a repeat delivery's store). */
 export const STORED = "review-stored";
@@ -443,7 +443,8 @@ async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st:
 /**
  * Runs one review call as run `runId`, with at most one call to `deps.call` over the run's whole life:
  * - Before the call it writes the `review-calling` event; a run that already has any event (a stalled or crashed worker's
- *   job delivered again, or a dead-letter retry) never calls the service: it finishes what the newest event names.
+ *   job delivered again, or a dead-letter retry) never calls the service: it finishes what the newest event names. The one
+ *   exception is a `review-not-called` event a pause left, which proves that nothing was sent (`attempt`).
  * - After the call nothing throws. The outcome event comes first (design note "The event log is the lock and the
  *   ledger"), then telemetry with the kind's tag (AT11), the cost (usage priced, or `estimateUsd` for a call that reached
  *   the service without usage), the error row and the row's end. A write that fails leaves the run open and the result
@@ -751,7 +752,7 @@ async function ownMarker(store: RunStore, runId: string, seq: number, marker: Re
 }
 
 /**
- * Appends the call's outcome at `seq` (2 after the marker, 3 after a send claim), at most twice. A failed append is read
+ * Appends the call's outcome at `seq` (right after this delivery's marker, or its send claim), at most twice. A failed append is read
  * back first: `seq` holding this very outcome means the write committed and only its reply was lost; `seq` holding
  * anything else means it is not this delivery's.
  */
