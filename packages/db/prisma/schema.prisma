@@ -754,7 +754,7 @@ model TestEvidence {
   check         CheckKind
   requirementId String?    @map("requirement_id") @db.Uuid
   command       String
-  exitCode      Int        @map("exit_code")
+  exitCode      Int?       @map("exit_code")
   passed        Boolean
   outputRef     String?    @map("output_ref")
   provenance    Provenance @default(unknown)
@@ -762,10 +762,13 @@ model TestEvidence {
   observedAt    DateTime   @default(now()) @map("observed_at") @db.Timestamptz(6)
   expiresAt     DateTime?  @map("expires_at") @db.Timestamptz(6)
   createdAt     DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  testId        String?    @map("test_id")
+  evidenceRow   String?    @map("evidence_row")
 
   commit      Commit       @relation(fields: [commitId], references: [id], onDelete: Restrict)
   requirement Requirement? @relation(fields: [requirementId], references: [id], onDelete: Restrict)
 
+  @@unique([commitId, testId])
   @@index([commitId])
   @@index([requirementId])
   @@map("test_evidence")

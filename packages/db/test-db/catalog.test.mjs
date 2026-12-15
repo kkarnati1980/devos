@@ -38,6 +38,7 @@ const UNIQUES = {
   checkpoint: [["run_id", "seq"]],
   commit: [["project_id", "sha"]],
   review_verdict: [["commit_id", "round"]],
+  test_evidence: [["commit_id", "test_id"]],
   resource: [["provider", "kind", "external_id"]],
   role_model: [["role"]],
   notification_channel: [["kind"]],
@@ -69,6 +70,8 @@ const CHECKS = [
   "isolation_stack_subnet_derived",
   "project_preflight_state_valid", "project_decision_source_valid",
   "queued_question_values_valid", "card_batch_ist_day_valid", "card_batch_state_valid", "card_batch_steps_valid",
+  // M3.3-c1 (docs/modules/M3.3.md)
+  "test_evidence_exit_code_known", "test_evidence_tester_row",
 ];
 const TRIGGERS = [
   "requirements_doc_one_approved", "vault_secret_global_unique", "deploy_requires_pass",
@@ -79,6 +82,8 @@ const TRIGGERS = [
   "policy_state_no_delete", "policy_state_no_truncate", "run_event_no_delete", "run_event_no_truncate",
   "milestone_gate_approved", "approval_keeps_closed_gate",
   "capability_envelope_no_delete", "capability_envelope_no_truncate",
+  // M3.3-c1 (docs/modules/M3.3.md)
+  "test_evidence_tester_immutable", "test_evidence_tester_no_delete", "test_evidence_no_truncate",
 ];
 
 test("AT4 every contract table exists, and no others", async () => {
