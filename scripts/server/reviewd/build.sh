@@ -37,6 +37,7 @@ node -e '
 ' "$CODEX_URL" "$CODEX_SHA512" "$OUT/codex.tgz"
 tar -xzf "$OUT/codex.tgz" -C "$OUT/codex" --strip-components=3 --no-same-owner package/vendor/x86_64-unknown-linux-musl
 rm "$OUT/codex.tgz"
-[ -x "$OUT/codex/bin/codex" ] && [ -x "$OUT/codex/codex-resources/bwrap" ]
+[ -x "$OUT/codex/bin/codex" ]
+[ -x "$OUT/codex/codex-resources/bwrap" ]
 
 cp scripts/server/reviewd/devos-reviewd.service scripts/server/reviewd/devos-reviewer.nft "$OUT/unit/"

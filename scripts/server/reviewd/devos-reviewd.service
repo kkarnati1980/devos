@@ -25,6 +25,8 @@ TimeoutStopSec=20
 # The socket's directory, and the checkouts' (the service gives it to the model's group at its start).
 RuntimeDirectory=devos-review
 RuntimeDirectoryMode=2750
+# Kept over a restart, so a container that mounts it still sees the new socket.
+RuntimeDirectoryPreserve=restart
 StateDirectory=devos-review
 StateDirectoryMode=0750
 # The model's user reads the checkout; its parent directory decides who else can.

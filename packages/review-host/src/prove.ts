@@ -40,7 +40,7 @@ export async function proveSandbox(o: Pick<CodexOptions, "bin" | "model" | "effo
     await new Promise<void>((resolve, reject) => { listener.once("error", reject); listener.listen(0, "127.0.0.1", resolve); });
     const { port } = listener.address() as AddressInfo;
     // The same home, environment and user as a review; the model's address is never asked.
-    await makeHome(o, home, `http://127.0.0.1:${port}/v1`);
+    await makeHome(o, home, `http://127.0.0.1:${port}/v1`, dir);
     const r = await runProcess(o.bin, ["sandbox", "--", "/bin/bash", "-c", SCRIPT, "prove", String(port), home, ...privateFiles], {
       env: codexEnv(home, dir, "0".repeat(64)), cwd: dir, signal: AbortSignal.timeout(PROVE_MS), timeoutMs: PROVE_MS, maxBytes: 10_000, ...(o.user ? { user: o.user } : {}),
     });

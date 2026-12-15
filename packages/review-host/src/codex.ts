@@ -37,11 +37,17 @@ const SCHEMA = {
 };
 
 /**
+ * The checkout belongs to the service's user, which git refuses to read for another one unless it is told. Codex's own git
+ * reads this from its environment; the model's commands get it from the configuration, because they inherit only a few names.
+ */
+const gitTrust = (dir: string): Record<string, string> => ({ GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_OPTIONAL_LOCKS: "0" });
+
+/**
  * Codex's whole configuration. The reviewed repository adds nothing to it: no AGENTS.md (`project_doc_max_bytes`), no
  * skills, and no `.codex` folder (the project is not trusted). No web search and no agents of its own, so every token is
  * this run's. No plugins, apps or analytics, which Codex otherwise fetches from and reports to other hosts (F3).
  */
-const config = (model: string, effort: string, baseUrl: string): string => `model = "${model}"
+const config = (model: string, effort: string, baseUrl: string, dir: string): string => `model = "${model}"
 model_reasoning_effort = "${effort}"
 model_provider = "relay"
 approval_policy = "never"
@@ -63,6 +69,7 @@ include_instructions = false
 [shell_environment_policy]
 inherit = "core"
 exclude = ["RELAY_TOKEN"]
+set = { ${Object.entries(gitTrust(dir)).map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join(", ")} }
 [model_providers.relay]
 name = "relay"
 base_url = "${baseUrl}"
@@ -76,10 +83,10 @@ const systemLookup = async (host: string): Promise<string[]> => (await dns.looku
 
 export type CodexHome = Pick<CodexOptions, "model" | "effort" | "user">;
 /** Codex's home for one run: its whole configuration and the answer's schema, readable to its user. Returns the schema's path. */
-export async function makeHome(o: CodexHome, home: string, baseUrl: string): Promise<string> {
+export async function makeHome(o: CodexHome, home: string, baseUrl: string, dir: string): Promise<string> {
   const schema = join(home, "verdict.schema.json");
   await mkdir(home, { mode: 0o700 });
-  await writeFile(join(home, "config.toml"), config(o.model, o.effort, baseUrl));
+  await writeFile(join(home, "config.toml"), config(o.model, o.effort, baseUrl, dir));
   await writeFile(schema, JSON.stringify(SCHEMA));
   for (const f of [join(home, "config.toml"), schema]) await chmod(f, 0o644);
   if (o.user) await chown(home, o.user.uid, o.user.gid);
@@ -88,8 +95,7 @@ export async function makeHome(o: CodexHome, home: string, baseUrl: string): Pro
 /** The whole environment of Codex's process. */
 export const codexEnv = (home: string, dir: string, token: string): Record<string, string> => ({
   PATH: "/usr/local/bin:/usr/bin:/bin", HOME: home, CODEX_HOME: home, LC_ALL: "C.UTF-8", RELAY_TOKEN: token,
-  // The checkout belongs to the service's user, which git refuses to read for another one unless it is told.
-  GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_OPTIONAL_LOCKS: "0",
+  ...gitTrust(dir),
 });
 
 /**
@@ -109,7 +115,7 @@ export async function runCodex(o: CodexOptions, c: Pick<ReviewedCommit, "dir" | 
   const home = join(dirname(c.dir), "codex");
   const relay = await openRelay({ key, model: o.model, address, signal: run.signal, mayStart: run.mayStart, ...(o.open ? { open: o.open } : {}) }).catch(() => { throw new NotStarted("no_relay"); });
   try {
-    const schema = await makeHome(o, home, relay.baseUrl);
+    const schema = await makeHome(o, home, relay.baseUrl, c.dir);
     const r = await runProcess(o.bin, ["exec", "--json", "--ephemeral", "--strict-config", "--sandbox", "read-only", "--output-schema", schema, "-C", c.dir, "-"], {
       env: codexEnv(home, c.dir, relay.token), cwd: c.dir, input: prompt, signal: run.signal, timeoutMs: run.timeoutMs, maxBytes: MAX_EVENTS_BYTES, ...(o.user ? { user: o.user } : {}),
     });
