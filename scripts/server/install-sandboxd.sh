@@ -581,7 +581,8 @@ drop_own() {
 # PR428-r2 (1), r3 (2)): a stopped launcher's sandboxes run on in Docker with no wall-clock limit, and after a halt no next
 # launcher starts to reap them. So a proved halt runs the restart sweep of the build this run staged: every container and
 # network with the run label, whatever its age, each Docker call with its own limit. Passes only when nothing failed.
-# One `bx` call, so it is bounded as a whole, holds none of the run's descriptors and takes no signal. `index.js` does not
+# One `bx` call, so it is bounded as a whole, holds none of the run's descriptors and is in a
+# process group of its own (node itself ignores no signal: one sent to it ends the sweep, which is then `unswept`). `index.js` does not
 # export the sweep, so the two modules are named.
 sweep_runs() {
   bx 600 env SWEEP_DOCKER="$DOCKER" "$STAGE/node" --input-type=module -e '
@@ -1121,6 +1122,8 @@ if [ "$MODE" = install ]; then
   # or a signal at any later step halts, and the halt finishes the same removal.
   if [ -n "$PREV" ]; then
     prior || fail installed
+    # AT16x: a launcher of that install has run; what an earlier halt could not reap may be there still, unit or no unit.
+    RAN=1
     OWNED="$OLD" WANTS_MADE="$OLD"
   fi
   # Pre-review of the 1a-ii rebuild: HALT and INSTALLED are set by one simple command, so no signal's trap can run between
@@ -1129,7 +1132,6 @@ if [ "$MODE" = install ]; then
   # AT16w-2: after this block the host reads as one with no installation but for `current`, so every step below is a first
   # install's. systemd drops a stopped unit from memory in its own time, so the proof is read again for up to 10 s.
   if [ "$OLD" = 1 ]; then
-    RAN=1
     stop_own || true
     down || fail stop
     drop_own || true

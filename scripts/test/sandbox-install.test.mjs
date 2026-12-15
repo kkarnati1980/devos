@@ -3020,6 +3020,22 @@ test("c2-b-ii-a-1b-ii (AT16x): an object that cannot be removed, or a sweep that
   assert.equal(stuck.r.stderr, "sandboxd-install-failed start\nsandboxd-install-halted\nsandboxd-install-unswept\n");
   assert.deepEqual(orphansLeft(stuck), [ORPHANS[0].join(" ")]);
   assert.deepEqual(buildsOf(stuck), [oldOf(stuck)], "the build is still released");
+  const cannot = upgrade({ SD_FAIL: "start" }, (p) => { noteOld(p); seedOrphans(p); writeFileSync(path.join(path.dirname(p), "bin/env"), `#!/bin/sh\ncase "$1" in SWEEP_DOCKER=*) exit 127 ;; esac\nexec /usr/bin/env "$@"\n`, { mode: 0o755 }); });
+  assert.equal(cannot.r.stderr, "sandboxd-install-failed start\nsandboxd-install-halted\nsandboxd-install-unswept\n");
+  assert.equal(orphansLeft(cannot).length, ORPHANS.length);
+  assert.deepEqual(buildsOf(cannot), [oldOf(cannot)], "the build is still released");
+});
+
+test("c2-b-ii-a-1b-ii (AT16x): an upgrade after a halt sweeps when it halts before its own start, so an unswept halt is tried again", { timeout: 60_000 }, () => {
+  const s = upgrade({ SD_FOREIGN: "/etc/x.conf" }, (p) => {
+    noteOld(p); seedOrphans(p);
+    const sd = path.join(path.dirname(p), "sd");
+    process.kill(Number(readFileSync(path.join(sd, "pid"), "utf8")), "SIGKILL");
+    for (const f of [path.join(sd, "pid"), path.join(sd, "loaded"), path.join(p, "etc/systemd/system/devos-sandboxd.service"), path.join(p, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service")]) rmSync(f);
+    rmSync(path.join(p, "run/devos-sandbox"), { recursive: true });
+  });
+  haltedUpgrade(s, "unit-foreign");
+  assert.deepEqual(orphansLeft(s), []);
 });
 
 test("c2-b-ii-a-1b-ii (AT16x): no sweep while a launcher may still run, none when none ever ran, and none on a good upgrade", { timeout: 120_000 }, () => {
