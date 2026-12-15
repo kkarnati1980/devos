@@ -3,7 +3,7 @@
 // its run is open, a paid verdict kept in the job, and every failure settled for good and shown in the feed.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { MemoryRunStore } from "@devos/run-engine";
+import { MemoryRunStore, settleOutcome } from "@devos/run-engine";
 import { jobKeyOf } from "../dist/review-driver.js";
 import { MARKER_LEASE_MS, RESUME_LEASE_MS } from "../dist/review-run.js";
 import { DEFER_MAX_MS, advanceAndNotify, deferMs, handleReviewJob } from "../dist/review-worker.js";
@@ -52,6 +52,7 @@ function harness({ answer = async () => ({ status: "verdict", verdict: PASS, usa
     },
     tieBreak: tieBreak ?? (async () => { throw new Error("no tie-break expected"); }),
     save: async (s) => { if (s.saved) h.saved.push(s.saved); else if (s.pauseSaid) h.flags.push(s); },
+    settle: settleOutcome,
     feed: async (n) => { h.feed.push(n); },
   };
   h.status = () => store.runs.get("run-1").status;
