@@ -15,7 +15,7 @@ export interface ReviewWorkerJob {
   runId: string;
   jobKey: string;
   req: ReviewRunRequest;
-  /** The commit to review, without a project (c2-a looks the slug up from the run's own project); a tie-break's is its port's. */
+  /** The commit to review, without a project (c2-a looks the slug up from the run's own project); a tie-break's is the ruled round's. */
   request: unknown;
   /** Written by an earlier delivery (`save`), never by the driver: a paid verdict no store had confirmed. */
   saved?: { unstored: Unstored };
@@ -29,14 +29,11 @@ export interface ReviewWorkerJob {
   storeRetry?: boolean;
 }
 
-/** What the Opus tie-break port answers: c2-a's results, with no verdict on success (its ruling goes to the review log). */
-export type TieBreakResult = Exclude<ReviewRunResult, { status: "succeeded" }> | { status: "succeeded"; storeErrors: number };
-
 export interface ReviewWorkerDeps {
   run: ReviewRunDeps;
   driver: DriverDeps;
-  /** The Opus tie-break run (c2-b-2b-3). Like `runReview` it must be safe to deliver again: at most one call per run, ever. */
-  tieBreak(job: ReviewRunJob, req: ReviewRunRequest): Promise<TieBreakResult>;
+  /** `runReview`'s ports for one tie-break (c2-b-2b-3c-2's `tieBreakDeps`), so both kinds run on the same ledger. */
+  tieBreak(req: ReviewRunRequest): ReviewRunDeps;
   /** Merges these fields into this job's data (BullMQ `job.updateData`), so the next delivery carries them. */
   save(fields: Pick<ReviewWorkerJob, "saved" | "pauseSaid" | "deferrals" | "driverFailures">): Promise<void>;
   /** M2.4's feed (kind `info`). A failed write is counted, never thrown. */
@@ -144,13 +141,12 @@ function jobFault(j: ReviewWorkerJob): string | null {
   // The driver's own rule (`checkPr`), asked before a call is paid for a PR it could never advance.
   if (!UUID.test(j.req.projectId) || !Number.isSafeInteger(j.req.prNumber) || j.req.prNumber < 1) return "review-worker-bad_pr";
   if (key !== j.jobKey) return "review-worker-key_mismatch";
-  if (j.req.kind === "review") {
-    // The call reviews and stores `request.head`, so it must be the head the key names. c2-a checks the rest of it.
-    const r = j.request as { head?: unknown; kind?: unknown } | null;
-    if (!r || typeof r !== "object" || r.head !== j.req.head || r.kind !== j.req.kind) return "review-worker-request_mismatch";
-  }
+  // The call is for `request.head`, so it must be the head the key names. c2-a checks the rest of it. Its `kind` is c1's
+  // name for a commit to read; what is asked about that commit is the job's kind.
+  const r = j.request as { head?: unknown; kind?: unknown } | null;
+  if (!r || typeof r !== "object" || r.head !== j.req.head || r.kind !== "review") return "review-worker-request_mismatch";
   const u = j.saved?.unstored;
-  if (j.saved !== undefined && (j.req.kind !== "review" || !u || typeof u !== "object" || u.projectId !== j.req.projectId || u.headSha !== j.req.head || u.round !== j.req.round)) {
+  if (j.saved !== undefined && (!u || typeof u !== "object" || u.projectId !== j.req.projectId || u.headSha !== j.req.head || u.round !== j.req.round)) {
     return "review-worker-bad_saved";
   }
   return null;
@@ -186,7 +182,7 @@ async function defer(deps: ReviewWorkerDeps, job: ReviewWorkerJob, delivery: num
 /**
  * Handles delivery number `delivery` (1 for the first) of a review or tie-break job.
  * 1. A job whose data contradicts itself is refused before any call, and its own unstarted run is ended.
- * 2. The run goes through `runReview` or the tie-break port. Both answer every later delivery from the run's log.
+ * 2. The run goes through `runReview`, with the review's ports or the tie-break's. It answers every later delivery from the run's log.
  * 3. A paid verdict no store confirmed is written into the job, so it outlives an outage of both stores.
  * 4. One exit rule: while the run's row is open the job is deferred, never completed or failed. A completed job is never
  *    delivered again, and an open row keeps the PR busy for good.
@@ -203,17 +199,19 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown, deli
   const runJob: ReviewRunJob = {
     runId, projectId: req.projectId, round: req.round, kind: req.kind, request: job.request, ...(job.storeRetry === true ? { storeRetry: true } : {}),
   };
-  let result: ReviewRunResult | TieBreakResult;
+  let run: ReviewRunDeps;
+  let result: ReviewRunResult;
   try {
-    result = req.kind === "tie-break" ? await deps.tieBreak(runJob, req) : await runReview(deps.run, runJob);
+    run = req.kind === "tie-break" ? deps.tieBreak(req) : deps.run;
+    result = await runReview(run, runJob);
   } catch {
-    // c2-a throws only before its marker, and the port keeps the same rule; either way the next delivery asks the log.
+    // c2-a throws only before its marker; the next delivery asks the log.
     return defer(deps, job, delivery, "review-run_threw");
   }
   if (result.status === "paused" || result.status === "lookup_failed") return defer(deps, job, delivery, result.status);
   if (result.status === "incomplete") {
     const extra: NoticeInput[] = [];
-    if (result.unstored && req.kind === "review" && job.saved === undefined) {
+    if (result.unstored && job.saved === undefined) {
       try { await deps.save({ saved: { unstored: result.unstored } }); } catch {
         extra.push(notice(pr, `Paid review verdict at risk for pull request ${req.prNumber}`, `Run ${runId}: the verdict could not be saved with the job. It is lost if the run's own record failed as well.`));
       }
@@ -241,7 +239,7 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown, deli
   // log instead, for KK's retry alone (c2-a).
   if (job.saved && (result.status === "already_finished" ? result.runStatus !== "succeeded" : result.reason === INTERRUPTED)) {
     // c2-a's own rule: `review-verdict-exists` is this run's store only when the store holds this very verdict.
-    const stored = await storeVerdict(deps.run, job.saved.unstored);
+    const stored = await storeVerdict(run, job.saved.unstored);
     if (stored === null) return defer(deps, job, delivery, "review-store_failed");
     if (stored) {
       const a = await advanced();

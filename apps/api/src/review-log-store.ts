@@ -4,7 +4,7 @@
 // refused (`review-log-inconsistent`), never guessed. Each call is one transaction bounded by a statement timeout
 // (ADR-0011 §9). Entries are never updated: the table rejects UPDATE and TRUNCATE by trigger.
 import { isDeepStrictEqual } from "node:util";
-import type { ReviewHistory } from "@devos/review";
+import { REASON_CAP, type ReviewHistory } from "@devos/review";
 import { accepts, historyFromLog, runStateOf, verdictKey, ReviewLogError, type LogEntry, type RunState, type RunStatus, type StoredVerdict } from "./review-log.js";
 import { jobKeyOf, MAX_TIEBREAK_ATTEMPTS, type PrRef, type ReviewRunRequest } from "./review-driver.js";
 
@@ -45,6 +45,8 @@ function checkPr(pr: unknown): PrRef {
 }
 
 const isRound = (r: unknown): r is number => typeof r === "number" && Number.isSafeInteger(r) && r >= 0 && r < MAX_ROUND;
+/** A reason as `@devos/review` takes and gives it: 1..REASON_CAP characters, not blank, text Postgres can keep. */
+const isReason = (r: unknown): r is string => typeof r === "string" && r.trim() !== "" && r.length <= REASON_CAP && !r.includes("\u0000") && !/\p{Surrogate}/u.test(r);
 const isFinding = (f: unknown): f is string => typeof f === "string" && FINDING.test(f);
 
 /** Checks one entry and returns a fresh copy holding only its own fields (a caller's extra keys never reach the row). */
@@ -65,7 +67,8 @@ export function checkEntry(e: unknown): LogEntry {
       }
     case "response":
       if (!isFinding(x.finding) || (x.response !== "accepted" && x.response !== "disputed")) return bad();
-      return { kind: "response", round: x.round, finding: x.finding, response: x.response };
+      if (x.reason !== undefined && (x.response !== "disputed" || !isReason(x.reason))) return bad();
+      return { kind: "response", round: x.round, finding: x.finding, response: x.response, ...(isReason(x.reason) ? { reason: x.reason } : {}) };
     case "ruling_response":
       if (!isFinding(x.finding) || (x.builder !== "fixing" && x.builder !== "disputing")) return bad();
       return { kind: "ruling_response", round: x.round, finding: x.finding, builder: x.builder };
@@ -77,9 +80,9 @@ export function checkEntry(e: unknown): LogEntry {
       const seen = new Set<string>();
       const rulings = Array.from(x.rulings as unknown[], (r) => {
         const y = r as Record<string, unknown> | null;
-        if (!y || typeof y !== "object" || !isFinding(y.finding) || seen.has(y.finding) || (y.outcome !== "upheld" && y.outcome !== "dismissed")) return bad();
+        if (!y || typeof y !== "object" || !isFinding(y.finding) || seen.has(y.finding) || (y.outcome !== "upheld" && y.outcome !== "dismissed") || (y.reason !== undefined && !isReason(y.reason))) return bad();
         seen.add(y.finding);
-        return { finding: y.finding, outcome: y.outcome as "upheld" | "dismissed" };
+        return { finding: y.finding, outcome: y.outcome as "upheld" | "dismissed", ...(isReason(y.reason) ? { reason: y.reason } : {}) };
       });
       return { kind: "ruling", round: x.round, rulings };
     }
@@ -94,7 +97,7 @@ function columns(e: LogEntry): { finding: string; jobKey: string | null; runId: 
     case "round": return { finding: "", jobKey: e.jobKey, runId: e.runId, payload: { head: e.head } };
     case "tiebreak": return { finding: attemptColumn(e.attempt), jobKey: e.jobKey, runId: e.runId, payload: { attempt: e.attempt, findings: e.findings } };
     case "ruling": return { finding: "", jobKey: null, runId: null, payload: { rulings: e.rulings } };
-    case "response": return { finding: e.finding, jobKey: null, runId: null, payload: { response: e.response } };
+    case "response": return { finding: e.finding, jobKey: null, runId: null, payload: { response: e.response, ...(e.reason === undefined ? {} : { reason: e.reason }) } };
     case "ruling_response": return { finding: e.finding, jobKey: null, runId: null, payload: { builder: e.builder } };
     case "kk_decision": return { finding: e.finding, jobKey: null, runId: null, payload: { decision: e.decision } };
   }
@@ -110,7 +113,7 @@ function entryOf(r: Row): LogEntry {
   // The payload's attempt must agree with the `finding` column, which keeps each attempt's key apart (checked below).
   else if (r.kind === "tiebreak") Object.assign(raw, { attempt: p.attempt, findings: p.findings, runId: r.run_id, jobKey: r.job_key });
   else if (r.kind === "ruling") raw.rulings = p.rulings;
-  else Object.assign(raw, { finding: r.finding, response: p.response, builder: p.builder, decision: p.decision });
+  else Object.assign(raw, { finding: r.finding, response: p.response, reason: p.reason, builder: p.builder, decision: p.decision });
   try {
     const e = checkEntry(raw);
     if (columns(e).finding !== r.finding) throw new ReviewLogError("review-log-invalid");
@@ -317,6 +320,13 @@ export class PrismaReviewLogStore {
           AND r."status" NOT IN ('queued', 'running') RETURNING t."id"::text AS id`;
       return rows.length;
     });
+  }
+
+  /** c2-b-2b-3c-2: the PR's entries of one round, as the tie-break reads both sides and its own stored ruling. */
+  async roundEntries(prIn: PrRef, round: number): Promise<LogEntry[]> {
+    const pr = checkPr(prIn);
+    if (!isRound(round)) return bad();
+    return this.tx(async (tx) => (await readRows(tx, pr)).map(entryOf).filter((e) => e.round === round));
   }
 
   /** The PR's history for the forge's current head and CI result (validated by `parseHistory` inside the fold). */

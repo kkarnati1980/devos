@@ -50,7 +50,7 @@ function harness({ answer = async () => ({ status: "verdict", verdict: PASS, usa
       recordKkDecision: async () => {},
       cards: { list: async () => [], raiseCard: async () => ({}) },
     },
-    tieBreak: tieBreak ?? (async () => { throw new Error("no tie-break expected"); }),
+    tieBreak: tieBreak ?? (() => { throw new Error("no tie-break expected"); }),
     save: async (s) => { if (s.saved) h.saved.push(s.saved); else if (s.pauseSaid) h.flags.push(s); },
     feed: async (n) => { h.feed.push(n); },
   };
@@ -216,7 +216,7 @@ test("a row that cannot be read after the run counts as open; a throw from the r
   g.store.lastEventSeq = async () => { throw new Error("db"); };
   assert.equal((await handleReviewJob(g.deps, makeJob())).reason, "review-run_threw");
   const t = harness();
-  assert.equal((await handleReviewJob(t.deps, makeJob({ req: TB, request: null }))).reason, "review-run_threw");
+  assert.equal((await handleReviewJob(t.deps, makeJob({ req: TB }))).reason, "review-run_threw");
 });
 
 test("both stores down after the call: the paid verdict is saved into the job and stored once the run has ended without it", async () => {
@@ -338,16 +338,21 @@ test("a job that contradicts itself is refused before any call and its unstarted
   for (const raw of [null, {}, { runId: "" }, { runId: "run-1" }]) await assert.rejects(handleReviewJob(harness().deps, raw), unrecoverable);
 });
 
-test("a tie-break goes to its own port with its decision, under the same exit rule", async () => {
-  const seen = [];
-  let end = false;
-  const h = harness({ tieBreak: async (job, req) => { seen.push([job.kind, req.tieBreak]); if (end) await h.store.finishOpenRun("run-1", "succeeded", 1); return { status: "succeeded", storeErrors: 0 }; } });
-  const job = makeJob({ req: TB, request: null });
-  assert.equal((await handleReviewJob(h.deps, job)).reason, "review-row_open");
-  end = true;
-  assert.equal((await handleReviewJob(h.deps, job, 2)).status, "succeeded");
-  assert.deepEqual(seen[0], ["tie-break", TB.tieBreak]);
-  assert.equal(h.calls.length, 0);
+test("a tie-break runs on the review's ledger with its own ports, its decision and its head, and keeps a paid answer the same way", async () => {
+  const asked = [];
+  const h = harness({ tieBreak: (req) => { asked.push(req.tieBreak); return { ...h.deps.run, kind: "tie-break", provider: "anthropic" }; } });
+  const job = makeJob({ req: TB });
+  assert.equal((await handleReviewJob(h.deps, job)).status, "succeeded");
+  await handleReviewJob(h.deps, job, 2);
+  assert.deepEqual([asked[0], h.calls.length, h.status()], [TB.tieBreak, 1, "succeeded"]);
+  assert.equal(h.store.costs.at(-1).provider, "anthropic");
+  // Its request names the ruled head, like a review's.
+  const other = harness();
+  await assert.rejects(handleReviewJob(other.deps, makeJob({ req: TB, request: null })), unrecoverable);
+  // The review's own ports never take a tie-break.
+  const wrong = harness({ tieBreak: () => wrong.deps.run });
+  await assert.rejects(handleReviewJob(wrong.deps, job), unrecoverable);
+  assert.equal(wrong.calls.length, 0);
 });
 
 test("what the driver could not start or ask reaches the feed, by fixed words and ids only; its own failure is a result", async () => {

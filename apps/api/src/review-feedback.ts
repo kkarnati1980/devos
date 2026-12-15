@@ -27,7 +27,7 @@ export interface ReviewFeedbackDeps {
 
 /** What the Builder may write: an answer to a finding, or its side on an upheld finding. Nothing else. */
 export type BuilderResponse =
-  | { kind: "response"; round: number; finding: string; response: "accepted" | "disputed" }
+  | { kind: "response"; round: number; finding: string; response: "accepted" | "disputed"; reason?: string }
   | { kind: "ruling_response"; round: number; finding: string; builder: "fixing" | "disputing" };
 
 const errCode = (e: unknown): string => {

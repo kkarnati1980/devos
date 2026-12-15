@@ -8,6 +8,7 @@ import { PR_NOT_OPEN, type DriverDeps, type PrRef, type ReviewRunRequest } from 
 import { recordBuilderResponses, syncReviewCards, type BuilderResponse, type SyncResult } from "./review-feedback.js";
 import type { LogEntry, RunState } from "./review-log.js";
 import type { OpenRun, RunLimits } from "./review-log-store.js";
+import { tieBreakDeps, type TieBreakPorts } from "./review-tiebreak.js";
 import type { NoticeInput } from "./notify.js";
 import { advanceAndNotify, handleReviewJob, type Advanced, type ReviewWorkerDeps, type ReviewWorkerJob } from "./review-worker.js";
 
@@ -25,6 +26,7 @@ export interface ReviewLogPort {
   append(pr: PrRef, entry: LogEntry): Promise<"inserted" | "existing">;
   appendMany(pr: PrRef, entries: readonly LogEntry[]): Promise<("inserted" | "existing")[]>;
   history(pr: PrRef, head: string, ci: { sha: string; green: boolean } | null): Promise<unknown>;
+  roundEntries(pr: PrRef, round: number): Promise<LogEntry[]>;
   runState(jobKey: string): Promise<RunState>;
   prBusy(pr: PrRef): Promise<boolean>;
   startRun(req: ReviewRunRequest, jobKey: string, limits: RunLimits): Promise<{ runId: string; started: boolean }>;
@@ -48,8 +50,8 @@ export interface ReviewServiceDeps {
   forge: ReviewForge;
   cards: DriverDeps["cards"];
   run: ReviewWorkerDeps["run"];
-  /** The Opus tie-break port (c2-b-2b-3c). It bounds itself: a hung port would hold its PR. */
-  tieBreak: ReviewWorkerDeps["tieBreak"];
+  /** The tie-break's call, prices and estimate (c2-b-2b-3c-2); everything else it needs is the review run's and the log's. */
+  tieBreak: Pick<TieBreakPorts, "call" | "prices" | "estimateUsd">;
   feed: ReviewWorkerDeps["feed"];
   limits: Readonly<Record<ReviewRunRequest["kind"], RunLimits>>;
   /** Deadline of one port call (default 10 s; ADR-0011 §9). */
@@ -251,7 +253,7 @@ export class ReviewService {
     const out = await this.inTurn(key, this.waitMs, async (): Promise<Delivered> => {
       let deferred = false;
       try {
-        const r = await handleReviewJob({ run: this.run, driver: this.driver, tieBreak: this.deps.tieBreak, save: (f) => job.save(f), feed: async (n) => { await this.say(n); this.remember(key, n); } }, job.data, job.delivery);
+        const r = await handleReviewJob({ run: this.run, driver: this.driver, tieBreak: (r) => tieBreakDeps({ ...this.deps.tieBreak, run: this.run, log: this.deps.log }, r), save: (f) => job.save(f), feed: async (n) => { await this.say(n); this.remember(key, n); } }, job.data, job.delivery);
         deferred = r.status === "deferred";
         return r.status === "deferred" ? { deferMs: r.afterMs } : { done: true };
       } finally {
@@ -281,14 +283,13 @@ export class ReviewService {
     const request = await this.requestOf(req);
     // c1's own rules, asked before the run starts: a run ended by a bad request would use up this head's one review. Not
     // asked when a lost job is added again: its run may only have to answer from its log.
-    if (request !== null) { try { parseReviewRequest({ projectSlug: "any", ...request }); } catch { throw new ReviewServiceError("review-forge_bad_commit"); } }
+    try { parseReviewRequest({ projectSlug: "any", ...request }); } catch { throw new ReviewServiceError("review-forge_bad_commit"); }
     const { runId } = await this.deps.log.startRun(req, jobKey, this.deps.limits[req.kind]);
     // From here on the run is open and in the log: if the job cannot be added now, the tick adds it.
     await this.addJob(req, jobKey, runId, request);
   }
 
-  private async requestOf(req: ReviewRunRequest): Promise<{ base: string; head: string; contract: string; kind: "review" } | null> {
-    if (req.kind === "tie-break") return null; // its port reads the round itself
+  private async requestOf(req: ReviewRunRequest): Promise<{ base: string; head: string; contract: string; kind: "review" }> {
     const { base, contract } = await this.forge("forge", () => this.deps.forge.commit({ projectId: req.projectId, prNumber: req.prNumber }, req.head));
     return { base, head: req.head, contract, kind: "review" };
   }
