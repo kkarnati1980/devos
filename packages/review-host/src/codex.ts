@@ -39,7 +39,7 @@ const SCHEMA = {
 /**
  * Codex's whole configuration. The reviewed repository adds nothing to it: no AGENTS.md (`project_doc_max_bytes`), no
  * skills, and no `.codex` folder (the project is not trusted). No web search and no agents of its own, so every token is
- * this run's and nothing leaves but the model calls.
+ * this run's. No plugins, apps or analytics, which Codex otherwise fetches from and reports to other hosts (F3).
  */
 const config = (model: string, effort: string, baseUrl: string): string => `model = "${model}"
 model_reasoning_effort = "${effort}"
@@ -52,6 +52,12 @@ allow_login_shell = false
 [features]
 multi_agent = false
 goals = false
+plugins = false
+apps = false
+[agents]
+enabled = false
+[analytics]
+enabled = false
 [skills]
 include_instructions = false
 [shell_environment_policy]
@@ -131,8 +137,9 @@ function readEvents(out: string, model: string, head: string): { usage: ReviewUs
   }
   if (used === null) throw new Error("codex-no-usage");
   const cached = used.cached_input_tokens ?? 0;
-  // Codex counts cached input inside its input; M1.5 counts it apart. `parseUsage` (in the service) judges every value.
-  const usage = { model, inputTokens: (used.input_tokens as number) - (cached as number), outputTokens: used.output_tokens, cacheReadTokens: cached, cacheWriteTokens: 0 } as ReviewUsage;
+  const written = used.cache_write_input_tokens ?? 0;
+  // Codex counts input read from and written to the cache inside its input; M1.5 counts each apart. `parseUsage` (in the service) judges every value.
+  const usage = { model, inputTokens: (used.input_tokens as number) - (cached as number) - (written as number), outputTokens: used.output_tokens, cacheReadTokens: cached, cacheWriteTokens: written } as ReviewUsage;
   let verdict: unknown = null;
   try { verdict = said === null ? null : parseVerdict(said, head); } catch { /* not a verdict: paid for, and reported as such */ }
   return { usage, verdict };

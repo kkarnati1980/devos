@@ -34,7 +34,7 @@ const url = /base_url = "(.*)"/.exec(toml)[1], model = /^model = "(.*)"/m.exec(t
 const call = async (over = {}, token = env.RELAY_TOKEN) => { try { const r = await fetch(url + "/responses", { method: "POST", headers: { authorization: "Bearer " + token }, body: JSON.stringify({ model, store: false, stream: true, tools: [{ type: "function", name: "exec_command" }], ...over }) }); await r.text(); return r.status; } catch { return "cut"; } };
 const out = (o) => console.log(JSON.stringify(o));
 const say = (text) => out({ type: "item.completed", item: { type: "agent_message", text } });
-const done = (usage = { input_tokens: 100, cached_input_tokens: 40, output_tokens: 7 }) => out({ type: "turn.completed", usage });
+const done = (usage = { input_tokens: 100, cached_input_tokens: 40, cache_write_input_tokens: 25, output_tokens: 7 }) => out({ type: "turn.completed", usage });
 const save = (v) => fs.writeFileSync(env.CODEX_HOME + "/saved", JSON.stringify(v));
 (async () => { ${"$"}{BODY} })();
 `.replace("${BODY}", "await eval(fs.readFileSync(__dirname + '/body.js', 'utf8'))"));
@@ -57,7 +57,7 @@ const paid = (p, message) => assert.rejects(p, (e) => { assert.equal(e.message, 
 
 test("the review: the prompt on stdin, the key only at the provider, the tokens of the whole turn", async () => {
   const r = await review(`save({ stdin, env, argv: process.argv.slice(2), toml }); ${OK}`);
-  assert.deepEqual(r, { usage: { model: "gpt-x", inputTokens: 60, outputTokens: 7, cacheReadTokens: 40, cacheWriteTokens: 0 }, verdict: PASS });
+  assert.deepEqual(r, { usage: { model: "gpt-x", inputTokens: 35, outputTokens: 7, cacheReadTokens: 40, cacheWriteTokens: 25 }, verdict: PASS });
   assert.deepEqual(s.calls.map((c) => [c.auth, c.url]), [[`Bearer ${KEY}`, "/v1/responses"]]);
   assert.equal(s.address, "203.0.114.9");
   const seen = saved();
@@ -65,7 +65,7 @@ test("the review: the prompt on stdin, the key only at the provider, the tokens 
   assert.ok(!JSON.stringify(seen).includes(KEY), "nothing Codex can read holds the key");
   assert.deepEqual(Object.keys(seen.env).filter((k) => !k.startsWith("GIT_") && k !== "__CF_USER_TEXT_ENCODING").sort(), ["CODEX_HOME", "HOME", "LC_ALL", "PATH", "RELAY_TOKEN"]);
   assert.deepEqual(seen.argv.slice(0, 6), ["exec", "--json", "--ephemeral", "--strict-config", "--sandbox", "read-only"]);
-  for (const line of ['approval_policy = "never"', 'web_search = "disabled"', "project_doc_max_bytes = 0", "multi_agent = false", "include_instructions = false"]) assert.ok(seen.toml.includes(`${line}\n`), line);
+  for (const line of ['approval_policy = "never"', 'web_search = "disabled"', "project_doc_max_bytes = 0", "multi_agent = false", "include_instructions = false", "plugins = false", "apps = false", "[analytics]\nenabled = false", "[agents]\nenabled = false"]) assert.ok(seen.toml.includes(`${line}\n`), line);
 });
 
 test("a final text that is not a verdict for this head is null with its usage", async () => {
@@ -109,6 +109,22 @@ test("the relay sends only this run's own calls: its token, its model, no stored
   await paid(r, "codex-failed");
   assert.deepEqual(saved(), [401, 403, 403, 403, 403, 404, 200]);
   assert.equal(s.calls.length, 1);
+});
+
+test("a tool at the provider is refused in every place a call can name one; Codex's own tool search is not", async () => {
+  const web = { type: "web_search" };
+  const own = [{ type: "tool_search", execution: "client" }, { type: "namespace", tools: [{ type: "function" }] }];
+  const r = review(`save([${[{ tools: [{ type: "namespace", tools: [web] }] }, { input: [{ type: "additional_tools", tools: [web] }] }, { tools: [{ type: ["function"] }] }, { tools: [{ type: "tool_search" }] }, { tools: [null] }, { tools: own }].map((o) => `await call(${JSON.stringify(o)})`).join(", ")},
+    (await fetch(url + "/responses", { method: "POST", headers: { authorization: "Bearer " + env.RELAY_TOKEN }, body: '{"model":"gpt-x","store":false,"tools":[{"type":"web_search"}],"tools":[]}' })).status]); process.exit(1);`);
+  await paid(r, "codex-failed");
+  assert.deepEqual(saved(), [403, 403, 403, 403, 403, 200, 200]);
+  assert.deepEqual(s.calls.map((c) => c.body.tools), [own, []], "what was checked is what is sent");
+});
+
+test("a provider that answers with an upgrade is a failed call, at once", async () => {
+  const answer = (res) => res.socket.end("HTTP/1.1 101 Switching Protocols\r\nupgrade: x\r\nconnection: upgrade\r\n\r\n");
+  await paid(review("save(await call()); process.exit(1);", { answer }), "codex-failed");
+  assert.equal(saved(), 502);
 });
 
 test("a closed relay takes no call, and a stop ends the one in flight", async () => {

@@ -12,7 +12,13 @@ export const CODEX_HOST = "api.openai.com";
 export const MAX_CALLS = 200;
 const MAX_REQUEST_BYTES = 32 * 1_048_576;
 /** Tools Codex runs itself. Any other type (a web search, for one) runs at the provider, with a way out we do not see. */
-const LOCAL_TOOLS = new Set(["function", "custom", "namespace"]);
+const isLocal = (t: unknown): boolean => {
+  if (typeof t !== "object" || t === null) return false;
+  const { type, execution, tools } = t as { type?: unknown; execution?: unknown; tools?: unknown };
+  if (type === "namespace") return Array.isArray(tools) && tools.every(isLocal);
+  // Some models get a search over Codex's own tools; `client` says that Codex runs it.
+  return type === "function" || type === "custom" || (type === "tool_search" && execution === "client");
+};
 
 export interface RelayOptions {
   key: string;
@@ -36,14 +42,19 @@ export interface Relay {
 const openRequest = (address: string, headers: Record<string, string>): ClientRequest =>
   https.request({ host: address, port: 443, method: "POST", path: "/v1/responses", headers: { ...headers, host: CODEX_HOST }, servername: CODEX_HOST, agent: false });
 
-/** A call this run may make: its own model, kept by nobody, and no tool but Codex's own. */
-function isOurs(body: Buffer, model: string): boolean {
+/**
+ * A call this run may make: its own model, kept by nobody, and no tool but Codex's own, wherever the call names tools.
+ * Returns the call written again from what was checked, so a member named twice cannot be read another way at the
+ * provider; null when it is refused.
+ */
+function ourCall(body: Buffer, model: string): Buffer | null {
   try {
-    const b = JSON.parse(body.toString("utf8")) as { model?: unknown; store?: unknown; tools?: unknown } | null;
-    if (typeof b !== "object" || b === null || b.model !== model || b.store !== false) return false;
-    const tools = b.tools ?? [];
-    return Array.isArray(tools) && tools.every((t: unknown) => LOCAL_TOOLS.has(String((t as { type?: unknown } | null)?.type)));
-  } catch { return false; }
+    const b = JSON.parse(body.toString("utf8")) as { model?: unknown; store?: unknown; tools?: unknown; input?: unknown } | null;
+    if (typeof b !== "object" || b === null || b.model !== model || b.store !== false) return null;
+    const lists = [b.tools, ...(Array.isArray(b.input) ? b.input.map((i: unknown) => (i as { tools?: unknown } | null)?.tools) : [])];
+    if (!lists.every((l) => l === undefined || (Array.isArray(l) && l.every(isLocal)))) return null;
+    return Buffer.from(JSON.stringify(b));
+  } catch { return null; }
 }
 
 export async function openRelay(o: RelayOptions): Promise<Relay> {
@@ -69,8 +80,8 @@ export async function openRelay(o: RelayOptions): Promise<Relay> {
     });
     req.on("end", () => {
       if (size > MAX_REQUEST_BYTES) return;
-      const body = Buffer.concat(chunks, size);
-      if (!isOurs(body, o.model)) return refuse(403);
+      const body = ourCall(Buffer.concat(chunks, size), o.model);
+      if (body === null) return refuse(403);
       // No await from here to the send.
       if (o.signal.aborted || calls >= MAX_CALLS || (paid === 0 && !o.mayStart())) return refuse(403);
       paid += 1;
@@ -84,7 +95,10 @@ export async function openRelay(o: RelayOptions): Promise<Relay> {
     const stop = (): void => { up.destroy(); };
     o.signal.addEventListener("abort", stop, { once: true });
     res.on("close", stop); // Codex has gone, or has its whole answer
-    up.on("close", () => o.signal.removeEventListener("abort", stop));
+    up.on("close", () => {
+      o.signal.removeEventListener("abort", stop);
+      if (!res.headersSent) refuse(502); // ended with no answer we take (an upgrade, for one)
+    });
     up.on("error", () => refuse(502));
     up.on("response", (r: IncomingMessage) => {
       r.on("error", () => res.destroy());
