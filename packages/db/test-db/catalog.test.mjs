@@ -25,6 +25,8 @@ const TABLES = [
   "queued_question", "card_batch",
   // DEVOS-220 (docs/modules/runner-watchdog.md)
   "runner_watchdog_state",
+  // M3.5-c2 (docs/modules/M3.5.md)
+  "release_merge", "release_plan",
 ];
 
 // Unique keys the contract names (table -> column lists).
@@ -53,6 +55,9 @@ const UNIQUES = {
   project_decision: [["approval_id", "item_id"], ["comment_id", "item_id"]],
   card_batch: [["project_id", "ist_day"]],
   runner_watchdog_state: [["name"]],
+  release_merge: [["project_id"]], // partial: the open one
+  release_plan: [["commit_id"]],
+  deploy: [["project_id", "environment"]], // partial: the running one
   mechanism_flag: [["role", "mechanism"]],
 };
 
@@ -69,6 +74,7 @@ const CHECKS = [
   "isolation_stack_subnet_derived",
   "project_preflight_state_valid", "project_decision_source_valid",
   "queued_question_values_valid", "card_batch_ist_day_valid", "card_batch_state_valid", "card_batch_steps_valid",
+  "release_merge_status_valid", "release_merge_closed_with_status", "release_merge_from_sha_valid", "release_plan_plan_size",
 ];
 const TRIGGERS = [
   "requirements_doc_one_approved", "vault_secret_global_unique", "deploy_requires_pass",
@@ -79,6 +85,7 @@ const TRIGGERS = [
   "policy_state_no_delete", "policy_state_no_truncate", "run_event_no_delete", "run_event_no_truncate",
   "milestone_gate_approved", "approval_keeps_closed_gate",
   "capability_envelope_no_delete", "capability_envelope_no_truncate",
+  "release_merge_guard", "release_plan_immutable",
 ];
 
 test("AT4 every contract table exists, and no others", async () => {
