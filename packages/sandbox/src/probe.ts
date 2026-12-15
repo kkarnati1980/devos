@@ -217,6 +217,8 @@ export async function runProbe(d: ProbeDeps, stop?: AbortSignal): Promise<ProbeR
   if (started.ok !== true && failures.length === 0) failures.push(`the sandbox did not start (${word(at.reason)})`);
   else if (started.ok === true && at.reason !== "exited") failures.push(`the sandbox run ended as ${word(at.reason)}`);
   else if (started.ok === true) failures.push(...judgeProbe(output ?? "", expected));
-  if (at.state !== "ended" || !(await nothingLeft(d.docker, d.runId))) failures.push("a container, a network or the key copy of the probe's run is left");
+  if (!(await nothingLeft(d.docker, d.runId))) failures.push("a container or a network of the probe's run is left");
+  // The launcher holds a run whose step failed even when its removals worked, so this is not the line above.
+  else if (at.state !== "ended") failures.push("the launcher could not confirm the cleanup of the probe's run");
   return { failures, summary: `${expected.bridge} bridge and ${expected.host} host connections tried, as ${role}` };
 }

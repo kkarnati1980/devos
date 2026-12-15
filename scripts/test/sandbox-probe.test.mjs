@@ -177,6 +177,9 @@ test("AT11c: what cannot be shown fails, and a stopped or killed probe leaves no
   assert.match(none.failures.join(), /listed host/);
   const stuck = daemon({ docker: (a) => (a[0] === "rm" ? { code: 1, stdout: "", timeout: false } : undefined) });
   assert.match((await runProbe(stuck.deps)).failures.join(), /is left/);
+  const refused = daemon({ docker: (a) => (a[0] === "network" && a[1] === "create" ? { code: 1, stdout: "", timeout: false } : undefined) });
+  const why = (await runProbe(refused.deps)).failures.join();
+  assert.ok(/did not start \(step-failed\)/.test(why) && /could not confirm/.test(why) && !/is left/.test(why), why);
   assert.equal(await clearProbeRun(stuck.deps, RUN), false);
   // A signal cancels the run: its objects and key copy go, and the probe does not pass.
   const held = daemon({ hang: true });
@@ -225,6 +228,13 @@ test("AT11d: the server check passes only on a pass of the probe, and skips only
     is(check({ SANDBOX_SOCK: `${dir}/none`, SINCE: "201000000" }), 3, /is starting/);
     is(check({ SANDBOX_SOCK: `${dir}/none`, SINCE: "199000000" }), 1, /without a socket/);
     is(check({ SANDBOX_SOCK: `${dir}/none`, SINCE: "0" }), 1, /without a socket/);
+    const other = spawn("flock", [`${dir}/devos/sandbox-probe.lock`, "sh", "-c", "echo held; read x"], { stdio: ["pipe", "pipe", "inherit"] });
+    await new Promise((r) => { other.stdout.once("data", r); });
+    is(check(), 1, /another probe is running/);
+    const ended = new Promise((r) => { other.on("close", r); });
+    other.stdin.end("\n");
+    await ended;
+    is(check(), 0, /ok: AT11 passed/);
     for (const rc of [1, 2, 3, 124]) { stub(`${cur}/node`, `exit ${rc}`); is(check(), 1, rc === 1 ? /acl/ : /did not finish/); }
   } finally {
     srv.close();
