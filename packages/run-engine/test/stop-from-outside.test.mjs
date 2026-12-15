@@ -192,6 +192,32 @@ test("AT16a a runtime that fails to report after a limit or a cancel ends the ru
     assert.equal((await run(s, a)).status, status, `${name}: delivered again, the ending stands`);
     assert.equal(a.started, 1, name);
   }
+  // The launcher is down for a moment: the cancel fails too. It is sent again, and the run still ends once.
+  for (const [name, r, usage, status] of [["max seconds", row({ maxSeconds: 0.05 }), undefined, "limit_hit"], ["max turns", row({ maxTurns: 1 }), turn, "limit_hit"], ["cancelled", row(), undefined, "cancelled"]]) {
+    const s = storeWith(r); const a = broken(usage);
+    let live = true;
+    a.cancel = async () => { a.cancels += 1; if (a.cancels === 1) { if (name === "cancelled") a.finish(); throw new Error("launcher-down"); } live = false; a.finish(); };
+    const out = run(s, a);
+    if (status === "cancelled") { await until(() => a.started === 1); await s.cancelProjectRuns("p1", "x"); }
+    // A cancel from outside that fails leaves the stop to the next tick or to the end of the stream.
+    assert.equal((await out).status, status, name);
+    assert.deepEqual([a.started, live], [1, false], `${name}: the runtime is stopped, not left or started again`);
+    assert.deepEqual(ends(s), [["error", status]], name);
+  }
+  // The stream ends just past max seconds, where no cancel had been sent yet.
+  {
+    const s = storeWith(row({ maxSeconds: 0.05 })); const a = broken();
+    let t = 0;
+    a.events = async function* () { t = 60; };
+    const o = await run(s, a, policy(), { now: () => t });
+    assert.deepEqual([o.status, a.cancels, a.started], ["limit_hit", 1, 1]);
+  }
+  // The store's own failure is never taken for the runtime's, whatever the run was ending on.
+  {
+    const s = storeWith(row({ maxTurns: 1 })); const a = broken(turn);
+    s.addTelemetry = async () => { throw new Error("store-down"); };
+    await assert.rejects(run(s, a), /store-down/);
+  }
   // With no such reason a failed report is still the engine's error, so the queue retries it.
   const s = storeWith(row()); const a = broken();
   const out = run(s, a);

@@ -4,7 +4,7 @@
 // project and raises a card; neither a budget nor a policy stop counts as a failed attempt.
 import type { PolicyDecision, PolicyRequest, Provider } from "@devos/policy";
 import type { RunRow, RunStore } from "./store.js";
-import type { AdapterEvent, CheckpointData, RunAdapter, RunErrorType, RunEvent, RunResult, RunStatus, RunTask, TurnUsage } from "./types.js";
+import type { AdapterEvent, CheckpointData, RunAdapter, RunErrorType, RunEvent, RunStatus, RunTask, TurnUsage } from "./types.js";
 import { NOT_AN_ATTEMPT, RETRYABLE, RunFailure } from "./types.js";
 
 /** The part of @devos/policy's PolicyEngine the run engine uses. */
@@ -62,6 +62,17 @@ class Timeout extends Error {
     super(label);
   }
 }
+
+/** A plain error of the adapter's own, told apart from one of the store's (rule 15). */
+class AdapterError extends Error {
+  constructor(readonly original: unknown) {
+    super("adapter-error");
+  }
+}
+const ofAdapter = <T>(p: Promise<T>): Promise<T> =>
+  p.catch((e: unknown) => {
+    throw e instanceof RunFailure ? e : new AdapterError(e);
+  });
 
 /** The recorded outcome of an attempt and how far its bookkeeping got (checkpointed per step). */
 interface Ending {
@@ -344,19 +355,19 @@ export class RunEngine {
       // A cancel that came before the start ends the run here: an adapter need not remember it.
       if (slot.reason === "cancelled") throw new RunFailure("cancelled", "cancelled-before-start", false);
       startCalled = true;
-      await withinDeadline(adapter.start(task, envelope), this.opts.startTimeoutMs ?? 30_000, left(), "start");
+      await withinDeadline(ofAdapter(adapter.start(task, envelope)), this.opts.startTimeoutMs ?? 30_000, left(), "start");
 
       const it = adapter.events()[Symbol.asyncIterator]();
       for (;;) {
         const wait = Math.min(this.opts.idleTimeoutMs ?? 600_000, Math.max(1, deadline - this.now()));
         let step: IteratorResult<AdapterEvent>;
         try {
-          step = await within(it.next(), wait, "idle");
+          step = await within(ofAdapter(it.next()), wait, "idle");
         } catch (e) {
           if (!(e instanceof Timeout)) throw e;
           limit = "timeout";
           slot.reason ??= "limit";
-          await adapter.cancel(run.id);
+          await ofAdapter(adapter.cancel(run.id));
           break;
         }
         if (step.done) {
@@ -380,36 +391,30 @@ export class RunEngine {
           if (state.turn >= run.maxTurns && !limit) {
             limit = "internal"; // turn limit → limit_hit (recorded below as max-turns)
             slot.reason ??= "limit";
-            await adapter.cancel(run.id);
+            await ofAdapter(adapter.cancel(run.id));
           }
         }
         if (this.now() > deadline && !limit) {
           limit = "timeout";
           slot.reason ??= "limit";
-          await adapter.cancel(run.id);
+          await ofAdapter(adapter.cancel(run.id));
         }
       }
-      // Rule 15: the run is already ending for a known reason (a limit or a cancel), so a runtime that then fails to report
-      // is a missing result, not an engine error: thrown on, the queue would run and pay for the whole run again.
-      const report = (): Promise<RunResult | null> =>
-        adapter.result().catch((e: unknown) => {
-          if (slot.reason === null || e instanceof RunFailure) throw e;
-          return null;
-        });
-      result = await (limit ? within(report(), this.opts.resultTimeoutMs ?? 15_000, "result") : withinDeadline(report(), this.opts.resultTimeoutMs ?? 15_000, left(), "result")).catch(
+      result = await (limit ? within(ofAdapter(adapter.result()), this.opts.resultTimeoutMs ?? 15_000, "result") : withinDeadline(ofAdapter(adapter.result()), this.opts.resultTimeoutMs ?? 15_000, left(), "result")).catch(
         async (e) => {
           if (!(e instanceof Timeout) || limit || !(e.deadlineCap || this.now() >= deadline)) throw e;
           limit = "timeout"; // max_seconds ran out while waiting for the result
           slot.reason ??= "limit";
-          await adapter.cancel(run.id);
-          return within(report(), this.opts.resultTimeoutMs ?? 15_000, "result");
+          await ofAdapter(adapter.cancel(run.id));
+          return within(ofAdapter(adapter.result()), this.opts.resultTimeoutMs ?? 15_000, "result");
         },
       );
       if (this.now() > deadline && !limit) {
         limit = "timeout";
         slot.reason ??= "limit";
       }
-    } catch (e) {
+    } catch (thrown) {
+      const e = thrown instanceof AdapterError ? thrown.original : thrown;
       streamError = e instanceof RunFailure ? { type: e.type, message: e.message } : e instanceof Timeout ? { type: "timeout", message: `adapter-${e.message}-timeout` } : { type: "internal", message: "engine-error" };
       if (e instanceof Timeout && (e.deadlineCap || this.now() >= deadline) && !limit) {
         limit = "timeout"; // the run's max_seconds, not just an adapter call, ran out
@@ -418,7 +423,10 @@ export class RunEngine {
       if (!(e instanceof RunFailure && e.type === "sandbox_error")) await adapter.cancel(run.id).catch(() => undefined);
       // An adapter that was never started has no result to wait for.
       result = startCalled ? await within(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, "result").catch(() => null) : null;
-      if (streamError.type === "internal" && !(e instanceof RunFailure)) {
+      // Rule 15: a run already ending on a limit or a cancel keeps that ending when its runtime cannot be reached. It was
+      // cancelled once more just above. Thrown on, the queue would run and pay for the whole run again.
+      const known = thrown instanceof AdapterError && slot.reason !== null;
+      if (streamError.type === "internal" && !(e instanceof RunFailure) && !known) {
         // The store failed mid-run (the worker is as good as dead): settle the money, then rethrow so
         // the queue retries and the next execute resumes from the last checkpoint.
         const crashTokens = Math.max(runTokens, usageTokens(result?.usage));
