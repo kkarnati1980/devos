@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { test } from "node:test";
 import { parse } from "yaml";
-import { HALF_LIVE_CHECKS, LIVE_CHECKS, MAX_REPORT, provenBy, readinessReport, SCAN_CHECKS, reportText, ReadinessError } from "../dist/index.js";
+import { EDITED_CHECKS, HALF_LIVE_CHECKS, LIVE_CHECKS, MAX_REPORT, provenBy, readinessReport, SCAN_CHECKS, reportText, ReadinessError } from "../dist/index.js";
 
 const catalogue = parse(fs.readFileSync(new URL("../../../docs/standards/build-standard.yaml", import.meta.url), "utf8"));
 const SHA = "a".repeat(40), OLD = "b".repeat(40);
@@ -43,10 +43,15 @@ test("AT2: green needs every automatic check passed on this very commit", () => 
     const others = all.filter((r) => r !== one);
     for (const [results, want] of [[[...others, { ...one, ok: false }], "fail"], [others, "missing"], [[...others, { ...one, sha: OLD }], "missing"]]) {
       const r = readinessReport({ ...i, results });
-      assert.equal(r.result, "red");
+      assert.equal(r.result, want === "fail" ? "red" : "incomplete");
       assert.deepEqual(r.checks.filter((c) => c.state === "fail" || c.state === "missing").map((c) => [c.id, c.state]), [[one.check, want]]);
     }
   }
+});
+
+test("AT2: a failure is red at once, whatever has not run yet", () => {
+  const r = readinessReport({ ...input(), results: [{ check: "F1-1", sha: SHA, ok: false, evidence: "x" }] });
+  assert.deepEqual([r.result, state(r, "F1-1"), state(r, "F1-2")], ["red", "fail", "missing"]);
 });
 
 test("AT3: what only Codex or a deployed stack can show is named as that, never as passed", () => {
@@ -65,7 +70,10 @@ test("AT3: what only Codex or a deployed stack can show is named as that, never 
   const j = input({ "SM-08": "full" });
   const purge = readinessReport({ ...j, results: passes(j) });
   assert.deepEqual([state(purge, "SM-08-F1"), open(purge, "SM-08-F1"), purge.result], ["pass", ["live"], "green"]);
-  assert.equal(readinessReport({ ...j, results: passes(j).filter((x) => x.check !== "SM-08-F1") }).result, "red");
+  assert.equal(readinessReport({ ...j, results: passes(j).filter((x) => x.check !== "SM-08-F1") }).result, "incomplete");
+  const e = input({ "SM-11": "full" }); // the journey test is the app's own: Codex says whether it is one
+  const journey = readinessReport({ ...e, results: passes(e) });
+  assert.deepEqual([state(journey, "SM-11-L1"), open(journey, "SM-11-L1"), open(journey, "SM-11-F2")], ["pass", ["codex"], []]);
   // Only these belong in the Tester's plan.
   assert.deepEqual(i.checks.filter((c) => provenBy(c) === "test").map((c) => c.id), ["F2-2", "SM-02-L1", "SM-02-L2", "SM-02-F1", "SM-02-F2", "SM-03-L1", "SM-03-L2", "SM-03-F2"]);
 });
@@ -99,7 +107,7 @@ test("AT5: the same facts give the same bytes, the live list is the catalogue's,
 
   const full = input(Object.fromEntries(catalogue.modules.map((m) => [m.id, "full"])));
   const ids = full.checks.map((c) => c.id);
-  for (const id of [...LIVE_CHECKS, ...HALF_LIVE_CHECKS, ...SCAN_CHECKS]) assert.ok(ids.includes(id), id);
+  for (const id of [...LIVE_CHECKS, ...HALF_LIVE_CHECKS, ...EDITED_CHECKS, ...SCAN_CHECKS]) assert.ok(ids.includes(id), id);
   const big = readinessReport({ ...full, results: ids.filter((id) => !LIVE_CHECKS.includes(id)).map((check) => ({ check, sha: SHA, ok: true, evidence: "x".repeat(500) })) });
   assert.ok(reportText(big).length < MAX_REPORT);
   const long = readinessReport({ ...i, unselected: [{ module: "SM-01", reason: "x".repeat(MAX_REPORT) }] });

@@ -12,6 +12,8 @@ export const LIVE_CHECKS: readonly string[] = Object.freeze(["F3-1", "F3-2", "SM
 export const HALF_LIVE_CHECKS: readonly string[] = Object.freeze(["SM-08-F1"]);
 /** Decision 4: DevOS's own programs, run on the commit from outside the app. */
 export const SCAN_CHECKS: readonly string[] = Object.freeze(["F1-1", "F1-2", "F1-3", "F2-1", "SM-06-L2", "SM-14-L1", "SM-14-F1"]);
+/** Decision 6: the add-on's test file is there to be edited by the app, so Codex judges what it still proves. */
+export const EDITED_CHECKS: readonly string[] = Object.freeze(["SM-11-L1", "SM-16-L1", "SM-18-L1"]);
 /** S9 quotes the report whole in the review prompt and refuses a longer one. */
 export const MAX_REPORT = 200_000;
 
@@ -27,7 +29,8 @@ export interface ReadinessReport {
   version: 1;
   sha: string;
   standard: string;
-  result: "green" | "red";
+  /** `incomplete`: nothing failed, but a check has no result yet. Such a report is not stored (decision 8). */
+  result: "green" | "red" | "incomplete";
   checks: ReportedCheck[];
   notRun: NotRun[];
 }
@@ -80,11 +83,12 @@ export function readinessReport(input: ReadinessInput): ReadinessReport {
     const by = provenBy(c);
     const state: CheckState = r && !r.ok ? "fail" : by === "live" || by === "review" ? by : r ? "pass" : "missing";
     const open: ReportedCheck["open"] = [];
-    if (c.how !== "auto") open.push("codex");
+    if (c.how !== "auto" || EDITED_CHECKS.includes(c.id)) open.push("codex");
     if (by === "live" || HALF_LIVE_CHECKS.includes(c.id)) open.push("live");
     return { id: c.id, module: c.module, level: c.level, state, open, evidence: r?.evidence ?? null };
   });
-  const result = checks.some((c) => c.state === "fail" || c.state === "missing") ? "red" : "green";
+  const has = (state: CheckState): boolean => checks.some((c) => c.state === state);
+  const result = has("fail") ? "red" : has("missing") ? "incomplete" : "green";
   return { version: 1, sha, standard, result, checks, notRun: unselected.map((u) => ({ module: u.module, reason: u.reason })) };
 }
 
