@@ -35,7 +35,7 @@ async function listen(t, server, sock) {
   return stop;
 }
 /** The real launcher; `behave(argv)` may answer a docker call itself. */
-async function real(t, behave = () => null) {
+async function real(t, behave = () => null, more = {}) {
   const calls = []; const waits = new Map();
   const ok = { code: 0, stdout: "", timeout: false };
   const docker = async (argv) => {
@@ -44,10 +44,10 @@ async function real(t, behave = () => null) {
     if (b) return b;
     if (argv[0] === "image") return { ...ok, stdout: JSON.stringify({ Env: [] }) };
     if (argv[0] === "wait") return new Promise((r) => waits.set(argv[1], r));
-    if (argv[0] === "rm") for (const n of argv.slice(2)) waits.get(n)?.({ ...ok, code: 137 });
+    if (argv[0] === "rm") for (const n of argv.slice(2)) waits.get(n)?.({ ...ok, stdout: "137\n" }); // as Docker: the wait succeeds and prints the code
     return ok;
   };
-  const l = new Launcher({ catalogue: CAT, docker, keys: { async put() {}, async remove() {} }, log: () => {}, settleMs: 5, callTimeoutMs: 300 });
+  const l = new Launcher({ catalogue: CAT, docker, keys: { async put() {}, async remove() {} }, log: () => {}, settleMs: 5, callTimeoutMs: 300, ...more });
   const sock = tmp(t);
   const stop = await listen(t, l.server(), sock);
   return { l, calls, sock, stop, client: new LauncherClient(sock, FAST) };
@@ -245,14 +245,60 @@ test("AT15c status gives the sandbox's own exit code for a run that ended by its
     await until(async () => (await client.status(run)).state === "ended");
     assert.deepEqual(await client.status(run), { state: "ended", reason: "exited", ...want[run] }, JSON.stringify(ends[run]));
   }
-  // A cancelled run's `docker wait` also returns a code (137, from the launcher's own removal): that is not the sandbox's end.
-  await client.start(req(7));
-  await client.cancel(id(7));
-  assert.deepEqual(await client.status(id(7)), { state: "ended", reason: "cancel" });
-
   const ended = { ok: true, runId: id(1), state: "ended", reason: "exited" };
-  for (const bad of [{ ...ended, exitCode: "0" }, { ...ended, exitCode: 0.5 }, { ...ended, exitCode: -1 }, { ...ended, exitCode: 256 }, { ...ended, exitCode: null }, { ...ended, reason: "cancel", exitCode: 0 }, { ...ended, state: "running", reason: null, exitCode: 0 }]) {
+  for (const bad of [{ ...ended, exitCode: "0" }, { ...ended, exitCode: 0.5 }, { ...ended, exitCode: -1 }, { ...ended, exitCode: 256 }, { ...ended, exitCode: null }, { ...ended, reason: "cancel", exitCode: 0 }, { ...ended, state: "running", reason: null, exitCode: 0 }, { ...ended, state: "running", exitCode: 0 }]) {
     const { client: c } = await fake(t, () => line(bad));
     await assert.rejects(c.status(id(1)), code("bad_answer"), JSON.stringify(bad));
   }
+});
+
+test("AT15c no other end has an exit code, whatever `docker wait` printed: a cancel, the wall clock, a failed or timed-out wait", { timeout: 30_000 }, async (t) => {
+  const zero = { code: 0, stdout: "0\n", timeout: false };
+  // The launcher's own answer is read too, so the client's check cannot hide a wrong one.
+  const end = async (l, client, reason) => {
+    await until(() => l.runs.get(id(1)).state === "ended");
+    assert.deepEqual(await l.handle({ op: "status", runId: id(1) }), { ok: true, runId: id(1), state: "ended", reason });
+    assert.deepEqual(await client.status(id(1)), { state: "ended", reason });
+  };
+  /** A run whose wait answers `printed` once its container is removed, or when `answer` is called; `fireWall` fires the wall timer. */
+  const started = async (printed) => {
+    let wall; let shift = 0; let answer;
+    const clock = {
+      now: () => performance.now() + shift,
+      setTimer: (fn, ms) => { if (ms > 60_000 && ms <= 45 * 60_000) wall = fn; return setTimeout(fn, ms); },
+      clearTimer: (h) => clearTimeout(h),
+    };
+    const r = await real(t, (argv) => {
+      if (argv[0] === "wait") return new Promise((ok) => { answer = () => ok(printed); });
+      if (argv[0] === "rm") answer?.();
+      return null;
+    }, { clock });
+    assert.deepEqual(await r.client.start(req(1)), { ok: true });
+    await until(() => answer !== undefined);
+    return { ...r, answer: () => answer(), fireWall: () => wall(), pass: (ms) => { shift += ms; } };
+  };
+  for (const printed of [zero, { ...zero, stdout: "137\n" }]) {
+    const cancelled = await started(printed);
+    await cancelled.client.cancel(id(1));
+    await end(cancelled.l, cancelled.client, "cancel");
+    const walled = await started(printed);
+    walled.fireWall();
+    await end(walled.l, walled.client, "wall-clock");
+  }
+  // The wait answers 0 after the deadline, before the wall timer fired.
+  const late = await started(zero);
+  late.pass(46 * 60_000);
+  late.answer();
+  await end(late.l, late.client, "wall-clock");
+  const failed = await started({ ...zero, code: 1 });
+  failed.answer();
+  await end(failed.l, failed.client, "wait-failed");
+  const cut = await started({ ...zero, timeout: true });
+  cut.answer();
+  await end(cut.l, cut.client, "wall-clock");
+  // The control: the same fake, ended by itself in time.
+  const own = await started(zero);
+  own.answer();
+  await until(() => own.l.runs.get(id(1)).state === "ended");
+  assert.deepEqual(await own.client.status(id(1)), { state: "ended", reason: "exited", exitCode: 0 });
 });

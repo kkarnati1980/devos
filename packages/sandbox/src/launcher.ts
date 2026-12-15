@@ -212,7 +212,7 @@ export async function restartSweep(deps: RestartSweepDeps): Promise<{ removed: s
 class Run {
   state: RunState = "preflight";
   reason: string | null = null;
-  /** The sandbox's own exit code as `docker wait` printed it, only for a run that ended as `exited` (M3.3 decision 11). */
+  /** The sandbox's own exit code as `docker wait` printed it, only for a run that ended as `exited` (AT15c). */
   exitCode: number | null = null;
   names: SandboxPlan["names"] | null = null;
   #cleanupArgv: string[][] = [];

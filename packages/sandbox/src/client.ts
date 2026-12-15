@@ -165,7 +165,8 @@ export class LauncherClient {
     const reason = a.reason ?? null;
     if (reason !== null && (typeof reason !== "string" || !CODE.test(reason))) throw new LauncherError("bad_answer");
     if (a.exitCode === undefined) return { state: a.state, reason };
-    if (reason !== "exited" || typeof a.exitCode !== "number" || !Number.isInteger(a.exitCode) || a.exitCode < 0 || a.exitCode > 255) throw new LauncherError("bad_answer");
+    const over = a.state === "cleaning" || a.state === "cleanup-failed" || a.state === "ended";
+    if (!over || reason !== "exited" || typeof a.exitCode !== "number" || !Number.isInteger(a.exitCode) || a.exitCode < 0 || a.exitCode > 255) throw new LauncherError("bad_answer");
     return { state: a.state, reason, exitCode: a.exitCode };
   }
 
