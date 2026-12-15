@@ -18,9 +18,15 @@ export class EvidenceStoreError extends Error {
   }
 }
 
-/* eslint-disable @typescript-eslint/no-explicit-any */
+/** The few calls of the M1.1 client this store makes, inside one transaction. */
+export interface EvidenceTx {
+  $queryRaw(sql: TemplateStringsArray, ...values: unknown[]): Promise<unknown>;
+  $executeRaw(sql: TemplateStringsArray, ...values: unknown[]): Promise<number>;
+  commit: { findUniqueOrThrow(args: object): Promise<{ id: string }> };
+  testEvidence: { create(args: object): Promise<unknown>; findMany(args: object): Promise<{ evidenceRow: string }[]> };
+}
 export interface EvidenceDb {
-  $transaction<T>(fn: (tx: any) => Promise<T>, opts?: { timeout?: number; maxWait?: number }): Promise<T>;
+  $transaction<T>(fn: (tx: EvidenceTx) => Promise<T>, opts?: { timeout?: number; maxWait?: number }): Promise<T>;
 }
 
 export interface EvidenceStore {
@@ -34,10 +40,10 @@ export interface EvidenceStore {
 export class PrismaEvidenceStore implements EvidenceStore {
   constructor(private readonly db: EvidenceDb, private readonly timeoutMs = 10_000) {}
 
-  private async tx<T>(fn: (tx: any) => Promise<T>): Promise<T> {
+  private async tx<T>(fn: (tx: EvidenceTx) => Promise<T>): Promise<T> {
     try {
       return await this.db.$transaction(
-        async (tx: any) => {
+        async (tx: EvidenceTx) => {
           await tx.$queryRaw`SELECT set_config('statement_timeout', ${String(this.timeoutMs)}, true) AS statement_timeout`;
           return fn(tx);
         },
@@ -68,7 +74,7 @@ export class PrismaEvidenceStore implements EvidenceStore {
 
   async evidenceOn(projectId: string, sha: string): Promise<string> {
     if (typeof projectId !== "string" || !UUID_RE.test(projectId) || typeof sha !== "string" || !SHA_RE.test(sha)) throw new EvidenceStoreError("evidence-invalid");
-    const rows: { evidenceRow: string }[] = await this.tx((tx) => tx.testEvidence.findMany({
+    const rows = await this.tx((tx) => tx.testEvidence.findMany({
       where: { testId: { not: null }, commit: { projectId, sha } }, orderBy: { testId: "asc" }, take: MAX_ROWS_READ, select: { evidenceRow: true },
     }));
     // Each text is canonical JSON (parseEvidence refused any other), so the joined list is too.
