@@ -109,6 +109,26 @@ test("AT16: saves that overlap are all kept; a delay beyond the cap is cut to 24
   assert.ok(Math.abs(j.delay - 24 * 3600_000) < 5_000, String(j.delay));
 });
 
+test("AT16: before a deferral, saves nobody awaited are finished and a failed one is tried again; a bad value spoils only itself", async () => {
+  const q = make();
+  const seen = [];
+  await q.add("a", {});
+  const real = q.redis.eval.bind(q.redis);
+  q.start(async (job) => {
+    seen.push({ ...job.data });
+    if (job.delivery === 1) { void job.save({ x: 1 }); void job.save({ y: 2 }); return { deferMs: 1 }; }
+    if (job.delivery === 2) {
+      await assert.rejects(job.save({ bad: 1n }), TypeError);
+      q.redis.eval = async () => { q.redis.eval = real; throw new Error("redis"); };
+      await assert.rejects(job.save({ paid: "verdict" }), /redis/);
+      return { deferMs: 1 };
+    }
+    return { done: true };
+  });
+  await until(() => q.queue.getJob("a").then((j) => j.isCompleted()));
+  assert.deepEqual(seen, [{}, { x: 1, y: 2 }, { x: 1, y: 2, paid: "verdict" }]);
+});
+
 test("AT16: a worker that lost the job can no longer write its data", async () => {
   const name = `m15k-${randomBytes(4).toString("hex")}`;
   const fast = { name, lockDurationMs: 400, stalledIntervalMs: 200 };

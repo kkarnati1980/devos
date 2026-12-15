@@ -13,7 +13,8 @@ export interface KeyedJob<T> {
   delivery: number;
   /**
    * Merges these fields into the job's current data, durably: the next delivery carries them. Rejects, writing nothing,
-   * once this delivery has lost the job to another worker. Fields whose save failed are written again by the next save.
+   * once this delivery has lost the job to another worker. Fields whose save failed are
+   * written again by the next save, and once more before a deferral.
    */
   save(fields: Partial<T>): Promise<void>;
 }
@@ -86,12 +87,13 @@ export class KeyedQueue<T extends object> {
           id: String(job.id),
           get data() { return data; },
           delivery: job.attemptsStarted,
-          save: (fields) => {
-            wanted = { ...wanted, ...fields };
-            const next = wanted;
+          save: async (fields) => {
+            const next = { ...wanted, ...fields };
+            const json = JSON.stringify(next); // a value JSON refuses throws here and spoils no later save
+            wanted = next;
             const mine = last.then(async () => {
               const key = this.queue.toKey(String(job.id));
-              const held = await deadline(this.redis.eval(SAVE, 2, key, `${key}:lock`, token ?? "", JSON.stringify(next)), this.ms, "save");
+              const held = await deadline(this.redis.eval(SAVE, 2, key, `${key}:lock`, token ?? "", json), this.ms, "save");
               if (held !== 1) throw new Error("queue-save-lock-lost");
               data = next;
             });
@@ -102,6 +104,9 @@ export class KeyedQueue<T extends object> {
         // Any throw but `UnrecoverableError`, one from Redis itself included, is BullMQ's ordinary retry after `errorDeferMs`.
         const out = await handler(keyed);
         if ("done" in out) return null;
+        // Saves the handler did not await are finished, and one that failed is tried once more, while the lock is held.
+        await last;
+        if (data !== wanted) await keyed.save({}).catch(() => {});
         const wait = Number.isFinite(out.deferMs) ? Math.min(Math.max(Math.floor(out.deferMs), 0), MAX_DEFER_MS) : MAX_DEFER_MS;
         await deadline(job.moveToDelayed(Date.now() + wait, token), this.ms, "defer");
         throw new DelayedError();
