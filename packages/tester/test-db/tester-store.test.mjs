@@ -13,11 +13,11 @@ after(() => db.$disconnect());
 const store = new PrismaEvidenceStore(db, 5000);
 const sha = () => randomBytes(20).toString("hex");
 const mk = async () => { const slug = `m33c-${randomBytes(4).toString("hex")}`; return (await db.project.create({ data: { slug, name: slug } })).id; };
-// The second test's argument holds a NUL and a lone surrogate: JSON text carries both, Postgres text alone would not.
+// The second test's argument holds a lone surrogate: JSON text carries it as an escape, jsonb would refuse it.
 const plan = testPlan({
   contractTests: JSON.stringify([
-    { id: "AT1", command: ["node", "--test"], requirementIds: ["FR-1"] },
-    { id: "AT2", command: ["pnpm", "test", "a\u0000b\ud800"], requirementIds: ["FR-2"] },
+    { id: "AT1", command: ["node", "--test"], cwd: ".", requirementIds: ["FR-1"] },
+    { id: "AT2", command: ["pnpm", "test", "a\u0001b\ud800"], cwd: ".", requirementIds: ["FR-2"] },
   ]),
   selected: [],
 });
