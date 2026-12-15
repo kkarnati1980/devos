@@ -1,6 +1,6 @@
 // S5-a (docs/modules/S5.md, rules 5–9): the mid-build detector. Regular expressions from the catalogue, no model call.
 import { SelectorError } from "./errors.js";
-import { OPT_IN, SELECTABLE, checkSelection, safeFile, type Selection } from "./selection.js";
+import { SELECTABLE, checkSelection, safeFile, type Selection } from "./selection.js";
 
 /** One file a PR adds or changes: its path at the PR head, and its added lines. Deleted files are left out by the caller. */
 export interface ChangedFile { path: string; added: readonly string[] }
@@ -11,7 +11,7 @@ export interface Signals { module: string; signals: { description: string; paths
 
 export const BOUNDS = Object.freeze({ files: 20_000, chars: 5_000_000, window: 2_000, overlap: 200, patterns: 50, pattern: 300 });
 // Rule 7: text that names packages without using them. The manifest beside a lockfile names the direct ones.
-const NO_CODE = /(^|\/)(pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|go\.sum|[^/]+\.lockb?)$|\.md$/i;
+const NO_CODE = /(^|\/)(pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|go\.sum|(yarn|poetry|uv|pdm|bun|Cargo|Gemfile|composer|Pipfile)\.lock|bun\.lockb)$|\.md$/i;
 
 /** Rule 6: the code signals of the parsed catalogue (`build-standard.yaml`). Every selectable module must be there. */
 export function readSignals(catalogue: unknown): Signals[] {
@@ -91,7 +91,7 @@ export function autoAdd(selection: unknown, hits: readonly Hit[]): { selection: 
   const added: string[] = [];
   for (const h of hits) {
     const at = s.unselected.findIndex((r) => r.module === h.module && r.by === "spec");
-    if (at < 0 || OPT_IN.includes(h.module)) continue;
+    if (at < 0) continue;
     s.unselected.splice(at, 1);
     s.selected.push({ module: h.module, level: "lite", by: "auto", requirements: [], reason: "Added mid-build: the code shows a signal of this module." });
     s.autoAdded.push({ module: h.module, signal: h.signal, file: h.file, sha: h.sha });

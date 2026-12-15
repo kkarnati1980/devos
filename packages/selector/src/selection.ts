@@ -29,7 +29,7 @@ const SHA1 = /^[0-9a-f]{40}$/;
 // The token shape of M2.2's requirement ids, as in M3.4 (packages/review/src/challenge.ts, REQUIREMENT_ID).
 const REQUIREMENT = /^[A-Z][A-Z0-9]*(?:[-.][A-Z0-9]+)*$/;
 // Never in a cell: control, format, surrogate and unassigned characters, characters shown as nothing, and every separator but the plain space.
-const HIDDEN = /\p{C}|\p{Default_Ignorable_Code_Point}|(?! )\p{Z}/u;
+const HIDDEN = /\p{C}|\u2800|\p{Default_Ignorable_Code_Point}|(?! )\p{Z}/u;
 const FILE = /^[A-Za-z0-9._/@+()[\]?-]+$/;
 
 const bad = (m: string): never => { throw new SelectorError("bad_selection", m); };

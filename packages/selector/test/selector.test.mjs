@@ -59,7 +59,7 @@ test("AT-a3: the selection's rules: each module once, spec rows cite a requireme
   for (const over of [
     { requirements: [] }, { requirements: ["FR-1", "FR-1"] }, { requirements: ["fr 1"] }, { level: "Lite" }, { by: "codex" }, { module: "F1" }, { module: "SM-19" },
     { module: "SM-C3" }, { reason: "" }, { reason: " r" }, { reason: "two\nlines" }, { reason: "hidden‮text" }, { reason: "x".repeat(501) },
-    { reason: "no\u00A0break" }, { reason: "wide\u3000space" }, { reason: "blank\u3164" }, { reason: "x\uFE0F" }, { reason: "line\u2028sep" },
+    { reason: "no\u00A0break" }, { reason: "wide\u3000space" }, { reason: "blank\u3164" }, { reason: "x\uFE0F" }, { reason: "\u2800" }, { reason: "line\u2028sep" },
   ]) refuses(() => checkSelection(row(over)));
   // Auto rows: the valid one, then each rule broken alone.
   const auto = (over = {}, record = {}) => ({ ...row({ by: "auto", requirements: [], ...over }), autoAdded: [{ module: "SM-01", signal: "x", file: "a.ts", sha: SHA, ...record }] });
@@ -125,6 +125,7 @@ test("AT-a6: hostile or odd changes neither hide a signal nor stop the detector 
   // Docs and lockfiles name packages without using them; the manifest beside the lockfile still counts.
   assert.equal(has17(change(["docs/a.md", "multer"], ["pnpm-lock.yaml", "multer@2"], ["uv.lock", "multer"], ["a/bun.lockb", "multer"], ["npm-shrinkwrap.json", "multer"])), undefined);
   assert.ok(has17(change(["package.json", '"multer": "2.5.0"'])));
+  assert.ok(has17(change(["src/upload.lock", "require('multer')"])), "only the known lockfile names are skipped");
   // Too much to read is an error the caller must treat as a failed check, never "no signal".
   refuses(() => detect(signals, none, change(["a.ts", "x".repeat(5_000_001)])), "too_large");
   refuses(() => detect(signals, none, { sha: SHA, files: [{ path: "a.ts", added: Array(5_000_001).fill("") }] }), "too_large");
