@@ -8,8 +8,8 @@ import { parseHistory, type ReviewHistory, type Round, type RoundFinding, type R
 export type LogEntry =
   /** A review run of this PR was enqueued for (head, round) as run `runId` with decision `jobKey`. */
   | { kind: "round"; round: number; head: string; runId: string; jobKey: string }
-  /** A tie-break run was enqueued for ruled round `round` as run `runId` with decision `jobKey`. */
-  | { kind: "tiebreak"; round: number; runId: string; jobKey: string }
+  /** A tie-break run was enqueued for the disputed `findings` of round `round`, as run `runId` with decision `jobKey`. */
+  | { kind: "tiebreak"; round: number; findings: string[]; runId: string; jobKey: string }
   /** The Builder's answer to one finding of one round. */
   | { kind: "response"; round: number; finding: string; response: "accepted" | "disputed" }
   /** Opus's rulings on the disputed findings of round `round`. */

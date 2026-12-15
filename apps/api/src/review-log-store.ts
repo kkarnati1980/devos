@@ -46,7 +46,12 @@ export function checkEntry(e: unknown): LogEntry {
       return { kind: "round", round: x.round, head: x.head, runId: x.runId, jobKey: x.jobKey };
     case "tiebreak":
       if (typeof x.runId !== "string" || !UUID.test(x.runId) || typeof x.jobKey !== "string" || !HEX64.test(x.jobKey)) return bad();
-      return { kind: "tiebreak", round: x.round, runId: x.runId, jobKey: x.jobKey };
+      if (!Array.isArray(x.findings) || x.findings.length === 0 || x.findings.length > MAX_RULINGS) return bad();
+      {
+        const findings = Array.from(x.findings as unknown[], (f) => (isFinding(f) ? f : bad()));
+        if (new Set(findings).size !== findings.length) return bad();
+        return { kind: "tiebreak", round: x.round, findings: findings.sort(), runId: x.runId, jobKey: x.jobKey };
+      }
     case "response":
       if (!isFinding(x.finding) || (x.response !== "accepted" && x.response !== "disputed")) return bad();
       return { kind: "response", round: x.round, finding: x.finding, response: x.response };
@@ -76,7 +81,7 @@ export function checkEntry(e: unknown): LogEntry {
 function columns(e: LogEntry): { finding: string; jobKey: string | null; runId: string | null; payload: Record<string, unknown> } {
   switch (e.kind) {
     case "round": return { finding: "", jobKey: e.jobKey, runId: e.runId, payload: { head: e.head } };
-    case "tiebreak": return { finding: "", jobKey: e.jobKey, runId: e.runId, payload: {} };
+    case "tiebreak": return { finding: "", jobKey: e.jobKey, runId: e.runId, payload: { findings: e.findings } };
     case "ruling": return { finding: "", jobKey: null, runId: null, payload: { rulings: e.rulings } };
     case "response": return { finding: e.finding, jobKey: null, runId: null, payload: { response: e.response } };
     case "ruling_response": return { finding: e.finding, jobKey: null, runId: null, payload: { builder: e.builder } };
@@ -90,7 +95,7 @@ interface Row { kind: string; round: number; finding: string; job_key: string | 
 function entryOf(r: Row): LogEntry {
   const p = (r.payload && typeof r.payload === "object" ? r.payload : {}) as Record<string, unknown>;
   const raw: Record<string, unknown> = { kind: r.kind, round: r.round };
-  if (r.kind === "round" || r.kind === "tiebreak") Object.assign(raw, { head: p.head, runId: r.run_id, jobKey: r.job_key });
+  if (r.kind === "round" || r.kind === "tiebreak") Object.assign(raw, { head: p.head, findings: p.findings, runId: r.run_id, jobKey: r.job_key });
   else if (r.kind === "ruling") raw.rulings = p.rulings;
   else Object.assign(raw, { finding: r.finding, response: p.response, builder: p.builder, decision: p.decision });
   try {
@@ -103,6 +108,22 @@ function entryOf(r: Row): LogEntry {
 }
 
 const same = (a: LogEntry, b: LogEntry): boolean => JSON.stringify(a) === JSON.stringify(b);
+
+/**
+ * What the fold alone cannot judge (decision 9): the disputes of a round are frozen once Opus is asked about them.
+ * - A tie-break names exactly the findings disputed now, so a dispute that landed after the driver read the history is
+ *   refused here, before the paid call, instead of making its ruling unstorable after it.
+ * - No new answer to a round is taken once that round has a tie-break or a ruling.
+ */
+function allowed(entry: LogEntry, entries: readonly LogEntry[], now: ReviewHistory): boolean {
+  if (entry.kind === "tiebreak") {
+    const r = now.rounds[entry.round];
+    const disputed = (r?.findings ?? []).filter((f) => f.response === "disputed").map((f) => f.id).sort();
+    return disputed.length === entry.findings.length && disputed.every((f, i) => f === entry.findings[i]);
+  }
+  if (entry.kind === "response") return !entries.some((e) => (e.kind === "tiebreak" || e.kind === "ruling") && e.round === entry.round);
+  return true;
+}
 
 export class PrismaReviewLogStore {
   constructor(private readonly db: ReviewLogTxLike, private readonly timeoutMs = 10_000) {}
@@ -136,23 +157,15 @@ export class PrismaReviewLogStore {
           SELECT 1 AS found FROM "run" WHERE "id" = ${entry.runId}::uuid AND "project_id" = ${pr.projectId}::uuid`;
         if (own.length === 0) throw new ReviewLogError("review-log-invalid");
       }
-      if (entry.kind === "round") {
-        // Pre-review r2 L1: a new review round is the next round index (rounds 0..n-1 with no gap).
-        const n: { n: number }[] = await tx.$queryRaw`
-          SELECT count(*)::int AS n FROM "review_log"
-          WHERE "project_id" = ${pr.projectId}::uuid AND "pr_number" = ${pr.prNumber} AND "kind" = 'round' AND "round" < ${entry.round}`;
-        if (Number(n[0]?.n) !== entry.round) throw new ReviewLogError("review-log-conflict");
-      } else if (entry.kind !== "tiebreak") {
-        const loaded = await load(tx, pr);
+      const loaded = await load(tx, pr);
+      if (!loaded.entries.some((e) => same(e, entry))) {
+        // Every new entry is judged on the log under the lock: what the fold or `allowed` refuses is never written. A new
+        // review round is the next index (pre-review r2 L1), and only once the round before it has ended.
         const lastHead = [...loaded.entries].reverse().find((e): e is Extract<LogEntry, { kind: "round" }> => e.kind === "round")?.head ?? "0".repeat(40);
-        const known = loaded.entries.some((e) => same(e, entry));
-        if (!known) {
-          try {
-            historyFromLog({ head: lastHead, ci: null, entries: [...loaded.entries, entry], verdicts: loaded.verdicts, runs: loaded.runs });
-          } catch {
-            throw new ReviewLogError("review-log-conflict");
-          }
-        }
+        const fold = (entries: readonly LogEntry[]): ReviewHistory => historyFromLog({ head: lastHead, ci: null, entries, verdicts: loaded.verdicts, runs: loaded.runs });
+        let ok: boolean;
+        try { ok = allowed(entry, loaded.entries, fold(loaded.entries)); fold([...loaded.entries, entry]); } catch { ok = false; }
+        if (!ok) throw new ReviewLogError("review-log-conflict");
       }
       const ins: { id: string }[] = await tx.$queryRaw`
         INSERT INTO "review_log" ("project_id", "pr_number", "kind", "round", "finding", "job_key", "run_id", "payload")
