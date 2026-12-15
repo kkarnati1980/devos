@@ -76,6 +76,11 @@ export class PrismaTeardownReader implements TeardownReader {
   }
 }
 
+/** The part of M1.5's `PrismaRunStore` Archive uses (structural, so the API does not compile against it). */
+export interface ProjectRunCancel {
+  cancelProjectRuns(projectId: string, why: string): Promise<number>;
+}
+
 export function buildTeardownServices(w: {
   mod: ProvisionModule | null;
   td: TeardownRuntimeModule | null;
@@ -87,8 +92,11 @@ export function buildTeardownServices(w: {
   timeoutMs: number;
   /** DEVOS-247: the Linear teardown parts (null when the Linear sync is off). */
   linear?: LinearTeardownParts | null;
+  /** M3.1 AT15: M1.5's cancel of a project's runs. Null (the run engine did not load) → the routes are off: Archive never leaves runs going unsaid. */
+  runs: ProjectRunCancel | null;
 }): TeardownServices | { off: string } {
   if (!w.mod || !w.td) return { off: "teardown-not-loaded" };
+  if (!w.runs) return { off: "teardown-run-cancel-not-loaded" };
   if (!w.vault) return { off: "teardown-vault-not-configured" };
   const cfg = provisionConfig(w.env);
   if ("off" in cfg) return { off: cfg.off };
@@ -96,13 +104,15 @@ export function buildTeardownServices(w: {
   const store = new w.td.PrismaTeardownStore(w.db, { databaseUrl: w.databaseUrl, dbTimeoutMs: w.timeoutMs, lockWaitMs: 10_000 });
   const pm = w.mod as unknown as ProvisionTeardownModule;
   const td = w.td;
+  const runs = w.runs;
   const gh = new w.mod.GitHubClient({ token: vaultToken(w.vault as never, "github_token") });
   const cf = new w.mod.CoolifyClient({ origin: cfg.coolifyOrigin, token: vaultToken(w.vault as never, "coolify_api_token") });
   const ops = async (projectId: string) =>
     (await teardownWiring(pm, td, { gh, cf, store, db: w.db, projectId, owner: cfg.owner, timeoutMs: w.timeoutMs, linear: w.linear ?? null })).ops;
   const actions: TeardownActions = {
     archive: async (session, projectId, windowDays) =>
-      td.archiveProject(projectId, { store, authorize: kkAuthorizer(w.policy, session, projectId), ops: await ops(projectId), windowDays }) as Promise<{ archivedAt: Date; purgeAfter: Date }>,
+      td.archiveProject(projectId, { store, authorize: kkAuthorizer(w.policy, session, projectId), ops: await ops(projectId), windowDays,
+        cancelRuns: async (id: string) => { await runs.cancelProjectRuns(id, "project-archived"); } }) as Promise<{ archivedAt: Date; purgeAfter: Date }>,
     restore: async (session, projectId) =>
       td.restoreProject(projectId, { store, authorize: kkAuthorizer(w.policy, session, projectId), ops: await ops(projectId) }),
   };
