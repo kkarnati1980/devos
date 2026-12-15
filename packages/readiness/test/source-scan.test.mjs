@@ -76,6 +76,11 @@ test("AT7: nothing in the app's repo hides a secret from F1-1", async () => {
     cases[`the name ${f}`] = [(s) => s.put(f, LINE)];
   }
   cases["the first bytes of an image"] = [(s) => s.put("src/gif.js", `GIF89a=1;\n${LINE}`)];
+  for (const [mark, offset] of [["ustar", 257], ["DICM", 128], ["CD001", 32769]]) for (const shift of [0, -1]) {
+    cases[`${mark} at ${offset + shift}`] = [(s) => s.put("src/a.mjs", `//${"x".repeat(offset + shift - 2)}${mark}\n${LINE}`)];
+  }
+  for (const before of [9_390, 9_990, 12_190, 99_990]) cases[`one long line, ${before} bytes in`] = [(s) => s.put("src/a.mjs", `/*${"x ".repeat(before / 2)}*/${LINE}`)];
+  cases["a file name that begins with a line break, dropped again"] = [(s) => s.put("\nx.mjs", LINE), (s) => s.drop("\nx.mjs")];
   for (const [name, steps] of Object.entries(cases)) {
     const r = await secrets(project({ steps }));
     assert.equal(r.ok, false, name);
@@ -90,9 +95,27 @@ test("AT7: a private key that two commits put together is found, since each vers
   assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["private-key", "a.txt"]]);
 });
 
+test("AT7: a rule that asks for a file's ending still holds when the same bytes also have another name", async () => {
+  const pw = `administrator_login_password = "${["summer", "rain", "22"].join("-")}"\n`;
+  const r = await secrets(project({ steps: [(s) => s.put("db.tf", pw), (s) => { s.drop("db.tf"); s.put("a.txt", pw); }] }));
+  assert.deepEqual(r.findings.map((f) => [f.rule, f.file, f.line]), [["hashicorp-tf-password", "a.txt", 1]]);
+});
+
+test("AT7: a key deep in a file is found once, with its line, also behind a decoy checksum", async () => {
+  const pem = generateKeyPairSync("rsa", { modulusLength: 4096 }).privateKey.export({ type: "pkcs8", format: "pem" });
+  for (const lines of [0, 600, 700, 800, 2400, 9000]) {
+    const r = await secrets(project({ steps: [(s) => s.put("a.txt", `${"a line here\n".repeat(lines)}${pem}${"more\n".repeat(5000)}`)] }));
+    assert.deepEqual(r.findings.map((f) => [f.rule, f.line]), [["private-key", lines + 1]]);
+  }
+  const decoy = await secrets(project({ steps: [(s) => s.put("a.txt", `// -----BEGIN ${"PRIVATE"} KEY----- sha1-${"A".repeat(27)}=\n${pem}`)] }));
+  assert.equal(decoy.ok, false);
+});
+
 test("a file that checkout would rewrite fails both scans: the bytes that were read are not the ones that are built", async () => {
   const p = project({ steps: [(s) => s.put("src/.gitattributes", "*.mjs working-tree-encoding=UTF-16LE\n")] });
   for (const r of [await secrets(p), await clients(p)]) assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["rewritten_on_checkout", "src/.gitattributes"]]);
+  const plain = project({ steps: [(s) => s.put(".gitattributes", "# no filter=x needed\n* text=auto\n")] });
+  for (const r of [await secrets(plain), await clients(plain)]) assert.equal(r.ok, true);
 });
 
 test("a lockfile's checksums are no secrets", async () => {
