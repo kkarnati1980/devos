@@ -1,0 +1,128 @@
+// M3.4-c3-a (docs/modules/M3.4.md, design note "The host service answers once and says when nothing started"): the host
+// service's socket side, asked by the real clients (`requestReview`, `requestTieBreak`) with fake model runners.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createConnection } from "node:net";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+const { createReviewServer, requestReview, requestTieBreak, MAX_REQUEST_BYTES } = await import("../dist/index.js");
+
+const HEAD = "a".repeat(40);
+const REQ = { projectSlug: "demo-app", base: "b".repeat(40), head: HEAD, contract: "docs/modules/M1.md", kind: "review" };
+const D = (finding) => ({ finding, severity: "high", file: "a.ts", line: 1, evidence: "e", consequence: "c", reason: "r" });
+const TB = { ...REQ, kind: "tie-break", round: 1, disputes: [D("F1")] };
+const U = { model: "m", inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 };
+const PASS = { verdict: "PASS", sha: HEAD, summary: "ok", findings: [] };
+const later = () => Date.now() + 60_000;
+const error = (reason) => ({ status: "error", reason });
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function service(over = {}) {
+  const s = { runs: [], logs: [] };
+  const dir = mkdtempSync(join(tmpdir(), "rv-"));
+  s.path = join(dir, "s.sock");
+  const { review, tieBreak, ...rest } = over;
+  s.server = createReviewServer({
+    runners: {
+      review: async (req, o) => { s.runs.push(req); s.signal = o.signal; return review ? review(req, o) : { usage: U, verdict: PASS }; },
+      tieBreak: async (req, o) => { s.runs.push(req); return tieBreak ? tieBreak(req, o) : { usage: U, head: req.head, rulings: req.disputes.map((d) => ({ finding: d.finding, outcome: "upheld", reason: "x" })) }; },
+    },
+    log: (l) => s.logs.push(l), ...rest,
+  });
+  await new Promise((r) => s.server.listen(s.path, r));
+  s.close = () => new Promise((r) => s.server.close(() => { rmSync(dir, { recursive: true, force: true }); r(); }));
+  return s;
+}
+/** Sends raw bytes and returns all that comes back. */
+const raw = (path, bytes) => new Promise((resolve) => {
+  const c = createConnection(path);
+  let out = "";
+  c.on("data", (d) => { out += d; });
+  c.on("close", () => resolve(out));
+  c.on("error", () => {});
+  c.write(bytes);
+});
+
+test("both kinds: the runner gets exactly the parsed request, and the client reads its answer", async () => {
+  const s = await service();
+  const deadlineAt = later();
+  assert.deepEqual(await requestReview(s.path, REQ, { deadlineAt }), { status: "verdict", verdict: PASS, usage: U });
+  assert.deepEqual(await requestTieBreak(s.path, TB, { deadlineAt }), { status: "rulings", rulings: [{ finding: "F1", outcome: "upheld", reason: "x" }], usage: U });
+  assert.deepEqual(s.runs, [{ ...REQ, deadlineAt }, { ...TB, deadlineAt }]);
+  assert.deepEqual(s.logs.map(({ ms, ...l }) => l), [{ kind: "review", head: HEAD, outcome: "answered" }, { kind: "tie-break", head: HEAD, outcome: "answered" }]);
+  await s.close();
+});
+
+test("c3 acceptance item: a request past its deadline by the service's clock starts nothing and is never charged", async () => {
+  const s = await service({ now: () => Date.now() + 120_000 });
+  const deadlineAt = later();
+  assert.deepEqual(await requestReview(s.path, REQ, { deadlineAt }), error("not_sent"));
+  assert.deepEqual(await requestTieBreak(s.path, TB, { deadlineAt }), error("not_sent"));
+  assert.equal(s.runs.length, 0);
+  assert.equal(await raw(s.path, `${JSON.stringify({ ...REQ, deadlineAt })}\n`), '{"ok":false,"error":"deadline_passed"}\n');
+  await s.close();
+});
+
+test("a service with no free place starts nothing and says so; a place is free again once its run has ended", async () => {
+  let release;
+  const s = await service({ concurrency: 1, review: () => new Promise((r) => { release = () => r({ usage: U, verdict: PASS }); }) });
+  const first = requestReview(s.path, REQ, { deadlineAt: later() });
+  while (!release) await wait(5);
+  assert.deepEqual(await requestTieBreak(s.path, TB, { deadlineAt: later() }), error("not_sent"));
+  assert.equal(s.runs.length, 1);
+  release();
+  assert.equal((await first).status, "verdict");
+  assert.equal((await requestTieBreak(s.path, TB, { deadlineAt: later() })).status, "rulings");
+  await s.close();
+});
+
+test("a bad answer of the model keeps its usage; a runner's failure is a fixed code that shows nothing of it", async () => {
+  const bad = await service({ review: () => ({ usage: U, verdict: { ...PASS, sha: "c".repeat(40) } }), tieBreak: () => ({ usage: U, head: HEAD, rulings: "none" }) });
+  assert.deepEqual(await requestReview(bad.path, REQ), { ...error("bad_verdict"), usage: U });
+  assert.deepEqual(await requestTieBreak(bad.path, TB), { ...error("bad_rulings"), usage: U });
+  await bad.close();
+  for (const review of [() => { throw new Error("sk-secret"); }, () => ({ verdict: PASS }), () => ({ usage: { ...U, inputTokens: -1 }, verdict: PASS }), () => null]) {
+    const s = await service({ review });
+    assert.equal(await raw(s.path, `${JSON.stringify(REQ)}\n`), '{"ok":false,"error":"run_failed"}\n');
+    assert.ok(!JSON.stringify(s.logs).includes("sk-"));
+    await s.close();
+  }
+  const big = await service({ review: () => ({ usage: U, verdict: "x".repeat(5_000_000) }) });
+  assert.deepEqual(await requestReview(big.path, REQ), error("service_error"));
+  assert.equal(big.logs[0].outcome, "too_large");
+  await big.close();
+});
+
+test("a run is stopped at its limit and when its client goes away; an answer that still came is given with its usage", async () => {
+  const until = (o) => new Promise((_r, rej) => o.signal.addEventListener("abort", () => rej(new Error("killed"))));
+  const s = await service({ runTimeoutMs: 40, review: (_q, o) => until(o) });
+  assert.equal(await raw(s.path, `${JSON.stringify(REQ)}\n`), '{"ok":false,"error":"run_timeout"}\n');
+  await s.close();
+  const slow = await service({ runTimeoutMs: 20, review: async () => { await wait(60); return { usage: U, verdict: PASS }; } });
+  assert.equal((await requestReview(slow.path, REQ)).status, "verdict");
+  await slow.close();
+  const left = await service({ review: (_q, o) => until(o) });
+  assert.equal((await requestReview(left.path, REQ, { timeoutMs: 30 })).reason, "timeout");
+  while (!left.signal.aborted) await wait(5);
+  await left.close();
+});
+
+test("only one whole, well-formed line is a request; anything else starts nothing", async () => {
+  const s = await service({ ioTimeoutMs: 60 });
+  const line = JSON.stringify(REQ);
+  const refused = '{"ok":false,"error":"bad_request"}\n';
+  for (const bytes of ["\n", "{}\n", `${line}\n${line}\n`, `${line}\nx`, `${JSON.stringify({ ...REQ, kind: "challenge" })}\n`, `${JSON.stringify({ ...REQ, extra: 1 })}\n`, `${line.replace('"kind"', '"kind":"review","kind"')}\n`, `${JSON.stringify({ ...REQ, head: "../x" })}\n`, Buffer.from([0xff, 0x0a])]) {
+    assert.equal(await raw(s.path, bytes), refused, String(bytes).slice(0, 60));
+  }
+  assert.equal(await raw(s.path, line), "", "a line that never ends is cut at the time limit");
+  assert.equal(await raw(s.path, "x".repeat(MAX_REQUEST_BYTES + 1)), refused);
+  assert.equal(s.runs.length, 0);
+  // The largest tie-break the client's rules allow is read whole.
+  const t = "\u0001".repeat(2000);
+  const disputes = Array.from({ length: 100 }, (_, i) => ({ ...D(`F${i + 1}`), file: "\u0001".repeat(299) + "f", evidence: `${t.slice(1)}e`, consequence: `${t.slice(1)}c`, reason: `${t.slice(1)}r` }));
+  const full = await service();
+  assert.equal((await requestTieBreak(full.path, { ...TB, disputes }, { deadlineAt: later() })).status, "rulings");
+  await full.close();
+  await s.close();
+});

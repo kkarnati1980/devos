@@ -1,0 +1,149 @@
+// M3.4-c3-a (docs/modules/M3.4.md, design note "The host service answers once and says when nothing started"): the socket
+// side of the host review service. It reads one request, decides whether the paid call may start, runs it through an
+// injected runner and writes one answer. It holds no key and starts no process; the runners (c3-b) do.
+import { createServer, type Server, type Socket } from "node:net";
+import { performance } from "node:perf_hooks";
+import { DEADLINE_PASSED, parseReviewRequest, parseUsage, requestExpired, type ReviewRequest, type ReviewUsage } from "./client.js";
+import { readJsonText } from "./json-text.js";
+import { readExact } from "./strict-read.js";
+import { MAX_DISPUTES, parseTieBreakRequest, type TieBreakRequest } from "./tiebreak.js";
+import { MAX_REPLY_BYTES } from "./transport.js";
+
+/** What a runner is given besides the request. It must end its process when `signal` aborts. */
+export interface RunOptions { signal: AbortSignal; timeoutMs: number }
+/**
+ * The model's answer as it came, with the tokens it cost. The service does not judge it: the client checks it against its
+ * own request, so a bad answer still reports its usage.
+ */
+export interface ReviewRunners {
+  review(req: ReviewRequest, o: RunOptions): Promise<{ usage: ReviewUsage; verdict: unknown }>;
+  tieBreak(req: TieBreakRequest, o: RunOptions): Promise<{ usage: ReviewUsage; head: string; rulings: unknown }>;
+}
+export interface ServeOptions {
+  runners: ReviewRunners;
+  /** Calls at a time; at least the worker's own number (default 2). One more is answered as not started, never queued. */
+  concurrency?: number;
+  /** The longest a runner may take. The client waits 900 s from its write, so a finished call is never read as late. */
+  runTimeoutMs?: number;
+  /** The longest a client may take to send its line, and to read the answer. */
+  ioTimeoutMs?: number;
+  /** One line per request: ids, a fixed outcome and the time. Never a request's or an answer's text. */
+  log?: (line: { kind: string; head: string; outcome: string; ms: number }) => void;
+  now?: () => number;
+}
+
+/** "Timer margin" (M3.4, part c1): Codex is stopped after 840 s, inside the client's 900 s. */
+export const RUN_TIMEOUT_MS = 840_000;
+/** After an abort the runner has this long to end its process; then the client gets its answer anyway. */
+export const STOP_GRACE_MS = 10_000;
+/** The largest request the rules allow: 100 disputes of at most 8 300 characters, each at most 6 bytes of JSON, and the keys. */
+export const MAX_REQUEST_BYTES = 6 * 1_048_576;
+/** Request, disputes, dispute; the request's 7 commas with `deadlineAt`, 99 between disputes and 6 in each. */
+const REQUEST_BOUNDS = { depth: 3, containers: 2 + MAX_DISPUTES, separators: 7 + (MAX_DISPUTES - 1) + 6 * MAX_DISPUTES, length: MAX_REQUEST_BYTES } as const;
+
+type Request = ReviewRequest | TieBreakRequest;
+/** The fixed error codes of an answer. Only `deadline_passed` means that nothing was started (and so nothing was paid). */
+export type ServeError = typeof DEADLINE_PASSED | "bad_request" | "run_failed" | "run_timeout" | "too_large";
+
+/** Reads one request line by the client's own parsers; anything else is `bad_request`. */
+export function parseLine(line: Buffer): Request | null {
+  try {
+    const v = readJsonText(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(line), REQUEST_BOUNDS);
+    return (v as { kind?: unknown } | null)?.kind === "tie-break" ? parseTieBreakRequest(v) : parseReviewRequest(v);
+  } catch { return null; }
+}
+
+/** Runs one call inside its time. A runner that ignores the abort is left behind after `STOP_GRACE_MS`; its slot is kept until it ends. */
+async function runOnce(o: ServeOptions, req: Request, client: AbortSignal, release: () => void): Promise<{ answer: Record<string, unknown> } | { error: ServeError }> {
+  const timeoutMs = o.runTimeoutMs ?? RUN_TIMEOUT_MS;
+  const stop = new AbortController();
+  let late = false;
+  const timer = setTimeout(() => { late = true; stop.abort(); }, timeoutMs);
+  const gone = (): void => stop.abort();
+  client.addEventListener("abort", gone, { once: true });
+  if (client.aborted) stop.abort();
+  const opts: RunOptions = { signal: stop.signal, timeoutMs };
+  const run = (async (): Promise<Record<string, unknown>> => {
+    if (req.kind === "tie-break") {
+      const [usage, head, rulings] = readExact(await o.runners.tieBreak(req, opts), ["usage", "head", "rulings"], "run");
+      return { ok: true, head, rulings, usage: parseUsage(usage) };
+    }
+    const [usage, verdict] = readExact(await o.runners.review(req, opts), ["usage", "verdict"], "run");
+    return { ok: true, verdict, usage: parseUsage(usage) };
+  })();
+  void run.catch(() => {}).finally(release);
+  let grace: NodeJS.Timeout | undefined;
+  const givenUp = new Promise<null>((resolve) => {
+    const start = (): void => { grace = setTimeout(() => resolve(null), STOP_GRACE_MS); };
+    if (stop.signal.aborted) start(); else stop.signal.addEventListener("abort", start, { once: true });
+  });
+  try {
+    const answer = await Promise.race([run, givenUp]);
+    // A run that still answered after its time was paid for, so its answer is given with its usage.
+    return answer === null ? { error: late ? "run_timeout" : "run_failed" } : { answer };
+  } catch { return { error: late ? "run_timeout" : "run_failed" }; } finally {
+    clearTimeout(timer);
+    clearTimeout(grace);
+    client.removeEventListener("abort", gone);
+  }
+}
+
+/** The service's socket server; the caller listens on the socket path and sets its owner and mode. */
+export function createReviewServer(o: ServeOptions): Server {
+  const limit = o.concurrency ?? 2;
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("review-serve-bad_concurrency");
+  const io = o.ioTimeoutMs ?? 10_000;
+  const now = o.now ?? Date.now;
+  let active = 0;
+
+  /** The decision to start is the last thing before the start, with no await between them. */
+  const serve = async (line: Buffer, client: AbortSignal): Promise<string> => {
+    const t0 = performance.now();
+    const req = parseLine(line);
+    let out: { answer: Record<string, unknown> } | { error: ServeError };
+    if (!req) out = { error: "bad_request" };
+    // Too late, no free place, or a client that has gone: nothing is started. A request with no deadline cannot be told so.
+    else if (requestExpired(req as ReviewRequest, now()) || active >= limit || client.aborted) out = { error: req.deadlineAt === undefined ? "run_failed" : DEADLINE_PASSED };
+    else {
+      active++;
+      out = await runOnce(o, req, client, () => { active--; });
+    }
+    let text = "answer" in out ? JSON.stringify(out.answer) : "";
+    // `undefined` inside an answer would drop a key, and the client would read another shape.
+    if ("answer" in out && Buffer.byteLength(text) + 1 > MAX_REPLY_BYTES) out = { error: "too_large" };
+    if ("error" in out) text = JSON.stringify({ ok: false, error: out.error });
+    try { o.log?.({ kind: req?.kind ?? "unknown", head: req?.head ?? "", outcome: "error" in out ? out.error : "answered", ms: Math.round(performance.now() - t0) }); } catch { /* a log never changes an answer */ }
+    return text;
+  };
+
+  return createServer((sock: Socket) => {
+    const gone = new AbortController();
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let taken = false;
+    // One timer for the whole line, so a client that sends a byte now and then cannot hold a connection.
+    let timer = setTimeout(() => sock.destroy(), io);
+    const reply = (text: string): void => {
+      if (sock.destroyed) return;
+      timer = setTimeout(() => sock.destroy(), io);
+      // One line, then the end of the stream (design note "The answer is the whole stream").
+      sock.end(`${text}\n`);
+    };
+    sock.on("data", (c: Buffer) => {
+      if (taken) return void sock.destroy(); // nothing may follow the line
+      const nl = c.indexOf(0x0a);
+      size += c.length;
+      if (size > MAX_REQUEST_BYTES || (nl !== -1 && nl !== c.length - 1)) { taken = true; clearTimeout(timer); return reply(JSON.stringify({ ok: false, error: "bad_request" })); }
+      chunks.push(c);
+      if (nl === -1) return;
+      taken = true;
+      clearTimeout(timer);
+      void serve(Buffer.concat(chunks).subarray(0, size - 1), gone.signal).then(reply, () => sock.destroy());
+    });
+    // c1's client never ends its side before it has the answer, so an ended stream is a client that has gone: its run is
+    // stopped, since nobody would read what it costs.
+    sock.on("end", () => sock.destroy());
+    sock.on("error", () => {});
+    sock.on("close", () => { clearTimeout(timer); gone.abort(); });
+  });
+}
