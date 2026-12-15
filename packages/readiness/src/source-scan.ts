@@ -198,9 +198,10 @@ export async function rawClientScan(src: SourceInput, floorCheck: string): Promi
       // Only a hand-made tree has such a part in a name; a name that is not UTF-8 is one the check cannot open.
       if (f.path.split("/").some((p) => p === "" || p === "." || p === "..") || !Buffer.from(shown(f.path), "utf8").equals(Buffer.from(f.path, "latin1"))) odd.push(at("unreadable_name", f));
       else if (UNREAD.test(f.path)) odd.push(at("not_scanned", f));
+      else if (f.mode === "120000") odd.push(at("symbolic_link", f)); // code under a second name, which the check may skip under its first
       else byId.set(f.id, [...(byId.get(f.id) ?? []), f]);
     }
-    // A link is written as a file that holds its target's name, so nothing here leads out of `work`.
+    // No link is written, so nothing here leads out of `work`.
     await eachBlob(src, [...byId.keys()], (id, bytes) => {
       for (const f of byId.get(id)!) {
         const to = join(work, shown(f.path));

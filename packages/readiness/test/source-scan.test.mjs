@@ -156,9 +156,11 @@ test("the static check is stopped at its deadline, and the caller is not held up
   assert.ok(ticks > 10);
 });
 
-test("a link in the app's repo never leads the check out of the checkout", async () => {
-  const r = await clients(project({ steps: [(s) => symlinkSync("/dev/zero", join(s.dir, "src/zero.mjs"))] }));
-  assert.equal(r.ok, true);
+test("a symbolic link fails F2-1: it gives code a second name, and it could lead out of the checkout", async () => {
+  for (const [to, more] of [["/dev/zero"], ["x.txt", (s) => s.put("src/x.txt", "fetch(1);\n")]]) {
+    const r = await clients(project({ steps: [(s) => { more?.(s); symlinkSync(to, join(s.dir, "src/x.mjs")); }] }));
+    assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["symbolic_link", "src/x.mjs"]]);
+  }
 });
 
 test("a submodule was read by no scan, so it fails both", async () => {
