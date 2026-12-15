@@ -1538,7 +1538,7 @@ test("w3-b2a6 (AT16s, unchanged from main: \"makes no systemctl call\"): the scr
   // `if [ "$MODE" = install ]; then … fi` block; those functions are called only from such a block or from the halt,
   // which runs only with HALT=1, set only inside such a block. The staging cases prove the same by behaviour (no call).
   const SD = /\b(systemctl|busctl|SYSTEMCTL|BUSCTL|daemon-reload|disable|enable|is-active|LoadState|GetUnit|list-units|mktemp|install -T|ln -T|ln -sT)\b/;
-  const fns = ["sc", "loaded_none", "held_none", "fresh", "down", "ours", "points", "unit_own", "live", "same", "answers", "own", "halt", "cur_kept", "prior", "prior_reads", "tear"];
+  const fns = ["sc", "loaded_none", "held_none", "fresh", "down", "ours", "points", "unit_own", "live", "same", "answers", "own", "halt", "cur_kept", "prior", "prior_reads", "alone", "stop_own", "drop_own"];
   let inFn = null, inMode = false;
   const callers = [];
   for (const l of src) {
@@ -1673,6 +1673,7 @@ active() { [ -f "$SD/pid" ] && kill -0 "$(cat "$SD/pid")" 2>/dev/null; }
 case "$1" in
   list-units) [ -n "$SD_LIST_HANG" ] && exec ${REAL_SLEEP} 120
     [ "$*" = "${LIST_ARGV}" ] || { printf 'ssh.service loaded active running OpenSSH\ncron.service loaded active running cron\n'; exit 0; }
+    if loaded; then echo 'devos-sandboxd.service loaded active running DevOS sandbox launcher (devos-sandboxd)'; fi
     printf '%s' "$SD_LIST"; exit 0 ;;
   daemon-reload)
     if [ -f "$P$U" ]; then echo loaded > "$SD/loaded"; else echo not-found > "$SD/loaded"; fi
@@ -1696,7 +1697,9 @@ case "$1" in
     mkdir -p "$P/root/.devos"; [ -e "$P/root/.devos/sandboxd.lock" ] || : > "$P/root/.devos/sandboxd.lock"
     exit 0 ;;
   # SD_FAILED_HELD: the stopped unit stays in the manager's memory (failed) until \`reset-failed\`.
-  stop) if [ -f "$SD/pid" ]; then kill "$(cat "$SD/pid")" 2>/dev/null; sleep 0.2; rm -f "$SD/pid"; fi; [ -n "$SD_KEEP_RUNDIR" ] || rm -rf "$P/run/devos-sandbox"; [ -z "$SD_FAILED_HELD" ] || : > "$SD/held"; exit 0 ;;
+  # SD_STOP_FAILS: that many \`stop\` calls fail and stop nothing (w3-b2b-2).
+  stop) if [ -n "$SD_STOP_FAILS" ]; then n=$(cat "$SD/stops" 2>/dev/null || echo 0); if [ "$n" -lt "$SD_STOP_FAILS" ]; then echo $((n + 1)) > "$SD/stops"; exit 1; fi; fi
+    if [ -f "$SD/pid" ]; then kill "$(cat "$SD/pid")" 2>/dev/null; sleep 0.2; rm -f "$SD/pid"; fi; [ -n "$SD_KEEP_RUNDIR" ] || rm -rf "$P/run/devos-sandbox"; [ -z "$SD_FAILED_HELD" ] || : > "$SD/held"; exit 0 ;;
   # SD_ENABLE: nothing (exits 0 and makes no link), other (the link names another unit), late (makes it, then fails).
   enable) [ "$SD_ENABLE" = nothing ] && exit 0; [ "$SD_ENABLE" = other ] && U=/etc/systemd/system/other.service; mkdir -p "$P/etc/systemd/system/multi-user.target.wants"; ln -s "$U" "$P/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"; [ "$SD_ENABLE" = late ] && exit 1; exit 0 ;;
   # Like systemd, \`disable\` removes every link of the unit's name in the configuration, under any target (Codex PR481-r1 (1)).
@@ -1705,6 +1708,8 @@ case "$1" in
   reset-failed) rm -f "$SD/held"; [ -z "$SD_GC" ] || exit 1; exit 0 ;;
   show)
     case "$*" in
+      # SD_REQ (w3-b2b-2): another unit that requires the launcher.
+      *"-p RequiredBy"*) printf 'RequiredBy=%s\\nRequisiteOf=\\nWantedBy=multi-user.target\\nBoundBy=\\nConsistsOf=\\nTriggeredBy=\\n' "$SD_REQ"; exit 0 ;;
       *"-p FragmentPath"*) loaded || { printf 'FragmentPath=\\nDropInPaths=\\nNames=devos-sandboxd.service\\n'; exit 0; }
         d=""; dropin && d="$D"; [ -n "$SD_FOREIGN" ] && d="\${d:+$d }$SD_FOREIGN"
         printf 'FragmentPath=%s\\nDropInPaths=%s\\nNames=devos-sandboxd.service\\n' "$U" "$d"; exit 0 ;;
@@ -2904,6 +2909,13 @@ test("w3-b2b-2 (AT16w-2, AT16b): a failure after the stop halts: nothing is inst
 });
 
 test("w3-b2b-2 (AT16w-2, AT16b): a stop that is not proved, a signal during the removal, and a default ACL found after the stop each halt", { timeout: 240_000 }, () => {
+  // The first `stop` fails: the unit is still there for the halt to prove its own and stop.
+  haltedUpgrade(upgrade({ SD_STOP_FAILS: "1" }, noteOld), "stop");
+  // Every `stop` fails: the halt says so and nothing is started beside the launcher that still runs.
+  const never = upgrade({ SD_STOP_FAILS: "9" }, noteOld);
+  assert.equal(never.r.stderr, "sandboxd-install-failed stop\nsandboxd-install-halt-unproven\n");
+  assert.ok(never.wasAlive && !sdCalls(never).some((c) => c.startsWith("systemctl start")));
+  assert.equal(currentOf(never), oldOf(never));
   // `stop` leaves the RuntimeDirectory: the host never reads as free again, so the halt is unproven and the build is kept.
   const dir = upgrade({ SD_KEEP_RUNDIR: "1" }, noteOld);
   assert.equal(dir.r.stderr, "sandboxd-install-failed stop\nsandboxd-install-halt-unproven\n");
@@ -2956,6 +2968,8 @@ test("w3-b2b-2 (AT16w-2): anything but an install this installer made is refused
     ["a drop-in systemd loaded", { SD_FOREIGN: "/etc/systemd/system/devos-sandboxd.service.d/x.conf" }, () => {}],
     ["a runtime drop-in", {}, (p) => { const d = path.join(p, "run/systemd/system/devos-sandboxd.service.d"); mkdirSync(d, { recursive: true }); writeFileSync(path.join(d, "50-devos-install.conf"), ""); }],
     ["a socket unit of the launcher's name", { SD_HELD: "devos-sandboxd.socket" }, () => {}],
+    ["another unit the launcher's pattern lists", { SD_LIST: "devos-sandboxd-check.timer loaded active waiting x\n" }, () => {}],
+    ["a unit that requires the launcher", { SD_REQ: "other.service" }, () => {}],
     ["no unit, but a socket is there", {}, (p) => { rmSync(sys(p, "devos-sandboxd.service")); rmSync(sys(p, "multi-user.target.wants/devos-sandboxd.service")); }],
   ]) {
     const s = upgrade(env, between);

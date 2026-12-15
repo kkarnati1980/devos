@@ -469,7 +469,8 @@ points() { fsx readlink -- "$1" && [ "$BX_RAW" = "$2"$'\n' ]; }
 # proof, so it names `builds/<a build id of this script's form>`, a real directory that holds the launcher. With it, either
 # - nothing else is there (`fresh`, with `current` kept): what a halted upgrade leaves; or
 # - the unit is a regular file at its one path, the manager's unit of that name is that file with no drop-in and no other
-#   name (`unit_own`), the wants link is absent or points at it, and no socket, timer or path unit has the launcher's name.
+#   name (`unit_own`), the wants link is absent or points at it, no socket, timer or path unit has the launcher's name, and
+#   no other unit would keep the name in the manager once the launcher is gone (`alone`).
 # Anything else is not an install to upgrade, and the refusal below judges it as before. Sets PREV (what `current` names),
 # OLD (1: a unit to stop and remove) and UNIT_INO (that unit's file); on a refusal all three are cleared.
 prior() {
@@ -492,7 +493,19 @@ prior_reads() {
   gone "$WANTS" || points "$WANTS" "${UNIT#"$P"}" || return 1
   fsx stat -c %i -- "$UNIT" || return 1
   UNIT_INO="$BX_OUT" OLD=1
-  held_none socket timer path && unit_own ""
+  alone && held_none socket timer path && unit_own ""
+}
+# Pre-review of w3-b2b-2 (medium 2): a host that could never read free after the stop is refused while its launcher still
+# runs. The manager lists no unit by the launcher's pattern but the launcher itself (none, when it is stopped and not
+# loaded), and no unit requires, wants, binds or triggers it but the target its own link names.
+alone() {
+  local line
+  bx 30 systemctl list-units --all --plain --no-legend --no-pager --full 'devos-sandboxd*' || return 1
+  case "$BX_OUT" in "") ;; *$'\n'*) return 1 ;; "devos-sandboxd.service "*) ;; *) return 1 ;; esac
+  bx 30 systemctl show -p RequiredBy -p RequisiteOf -p WantedBy -p BoundBy -p ConsistsOf -p TriggeredBy devos-sandboxd.service || return 1
+  while IFS= read -r line; do
+    case "$line" in "RequiredBy=" | "RequisiteOf=" | "WantedBy=" | "WantedBy=multi-user.target" | "BoundBy=" | "ConsistsOf=" | "TriggeredBy=") ;; *) return 1 ;; esac
+  done <<<"$BX_OUT"
 }
 unit_own() {
   local out line f="" dp="" nm="" nf=0 nd=0 nn=0
@@ -544,14 +557,19 @@ own() {
   bx 10 sh -c 'printf "%s\0%s\0" "$1/node" "$1/app/dist/sandboxd-main.js" | cmp -s - "$2"' sh "$NEWB" "$PROC/$pid/cmdline"
 }
 # The steps that take down a unit of the run's: the halt's, and (w3-b2b-2) the upgrade's for the previous install, whose unit
-# `prior` proved ours. No step's status is judged here; the caller proves the result by reads (`down`, `fresh`).
-tear() {
+# `prior` proved ours. No step's status is judged here; the caller proves the result by reads (`down`, `fresh`). They are
+# two functions, so the upgrade proves the unit down before its file goes: the file is what proves the unit ours, so a halt
+# after a failed stop can still send its own (pre-review of w3-b2b-2, medium 1).
+stop_own() {
   # Codex PR481-r2 (1), design note "The halt stops its own unit even when it reads down": a unit proved ours is always
   # sent `stop` (a queued start job is cancelled only so); a unit not proved ours is never sent one.
   if [ "$OWNED" = 1 ] && ours; then sc stop devos-sandboxd.service; fi
   # Codex PR484-r3 (1): `reset-failed` is best effort. systemd may already have collected the stopped unit (NoSuchUnit);
   # either way `held_none` in the proof below reads whether the manager still holds it.
   if [ "$OWNED" = 1 ] && down; then sc reset-failed devos-sandboxd.service; fi
+  return 0
+}
+drop_own() {
   # Codex PR481-r1 (1): no `disable` (it removes every link of the unit's name, an operator's included). AT16w-1: the wants
   # link at the one path the refusal read empty is removed only when the run recorded it before `enable`, and only while it
   # points at the unit; its directory only when the run recorded that absent too, and only empty.
@@ -570,7 +588,8 @@ halt() {
   set +e
   # Codex PR501-r3 (1): nothing of the halt runs, and no path is read, before the last started command is proved ended.
   if ! bx_settle; then say "sandboxd-install-halt-unproven"; return 0; fi
-  tear
+  stop_own
+  drop_own
   if [ "$WDIR_MADE" = 1 ] && [ -d "${WANTS%/*}" ] && [ ! -L "${WANTS%/*}" ]; then fsx rmdir -- "${WANTS%/*}"; fi
   fsx rm -f -- "$DROPIN" ${UNIT_TMP:+"$UNIT_TMP"} ${DROPIN_TMP:+"$DROPIN_TMP"}
   if [ "$DDIR_MADE" = 1 ] && [ -d "${DROPIN%/*}" ] && [ ! -L "${DROPIN%/*}" ]; then fsx rmdir -- "${DROPIN%/*}"; fi
@@ -1092,8 +1111,9 @@ if [ "$MODE" = install ]; then
   # AT16w-2: after this block the host reads as one with no installation but for `current`, so every step below is a first
   # install's. systemd drops a stopped unit from memory in its own time, so the proof is read again for up to 10 s.
   if [ "$OLD" = 1 ]; then
-    tear || true
+    stop_own || true
     down || fail stop
+    drop_own || true
     sc daemon-reload || fail daemon-reload
     until_s=$((SECONDS + 10))
     until fresh; do
