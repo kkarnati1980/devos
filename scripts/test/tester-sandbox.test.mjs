@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Launcher, LauncherClient, LauncherError } from "../../packages/sandbox/dist/index.js";
+import { Launcher, LauncherClient, LauncherError, sandboxEnv } from "../../packages/sandbox/dist/index.js";
 import { capped, evidenceFor, launcherSandbox, parseEvidence, runPlan, testPlan, testsOn } from "../../packages/tester/dist/index.js";
 
 const ENTRY = fileURLToPath(new URL("../../packages/tester/dist/entry-main.js", import.meta.url));
@@ -102,6 +102,19 @@ test("AT9 the test's own limit ends it: timed out, not passed, with what it prin
   assert.equal(row.passed, false);
 });
 
+test("decision 14: a pass that came after the limit is a timeout, or no result when nobody saw it in time", OPT, async (t) => {
+  // Seen running at its limit; it then exits 0 before the cancel lands.
+  const exits = (code) => "setTimeout(() => process.exit(" + code + "), 1500)";
+  const over = (l) => until(() => [...l.runs.values()].some((r) => r.state === "ended"));
+  const slow = await world(t, { opt: { secondMs: 5 }, client: (c, l) => ({ start: (r) => c.start(r), status: (i) => c.status(i), cancel: async (i) => { await over(l); return c.cancel(i); } }) });
+  assert.deepEqual(await slow.sandbox(SHA, entry(exits(0))), { kind: "ended", exitCode: null, timedOut: true, outputRef: "artifact:1" });
+  // The launcher does not answer from the start until long after the limit.
+  const away = (code) => world(t, { opt: { secondMs: 5 }, client: (c, l) => { let back = false; return { start: (r) => c.start(r), status: (i) => (back ? c.status(i) : Promise.reject(new LauncherError("unreachable"))), cancel: async (i) => { await over(l); await new Promise((r) => setTimeout(r, 5_000)); back = true; return c.cancel(i); } }; } });
+  const [pass, fail] = await Promise.all([0, 3].map(async (code) => (await away(code)).sandbox(SHA, entry(exits(code)))));
+  assert.deepEqual(pass, { kind: "no_result", reason: "end-time-unknown" });
+  assert.deepEqual(fail, { kind: "ended", exitCode: 3, timedOut: false, outputRef: "artifact:1" });
+});
+
 test("decision 12: a cancel gives no result, at once, and starts nothing when it came first", OPT, async (t) => {
   const w = await world(t);
   const stop = new AbortController();
@@ -164,8 +177,9 @@ test("decision 12: a launcher that is away for a while loses nothing; a removal 
   const flaky = await world(t, { client: (c) => ({ start: (r) => c.start(r), cancel: (i) => c.cancel(i), status: (i) => (n++ < 5 ? Promise.reject(new LauncherError("unreachable")) : c.status(i)) }) });
   assert.deepEqual(await flaky.sandbox(SHA, entry("process.exit(0)")), { kind: "ended", exitCode: 0, timedOut: false, outputRef: "artifact:1" });
   const stuck = await world(t, { docker: (a) => (a[0] === "rm" ? { code: 1, stdout: "", timeout: false } : null) });
-  assert.deepEqual(await stuck.sandbox(SHA, entry("process.exit(7)")), { kind: "ended", exitCode: 7, timedOut: false, outputRef: "artifact:1" });
+  assert.deepEqual(await stuck.sandbox(SHA, entry("process.exit(7)")), { kind: "ended", exitCode: 7, timedOut: false, outputRef: null });
   assert.equal(stuck.left().length, 1);
+  assert.deepEqual(stuck.saved, [], "a run that may still write is not read");
   // A step that failed half way: the launcher itself cannot say what is left of it, and holds the run.
   const half = await world(t, { docker: (a) => (a[0] === "network" && a[1] === "create" ? { code: 1, stdout: "", timeout: false } : null) });
   assert.deepEqual(await half.sandbox(SHA, entry("1")), { kind: "no_result", reason: "start-failed" });
@@ -206,6 +220,12 @@ test("decision 8: the stored output is redacted first and capped after, and a cu
   const key = "const k = 's' + 'k-' + 'x'.repeat(40);";
   await w.sandbox(SHA, entry(`${key} console.log('a', k, 'b')`));
   assert.equal(w.saved[0], "a [redacted] b\n");
+  // The run's own proxy token, in every place the launcher puts it.
+  const token = "Ab0_-".repeat(9).slice(0, 43);
+  const urls = Object.values(sandboxEnv("0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0", token)).join("\n");
+  assert.equal(urls.split(token).length, 6);
+  await w.sandbox(SHA, entry(`console.log(${JSON.stringify(urls)})`));
+  assert.ok(!w.saved.pop().includes(token.slice(0, 8)));
   // The BEGIN line is in the part the cap leaves out; the key's body after it must not be in the tail.
   await w.sandbox(SHA, entry(`const l = 'line of text\\n'.repeat(80_000); process.stdout.write(l + '-----BEGIN ' + 'PRIVATE KEY-----\\n' + 'body-of-the-key\\n'.repeat(80_000))`));
   assert.ok(!w.saved[1].includes("body-of-the-key"));
