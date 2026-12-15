@@ -110,6 +110,11 @@ const codeOf = (e: unknown): string => {
   return typeof c === "string" && /^[a-z0-9_-]{1,64}$/.test(c) ? c : "failed";
 };
 
+/** Whether c1 would send this request (null: a tie-break's port reads its round itself). */
+const usable = (request: Record<string, unknown> | null): boolean => {
+  if (request === null) return true;
+  try { parseReviewRequest({ projectSlug: "any", ...request }); return true; } catch { return false; }
+};
 const textOf = (n: NoticeInput): string => JSON.stringify([n.projectId, n.title, n.body]);
 
 export class ReviewService {
@@ -224,7 +229,14 @@ export class ReviewService {
       const open = await this.deps.log.openRuns();
       for (const r of open.runs) {
         // One run whose commit the forge cannot name never keeps another's job from being added.
-        try { await this.addJob(r.req, r.jobKey, r.runId, await this.requestOf(r.req)); out.jobsChecked++; } catch (e) {
+        try {
+          const request = await this.requestOf(r.req);
+          // A run with an event answers from its log, whatever the forge names now. One without would be ended by the bad
+          // request with nothing reviewed, so its job waits until the forge names a commit that can be reviewed.
+          if (!usable(request) && (await this.run.store.lastEventSeq(r.runId)) === 0) throw new ReviewServiceError("review-forge_bad_commit");
+          await this.addJob(r.req, r.jobKey, r.runId, request);
+          out.jobsChecked++;
+        } catch (e) {
           out.failed.push(`job ${r.runId}:${codeOf(e)}`);
           notices.push(this.notice(r.req, `Review job not checked for pull request ${r.req.prNumber}`, `The scheduled check could not make sure that run ${r.runId} still has its job (${codeOf(e)}). The next check tries again.`));
         }
@@ -279,9 +291,8 @@ export class ReviewService {
   /** c2-b-1's `enqueue`: what to review is read first, then the run is started, then its job is added. */
   private async enqueue(req: ReviewRunRequest, jobKey: string): Promise<void> {
     const request = await this.requestOf(req);
-    // c1's own rules, asked before the run starts: a run ended by a bad request would use up this head's one review. Not
-    // asked when a lost job is added again: its run may only have to answer from its log.
-    if (request !== null) { try { parseReviewRequest({ projectSlug: "any", ...request }); } catch { throw new ReviewServiceError("review-forge_bad_commit"); } }
+    // A run ended by a bad request would use up this head's one review, so c1's rules are asked before it starts.
+    if (!usable(request)) throw new ReviewServiceError("review-forge_bad_commit");
     const { runId } = await this.deps.log.startRun(req, jobKey, this.deps.limits[req.kind]);
     // From here on the run is open and in the log: if the job cannot be added now, the tick adds it.
     await this.addJob(req, jobKey, runId, request);

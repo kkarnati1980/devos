@@ -75,19 +75,40 @@ test("a run whose job was never added, or was lost, gets its job from the next t
   assert.equal((await h.service.tick()).jobsChecked, 1);
   const runId = h.queue.jobs.get(key).data.runId;
   assert.deepEqual([...h.runs.runs.keys()], [runId]);
-  // Redis loses the job: it comes back even when the forge now names a commit that no new review would start with.
+  // Redis loses the job while the forge names a commit that cannot be reviewed: the run has not called yet, so its job
+  // waits instead of ending the head's one review with nothing reviewed.
   h.queue.jobs.clear();
   const { commit } = h.deps.forge;
-  h.deps.forge.commit = async () => ({ base: sha("a"), contract: "" });
-  assert.equal((await h.service.tick()).jobsChecked, 1);
+  const bad = async () => ({ base: sha("a"), contract: "" });
+  h.deps.forge.commit = bad;
+  const out = await h.service.tick();
+  assert.deepEqual([out.jobsChecked, out.failed, h.queue.jobs.size], [0, [`job ${runId}:review-forge_bad_commit`], 0]);
   h.deps.forge.commit = commit;
-  h.queue.jobs.clear();
   await h.service.tick();
   await h.queue.deliver(key);
   h.queue.jobs.clear();
   await h.service.tick();
   assert.equal(h.queue.jobs.size, 0, "an ended run gets no job");
   assert.equal(h.calls.length, 1);
+});
+
+test("a paid run whose end was not written gets its lost job back whatever the forge names now, and answers from its log", async () => {
+  const h = harness();
+  let clock = 0;
+  h.service.run.now = () => Date.now() + clock;
+  h.service.start();
+  await h.service.tick();
+  const key = h.reviewKey();
+  const end = h.runs.finishOpenRun.bind(h.runs);
+  h.runs.finishOpenRun = async () => { throw new Error("db"); };
+  assert.equal((await h.queue.deliver(key)).state, "delayed");
+  h.runs.finishOpenRun = end;
+  h.queue.jobs.clear();
+  h.deps.forge.commit = async () => ({ base: sha("a"), contract: "" });
+  assert.equal((await h.service.tick()).jobsChecked, 1);
+  clock = MARKER_LEASE_MS + 1;
+  assert.equal((await h.queue.deliver(key)).state, "done");
+  assert.deepEqual([h.calls.length, h.verdicts.size, [...h.runs.runs.values()][0].status], [1, 1, "succeeded"]);
 });
 
 test("one PR at a time: answers, events and the tick wait for or skip a PR whose job has the turn; another PR is not held up", async () => {
