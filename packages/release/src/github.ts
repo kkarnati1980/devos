@@ -16,7 +16,7 @@ export class ReleaseGitHubError extends Error {
 }
 
 export type TakeMain = { result: "updated"; head: string } | { result: "unchanged" } | { result: "conflict" };
-/** `main_moved`: somebody else moved `main`. `refused`: GitHub says the commit is not ahead of `main`. Both end the merge. */
+/** `main_moved`: somebody else moved `main`. `refused`: GitHub answered 422 and `main` did not move. Both end the merge. */
 export type MoveMain = "moved" | "main_moved" | "refused";
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -77,8 +77,9 @@ export class ReleaseRepo {
     const now = await this.main();
     if (now === sha) return "moved";
     if (now !== this.sha(from)) return "main_moved";
+    let r: { body: { object?: { sha?: unknown } } | null };
     try {
-      await this.http.write("PATCH", `${this.base}/git/refs/heads/main`, { sha, force: false });
+      r = await this.http.write("PATCH", `${this.base}/git/refs/heads/main`, { sha, force: false });
     } catch (e) {
       const after = await this.main();
       if (after === sha) return "moved";
@@ -86,7 +87,8 @@ export class ReleaseRepo {
       if (statusOf(e) === 422) return "refused";
       throw e;
     }
-    if ((await this.main()) !== sha) throw new ReleaseGitHubError("move main", 200);
+    // GitHub names the commit it moved `main` to. It counts also when somebody moves `main` on right after.
+    if (r.body?.object?.sha !== sha && (await this.main()) !== sha) throw new ReleaseGitHubError("move main", 200);
     return "moved";
   }
 }

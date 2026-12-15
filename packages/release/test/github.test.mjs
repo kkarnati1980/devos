@@ -76,6 +76,9 @@ test("AT7: a refusal changes nothing; a lost answer is settled by reading main, 
     assert.ok(e instanceof Error); // not known yet: the merge stays open
     assert.equal(main, MAIN);
   }
+  // Moved, and moved on by somebody else before anyone looked: this merge still happened.
+  assert.deepEqual(await move((gh) => { gh.main = OTHER; return { status: 200, body: { object: { sha: HEAD } } }; }), ["moved", OTHER]);
+  for (const status of [403, 404, 409]) assert.equal((await move(() => { throw http(status); }))[0].status, status); // stays open
   const [e] = await move(() => ({ status: 200, body: {} })); // said yes, did nothing
   assert.ok(e instanceof ReleaseGitHubError);
 });
