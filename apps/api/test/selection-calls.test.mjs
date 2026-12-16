@@ -92,7 +92,7 @@ test("AT1, AT2 (wiring half), AT8: a whole selection through both models; every 
   assert.ok(s.codex.every((c) => c.head === HEAD && c.deadlineAt > Date.now()));
 });
 
-test("a model without a price is charged the estimate; text that is no challenge is paid for and asked again", async () => {
+test("AT-c9: a model without a price is charged the estimate; text that is no challenge is paid for and asked again", async () => {
   const s = await setup({ claude: [evaluation], codex: ["", agree], prices: {}, estimateUsd: 0.03 });
   const r = await s.run();
   assert.deepEqual([r.status, r.spent], ["selected", CLAUDE_USD + 60_000]);
@@ -100,7 +100,7 @@ test("a model without a price is charged the estimate; text that is no challenge
   assert.match(s.codex[1].prompt, /Your last answer was refused/);
 });
 
-test("a call that fails ends the selection, is never repeated, and costs nothing only when nothing was started", async () => {
+test("AT-c9: a call that fails ends the selection, is never repeated, and costs nothing only when nothing was started", async () => {
   for (const [codex, usd] of [[new NotStarted("no_key"), 0], [new Error("crashed"), 50_000]]) {
     const s = await setup({ claude: [evaluation], codex: [codex] });
     await assert.rejects(s.run(), /analyst-run-failed/);
@@ -108,6 +108,10 @@ test("a call that fails ends the selection, is never repeated, and costs nothing
     assert.equal(s.store.costs.filter((c) => c.provider === "openai").reduce((a, c) => a + Math.round(c.usd * 1e6), 0), usd);
     assert.equal([...s.store.runs.values()].at(-1).status, "failed");
   }
+  // Without usage there are no tokens to tag: the cost is in the ledger, and there is no telemetry row.
+  const lost = await setup({ claude: [evaluation], codex: [new Error("crashed")] });
+  await assert.rejects(lost.run());
+  assert.equal(lost.store.telemetry.length, 1);
   const s = await setup({ claude: [500], codex: [] });
   await assert.rejects(s.run(), /analyst-run-failed/);
   assert.deepEqual([s.claude.length, s.codex.length], [1, 0]);
@@ -117,7 +121,7 @@ const ENVELOPE = { tools: [], readPaths: [], writePaths: [], network: false };
 const adapter = (call, over = {}) => new HostChallengeAdapter({ call, head: HEAD, prices, estimateUsd: 0.05, ...over });
 const error = (reason, more = {}) => async () => ({ status: "error", reason, ...more });
 
-test("the adapter: how each ending of the call is charged", async () => {
+test("AT-c9: how each ending of the call is charged", async () => {
   const price = CODEX_USD / 1e6;
   for (const [call, cost, estimated, type] of [
     [error("refused"), 0, false, "provider_error"], [error("not_sent"), 0, false, "provider_error"], [error("closed"), 0.05, true, "provider_error"], [error("service_error"), 0.05, true, "provider_error"],
@@ -134,7 +138,7 @@ test("the adapter: how each ending of the call is charged", async () => {
   }
 });
 
-test("the adapter: a cancel ends the run at once, and stops a request that was not written yet", async () => {
+test("AT-c10: a cancel ends the run at once, and stops a request that was not written yet", async () => {
   let opts;
   const a = adapter((_req, o) => { opts = o; return new Promise(() => {}); });
   await a.start({ prompt: "p" }, ENVELOPE);
@@ -148,8 +152,8 @@ test("the adapter: a cancel ends the run at once, and stops a request that was n
   assert.deepEqual([(await b.result()).costUsd, (await b.result()).costEstimated], [0.05, true]);
 });
 
-test("the adapter: a run with tools, paths or network, or with no envelope, is refused before the call", async () => {
-  for (const e of [null, { ...ENVELOPE, tools: ["x"] }, { ...ENVELOPE, writePaths: ["/"] }, { ...ENVELOPE, network: true }]) {
+test("AT-c10: a run with tools, paths or network, or with no envelope, is refused before the call", async () => {
+  for (const e of [null, { ...ENVELOPE, tools: ["x"] }, { ...ENVELOPE, readPaths: ["/"] }, { ...ENVELOPE, writePaths: ["/"] }, { ...ENVELOPE, network: true }]) {
     await assert.rejects(adapter(async () => assert.fail("asked")).start({ prompt: "p" }, e), /selection-envelope-refused/);
   }
 });

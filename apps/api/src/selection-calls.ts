@@ -43,7 +43,7 @@ export class HostChallengeAdapter {
 
   async start(task: { prompt: string }, envelope: CapabilityEnvelope | null): Promise<void> {
     // Codex only answers here: a run that was given tools or paths was made for something else.
-    if (!envelope || envelope.tools.length > 0 || envelope.writePaths.length > 0 || envelope.network) throw new Error("selection-envelope-refused");
+    if (!envelope || envelope.tools.length > 0 || envelope.readPaths.length > 0 || envelope.writePaths.length > 0 || envelope.network) throw new Error("selection-envelope-refused");
     const stopped = new Promise<Ended>((resolve) => { this.stop = resolve; });
     this.ended = Promise.race([this.ask(task.prompt), stopped]);
   }
