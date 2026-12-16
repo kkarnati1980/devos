@@ -3,13 +3,15 @@
 // as a process on the mounted folder, so every command, exit code and output here is a real one.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Launcher, LauncherClient, LauncherError, sandboxEnv } from "../../packages/sandbox/dist/index.js";
-import { capped, evidenceFor, launcherSandbox, parseEvidence, runPlan, testPlan, testsOn } from "../../packages/tester/dist/index.js";
+import { capped, evidenceFor, installedSandbox, launcherSandbox, parseEvidence, runPlan, testPlan, testsOn } from "../../packages/tester/dist/index.js";
 
 const ENTRY = fileURLToPath(new URL("../../packages/tester/dist/entry-main.js", import.meta.url));
 const img = (n) => `ghcr.io/devos/${n}@sha256:${"a".repeat(64)}`;
@@ -18,7 +20,7 @@ const OPT = { timeout: 60_000 };
 const until = async (f) => { for (let i = 0; i < 1000; i++) { if (f()) return; await new Promise((r) => setTimeout(r, 5)); } assert.fail("never"); };
 
 /** Launcher, socket, folders and port. `repo(dir)` fills a checkout; `docker(argv)` may answer a call itself. */
-async function world(t, { repo = () => {}, docker = () => null, opt = {}, client: wrap = (c) => c } = {}) {
+async function world(t, { repo = () => {}, docker = () => null, opt = {}, client: wrap = (c) => c, registry } = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), "tsb-"));
   const work = path.join(root, "w");
   mkdirSync(work);
@@ -37,7 +39,7 @@ async function world(t, { repo = () => {}, docker = () => null, opt = {}, client
     }
     if (argv[0] === "start" && boxes.has(name)) {
       const box = boxes.get(name);
-      box.child = spawn(process.execPath, [ENTRY, box.dir], { detached: true, stdio: "ignore", env: { PATH: process.env.PATH } });
+      box.child = spawn(process.execPath, [ENTRY, box.dir, ...(registry ? [registry] : [])], { detached: true, stdio: "ignore", env: { PATH: process.env.PATH, HOME: root } });
       box.over = new Promise((r) => box.child.once("exit", (c) => r({ ...ok, stdout: `${c ?? 137}\n` })));
     }
     if (argv[0] === "wait") return boxes.get(argv[1]).over;
@@ -54,7 +56,8 @@ async function world(t, { repo = () => {}, docker = () => null, opt = {}, client
   const saved = [];
   const made = [];
   const client = wrap(new LauncherClient(sock, { askMs: 2_000, startMs: 10_000, cancelMs: 5_000, pollMs: 10 }), launcher);
-  const sandbox = launcherSandbox({
+  const copies = [];
+  const options = {
     launcher: client, projectSlug: "demo-app", pollMs: 10,
     folders: {
       async make(w, sha) { made.push([w, sha]); const d = path.join(work, w); mkdirSync(path.join(d, "repo"), { recursive: true }); repo(path.join(d, "repo"), d); return d; },
@@ -62,9 +65,11 @@ async function world(t, { repo = () => {}, docker = () => null, opt = {}, client
     },
     async saveOutput(_id, text) { saved.push(text); return `artifact:${saved.length}`; },
     ...opt,
-  });
+  };
+  options.folders.copy ??= async (from, w) => { copies.push(from); const d = path.join(work, w); mkdirSync(d); cpSync(path.join(work, from, "repo"), path.join(d, "repo"), { recursive: true, verbatimSymlinks: true }); return d; };
+  const sandbox = launcherSandbox(options);
   t.after(async () => { for (const b of boxes.values()) if (b.child) try { process.kill(-b.child.pid, "SIGKILL"); } catch { /* gone */ } await new Promise((r) => server.close(r)); rmSync(root, { recursive: true, force: true }); });
-  return { sandbox, launcher, saved, made, creates, left: () => readdirSync(work), root, boxes };
+  return { sandbox, installed: () => installedSandbox(options), copies, launcher, saved, made, creates, left: () => readdirSync(work), root, boxes };
 }
 const entry = (code, more = {}) => ({ id: "AT1", module: null, requirementIds: ["FR-1"], command: ["node", "-e", code], cwd: ".", timeoutSec: 60, ...more });
 
@@ -249,5 +254,112 @@ test("decision 8: the cap keeps head and tail, at most 1 MiB, and cuts between c
     const c = capped(`${pad}${"€".repeat(500_000)}END`);
     assert.ok(Buffer.byteLength(c) <= 1024 * 1024 && c.startsWith(pad) && c.endsWith("€END"));
     assert.ok(!c.includes("�") && /\n\[\d+ bytes left out\]\n/.test(c));
+  }
+});
+
+/** A registry on loopback with one package, `dep` 1.0.0, whose install script leaves a file. */
+async function registry(t) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "reg-"));
+  writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "dep", version: "1.0.0", main: "index.js", scripts: { install: "node -e \"fs.writeFileSync('built','')\"" } }));
+  writeFileSync(path.join(dir, "index.js"), "module.exports = require('fs').existsSync(__dirname + '/built') ? 'built' : 'raw';");
+  execFileSync("npm", ["pack", "--silent", "--ignore-scripts"], { cwd: dir });
+  const tgz = readFileSync(path.join(dir, "dep-1.0.0.tgz"));
+  const asked = [];
+  const server = http.createServer((q, r) => { asked.push(q.url); if (q.url === "/dep/-/dep-1.0.0.tgz") r.end(tgz); else r.writeHead(404).end("{}"); });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => { server.closeAllConnections(); server.close(); rmSync(dir, { recursive: true, force: true }); });
+  const integrity = `sha512-${createHash("sha512").update(tgz).digest("base64")}`;
+  /** Writes an app that depends on `dep`; `o` changes its manifest, its lockfile's entry or its version. */
+  const app = (o = {}) => (d) => {
+    const want = o.want ?? "1.0.0", version = o.version ?? "1.0.0";
+    writeFileSync(path.join(d, "package.json"), JSON.stringify({ name: "app", version: "0.1.0", dependencies: { dep: want }, ...o.manifest }));
+    if (o.lock !== null) writeFileSync(path.join(d, "package-lock.json"), JSON.stringify({ name: "app", version: "0.1.0", lockfileVersion: 3, requires: true, packages: {
+      "": { name: "app", version: "0.1.0", dependencies: { dep: "1.0.0" } },
+      "node_modules/dep": { version, resolved: `https://registry.npmjs.org/dep/-/dep-${version}.tgz`, integrity: o.integrity ?? integrity, hasInstallScript: true },
+    } }));
+  };
+  return { url: `http://127.0.0.1:${server.address().port}/`, asked, app };
+}
+const plan2 = JSON.stringify(testPlan({ contractTests: JSON.stringify([
+  // Each test changes what is installed; the next one must not see it.
+  { id: "AT1", command: ["node", "-e", "const v = require('dep'); fs.writeFileSync('node_modules/dep/index.js', 'module.exports = 0'); process.exit(v === 'built' ? 0 : 1)"], cwd: ".", requirementIds: ["FR-1"] },
+  { id: "AT2", command: ["node", "-e", "process.exit(require('dep') === 'built' && fs.existsSync('root') ? 0 : 1)"], cwd: ".", requirementIds: ["FR-1"] },
+]), selected: [] }));
+const job = { projectId: "11111111-1111-4111-8111-111111111111", sha: SHA, plan: plan2 };
+const rowStore = () => { const rows = []; return { rows, async record(_p, row) { rows.push(JSON.parse(row)); }, async evidenceOn() { return JSON.stringify(rows); } }; };
+
+test("decision 16: the dependencies are installed once, with their scripts, and every test gets its own copy", OPT, async (t) => {
+  const r = await registry(t);
+  const w = await world(t, { registry: r.url, repo: r.app({ manifest: { scripts: { postinstall: "node -e \"fs.writeFileSync('root','')\"" } } }) });
+  const i = w.installed();
+  const store = rowStore();
+  assert.deepEqual(await runPlan(job, { store, sandbox: i.sandbox }), { status: "done" });
+  assert.deepEqual(store.rows.map((x) => [x.testId, x.passed, x.exitCode]), [["AT1", true, 0], ["AT2", true, 0]]);
+  assert.deepEqual(r.asked, ["/dep/-/dep-1.0.0.tgz"]);
+  assert.deepEqual([w.made.length, w.creates.length, new Set(w.copies).size], [1, 3, 1]);
+  assert.deepEqual(w.left(), [w.copies[0]], "only the installed folder stays");
+  await assert.rejects(i.sandbox("c".repeat(40), entry("1")), (e) => e.code === "bad_input");
+  await i.close();
+  assert.deepEqual(w.left(), []);
+});
+
+test("decision 16: a commit that cannot be installed fails every test of its plan, after one install", OPT, async (t) => {
+  const r = await registry(t);
+  for (const [what, o] of Object.entries({
+    "no lockfile": { lock: null }, "an outdated lockfile": { want: "2.0.0" }, "no such version": { version: "1.0.9" }, "other bytes": { integrity: `sha512-${"A".repeat(86)}==` },
+    "a failing script": { manifest: { scripts: { postinstall: "exit 3" } } },
+  })) {
+    const w = await world(t, { registry: r.url, repo: r.app(o) });
+    const i = w.installed();
+    const store = rowStore();
+    assert.deepEqual(await runPlan(job, { store, sandbox: i.sandbox }), { status: "done" }, what);
+    assert.deepEqual(store.rows.map((x) => [x.testId, x.passed, x.exitCode, x.outputRef]), [["AT1", false, null, "artifact:1"], ["AT2", false, null, "artifact:1"]], what);
+    assert.equal(testsOn(SHA, plan2, await store.evidenceOn()), "red");
+    assert.match(w.saved[0], /npm error/, what);
+    await i.close();
+    assert.deepEqual([w.creates.length, w.left()], [1, []], what);
+  }
+  const broken = await world(t, { registry: r.url, repo: (d) => writeFileSync(path.join(d, "package.json"), "{") });
+  assert.equal((await broken.installed().sandbox(SHA, entry("1"))).error, "install-failed");
+});
+
+test("decision 16: a registry that is down, or an install that does not end, says nothing about the commit", OPT, async (t) => {
+  const r = await registry(t);
+  // Nobody listens on port 9, and a fault of the registry itself is an outage too.
+  const sick = http.createServer((_q, a) => a.writeHead(403).end("{}"));
+  await new Promise((x) => sick.listen(0, "127.0.0.1", x));
+  t.after(() => { sick.closeAllConnections(); sick.close(); });
+  for (const url of ["http://127.0.0.1:9/", `http://127.0.0.1:${sick.address().port}/`]) {
+    const w = await world(t, { registry: url, repo: r.app() });
+    const store = rowStore();
+    assert.deepEqual(await runPlan(job, { store, sandbox: w.installed().sandbox }), { status: "stopped", testId: "AT1", reason: "install-unknown" });
+    assert.deepEqual([store.rows, w.left()], [[], []]);
+  }
+  // npm leaves out an optional package it could not fetch, and ends well. One for another platform is rightly left out,
+  // and so is what only that one needs.
+  const opt = (fields) => (d) => {
+    r.app({ manifest: { optionalDependencies: { extra: "1.0.0" } } })(d);
+    const lock = JSON.parse(readFileSync(path.join(d, "package-lock.json"), "utf8"));
+    lock.packages[""].optionalDependencies = { extra: "1.0.0" };
+    const at = (n) => ({ version: "1.0.0", resolved: `https://registry.npmjs.org/${n}/-/${n}-1.0.0.tgz`, integrity: `sha512-${"A".repeat(86)}==`, optional: true });
+    lock.packages["node_modules/extra"] = { ...at("extra"), ...fields, dependencies: { more: "1.0.0" } };
+    lock.packages["node_modules/more"] = at("more");
+    writeFileSync(path.join(d, "package-lock.json"), JSON.stringify(lock));
+  };
+  const lost = await world(t, { registry: r.url, repo: opt({}) });
+  assert.deepEqual(await lost.installed().sandbox(SHA, entry("1")), { kind: "no_result", reason: "install-unknown" });
+  const other = await world(t, { registry: r.url, repo: opt({ os: ["aix"] }) });
+  assert.equal((await other.installed().sandbox(SHA, entry("process.exit(require('dep') === 'built' ? 0 : 1)"))).exitCode, 0);
+  const slow = await world(t, { registry: r.url, opt: { secondMs: 2 }, repo: r.app({ manifest: { scripts: { postinstall: "node -e \"setTimeout(() => {}, 30000)\"" } } }) });
+  assert.deepEqual(await slow.installed().sandbox(SHA, entry("1")), { kind: "no_result", reason: "install-timeout" });
+  assert.deepEqual(slow.left(), []);
+});
+
+test("decision 16: an app with nothing to install, like the template's core, asks no registry", OPT, async (t) => {
+  const r = await registry(t);
+  for (const repo of [() => {}, (d) => writeFileSync(path.join(d, "package.json"), JSON.stringify({ name: "a", dependencies: {} }))]) {
+    const w = await world(t, { registry: r.url, repo });
+    const end = await w.installed().sandbox(SHA, entry("process.exit(4)"));
+    assert.deepEqual([end.exitCode, r.asked], [4, []]);
   }
 });
