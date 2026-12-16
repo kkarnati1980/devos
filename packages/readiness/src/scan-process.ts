@@ -2,14 +2,14 @@
 // What an app's repo or image holds can then use up neither DevOS's memory nor its disk, nor keep its event loop busy.
 import { spawn } from "node:child_process";
 import { chownSync, mkdtempSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { rm, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DependencyScans, DependencyTools, MigrationScan } from "./change-scan.js";
 import { MAX_IMAGE, type ImageInput, type ImageScans, type ImageTools } from "./image-scan.js";
 import { ReadinessError, type StandardCheck } from "./index.js";
-import { failed, limited, type FloorScans, type ScanResult, type SourceInput, type templateTests } from "./source-scan.js";
+import { failed, limited, run, type FloorScans, type ScanResult, type SourceInput, type templateTests } from "./source-scan.js";
 
 /** One scan and its inputs, as plain data. */
 export type ScanJob =
@@ -32,8 +32,12 @@ export interface ProcessLimits {
 }
 export interface ScanUser { uid: number; gid: number }
 
-/** Starts a program as `user` with no other group and no way back, so it reaches neither Docker's socket nor the service's files. */
-export const asUser = ({ uid, gid }: ScanUser): string[] => ["setpriv", `--reuid=${uid}`, `--regid=${gid}`, "--clear-groups", "--inh-caps=-all", "--no-new-privs", "--"];
+/**
+ * Starts a program as `user` with no other group and no way back, so it reaches neither Docker's socket nor the service's
+ * files. The kernel ends everything that it started, in whatever session, when it ends or when `unshare` is killed.
+ */
+export const asUser = (user: ScanUser): string[] => ["unshare", "--pid", "--fork", "--kill-child", "--", ...rights(user)];
+const rights = ({ uid, gid }: ScanUser): string[] => ["setpriv", `--reuid=${uid}`, `--regid=${gid}`, "--clear-groups", "--inh-caps=-all", "--no-new-privs", "--"];
 
 /** Each program of a scan has it for itself, and a scan runs one program at a time beside its own. */
 export const MAX_MEMORY = 2 * 1024 ** 3;
@@ -72,5 +76,11 @@ export async function runScan<J extends ScanJob>(job: J, { memory = MAX_MEMORY, 
     try { answer = JSON.parse(said.toString("utf8")) as typeof answer; } catch { return failed("the scan's result could not be read"); }
     if (answer.error !== undefined) throw new ReadinessError(answer.error.code, answer.error.message);
     return answer.result === undefined ? failed("the scan gave no result") : answer.result as ScanResults[J["scan"]];
-  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 3 }); }
+  } finally {
+    // The folder is the account's, which could put a link in it while it is emptied: so the account empties it, not root.
+    if (user !== undefined) {
+      await run("/usr/bin/env", ["--", ...rights(user), "find", dir, "-mindepth", "1", "-delete"], { cwd: "/" }).catch(() => {});
+      await rmdir(dir);
+    } else await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+  }
 }
