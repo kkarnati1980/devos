@@ -188,7 +188,7 @@ modules:
           evidence: test_report
     signals:
       - description: HTTP clients or service SDKs
-        code: ['\bfrom [''"](axios|undici|got|node-fetch|openai|@anthropic-ai/sdk|stripe)[''"]', '\bimport (requests|httpx)\b']
+        code: ['\bfrom [''"](axios|undici|got|node-fetch|openai|@anthropic-ai/sdk|stripe)[''"]', '\bimport (requests|httpx)\b', '\brequire\([''"](axios|undici|got|node-fetch|openai|@anthropic-ai/sdk|stripe)[''"]\)', '\bfetch\(\s*[''"`]https?://(?!localhost|127\.|\[::1\])']
 
   - id: SM-05
     name: Background work
@@ -500,7 +500,7 @@ modules:
           evidence: test_report
     signals:
       - description: Upload middleware or object storage
-        code: ['multer|busboy|formidable|@fastify/multipart|UploadFile', 'type=["'']file["'']', '@aws-sdk/client-s3|minio|@google-cloud/storage']
+        code: ['multer|busboy|formidable|@fastify/multipart|UploadFile', 'type=["'']file["'']', '@aws-sdk/client-s3|minio|@google-cloud/storage', '\breq(uest)?\.formData\(']
 
   - id: SM-18
     name: Integrations
