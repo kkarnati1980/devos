@@ -122,6 +122,12 @@ test("AT7: no text before a private key hides it, and a key written as a string 
     assert.ok(r.findings.some((f) => f.rule === "private-key" && f.line === d.split("\n").length), `decoy ${i}`);
     assert.equal(JSON.stringify(r).includes(pem.split("\n")[1]), false);
   }
+  // A short key on one line, without a character that ends the BEGIN pattern by itself.
+  const flat = `${"MC4CAQAwBQYDK2VwBCIEI"}${"A1b2".repeat(10)}A1b`;
+  for (const gap of ["", " "]) {
+    const r = await secrets(project({ steps: [(s) => s.put("src/k.mjs", `${decoys[1]}const k = "${begin}${gap}${flat}${gap}-----END ${"PRIVATE"} KEY-----";\n`)] }));
+    assert.deepEqual(r.findings.map((f) => [f.rule, f.line]), [["private-key", 2]]);
+  }
   const lines = rsa.trim().split("\n");
   for (const text of [JSON.stringify({ false: 1, key: rsa }), lines.map((l) => `  "${l}\\n"`).join(" +\n")]) {
     assert.equal((await secrets(project({ steps: [(s) => s.put("src/k.mjs", `// ${begin} false\n${text}\n`)] }))).ok, false);
