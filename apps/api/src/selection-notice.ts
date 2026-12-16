@@ -24,7 +24,8 @@ function line(text: string, max: number): string {
   return `${out}…`;
 }
 
-export interface NoticeProject { id: string; name: string }
+/** `again`: the project has a selection already, which stays in force until a new one is made. */
+export interface NoticeProject { id: string; name: string; again?: boolean }
 /** A finished selection. `selected` and `unselected` are its rows, as the file has them. */
 export interface SelectionEnd { selected: readonly SelectedRow[]; unselected: readonly UnselectedRow[] }
 
@@ -67,12 +68,14 @@ export function noSelectionNotice(p: NoticeProject, reason: "budget" | "refused"
   const why = reason === "budget"
     ? "The amount set aside for choosing the rules was used up before a choice was made."
     : "The AI model did not give a usable answer in three tries.";
+  if (p.again) return notice(p, `Build rules unchanged for ${projectName(p)}`, `DevOS could not make the new choice of build rules you asked for, so the earlier choice for ${projectName(p)} stays in force. Nothing was lost.`, [why]);
   return notice(p, `Build rules not chosen for ${projectName(p)}`,
     `DevOS could not choose the build rules for ${projectName(p)}, so it will not start building it. Nothing was published and nothing was lost.`, [why]);
 }
 
 /** Rule 24: told once when the calls keep failing, so that a project that waits is not silent. */
 export function waitingNotice(p: NoticeProject): NoticeInput {
+  if (p.again) return notice(p, `Choosing build rules is delayed for ${projectName(p)}`, `DevOS cannot make the new choice of build rules for ${projectName(p)} yet, so the earlier choice stays in force. It keeps trying by itself. There is nothing to approve.`, ["The last five tries failed before a choice was finished."]);
   return notice(p, `Choosing build rules is delayed for ${projectName(p)}`,
     `DevOS cannot choose the build rules for ${projectName(p)} yet, so building it has not started. It keeps trying by itself. There is nothing to approve.`,
     ["The last five tries failed before a choice was finished."]);

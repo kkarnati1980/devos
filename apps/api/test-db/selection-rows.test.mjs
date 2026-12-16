@@ -6,7 +6,8 @@ import { randomBytes } from "node:crypto";
 import { createDb } from "@devos/db";
 import { PrismaAnalystRunRows, PrismaAnalystRunSweeper, analystEnvelope } from "../dist/analyst-runner.js";
 import { SELECTION_TITLE } from "../dist/selection-calls.js";
-import { PrismaSelectionRows, SELECTION_STEP } from "../dist/selection-runtime.js";
+import { PrismaSelectionOverrides } from "../dist/selection-routes.js";
+import { OVERRIDE_ACTION, PrismaSelectionRows, SELECTION_STEP } from "../dist/selection-runtime.js";
 
 const url = process.env.DATABASE_URL;
 if (!url) throw new Error("DATABASE_URL is required for test:db");
@@ -14,6 +15,7 @@ const db = createDb(url);
 after(() => db.$disconnect());
 const rows = new PrismaSelectionRows(db, 5000);
 const runRows = new PrismaAnalystRunRows(db, 5000);
+const overrides = new PrismaSelectionOverrides(db, 5000);
 const HEAD = "c".repeat(40);
 const TEXT = "# v1 — café\n";
 
@@ -33,7 +35,7 @@ const cost = (p, runId, usd) => db.costEntry.create({ data: { projectId: p.id, r
 test("AT-c20: due is a live project that is building, with the commit of its approved text, and no journal row", async () => {
   const p = await project();
   assert.equal(await isDue(p), true);
-  assert.deepEqual(await rows.source(p.id), { requirements: TEXT, head: HEAD, spentMicro: 0 });
+  assert.deepEqual(await rows.source(p.id), { requirements: TEXT, head: HEAD, spentMicro: 0, last: null, kk: [], capMicro: null });
   const not = [await project({ stage: "provisioning" }), await project({ pausedAt: new Date() }), await project({ archivedAt: new Date() }), await project({}, { commitSha: null }), await project({}, { content: null }), await project({}, { status: "superseded" })];
   for (const [i, q] of not.entries()) assert.deepEqual([await isDue(q), await rows.source(q.id)], [false, null], `case ${i}`);
   assert.deepEqual([await rows.isArchived(p.id), await rows.isArchived(not[1].id), await rows.isArchived(not[2].id)], [false, false, true]);
@@ -74,4 +76,55 @@ test("AT-c20: a call cut off by a restart keeps its project waiting until the sw
   assert.ok((await sweeper.staleRunIds(1000)).includes(run));
   assert.equal(await sweeper.closeStale(run), true);
   assert.deepEqual([await isDue(p), (await rows.source(p.id)).spentMicro], [true, 120_000]);
+});
+
+const ADD = { module: "SM-10", do: "add", level: "full", reason: "KK wants flags." };
+const DROP = { module: "SM-13", do: "drop", reason: "KK: not here." };
+const step = (p, data) => db.provisionStep.upsert({ where: { projectId_key: { projectId: p.id, key: SELECTION_STEP.key } }, create: { projectId: p.id, ...SELECTION_STEP, ...data }, update: data });
+const audits = (p) => db.auditEvent.count({ where: { projectId: p.id, action: OVERRIDE_ACTION } });
+
+test("AT-c24: KK's request makes a finished project due again, with his words; a second one waits until the run has ended", async () => {
+  const p = await project({ stage: "preview" });
+  await step(p, { status: "done", externalId: "d".repeat(40) });
+  assert.equal(await overrides.request(p.id, { instructions: [ADD], capUsd: 1.5 }), "queued");
+  const found = (await rows.due()).find((x) => x.id === p.id);
+  assert.deepEqual(found, { id: p.id, slug: p.slug, name: p.name, again: true });
+  const s = await rows.source(p.id);
+  assert.deepEqual([s.last, s.kk, s.capMicro], ["d".repeat(40), [ADD], 1_500_000]);
+  assert.equal(await overrides.request(p.id, { instructions: [DROP], capUsd: null }), "pending");
+  assert.equal(await audits(p), 1);
+  assert.equal(String((await db.auditEvent.findFirst({ where: { projectId: p.id, action: OVERRIDE_ACTION } })).actor), "kk");
+  // Finished: his rows are in the file now, and only the cap goes on.
+  await step(p, { status: "done", externalId: "e".repeat(40) });
+  assert.deepEqual([await isDue(p), (await rows.source(p.id)).kk], [false, []]);
+  assert.equal(await overrides.request(p.id, { instructions: [DROP], capUsd: null }), "queued");
+  const t = await rows.source(p.id);
+  assert.deepEqual([t.kk, t.capMicro], [[DROP], 1_500_000]);
+});
+
+test("AT-c24: what a failed run left undone still stands, module by module; a project with no first choice, or not in use, is refused", async () => {
+  const p = await project();
+  assert.equal(await overrides.request(p.id, { instructions: [ADD], capUsd: null }), "not-chosen-yet");
+  await step(p, { status: "failed", lastError: "selection_budget" });
+  assert.equal(await overrides.request(p.id, { instructions: [ADD, DROP], capUsd: null }), "queued");
+  assert.equal((await rows.due()).find((x) => x.id === p.id).again, false);
+  await step(p, { status: "failed", lastError: "selection_budget" });
+  const lite = { ...ADD, level: "lite" };
+  assert.equal(await overrides.request(p.id, { instructions: [lite], capUsd: 1 }), "queued");
+  assert.deepEqual((await rows.source(p.id)).kk, [DROP, lite]);
+  for (const [over, want] of [[{ stage: "provisioning" }, "not-building"], [{ archivedAt: new Date() }, "not-building"]]) {
+    const q = await project(over);
+    await step(q, { status: "done", externalId: HEAD });
+    assert.equal(await overrides.request(q.id, { instructions: [ADD], capUsd: null }), want);
+    assert.equal(await audits(q), 0);
+  }
+  assert.equal(await overrides.request("00000000-0000-4000-8000-000000000000", { instructions: [ADD], capUsd: null }), "not-found");
+});
+
+test("AT-c24: two requests at the same moment: one is queued", async () => {
+  const p = await project();
+  await step(p, { status: "done", externalId: HEAD });
+  const r = await Promise.all([ADD, DROP].map((i) => overrides.request(p.id, { instructions: [i], capUsd: null })));
+  assert.deepEqual(r.sort(), ["pending", "queued"]);
+  assert.equal(await audits(p), 1);
 });

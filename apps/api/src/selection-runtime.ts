@@ -12,7 +12,7 @@ import type { ReviewPrice } from "./review-run.js";
 import { SELECTION_TITLE, buildSelectionEngine, selectionAsk, selectionCosts } from "./selection-calls.js";
 import { SelectionJob, type SelectionProject } from "./selection-job.js";
 import { SELECTION_FILE, moduleNames } from "./selection-notice.js";
-import type { SelectorModule } from "./selector-port.js";
+import type { KkInstruction, SelectorModule } from "./selector-port.js";
 
 /** The host service's Codex model (`scripts/server/reviewd/settings.json`; a test pins the two together). */
 export const CODEX_MODEL = "gpt-6.2-sol";
@@ -23,6 +23,8 @@ export const CHALLENGE_ESTIMATE_USD = 0.15;
 
 /** The journal row that says a project's selection is finished. */
 export const SELECTION_STEP = { key: "github/selection", provider: "github", kind: "selection" } as const;
+/** A project in one of these has been provisioned and is in use: its selection can be made, or made again for KK (rule 26). */
+export const SELECTION_STAGES = ["building", "preview", "live"] as const;
 const INDEX = "docs/standards/index.md";
 const ID = /^[A-Z][A-Z0-9]*(?:[-.][A-Z0-9]+)*$/;
 
@@ -31,19 +33,37 @@ export function requirementIds(text: string): string[] {
   return [...new Set([...text.matchAll(/^### (\S+) — /gm)].map((m) => m[1]!))].filter((id) => ID.test(id));
 }
 
-export interface SelectionSource { requirements: string; head: string; spentMicro: number }
+/** The audit action whose newest row holds what KK asked for last (rule 26). */
+export const OVERRIDE_ACTION = "selection.override";
+/** `capUsd`: the cap in force, also when an earlier request set it; null is the one every project starts with. */
+export interface Override { instructions: KkInstruction[]; capUsd: number | null }
+/** KK's last override, as its audit row holds it. The row is written only by `request`. */
+export async function lastOverride(tx: any, projectId: string): Promise<Override | null> {
+  const row: { details: unknown } | null = await tx.auditEvent.findFirst({ where: { projectId, actor: "kk", action: OVERRIDE_ACTION }, orderBy: [{ occurredAt: "desc" }, { id: "desc" }], select: { details: true } });
+  return (row?.details as Override | undefined) ?? null;
+}
+
+export interface SelectionSource {
+  requirements: string; head: string; spentMicro: number;
+  /** The commit of the last finished selection; null for a project that has none. */
+  last: string | null;
+  /** What KK asked for, while no run has finished it (rule 26). */
+  kk: readonly KkInstruction[];
+  /** The cap KK set, in micro-dollars. */
+  capMicro: number | null;
+}
 
 /** The rows of rule 24. */
 export interface SelectionRows {
   due(): Promise<SelectionProject[]>;
-  /** The project's approved text, its commit and what its earlier selection runs cost; null when it is no longer `building`, or is paused or archived. */
+  /** The project's approved text, its commit and what its earlier selection runs cost; null when it is in no stage of `SELECTION_STAGES`, or is paused or archived. */
   source(projectId: string): Promise<SelectionSource | null>;
   isArchived(projectId: string): Promise<boolean>;
 }
 
-type Tx = { $queryRaw(s: TemplateStringsArray, ...v: unknown[]): Promise<unknown>; project: any; requirementsDoc: any; costEntry: any };
+type Tx = { $queryRaw(s: TemplateStringsArray, ...v: unknown[]): Promise<unknown>; project: any; requirementsDoc: any; costEntry: any; provisionStep: any };
 type Db = { $transaction<T>(fn: (tx: any) => Promise<T>, o?: { timeout?: number; maxWait?: number }): Promise<T> };
-const LIVE = { stage: "building", pausedAt: null, archivedAt: null } as const;
+const LIVE = { stage: { in: [...SELECTION_STAGES] }, pausedAt: null, archivedAt: null };
 const READY = { status: "approved", commitSha: { not: null }, content: { not: null } } as const;
 const OURS = { title: { startsWith: SELECTION_TITLE } } as const;
 
@@ -59,14 +79,17 @@ export class PrismaSelectionRows implements SelectionRows {
   }
 
   due(): Promise<SelectionProject[]> {
-    return this.tx(async (tx) => tx.project.findMany({
+    return this.tx(async (tx) => {
+      const list: { id: string; slug: string; name: string; provisionSteps: { externalId: string | null }[] }[] = await tx.project.findMany({
       where: {
-        ...LIVE, requirementDocs: { some: READY }, provisionSteps: { none: { key: SELECTION_STEP.key } },
+        ...LIVE, requirementDocs: { some: READY }, provisionSteps: { none: { key: SELECTION_STEP.key, status: { not: "pending" } } },
         // Its cost is in the ledger only once it has ended.
         runs: { none: { status: { in: ["queued", "running"] }, task: OURS } },
       },
-      select: { id: true, slug: true, name: true }, orderBy: { createdAt: "asc" },
-    }));
+        select: { id: true, slug: true, name: true, provisionSteps: { where: { key: SELECTION_STEP.key }, select: { externalId: true } } }, orderBy: { createdAt: "asc" },
+      });
+      return list.map(({ provisionSteps, ...p }) => ({ ...p, again: provisionSteps.some((s) => s.externalId !== null) }));
+    });
   }
 
   source(projectId: string): Promise<SelectionSource | null> {
@@ -75,7 +98,12 @@ export class PrismaSelectionRows implements SelectionRows {
       const doc: { content: string; commitSha: string } | null = await tx.requirementsDoc.findFirst({ where: { projectId, ...READY }, select: { content: true, commitSha: true } });
       if (!doc) return null;
       const sum: { _sum: { usd: unknown } } = await tx.costEntry.aggregate({ where: { projectId, run: { task: OURS } }, _sum: { usd: true } });
-      return { requirements: doc.content, head: doc.commitSha, spentMicro: Math.round(Number(sum._sum.usd ?? 0) * 1e6) };
+      const row: { status: unknown; externalId: string | null } | null = await tx.provisionStep.findUnique({ where: { projectId_key: { projectId, key: SELECTION_STEP.key } }, select: { status: true, externalId: true } });
+      const asked = row ? await lastOverride(tx, projectId) : null;
+      return {
+        requirements: doc.content, head: doc.commitSha, spentMicro: Math.round(Number(sum._sum.usd ?? 0) * 1e6), last: row?.externalId ?? null,
+        kk: asked && String(row?.status) === "pending" ? asked.instructions : [], capMicro: asked?.capUsd == null ? null : Math.round(asked.capUsd * 1e6),
+      };
     });
   }
 
@@ -88,6 +116,11 @@ export class PrismaSelectionRows implements SelectionRows {
 }
 
 type Spec = typeof SELECTION_STEP;
+interface SelectionRepo {
+  mainHead(): Promise<string | null>;
+  treeOf(commit: string): Promise<Map<string, { sha: string }>>;
+  blobContent(id: string): Promise<Buffer>;
+}
 interface SelectionStore {
   withProjectLock<T>(projectId: string, fn: () => Promise<T>): Promise<T>;
   assertLockHeld(projectId: string): Promise<void>;
@@ -155,6 +188,20 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
   const store = new mod.PrismaStore(w.db, { databaseUrl: w.databaseUrl }) as SelectionStore;
   const claude: MessagesQueryOptions = { apiKey: () => vault.reveal(ANTHROPIC_KEY_NAME), timeoutMs: ANALYST_MAX_SECONDS * 1000, ...w.claude };
 
+  const repo = (slug: string): SelectionRepo => new mod.CoreRepo(gh.http, owner, `devos-${slug}`) as SelectionRepo;
+  const fileAt = async (r: SelectionRepo, commit: string | null): Promise<string | null> => {
+    const blob = commit === null ? undefined : (await r.treeOf(commit)).get(SELECTION_FILE);
+    return blob ? (await r.blobContent(blob.sha)).toString("utf8") : null;
+  };
+  /** The file each paid answer was made from, as it stood on `main`. */
+  const bases = new Map<string, string | null>();
+  /** The selection in force: the one on `main`, which a build's pull request may have added a module to; when someone broke that file, the one DevOS committed last. */
+  const previous = async (slug: string, last: string): Promise<{ text: string | null; selection: unknown }> => {
+    const r = repo(slug);
+    const text = await fileAt(r, await r.mainHead());
+    try { if (text !== null) return { text, selection: selector.parseSelection(text) }; } catch { /* not a valid file */ }
+    return { text, selection: selector.parseSelection((await fileAt(r, last)) ?? "") };
+  };
   /** A write whose reply was lost has still been made: the row says so, and then the job must not do it again. */
   const journal = async (id: string, status: "done" | "failed", write: () => Promise<void>): Promise<void> => {
     try { await write(); } catch (e) {
@@ -171,7 +218,7 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
     due: () => rows.due(),
     async select(p) {
       const s = await live(p.id);
-      const cap = selector.DEFAULT_CAP - s.spentMicro;
+      const cap = (s.capMicro ?? selector.DEFAULT_CAP) - s.spentMicro;
       if (cap <= 0) return { status: "no_selection", reason: "budget" };
       // Asked before anything is paid: Claude's answer would be lost if the rest cannot follow.
       for (const name of ["github_token", ANTHROPIC_KEY_NAME] as const) if (!(await vault.reveal(name))) throw new Error("selection-key-not-set");
@@ -179,8 +226,10 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
       const costs = selectionCosts(Buffer.byteLength(s.requirements + index), CHALLENGE_ESTIMATE_USD);
       const engine = buildSelectionEngine(w.runEngine, w.db, w.policy, claude, { call: (req, o) => requestChallenge(socket, req, o), head: s.head, prices: CODEX_PRICES, estimateUsd: CHALLENGE_ESTIMATE_USD });
       const ask = selectionAsk({ rows: runRows, engine, projectId: p.id, codexModel: CODEX_MODEL, costs });
+      const before = s.last === null ? null : await previous(p.slug, s.last);
+      bases.set(p.id, before?.text ?? null);
       return selector.select(
-        { requirements: s.requirements, index, catalogue, head: s.head, requirementIds: requirementIds(s.requirements), previous: null, mode: "intake", kk: [], cap, costs },
+        { requirements: s.requirements, index, catalogue, head: s.head, requirementIds: requirementIds(s.requirements), previous: before?.selection ?? null, mode: before ? "override" : "intake", kk: s.kk, cap, costs },
         // A project that was archived or paused meanwhile pays for no further call.
         async (call) => { await live(p.id); return ask(call); },
       );
@@ -189,9 +238,13 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
       const decision = await notArchived(rows, p.id, policyAuthorizer(w.policy, p.id))("provision.github.project_files", `project:${p.id}`);
       if (decision !== "allow") throw new Error("selection-commit-refused");
       // Paused while the last call ran: not a skip, so the paid answer is kept, and committed once it is resumed.
-      if (!(await rows.source(p.id))) throw new Error("selection-project-waits");
+      const s = await rows.source(p.id);
+      if (!s) throw new Error("selection-project-waits");
+      const r = repo(p.slug);
+      // A module added on `main` meanwhile is not in this answer: the run starts again from the new file.
+      if (s.last !== null && (await fileAt(r, await r.mainHead())) !== bases.get(p.id)) throw new ProvisionSkip("provision-project-archived");
       // With the standard's files, so the repo holds the catalogue this selection was made from, also after a deploy of DevOS.
-      const { commit } = await mod.commitProjectFiles(new mod.CoreRepo(gh.http, owner, `devos-${p.slug}`), { ...standards, [SELECTION_FILE]: file }, "DevOS: build standard selection", () => store.assertLockHeld(p.id));
+      const { commit } = await mod.commitProjectFiles(r, { ...standards, [SELECTION_FILE]: file }, "DevOS: build standard selection", () => store.assertLockHeld(p.id));
       await journal(p.id, "done", () => store.markDone(p.id, SELECTION_STEP, commit));
     }),
     fail: (p, reason) => journal(p.id, "failed", () => store.markFailed(p.id, SELECTION_STEP, `selection_${reason}`)),

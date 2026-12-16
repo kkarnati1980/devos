@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { SELECTABLE, OPT_IN } from "@devos/selector";
 import { parseNotice } from "../dist/notify.js";
-import { moduleNames, noSelectionNotice, selectedNotice } from "../dist/selection-notice.js";
+import { moduleNames, noSelectionNotice, waitingNotice, selectedNotice } from "../dist/selection-notice.js";
 
 const names = moduleNames(readFileSync(new URL("../../../docs/standards/index.md", import.meta.url), "utf8"));
 const P = { id: "11111111-2222-4333-8444-555555555555", name: "Shop" };
@@ -60,4 +60,12 @@ test("rule 15: no selection is told with its reason, and that the app is not bui
   const r = valid(noSelectionNotice(P, "refused"));
   assert.notDeepEqual(b.reasons, r.reasons);
   assert.match(b.body, /will not start building/);
+});
+
+test("AT-c22: when KK asked for a new choice, the notice says that the earlier one stays in force", () => {
+  const again = { ...P, again: true };
+  for (const n of [noSelectionNotice(again, "budget"), noSelectionNotice(again, "refused"), waitingNotice(again)]) {
+    assert.match(valid(n).body, /stays in force/);
+    assert.doesNotMatch(n.body, /not start/);
+  }
 });
