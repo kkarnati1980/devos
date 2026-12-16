@@ -17,9 +17,12 @@ export const INSTALL_UNKNOWN = 21;
 const REGISTRY = "https://registry.npmjs.org/";
 /**
  * What npm says when the fault is the commit's: no or an outdated lockfile, a package.json that is not JSON, or a registry
- * that answered and has no such package or other bytes than the lockfile names. Every other code may be an outage.
+ * that answered and has no such package or other bytes than the lockfile names; or a required package that is not for this
+ * platform or engine, an unknown kind of address, or a conflict between packages. Every other code may be an outage.
  */
-const COMMIT_FAULTS = new Set(["EUSAGE", "EJSONPARSE", "E404", "ETARGET", "EINTEGRITY"]);
+const COMMIT_FAULTS = new Set(["EUSAGE", "EJSONPARSE", "E404", "ETARGET", "EINTEGRITY", "EBADPLATFORM", "EBADENGINE", "EUNSUPPORTEDPROTOCOL", "ERESOLVE"]);
+/** A request that got no answer, or one that says nothing about the package. */
+const FAILED = /^http fetch GET (?!200 |304 |404 )\d{3} |^http fetch GET .+ attempt \d+ failed with (?!EINTEGRITY$)/;
 /** The waits before the second and third try of a fetch whose failure may be an outage. */
 const RETRY_MS = [1_000, 4_000];
 const MAX_JSON = 1024 * 1024;
@@ -71,7 +74,9 @@ async function runInstall(work: string, out: number, registry: string): Promise<
     } else {
       let code: unknown;
       try { code = (JSON.parse(fetched.stdout) as { error?: { code?: unknown } }).error?.code; } catch { /* unknown */ }
-      if (typeof code === "string" && COMMIT_FAULTS.has(code)) return INSTALL_REFUSED;
+      // A conflict is worked out from what the registry said, so it counts only when every answer came.
+      const unsure = code === "ERESOLVE" && (npmLog(logs(`fetch-${i}`))?.some((l) => FAILED.test(l) || l.includes("Could not fetch metadata for ")) ?? true);
+      if (typeof code === "string" && COMMIT_FAULTS.has(code) && !unsure) return INSTALL_REFUSED;
     }
     const wait = RETRY_MS[i];
     if (wait === undefined) return INSTALL_UNKNOWN;
@@ -81,10 +86,10 @@ async function runInstall(work: string, out: number, registry: string): Promise<
   return installed.code === 0 ? 0 : installed.code === null ? INSTALL_UNKNOWN : INSTALL_REFUSED;
 }
 
-/** The lines of npm's own log of one run, without their numbers. npm writes it in full at every loglevel. Null: there is none. */
+/** The lines of npm's own log of one run, without their numbers. npm writes it in full at every loglevel, in more files when it is long. Null: there is none. */
 function npmLog(dir: string): string[] | null {
-  const files = existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith("-debug-0.log")) : [];
-  return files.length === 1 ? readFileSync(path.join(dir, files[0] as string), "utf8").split("\n").map((l) => l.replace(/^\d+ /, "")) : null;
+  const files = existsSync(dir) ? readdirSync(dir).filter((f) => /-debug-\d+\.log$/.test(f)) : [];
+  return files.length > 0 ? files.flatMap((f) => readFileSync(path.join(dir, f), "utf8").split("\n").map((l) => l.replace(/^\d+ /, ""))) : null;
 }
 
 /**
@@ -98,7 +103,7 @@ function npmLog(dir: string): string[] | null {
 function lost(fetch: string[] | null, check: string[] | null): boolean {
   if (fetch === null || check === null) return true;
   // npm says nothing offline about a package whose lockfile entry has no integrity; its failed request shows here.
-  if (fetch.some((l) => /^http fetch GET (?!200 |304 |404 )\d{3} |^http fetch GET .+ attempt \d+ failed with (?!EINTEGRITY$)/.test(l))) return true;
+  if (fetch.some((l) => FAILED.test(l))) return true;
   return check.some((line) => {
     const spec = /^silly tarball no local data for (.+@https?:\/\/.+)\. Extracting by manifest\.$/.exec(line)?.[1];
     if (spec !== undefined) {

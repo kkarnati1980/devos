@@ -325,6 +325,23 @@ test("decision 16: a commit that cannot be installed fails every test of its pla
     await i.close();
     assert.deepEqual([w.creates.length, w.left()], [1, []], what);
   }
+  // Faults that stay however often the registry is asked: npm's EBADPLATFORM, EUNSUPPORTEDPROTOCOL and ERESOLVE.
+  const entryOf = (change) => (d) => { r.app()(d); const f = path.join(d, "package-lock.json"), l = JSON.parse(readFileSync(f, "utf8")); change(l.packages, d); writeFileSync(f, JSON.stringify(l)); };
+  await each([
+    ["another platform", entryOf((p) => { p["node_modules/dep"].os = ["aix"]; })],
+    ["an unknown address", entryOf((p, d) => { const m = { name: "app", version: "0.1.0", dependencies: { dep: "workspace:*" } }; p[""] = m; writeFileSync(path.join(d, "package.json"), JSON.stringify(m)); })],
+    ["a conflict", entryOf((p, d) => {
+      const m = { name: "app", version: "0.1.0", dependencies: { dep: "1.0.0", peer: "1.0.0" } };
+      p[""] = m; p["node_modules/dep"].peerDependencies = { peer: "2.0.0" };
+      p["node_modules/peer"] = { version: "1.0.0", resolved: "https://registry.npmjs.org/peer/-/peer-1.0.0.tgz", integrity: r.extraIntegrity };
+      r.answers["/peer"] = metadata("peer", r); r.answers["/dep"] = metadata("dep", r);
+      writeFileSync(path.join(d, "package.json"), JSON.stringify(m));
+    })],
+  ], async (what, repo) => {
+    const w = await world(t, { registry: r.url, repo });
+    const end = await w.installed().sandbox(SHA, entry("1"));
+    assert.equal(end.error, "install-failed", `${what}: ${JSON.stringify(end)} ${w.saved[0]}`);
+  });
   const broken = await world(t, { registry: r.url, repo: (d) => writeFileSync(path.join(d, "package.json"), "{") });
   assert.equal((await broken.installed().sandbox(SHA, entry("1"))).error, "install-failed");
 });
@@ -371,7 +388,7 @@ const each = async (cases, run) => { for (const r of await Promise.allSettled(ca
 const usesDep = entry("process.exit(require('dep') === 'built' && !fs.existsSync('node_modules/extra') ? 0 : 1)");
 const metadata = (n, r) => (_q, a) => a.end(JSON.stringify({ name: n, "dist-tags": { latest: "1.0.0" }, versions: { "1.0.0": { name: n, version: "1.0.0", dist: { tarball: `https://registry.npmjs.org/${n}/-/${n}-1.0.0.tgz`, integrity: n === "dep" ? r.integrity : r.extraIntegrity } } } }));
 
-test("decision 16: an optional package or metadata that npm went on without, because of the registry, is an outage", { timeout: 180_000 }, async (t) => {
+test("decision 16: an optional package or metadata that npm went on without, because of the registry, is an outage", OPT, async (t) => {
   await each([
     ["refused", (r) => { r.answers[EXTRA] = (_q, a) => a.writeHead(403).end("{}"); }, {}],
     ["cut off", (r) => { r.answers[EXTRA] = cut(r.extra); }, { npmrc: NPMRC }],
@@ -385,7 +402,7 @@ test("decision 16: an optional package or metadata that npm went on without, bec
   });
 });
 
-test("decision 16: an optional package that npm leaves out on every machine is not an outage", { timeout: 180_000 }, async (t) => {
+test("decision 16: an optional package that npm leaves out on every machine is not an outage", OPT, async (t) => {
   await each([
     ["another platform", { extra: { os: ["aix"] }, more: {} }],
     ["another engine", { extra: { engines: { node: ">=999" } }, npmrc: NPMRC }],
