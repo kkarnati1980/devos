@@ -45,11 +45,13 @@ async function prepare(h: InstallHost): Promise<void> {
   await step("config", async () => {
     const s = JSON.parse(await readFile(join(build, "settings.json"), "utf8")) as { concurrency: unknown; codex: object; opus: object; github: object };
     const keys = `${ROOT}/keys`;
-    const text = `${JSON.stringify({
-      socket: "/var/lib/devos-review-api/socket/review.sock", root: "/var/lib/devos-review", concurrency: s.concurrency,
-      codex: { ...s.codex, bin: `${CODEX}/${id}/bin/codex`, uid: account.uid, gid: account.gid, keyFile: `${keys}/openai` },
-      opus: { ...s.opus, keyFile: `${keys}/anthropic` }, github: { ...s.github, tokenFile: `${keys}/github` },
-    }, null, 2)}\n`;
+    const text = `${JSON.stringify(
+      {
+        socket: "/var/lib/devos-review-api/socket/review.sock", root: "/var/lib/devos-review", concurrency: s.concurrency,
+        codex: { ...s.codex, bin: `${CODEX}/${id}/bin/codex`, uid: account.uid, gid: account.gid, keyFile: `${keys}/openai` },
+        opus: { ...s.opus, keyFile: `${keys}/anthropic` }, github: { ...s.github, tokenFile: `${keys}/github` },
+      }, null, 2,
+    )}\n`;
     parseConfig(text);
     await place(join(build, "config.json"), text, 0o600);
   });
