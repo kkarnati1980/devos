@@ -264,11 +264,17 @@ async function registry(t) {
   writeFileSync(path.join(dir, "index.js"), "module.exports = require('fs').existsSync(__dirname + '/built') ? 'built' : 'raw';");
   execFileSync("npm", ["pack", "--silent", "--ignore-scripts"], { cwd: dir });
   const tgz = readFileSync(path.join(dir, "dep-1.0.0.tgz"));
+  // Other bytes than `dep`: npm finds equal ones in its cache by their hash.
+  writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "extra", version: "1.0.0" }));
+  execFileSync("npm", ["pack", "--silent", "--ignore-scripts"], { cwd: dir });
+  const extra = readFileSync(path.join(dir, "extra-1.0.0.tgz"));
   const asked = [];
-  const server = http.createServer((q, r) => { asked.push(q.url); if (q.url === "/dep/-/dep-1.0.0.tgz") r.end(tgz); else r.writeHead(404).end("{}"); });
+  const answers = {}; // by path, before the registry's own answers
+  const server = http.createServer((q, r) => { asked.push(q.url); if (answers[q.url]) answers[q.url](q, r); else if (q.url === "/dep/-/dep-1.0.0.tgz") r.end(tgz); else r.writeHead(404).end("{}"); });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   t.after(() => { server.closeAllConnections(); server.close(); rmSync(dir, { recursive: true, force: true }); });
-  const integrity = `sha512-${createHash("sha512").update(tgz).digest("base64")}`;
+  const sri = (b) => `sha512-${createHash("sha512").update(b).digest("base64")}`;
+  const integrity = sri(tgz);
   /** Writes an app that depends on `dep`; `o` changes its manifest, its lockfile's entry or its version. */
   const app = (o = {}) => (d) => {
     const want = o.want ?? "1.0.0", version = o.version ?? "1.0.0";
@@ -278,7 +284,7 @@ async function registry(t) {
       "node_modules/dep": { version, resolved: `https://registry.npmjs.org/dep/-/dep-${version}.tgz`, integrity: o.integrity ?? integrity, hasInstallScript: true },
     } }));
   };
-  return { url: `http://127.0.0.1:${server.address().port}/`, asked, app };
+  return { url: `http://127.0.0.1:${server.address().port}/`, asked, app, answers, tgz, extra, integrity, extraIntegrity: sri(extra) };
 }
 const plan2 = JSON.stringify(testPlan({ contractTests: JSON.stringify([
   // Each test changes what is installed; the next one must not see it.
@@ -335,24 +341,70 @@ test("decision 16: a registry that is down, or an install that does not end, say
     assert.deepEqual(await runPlan(job, { store, sandbox: w.installed().sandbox }), { status: "stopped", testId: "AT1", reason: "install-unknown" });
     assert.deepEqual([store.rows, w.left()], [[], []]);
   }
-  // npm leaves out an optional package it could not fetch, and ends well. One for another platform is rightly left out,
-  // and so is what only that one needs.
-  const opt = (fields) => (d) => {
-    r.app({ manifest: { optionalDependencies: { extra: "1.0.0" } } })(d);
-    const lock = JSON.parse(readFileSync(path.join(d, "package-lock.json"), "utf8"));
-    lock.packages[""].optionalDependencies = { extra: "1.0.0" };
-    const at = (n) => ({ version: "1.0.0", resolved: `https://registry.npmjs.org/${n}/-/${n}-1.0.0.tgz`, integrity: `sha512-${"A".repeat(86)}==`, optional: true });
-    lock.packages["node_modules/extra"] = { ...at("extra"), ...fields, dependencies: { more: "1.0.0" } };
-    lock.packages["node_modules/more"] = at("more");
-    writeFileSync(path.join(d, "package-lock.json"), JSON.stringify(lock));
-  };
-  const lost = await world(t, { registry: r.url, repo: opt({}) });
-  assert.deepEqual(await lost.installed().sandbox(SHA, entry("1")), { kind: "no_result", reason: "install-unknown" });
-  const other = await world(t, { registry: r.url, repo: opt({ os: ["aix"] }) });
-  assert.equal((await other.installed().sandbox(SHA, entry("process.exit(require('dep') === 'built' ? 0 : 1)"))).exitCode, 0);
   const slow = await world(t, { registry: r.url, opt: { secondMs: 2 }, repo: r.app({ manifest: { scripts: { postinstall: "node -e \"setTimeout(() => {}, 30000)\"" } } }) });
   assert.deepEqual(await slow.installed().sandbox(SHA, entry("1")), { kind: "no_result", reason: "install-timeout" });
   assert.deepEqual(slow.left(), []);
+});
+
+// npm ends well without an optional package it could not fetch. Whether that was an outage is read from npm's own log.
+const EXTRA = "/extra/-/extra-1.0.0.tgz";
+const cut = (tgz) => (q, r) => { r.writeHead(200, { "content-length": tgz.length }); r.write(tgz.subarray(0, 50)); setTimeout(() => q.socket.destroy(), 50); };
+/** `r.app()` with the optional package `extra`, which needs `more`; `o` adds to their entries or takes the lockfile's version. */
+const withExtra = (r, o = {}) => (d) => {
+  r.app({ manifest: { optionalDependencies: { extra: "1.0.0" } } })(d);
+  const file = path.join(d, "package-lock.json"), lock = JSON.parse(readFileSync(file, "utf8"));
+  const at = (n) => ({ version: "1.0.0", resolved: `https://registry.npmjs.org/${n}/-/${n}-1.0.0.tgz`, integrity: r.extraIntegrity, optional: true });
+  lock.packages[""].optionalDependencies = { extra: "1.0.0" };
+  lock.packages["node_modules/extra"] = { ...at("extra"), ...(o.more ? { dependencies: { more: "1.0.0" } } : {}), ...o.extra };
+  if (o.more) lock.packages["node_modules/more"] = { ...at("more"), ...o.more };
+  if (o.v1) {
+    const { hasInstallScript: _, ...dep } = lock.packages["node_modules/dep"];
+    Object.assign(lock, { lockfileVersion: 1, packages: undefined, dependencies: { dep, extra: lock.packages["node_modules/extra"] } });
+  }
+  writeFileSync(file, JSON.stringify(lock));
+  if (o.npmrc) writeFileSync(path.join(d, ".npmrc"), o.npmrc);
+};
+/** Settings of the commit that would keep npm from writing the lines the entry point reads. */
+const NPMRC = "loglevel=silent\nlogs-max=0\nprefer-online=true\ncache-max=0\n";
+/** Runs the cases side by side and waits for all of them, so a failed one leaves no server of another open. */
+const each = async (cases, run) => { for (const r of await Promise.allSettled(cases.map((c) => run(...c)))) if (r.status === "rejected") throw r.reason; };
+const usesDep = entry("process.exit(require('dep') === 'built' && !fs.existsSync('node_modules/extra') ? 0 : 1)");
+const metadata = (n, r) => (_q, a) => a.end(JSON.stringify({ name: n, "dist-tags": { latest: "1.0.0" }, versions: { "1.0.0": { name: n, version: "1.0.0", dist: { tarball: `https://registry.npmjs.org/${n}/-/${n}-1.0.0.tgz`, integrity: n === "dep" ? r.integrity : r.extraIntegrity } } } }));
+
+test("decision 16: an optional package or metadata that npm went on without, because of the registry, is an outage", { timeout: 180_000 }, async (t) => {
+  await each([
+    ["refused", (r) => { r.answers[EXTRA] = (_q, a) => a.writeHead(403).end("{}"); }, {}],
+    ["cut off", (r) => { r.answers[EXTRA] = cut(r.extra); }, { npmrc: NPMRC }],
+    ["no integrity", (r) => { r.answers[EXTRA] = (_q, a) => a.writeHead(503).end("{}"); }, { extra: { integrity: undefined } }],
+    ["a version 1 lockfile", (r) => { r.answers["/dep"] = metadata("dep", r); r.answers["/extra"] = metadata("extra", r); r.answers[EXTRA] = cut(r.extra); }, { v1: true }],
+    ["a version 1 lockfile's metadata", (r) => { r.answers["/dep"] = cut(r.extra); r.answers["/extra"] = metadata("extra", r); r.answers[EXTRA] = (_q, a) => a.end(r.extra); }, { v1: true }],
+  ], async (what, set, o) => {
+    const r = await registry(t); set(r);
+    const w = await world(t, { registry: r.url, repo: withExtra(r, o) });
+    assert.deepEqual(await w.installed().sandbox(SHA, entry("1")), { kind: "no_result", reason: "install-unknown" }, what);
+  });
+});
+
+test("decision 16: an optional package that npm leaves out on every machine is not an outage", { timeout: 180_000 }, async (t) => {
+  await each([
+    ["another platform", { extra: { os: ["aix"] }, more: {} }],
+    ["another engine", { extra: { engines: { node: ">=999" } }, npmrc: NPMRC }],
+    ["it needs one for another platform", { more: { os: ["aix"] } }],
+    ["the registry does not have it", {}],
+    ["the registry has other bytes", {}, (r) => { r.answers[EXTRA] = (_q, a) => a.end(r.tgz); }],
+  ], async (what, o, set) => {
+    const r = await registry(t); set?.(r);
+    const w = await world(t, { registry: r.url, repo: withExtra(r, o) });
+    const end = await w.installed().sandbox(SHA, usesDep);
+    assert.equal(end.exitCode, 0, `${what}: ${JSON.stringify(end)}`);
+  });
+});
+
+test("decision 16: a download that was cut off once is fetched again", OPT, async (t) => {
+  const r = await registry(t);
+  r.answers[EXTRA] = (q, a) => { r.answers[EXTRA] = (_q, b) => b.end(r.extra); cut(r.extra)(q, a); };
+  const w = await world(t, { registry: r.url, repo: withExtra(r) });
+  assert.equal((await w.installed().sandbox(SHA, entry("process.exit(fs.existsSync('node_modules/extra/index.js') ? 0 : 1)"))).exitCode, 0);
 });
 
 test("decision 16: an app with nothing to install, like the template's core, asks no registry", OPT, async (t) => {
