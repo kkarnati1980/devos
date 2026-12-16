@@ -17,3 +17,6 @@ scripts/phase0
 # S5 rule 23: the provisioner commits these to each project's repo.
 !docs/standards/index.md
 !docs/standards/modules
+# S6-c2-b-3b: the scan service is built with the licence policy and with the pinned gitleaks of CI.
+!docs/security/licence-policy.json
+!.github/actions/security-tools/action.yml

@@ -50,6 +50,10 @@
     "./start": {
       "types": "./dist/start.d.ts",
       "default": "./dist/start.js"
+    },
+    "./install": {
+      "types": "./dist/install.d.ts",
+      "default": "./dist/install.js"
     }
   },
   "scripts": {

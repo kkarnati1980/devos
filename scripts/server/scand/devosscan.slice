@@ -1,0 +1,11 @@
+# S6 decision 19 (docs/modules/S6.md): holds the steps of every image that is built for a scan. Docker puts them here
+# (`--cgroup-parent`), and the scan service reads these limits from the kernel before each build.
+# No dash in the name: systemd puts `a-b.slice` inside `a.slice`. Installed by install-scand.sh; never edited on the host.
+[Unit]
+Description=DevOS image builds for the readiness scan
+
+[Slice]
+MemoryMax=4G
+MemorySwapMax=0
+CPUQuota=200%
+TasksMax=2048

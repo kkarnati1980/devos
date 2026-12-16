@@ -18,6 +18,8 @@ export interface BuildOptions {
   disk: { path: string; free: number; /** Free file entries (default 200,000). */ files?: number };
   /** The deadline of the build (default 30 minutes). */
   timeoutMs?: number;
+  /** How long after one answer of `guarded` it is asked again while the build runs (default 5 s). */
+  guardMs?: number;
   /** For tests. */
   images?: readonly string[]; docker?: string;
 }
@@ -74,10 +76,10 @@ export function imageBuilder(o: BuildOptions): (src: SourceInput) => Promise<Bui
     for (const s of [await statfs(o.disk.path), await statfs(tmpdir())]) if (s.bavail * s.bsize < o.disk.free || (s.files > 0 && s.ffree < (o.disk.files ?? 200_000))) return false;
     return true;
   };
-  const FULL = "the build left too little room on the disk";
+  const FULL = "the build left too little room on the disk", LOST = "the guard of the build's network was lost while it ran";
 
-  /** Runs a step in a process group of its own, and ends it when the disk fills. Returns its last words, or null when it succeeded. */
-  async function watched(cmd: string, args: readonly string[], env: Record<string, string | undefined>, timeoutMs: number): Promise<string | null> {
+  /** Runs a step in a process group of its own, and ends it when the disk fills or, with `guard`, when the guard is gone. Returns its last words, or null when it succeeded. */
+  async function watched(cmd: string, args: readonly string[], env: Record<string, string | undefined>, timeoutMs: number, guard = false): Promise<string | null> {
     const said = await new Promise<string | null>((resolve, reject) => {
       const child = spawn(cmd, args, { env, detached: true, stdio: ["ignore", "ignore", "pipe"] });
       let tail = "", why = "";
@@ -85,7 +87,11 @@ export function imageBuilder(o: BuildOptions): (src: SourceInput) => Promise<Bui
       const stop = (reason: string): void => { why ||= reason; end(); };
       const timer = setTimeout(() => stop("the build did not finish in time"), timeoutMs);
       const watch = setInterval(() => void roomy().catch(() => false).then((r) => { if (!r) stop(FULL); }), 1_000);
-      const done = (then: () => void): void => { clearTimeout(timer); clearInterval(watch); then(); };
+      let next: NodeJS.Timeout | undefined, over = false;
+      // One question at a time: a busy Docker may take seconds to answer.
+      const ask = (): void => { next = setTimeout(() => void o.guarded().catch(() => false).then((ok) => { if (ok !== true) stop(LOST); else if (!over) ask(); }), o.guardMs ?? 5_000); };
+      if (guard) ask();
+      const done = (then: () => void): void => { over = true; clearTimeout(timer); clearTimeout(next); clearInterval(watch); then(); };
       child.stderr.on("data", (c: Buffer) => { tail = (tail + c.toString("latin1")).slice(-65_536); });
       child.on("error", () => done(() => reject(new ReadinessError("scan_failed", "a step of the build did not start"))));
       child.on("exit", end);
@@ -133,7 +139,7 @@ export function imageBuilder(o: BuildOptions): (src: SourceInput) => Promise<Bui
       const said = await watched(docker, ["buildx", "build", "--builder", "default", "--load", "--pull", "--no-cache", "--progress=plain", "--provenance=false", "--cgroup-parent", o.cgroup,
         // The label makes this image one of its own: without it, it can have the id of an image that the server uses.
         "--label", label, "--build-arg", `BUILDKIT_CACHE_MOUNT_NS=${randomUUID()}`, "--metadata-file", at("record.json"), "--iidfile", at("id"), "-f", at("recipe/Dockerfile"), at("context")],
-      { ...env, EXPERIMENTAL_BUILDKIT_SOURCE_POLICY: at("policy.json"), BUILDX_METADATA_PROVENANCE: "max", BUILDX_GIT_INFO: "false" }, o.timeoutMs ?? 30 * 60_000);
+      { ...env, EXPERIMENTAL_BUILDKIT_SOURCE_POLICY: at("policy.json"), BUILDX_METADATA_PROVENANCE: "max", BUILDX_GIT_INFO: "false" }, o.timeoutMs ?? 30 * 60_000, true);
       if (said !== null) {
         // The client's own last line; what a step printed stands behind a number.
         const why = said.split("\n").filter((l) => l.startsWith("ERROR: ")).at(-1) ?? failed("the build ended without a reason");

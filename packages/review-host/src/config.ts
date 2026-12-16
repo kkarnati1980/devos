@@ -1,8 +1,5 @@
 // M3.4-c3-b-3b (docs/modules/M3.4.md, design note "The service is put together in one place and starts only whole"): what
-// the installer writes for the service, read strictly, and the three secrets, read by path at the moment of use.
-import { constants } from "node:fs";
-import { open } from "node:fs/promises";
-import type { Remote } from "./commit.js";
+// the installer writes for the service, read strictly. The three secrets are read by path at the moment of use.
 
 /** `config.json`. It names where the secrets are and never holds one. */
 export interface ReviewConfig {
@@ -46,26 +43,5 @@ export function parseConfig(text: string): ReviewConfig {
   return raw as ReviewConfig;
 }
 
-const MAX_SECRET = 4096;
-/** One secret from its file: a regular file (no link) of the service's own user, one line. Read at the moment of use, so a new key applies at once. */
-export async function readSecret(file: string): Promise<string> {
-  const f = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const st = await f.stat();
-    // The service's own, and closed to others: the model's user is one of them.
-    if (!st.isFile() || st.uid !== process.getuid?.() || st.size > MAX_SECRET || (st.mode & 0o077) !== 0) throw new Error("review-secret-refused");
-    return (await f.readFile("latin1")).replace(/\r?\n$/, "");
-  } finally { await f.close(); }
-}
-
-/** M2.4 makes every project's repository `<owner>/devos-<slug>`. The token travels in the environment, never in the URL. */
-export function githubRemote(o: { owner: string; token: () => Promise<string> }): (slug: string) => Promise<Remote> {
-  return async (slug) => {
-    const token = await o.token();
-    if (!/^[A-Za-z0-9_]{20,500}$/.test(token)) throw new Error("review-secret-refused");
-    return {
-      url: `https://github.com/${o.owner}/devos-${slug}.git`,
-      env: { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader", GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}` },
-    };
-  };
-}
+// Shared with the scan service (S6-c2-b-3b).
+export { githubRemote, readSecret } from "@devos/sandbox";

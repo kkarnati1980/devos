@@ -210,5 +210,12 @@ test("AT21: no answer from the registry or Docker, the deadline and a full disk 
   disk.free = 2 ** 60;
   await full;
   assert.ok(await waits(() => !alive(7_702)));
+  // AT26: the guard is asked again while the build runs, and the step ends with it.
+  let held = true;
+  const open = assert.rejects(builder({ guardMs: 50, guarded: async () => held })(sleeps(7_703)), { code: "scan_failed", message: /lost while it ran/ });
+  assert.ok(await waits(() => alive(7_703)));
+  held = false;
+  await open;
+  assert.ok(await waits(() => !alive(7_703)));
   assert.deepEqual([left(), images()], [[], before]);
 });

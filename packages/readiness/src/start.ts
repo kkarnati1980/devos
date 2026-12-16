@@ -1,12 +1,11 @@
 // S6-c2-b-3a (docs/modules/S6.md, decision 19): the scan service's start-up. A function of its paths, so the test starts
 // what the service starts. It starts whole or not at all; what only a build needs is proved before each build instead.
 import { accessSync, chmodSync, chownSync, constants, lstatSync, mkdirSync, readFileSync } from "node:fs";
-import { open, statfs } from "node:fs/promises";
+import { statfs } from "node:fs/promises";
 import type { Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { listenPrivate, sweepBindDirs } from "@devos/sandbox";
-import type { Remote } from "./clone.js";
+import { checkToken, githubRemote, listenPrivate, readSecret, sweepBindDirs } from "@devos/sandbox";
 import { bridgeGuarded, dockerEnv, groupLimited, SLICE } from "./host-proof.js";
 import { imageBuilder } from "./image-build.js";
 import { ReadinessError } from "./index.js";
@@ -59,27 +58,6 @@ export function parseScanConfig(text: string): ScanConfig {
   return { socket: c.socket, root: c.root, user: { uid: u.uid, gid: u.gid }, github: { owner: g.owner, tokenFile: g.tokenFile } };
 }
 
-/** The token from its file: a regular file (no link) of the service's own user, closed to others. Read at each use, so a new one applies at once. */
-async function readToken(file: string): Promise<string> {
-  const f = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const st = await f.stat();
-    if (!st.isFile() || st.uid !== process.getuid?.() || st.size > 4096 || (st.mode & 0o077) !== 0) throw new Error("token");
-    const token = (await f.readFile("latin1")).replace(/\r?\n$/, "");
-    if (!/^[A-Za-z0-9_]{20,500}$/.test(token)) throw new Error("token");
-    return token;
-  } finally { await f.close(); }
-}
-
-/** M2.4 makes every project's repo `<owner>/devos-<slug>`. The token travels in git's environment, never in the address. */
-export async function githubRemote(g: ScanConfig["github"], project: string): Promise<Remote> {
-  const basic = Buffer.from(`x-access-token:${await readToken(g.tokenFile)}`).toString("base64");
-  return {
-    url: `https://github.com/${g.owner}/devos-${project}.git`,
-    env: { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader", GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basic}` },
-  };
-}
-
 /** Makes `dir` if it is missing (never its parent), proves it a real directory of this user, and sets its group and mode. */
 function ownDir(dir: string, mode: number, gid = -1): void {
   try { mkdirSync(dir, { mode: 0o700 }); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
@@ -117,7 +95,9 @@ export async function startScanService(paths: StartPaths, log: Log, over: StartO
   const c = await step("config", () => parseScanConfig(readFileSync(paths.config, "utf8")));
   process.umask(0o022); // the scans' account reads the clone; the folders' own modes decide who else can
   const as = over.unprivileged === true ? [] : asUser(c.user);
-  await step("token", () => readToken(c.github.tokenFile));
+  // Read again for each clone, so a new one applies at once.
+  const token = async (): Promise<string> => checkToken(await readSecret(c.github.tokenFile));
+  await step("token", token);
   const at = (p: string): string => join(paths.house, p);
   const files: ScanServiceOptions["files"] = {
     gitleaks: paths.gitleaks, floorCheck: at("scripts/template/floor-check.mjs"), template: at("templates/golden-path"),
@@ -163,7 +143,7 @@ export async function startScanService(paths: StartPaths, log: Log, over: StartO
     return network && limits;
   };
   const server = await step("service", () => createScanServer({
-    root: c.root, files, log, ...(over.unprivileged === true ? {} : { user: c.user }), remoteOf: (project) => githubRemote(c.github, project),
+    root: c.root, files, log, ...(over.unprivileged === true ? {} : { user: c.user }), remoteOf: githubRemote({ owner: c.github.owner, token }),
     build: imageBuilder({ guarded, cgroup: SLICE, disk: { path: dockerRoot, free }, docker }),
     ...over.service,
   }));

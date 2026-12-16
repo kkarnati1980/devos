@@ -11,7 +11,8 @@ import { install } from "../../../scripts/security/install-gitleaks.mjs";
 import { project, root } from "./project.mjs";
 import { bridgeGuarded, groupLimited, SLICE } from "../dist/host-proof.js";
 import { askScans } from "../dist/scan-request.js";
-import { githubRemote, parseScanConfig, startScanService } from "../dist/start.js";
+import { githubRemote, readSecret } from "@devos/sandbox";
+import { parseScanConfig, startScanService } from "../dist/start.js";
 
 const house = fileURLToPath(new URL("../../..", import.meta.url));
 const here = fileURLToPath(new URL(".", import.meta.url));
@@ -215,12 +216,13 @@ test("AT22: a start that is not whole says why in one word, and nothing listens"
 test("AT22: git gets the project's address and the token in its environment only, read anew each time", async () => {
   const h = host(), { github } = parseScanConfig(readFileSync(h.config, "utf8"));
   const basic = (t) => `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${t}`).toString("base64")}`;
-  const r = await githubRemote(github, "shop");
+  const remote = githubRemote({ owner: github.owner, token: () => readSecret(github.tokenFile) });
+  const r = await remote("shop");
   assert.equal(r.url, "https://github.com/kk/devos-shop.git");
   assert.deepEqual(r.env, { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader", GIT_CONFIG_VALUE_0: basic(TOKEN) });
   const next = `ghs_${"b2".repeat(15)}`;
   writeFileSync(h.tokenFile, next);
-  assert.equal((await githubRemote(github, "shop")).env.GIT_CONFIG_VALUE_0, basic(next));
+  assert.equal((await remote("shop")).env.GIT_CONFIG_VALUE_0, basic(next));
 });
 
 test("AT24: the scans that need no Docker run as their own account, which reaches neither Docker, the token nor the network", () => {

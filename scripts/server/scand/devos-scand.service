@@ -1,0 +1,49 @@
+# DevOS host scan service (S6 decisions 17 to 20; docs/modules/S6.md). Installed by install-scand.sh from a D1-passed SHA;
+# never edited on the host.
+[Unit]
+Description=DevOS readiness scan service (devos-scand)
+Wants=network-online.target devosscan.slice
+After=network-online.target docker.service devosscan.slice
+# A start that cannot prove its parts tries again until it can.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# Root, because it asks Docker and the packet filter, and starts the scans as another account.
+# One instance: a second one would empty the folders of the first. `--no-fork` keeps node as the main process.
+ExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /opt/devos-scan/lock/scand.lock /opt/devos-scan/current/bin/node /opt/devos-scan/current/app/dist/scan-service-main.js
+# The build's own npm comes first: the dependency scan runs it, and the host need not have one.
+Environment=PATH=/opt/devos-scan/current/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=TMPDIR=/var/lib/devos-scan
+Restart=always
+RestartSec=10
+# A stop and a crash both end everything that the service started. The next start empties the scans' folders as root, so
+# nothing of an old scan may still run then.
+KillMode=control-group
+TimeoutStopSec=20
+
+# The scans' folder (the service gives it to their account's group at its start), and the parent of the socket's. Both are on
+# disk and stay over a stop, so a container that mounts the socket's directory always sees the running service's socket.
+StateDirectory=devos-scan devos-scan-api
+StateDirectoryMode=0700
+UMask=0022
+
+# F3, for the service and its scans. A build's steps are in devosscan.slice instead. A scan has limits of its own (decision 15).
+LimitCORE=0
+MemoryMax=5G
+TasksMax=1024
+CPUWeight=50
+OOMPolicy=continue
+
+# It makes namespaces for the scans (SYS_ADMIN), reads the packet filter (NET_ADMIN, NET_RAW) and gives up rights for them.
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_NET_RAW CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/devos-scan/lock
+# Where `iptables` locks, on a host that still has the older program.
+ReadWritePaths=-/run/xtables.lock
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
