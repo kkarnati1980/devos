@@ -54,13 +54,25 @@ test("AT27: a failed scan, a failed test and a test that does not count are red,
   assert.deepEqual([b.end.state, of(b.end.report, "F2-2").state, b.end.failed], ["red", "fail", [{ check: "F2-2", total: 1, findings: [], reason: "test_changed" }]]);
   for (const r of [a, b]) assert.ok(!JSON.stringify(r).includes(SECRET));
   const c = await job([done()], { input: { tests: base.tests.map((t, i) => (i === 0 ? { ...t, ok: false } : t)) } });
-  assert.equal(c.end.state, "red");
+  assert.deepEqual([c.end.state, c.end.failed], ["red", [{ check: tested[0], total: 1, findings: [], reason: "test_failed" }]]);
   assert.equal((await job([done()], { saved: "differs" })).end.saved, "differs");
 });
 
 test("AT27: a declared contract step leaves SM-06-L2 open for Codex, and only then", async () => {
   const open = async (contracts) => of((await job([done({ contracts })])).end.report, "SM-06-L2").open;
   assert.deepEqual([await open([]), await open([finding])], [[], ["codex"]]);
+  const all = async (contracts) => (await job([done({ contracts })])).end.report.checks.filter((c) => c.id !== "SM-06-L2");
+  assert.deepEqual(await all([finding]), await all([]));
+});
+
+test("AT27: the licences are handed on, and the real waiting ends with a stop", async () => {
+  const licences = { MIT: ["a@1.0.0"] };
+  assert.deepEqual((await job([done({ licences })])).end.licences, licences);
+  const stop = new AbortController(), began = performance.now();
+  setTimeout(() => stop.abort(), 50);
+  const end = await readinessJob(base, { ask: async () => say("running"), save: async () => "stored", redact: String, signal: stop.signal });
+  assert.equal(end.state, "stopped");
+  assert.ok(performance.now() - began < 5_000);
 });
 
 test("AT27: a check without a result stores nothing and is named", async () => {
@@ -82,7 +94,14 @@ test("AT27: a service that is silent, busy or at work for too long is an outage,
     assert.deepEqual([end, stored], [{ state: "outage", cause: state, tries: 1 }, []]);
     assert.equal(slept.reduce((a, b) => a + b, 0), hours * 3_600_000);
   }
-  // Another state begins its own time: 9 minutes of silence twice is not 10.
+  // A service that its own scan brings down, again and again: silence does not give the work more time.
+  let n = 0;
+  const loop = await job(new Proxy([], { get: (_, k) => (k === "length" ? Infinity : say((n += 1) % 30 === 0 ? "no_answer" : "running")) }));
+  assert.deepEqual([loop.end, loop.slept.length], [{ state: "outage", cause: "running", tries: 1 }, 4 * 360]);
+  // An outage ends the old run: the next one has its own time.
+  const long = Array(1_000).fill(say("running"));
+  assert.equal((await job([...long, out("image"), ...long, done()])).end.state, "green");
+  // 9 minutes of silence twice is not 10.
   const quiet = Array(54).fill(say("no_answer"));
   assert.equal((await job([...quiet, say("running"), ...quiet, done()])).end.state, "green");
   const { end, asks } = await job([say("running")], { stopAt: 2 });

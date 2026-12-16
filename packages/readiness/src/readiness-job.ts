@@ -24,8 +24,8 @@ export interface JobDeps {
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   now?: () => number;
 }
-/** A place and a rule, for the Builder and the feed. `reason` instead where a test does not count (decision 6). */
-export interface Told { check: string; total: number; findings: Finding[]; reason?: "test_changed" | "demo_unchanged" }
+/** A place and a rule, for the Builder and the feed. `reason` instead where a test failed or does not count (decision 6). */
+export interface Told { check: string; total: number; findings: Finding[]; reason?: "test_failed" | "test_changed" | "demo_unchanged" }
 export type JobEnd =
   /** `saved` is `differs` when this commit had another report: that one stays, and the feed says so. */
   | { state: "green" | "red"; report: ReadinessReport; saved: Saved; failed: Told[]; contracts: Finding[]; licences: ScansDone["licences"] }
@@ -51,7 +51,7 @@ const wait = (ms: number, signal: AbortSignal): Promise<void> => new Promise((re
 /** Asks until the scans are done, or until it is clear that they will not be. */
 async function scans(request: ScanRequest, d: JobDeps): Promise<ScansDone | Extract<JobEnd, { state: "outage" | "stopped" }>> {
   const sleep = d.sleep ?? wait, now = d.now ?? (() => performance.now());
-  let tries = 0, last = "", since = now();
+  let tries = 0, began: Partial<Record<"no_answer" | "busy" | "running", number>> = {};
   for (;;) {
     if (d.signal.aborted) return { state: "stopped" };
     const a = await d.ask(request);
@@ -61,12 +61,14 @@ async function scans(request: ScanRequest, d: JobDeps): Promise<ScansDone | Extr
     if (a.state === "outage") {
       tries += 1;
       if (tries === TRIES) return { state: "outage", cause: a.cause, tries };
-      last = "";
+      began = {};
       await sleep(AGAIN_MS, d.signal);
       continue;
     }
-    // Each state has a limit of its own, from the moment it began.
-    if (a.state !== last) { last = a.state; since = now(); }
+    // Work and waiting count from their first answer, also across a silence: a service that a scan brings down starts the
+    // same scan again each time, and would never be done. Only silence begins anew with any answer.
+    if (a.state !== "no_answer") delete began.no_answer;
+    const since = began[a.state] ??= now();
     const most = { no_answer: SILENT_MS, busy: BUSY_MS, running: RUNNING_MS }[a.state];
     if (now() - since >= most) return { state: "outage", cause: a.state, tries: tries + 1 };
     await sleep(ASK_MS, d.signal);
@@ -96,6 +98,7 @@ export async function readinessJob(input: JobInput, d: JobDeps): Promise<JobEnd>
     ...(f.package === undefined ? {} : { package: d.redact(f.package) }), ...(f.name === undefined ? {} : { name: d.redact(f.name) }),
   });
   const failed: Told[] = [
+    ...new Map(tests.filter((t) => !t.ok && t.sha === sha && !voided.has(t.check)).map((t) => [t.check, { check: t.check, total: 1, findings: [], reason: "test_failed" as const }])).values(),
     ...done.results.filter((r) => !r.ok).map((r) => ({ check: r.check, total: r.total, findings: r.findings.map(clean) })),
     ...done.tests.map((t) => ({ check: t.check, total: 1, findings: [], reason: t.reason })),
   ];
