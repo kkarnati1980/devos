@@ -123,6 +123,16 @@ export async function sweepReviews(root: string): Promise<string[]> {
   return left;
 }
 
+/** A place for a call that judges no commit: an empty directory, made, entered and removed as a checkout is. */
+export async function openEmpty(root: string): Promise<{ dir: string; remove(): Promise<void> }> {
+  let home: string;
+  try { home = await mkdtemp(join(root, PREFIX)); } catch { throw new NotStarted("no_directory"); }
+  const remove = (): Promise<void> => rm(home, { recursive: true, force: true });
+  const dir = join(home, "repo");
+  try { await chmod(home, 0o755); await mkdir(dir); } catch { await remove().catch(() => {}); throw new NotStarted("no_directory"); }
+  return { dir, remove };
+}
+
 /** Fetches, checks out and reads one commit. The caller calls `remove()` when the review has ended. */
 export async function openCommit(o: CommitOptions, req: CommitRequest, signal: AbortSignal): Promise<ReviewedCommit> {
   if (!SHA_RE.test(req.base) || !SHA_RE.test(req.head) || !CONTRACT_RE.test(req.contract)) throw new NotStarted("bad_commit");

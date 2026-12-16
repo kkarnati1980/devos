@@ -6,12 +6,13 @@ import { createConnection } from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-const { CAPS, NotStarted, createReviewServer, requestReview, requestTieBreak, MAX_REQUEST_BYTES } = await import("../dist/index.js");
+const { CAPS, MAX_CHALLENGE_PROMPT, MAX_CHALLENGE_TEXT, NotStarted, createReviewServer, requestChallenge, requestReview, requestTieBreak, MAX_REQUEST_BYTES } = await import("../dist/index.js");
 
 const HEAD = "a".repeat(40);
 const REQ = { projectSlug: "demo-app", base: "b".repeat(40), head: HEAD, contract: "docs/modules/M1.md", kind: "review" };
 const D = (finding) => ({ finding, severity: "high", file: "a.ts", line: 1, evidence: "e", consequence: "c", reason: "r" });
 const TB = { ...REQ, kind: "tie-break", round: 1, disputes: [D("F1")] };
+const CH = { kind: "challenge", head: HEAD, prompt: "which modules?" };
 const U = { model: "m", inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 };
 const PASS = { verdict: "PASS", sha: HEAD, summary: "ok", findings: [] };
 const later = () => Date.now() + 60_000;
@@ -31,11 +32,12 @@ async function service(over = {}) {
   const s = { runs: [], logs: [] };
   const dir = mkdtempSync(join(tmpdir(), "rv-"));
   s.path = join(dir, "s.sock");
-  const { review, tieBreak, ...rest } = over;
+  const { review, tieBreak, challenge, ...rest } = over;
   s.server = createReviewServer({
     runners: {
       review: async (req, o) => { s.runs.push(req); s.signal = o.signal; return review ? review(req, o) : { usage: U, verdict: PASS }; },
       tieBreak: async (req, o) => { s.runs.push(req); return tieBreak ? tieBreak(req, o) : { usage: U, head: req.head, rulings: req.disputes.map((d) => ({ finding: d.finding, outcome: "upheld", reason: "x" })) }; },
+      challenge: async (req, o) => { s.runs.push(req); return challenge ? challenge(req, o) : { usage: U, text: "{}" }; },
     },
     log: (l) => s.logs.push(l), ...rest,
   });
@@ -65,6 +67,45 @@ test("both kinds: the runner gets exactly the parsed request, and the client rea
   assert.deepEqual(s.runs, [{ ...REQ, deadlineAt }, { ...TB, deadlineAt }]);
   assert.deepEqual(s.logs.map(({ ms, ...l }) => l), [{ kind: "review", head: HEAD, outcome: "answered" }, { kind: "tie-break", head: HEAD, outcome: "answered" }]);
   await s.close();
+});
+
+test("a challenge: the runner gets exactly the parsed request, and the client gives its text and its usage, judged by nobody yet", async () => {
+  const s = await service();
+  const deadlineAt = later();
+  assert.deepEqual(await requestChallenge(s.path, CH, { deadlineAt }), { status: "answer", text: "{}", usage: U });
+  assert.deepEqual(s.runs, [{ ...CH, deadlineAt }]);
+  assert.deepEqual(s.logs.map(({ ms, ...l }) => l), [{ kind: "challenge", head: HEAD, outcome: "answered" }], "the prompt is in no log");
+  // The largest prompt is read whole, also when every character is 6 bytes of JSON.
+  const prompt = "\u0001".repeat(MAX_CHALLENGE_PROMPT);
+  assert.equal((await requestChallenge(s.path, { ...CH, prompt })).status, "answer");
+  assert.equal(s.runs[1].prompt.length, MAX_CHALLENGE_PROMPT);
+  await s.close();
+});
+
+test("a challenge that is malformed sends nothing; one that is late or finds no place is not charged", async () => {
+  const s = await service({ now: () => Date.now() + 120_000 });
+  for (const bad of [null, {}, { ...CH, kind: "review" }, { ...CH, head: "main" }, { ...CH, prompt: "  " }, { ...CH, prompt: 1 }, { ...CH, prompt: `${"x".repeat(MAX_CHALLENGE_PROMPT)}x` }, { ...CH, projectSlug: "demo-app" }, { ...CH, deadlineAt: -1 }]) {
+    assert.throws(() => requestChallenge(s.path, bad), (e) => e.name === "ReviewError" && e.code === "bad_input");
+  }
+  assert.equal(await raw(s.path, `${JSON.stringify({ ...CH, extra: 1 })}\n`), '{"ok":false,"error":"bad_request"}\n');
+  assert.deepEqual(await requestChallenge(s.path, CH, { deadlineAt: later() }), error("not_sent"));
+  assert.equal(s.runs.length, 0);
+  await s.close();
+  const none = await service({ challenge: () => { throw new NotStarted("no_key"); } });
+  assert.deepEqual(await requestChallenge(none.path, CH, { deadlineAt: later() }), error("not_sent"));
+  await none.close();
+});
+
+test("a challenge's failure is an error that shows nothing of it; an empty text keeps its usage", async () => {
+  const empty = await service({ challenge: () => ({ usage: U, text: "" }) });
+  assert.deepEqual(await requestChallenge(empty.path, CH), { status: "answer", text: "", usage: U });
+  await empty.close();
+  for (const [challenge, reason] of [[() => { throw new Error("sk-secret"); }, "service_error"], [() => ({ text: "{}" }), "service_error"], [() => ({ usage: U, text: 1 }), "bad_reply"], [() => ({ usage: U, text: "x".repeat(MAX_CHALLENGE_TEXT + 1) }), "bad_reply"]]) {
+    const s = await service({ challenge });
+    assert.deepEqual(await requestChallenge(s.path, CH), error(reason));
+    assert.ok(!JSON.stringify(s.logs).includes("sk-"));
+    await s.close();
+  }
 });
 
 test("c3 acceptance item: a request past its deadline by the service's clock starts nothing and is never charged", async () => {
