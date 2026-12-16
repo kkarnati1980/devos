@@ -1,4 +1,4 @@
-// M3.4-c3-b-2b (docs/modules/M3.4.md, design note "Codex never holds a key"): one Codex review of one checkout.
+// M3.4-c3-b-2b (docs/modules/M3.4.md, design note "Codex never holds a key"): one Codex run: a review of one checkout, or S5's challenge.
 import { chmod, chown, mkdir, writeFile } from "node:fs/promises";
 import dns from "node:dns/promises";
 import { dirname, join } from "node:path";

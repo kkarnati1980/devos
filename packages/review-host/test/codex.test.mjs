@@ -91,8 +91,8 @@ test("S5-c2-a: a challenge is one JSON value, written again, with its own schema
   assert.deepEqual(seen.argv.slice(0, 6), ["exec", "--json", "--ephemeral", "--strict-config", "--sandbox", "read-only"]);
   assert.ok(seen.argv.includes("--skip-git-repo-check"));
   assert.deepEqual(seen.schema.required, ["sha", "items"]);
-  for (const said of ["I agree", '{"sha":"a","sha":"b"}', `{"a":"${"x".repeat(200_000)}"}`]) assert.deepEqual([(await ask(said)).text, r.usage.outputTokens], ["", 7]);
-  assert.equal((await review("await call(); done();", { challenge: true })).text, "");
+  for (const said of ["I agree", '{"sha":"a","sha":"b"}', `{"a":"${"x".repeat(200_000)}"}`]) assert.deepEqual(await ask(said), { usage: r.usage, text: "" });
+  assert.deepEqual(await review("await call(); done();", { challenge: true }), { usage: r.usage, text: "" });
 });
 
 test("S5-c2-a: a challenge follows a review's rules: nothing started is said so, a failure after a call is charged, no answer holds the key", async () => {
