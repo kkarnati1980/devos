@@ -50,12 +50,15 @@ export const limited = (cmd: string, args: readonly string[], { memory, file }: 
 /** Gitleaks keeps every match in memory and then writes them all, so the app decides how much it asks for (decision 15). A report longer than `MAX_OUTPUT` would not be read. */
 const GITLEAKS_LIMITS: Limits = { memory: 1024 ** 3, file: MAX_OUTPUT + 512 };
 
+/** No setting of the host, of the user or of an earlier command reaches git or the scanner. */
+export const cleanEnv = (): Record<string, string | undefined> =>
+  ({ PATH: process.env.PATH, HOME: devNull, GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1", LC_ALL: "C" });
+
 interface Ran { code: number; out: Buffer; err: string }
 export function run(cmd: string, args: string[], { timeoutMs = TIMEOUT_MS, input, maxBuffer = MAX_OUTPUT, env = {}, cwd, limits }: { timeoutMs?: number; input?: string; maxBuffer?: number; env?: Record<string, string | undefined>; cwd?: string; limits?: Limits } = {}): Promise<Ran> {
   return new Promise((resolve, reject) => {
     const child = execFile(...(limits === undefined ? [cmd, args] as [string, string[]] : limited(cmd, args, limits)), {
-      // No setting of the host, of the user or of an earlier command reaches git or the scanner.
-      env: { PATH: process.env.PATH, HOME: devNull, GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1", LC_ALL: "C", ...env },
+      env: { ...cleanEnv(), ...env },
       cwd,
       timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer, encoding: "buffer",
     }, (e, out, err) => {

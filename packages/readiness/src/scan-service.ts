@@ -31,11 +31,12 @@ export interface ScanServiceOptions {
 }
 
 /** A root service may do this; where it cannot, the scan does not start and is an outage. */
-const OFFLINE = ["unshare", "--net", "--"];
+export const OFFLINE = ["unshare", "--net", "--"];
 /** Finished jobs that are kept for a caller that asks late. */
 const KEPT = 8;
 const MAX_NAME = 500;
-const short = (f: Finding): Finding => (f.file.length > MAX_NAME ? { ...f, file: `${f.file.slice(0, MAX_NAME)}…` } : f);
+/** Every text of a finding can hold a name that the app chose. */
+const short = (f: Finding): Finding => Object.fromEntries(Object.entries(f).map(([k, v]) => [k, typeof v === "string" && v.length > MAX_NAME ? `${v.slice(0, MAX_NAME)}…` : v])) as unknown as Finding;
 const brief = (r: ScanResult): ScanResult => ({ check: r.check, ok: r.ok, total: r.total, findings: r.findings.map(short) });
 
 /** Empties the service's folder of what an earlier process left. Returns what could not be removed. */

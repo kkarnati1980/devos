@@ -13,7 +13,8 @@ import { install } from "../../../scripts/security/install-gitleaks.mjs";
 import { project, root } from "./project.mjs";
 import { provenBy, readinessReport } from "../dist/index.js";
 import { askScans, MAX_REQUEST, parseScanAnswer, parseScanRequest } from "../dist/scan-request.js";
-import { createScanServer } from "../dist/scan-service.js";
+import { createScanServer, OFFLINE } from "../dist/scan-service.js";
+import { cloneCommits } from "../dist/clone.js";
 import { runScan } from "../dist/scan-process.js";
 
 const at = (p) => fileURLToPath(new URL(`../../../${p}`, import.meta.url));
@@ -131,6 +132,10 @@ test("AT18: what is wrong in a commit comes back under its check, without the te
   assert.deepEqual(a.tests, [{ check: "F2-2", reason: "test_changed" }]);
   for (const id of ["F1-2", "F1-3"]) assert.deepEqual(of(a, id), { check: id, ok: false, total: 1, findings: [{ rule: "build_failed", file: "Dockerfile", line: null, object: null }] });
   assert.equal(JSON.stringify([a, s.log]).includes(SECRET), false);
+  const odd = project({ select: ["SM-14"], steps: [(s2) => { const f = join(s2.dir, "package-lock.json"), lock = JSON.parse(readFileSync(f, "utf8")); lock.packages[`node_modules/${"n".repeat(2_000)}`] = { version: "1.0.0" }; s2.put("package-lock.json", JSON.stringify(lock)); }] });
+  const u = await service({ shop: odd }), named = await until(u.path, ask(odd, { checks: [{ id: "SM-14-L1", module: "SM-14", how: "auto" }] }));
+  assert.ok(of(named, "SM-14-L1").findings.length > 0, JSON.stringify(u.log));
+  for (const f of of(named, "SM-14-L1").findings) for (const v of Object.values(f)) assert.ok(v === null || String(v).length <= 501);
   const img = image(`const k = "${SECRET}";\n`), t = await service({ shop: p }, { options: { build: img.build } });
   const b = await until(t.path, ask(p, { checks: only("F1-2", "F1-3") }));
   assert.deepEqual([b.results.map((r) => [r.check, r.ok]), img.state.removed, t.offline()], [[["F1-2", false], ["F1-3", true]], 1, 0]);
@@ -170,15 +175,33 @@ test("AT19: one job at a time; a step that cannot run is an outage with its name
 test("AT19: a scan without a network has none, and no scan sees the key that reads the repo", async () => {
   const p = project(), told = join(root, "service-environ");
   const tells = program(`cat /proc/$PPID/environ /proc/self/environ > ${told}; ls /sys/class/net > /dev/null; cat /proc/net/dev > ${told}-net; exit 3`);
-  // As root, as on the server, with the real `unshare`; else with its stand-in, and only the variables are looked at.
-  const real = process.getuid() === 0;
-  const s = await service({ shop: p }, { files: { gitleaks: tells }, options: real ? { programs: {} } : {} });
+  // Always the service's own command. Only root may run it: the server's service is root, and CI becomes root for it alone.
+  const [uid, gid] = [process.getuid(), process.getgid()];
+  const asRoot = ["sudo", "-n", "--preserve-env=TMPDIR,HOME", ...OFFLINE, "setpriv", `--reuid=${uid}`, `--regid=${gid}`, "--clear-groups", "--"];
+  const s = await service({ shop: p }, { files: { gitleaks: tells }, options: { programs: uid === 0 ? {} : { offline: asRoot } } });
   assert.deepEqual(await until(s.path, ask(p, { checks: only("F1-1") })), { state: "outage", cause: "secrets" });
   assert.doesNotMatch(readFileSync(told, "latin1"), /DEVOS_TEST_TOKEN|for git only/);
   const cards = readFileSync(`${told}-net`, "utf8").split("\n").slice(2).map((l) => l.split(":")[0].trim()).filter(Boolean);
-  if (real) assert.deepEqual(cards.filter((c) => c !== "lo" && !/^(tunl|sit|ip6tnl|gre|erspan|ip_vti|ip6_vti|ip6gre|gretap)/.test(c)), []);
+  assert.deepEqual(cards.filter((c) => c !== "lo" && !/^(tunl|sit|ip6tnl|gre|erspan|ip_vti|ip6_vti|ip6gre|gretap)/.test(c)), []);
   // What starts the scan in the place of its command is what runs: one that only fails gives no result.
   await assert.rejects(runScan({ scan: "secrets", src: { repo: p.repo, sha: p.sha }, gitleaks }, { within: ["/bin/false"] }), { code: "scan_failed" });
+});
+
+test("AT19: a fetch that its remote never answers ends at its deadline, with every program that holds the token", async () => {
+  const p = project(), mark = `mark-${process.pid}`, held = new Set();
+  const stalls = createServer((k) => { held.add(k); k.on("error", () => {}); });
+  open.push(stalls);
+  await new Promise((r) => stalls.listen(0, "127.0.0.1", r));
+  const alive = () => readdirSync("/proc").filter((x) => /^\d+$/.test(x)).filter((x) => { try { return readFileSync(`/proc/${x}/environ`, "latin1").includes(mark); } catch { return false; } });
+  const from = Date.now();
+  const clone = assert.rejects(cloneCommits(join(root, "stalled.git"), { url: `http://127.0.0.1:${stalls.address().port}/a.git`, env: { DEVOS_TEST_TOKEN: mark } }, [p.sha], { protocols: "http", timeoutMs: 3_000 }), { code: "scan_failed" });
+  for (let i = 0; i < 50 && held.size === 0; i += 1) await new Promise((r) => setTimeout(r, 50));
+  assert.ok(held.size > 0 && alive().length > 1, "the fetch and its helpers were running");
+  await clone;
+  assert.ok(Date.now() - from < 15_000);
+  for (let i = 0; i < 50 && alive().length > 0; i += 1) await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(alive(), []);
+  for (const k of held) k.destroy();
 });
 
 test("AT19: a request that is not exactly one is refused and starts nothing; an answer that is not one is none", async () => {
