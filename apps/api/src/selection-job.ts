@@ -10,9 +10,9 @@ export interface SelectionProject { id: string; slug: string; name: string }
 export interface SelectionJobDeps<P extends SelectionProject = SelectionProject> {
   /** Rule 24's due projects, oldest first. One with a journal row, or with a selection run still open, is not due. */
   due(): Promise<P[]>;
-  /** One run of the loop, with what is left of the project's cap. Rejects when a call failed. */
+  /** One run of the loop, with what is left of the project's cap. Reads the stage first, as the list can be many minutes old: `ProvisionSkip` when the project was archived. Rejects when a call failed. */
   select(p: P): Promise<SelectionOutcome>;
-  /** Commits `selection.md` under the project's lock and journals it. `ProvisionSkip` when the project was archived meanwhile. */
+  /** Commits `selection.md` under the project's lock and journals it; when it rejects it has left no journal row. `ProvisionSkip` when the project was archived meanwhile. */
   commit(p: P, file: string): Promise<void>;
   /** Journals that the run ended without a selection, so it is not started again by itself. */
   fail(p: P, reason: "budget" | "refused"): Promise<void>;
@@ -51,9 +51,7 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
         this.d.log({ level: "warn", msg: "selection-list-failed" });
         return 0;
       }
-      // A project that is no longer due (archived, or finished elsewhere) leaves nothing behind.
-      const ids = new Set(due.map((p) => p.id));
-      for (const m of [this.waits, this.results]) for (const id of m.keys()) if (!ids.has(id)) m.delete(id);
+      // What is kept for a project stays while it is not due: one that is paused for a while must not pay again.
       for (const p of due) {
         if (this.stopped) break;
         if ((this.waits.get(p.id)?.until ?? 0) > this.now()) continue;
