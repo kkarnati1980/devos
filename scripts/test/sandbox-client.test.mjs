@@ -67,7 +67,7 @@ async function fake(t, reply) {
     });
   });
   await listen(t, server, sock);
-  return { seen, client: new LauncherClient(sock, FAST) };
+  return { seen, sock, client: new LauncherClient(sock, FAST) };
 }
 const line = (o) => `${JSON.stringify(o)}\n`;
 
@@ -188,6 +188,10 @@ test("AT15b a cancel survives a launcher that is away for a while, and gives up 
   const drop = await fake(t, (r, c, n) => { if (n < 3) c.destroy(); else return line(r.op === "cancel" ? { ok: false, error: "cancel_pending", runId: id(1) } : { ok: true, runId: id(1), state: "cleaning", reason: "cancel" }); });
   await assert.rejects(drop.client.cancel(id(1)), code("not_stopped"));
   assert.deepEqual(drop.seen.slice(0, 4), ["cancel", "cancel", "cancel", "status"]);
+  // The limit cuts off the last question: what the launcher said before stands, whatever the timing.
+  const cut = await fake(t, (r, _c, n) => (r.op === "cancel" ? line({ ok: false, error: "cancel_pending", runId: id(1) }) : n === 2 ? line({ ok: true, runId: id(1), state: "cleaning", reason: "cancel" }) : undefined));
+  await assert.rejects(new LauncherClient(cut.sock, { ...FAST, askMs: 5_000, cancelMs: 300 }).cancel(id(1)), code("not_stopped"));
+  assert.deepEqual(cut.seen, ["cancel", "status", "status"]);
 });
 
 test("AT15b while a cancel is pending: an ended or unknown run is done, a failed cleanup is not_stopped", { timeout: 30_000 }, async (t) => {
