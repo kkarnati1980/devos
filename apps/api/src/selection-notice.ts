@@ -1,0 +1,72 @@
+// S5-c2-c3-a (docs/modules/S5.md, rules 19 and 24): what KK is told when a selection run ends. Plain words, a reason for
+// every module chosen, nothing to approve. Pure: the sender is M1.6's notifier, whose limits every notice here keeps.
+import { BODY_MAX, REASONS_MAX, REASON_MAX, TITLE_MAX, looksSecret, type NoticeInput } from "./notify.js";
+import type { SelectedRow, UnselectedRow } from "./selector-port.js";
+
+export const SELECTION_FILE = "docs/standards/selection.md";
+const ELSEWHERE = `the reason is in ${SELECTION_FILE}`;
+const NAME_MAX = 60;
+
+/** The modules' plain names, from the catalogue index. */
+export function moduleNames(index: string): Map<string, string> {
+  return new Map([...index.matchAll(/^\| (F[1-3]|SM-(?:\d\d|C\d)) \| ([^|\n]+?) \|/gm)].map((m) => [m[1]!, m[2]!]));
+}
+
+/** One line of at most `max` UTF-16 units, cut between characters. */
+function line(text: string, max: number): string {
+  const t = text.replace(/[\p{C}\p{Z}]+/gu, " ").trim();
+  if (t.length <= max) return t;
+  let out = "";
+  for (const c of t) {
+    if (out.length + c.length > max - 1) break;
+    out += c;
+  }
+  return `${out}…`;
+}
+
+export interface NoticeProject { id: string; name: string }
+/** A finished selection. `selected` and `unselected` are its rows, as the file has them. */
+export interface SelectionEnd { selected: readonly SelectedRow[]; unselected: readonly UnselectedRow[] }
+
+/** A project's name is KK's own text: one that M1.6 would refuse is left out, so that the notice still reaches him. */
+const projectName = (p: NoticeProject): string => {
+  const n = line(p.name, NAME_MAX);
+  return n === "" || looksSecret(p.name) || looksSecret(n) ? "your project" : n;
+};
+const notice = (p: NoticeProject, title: string, body: string, reasons: string[]): NoticeInput =>
+  ({ kind: "standard_selection", title: line(title, TITLE_MAX), body, reasons, projectId: p.id, approvalId: null });
+
+/** AT4: every selected module with its reason. M1.6 takes 10 reasons, so more modules than that share them. */
+export function selectedNotice(p: NoticeProject, end: SelectionEnd, names: ReadonlyMap<string, string>): NoticeInput {
+  const name = (id: string): string => names.get(id) ?? id;
+  const each = Math.max(1, Math.ceil(end.selected.length / REASONS_MAX));
+  const max = Math.floor((REASON_MAX - (each - 1)) / each);
+  const head = (r: SelectedRow): string => `${name(r.module)} (${r.level === "full" ? "full" : "basic"}${r.by === "kk" ? ", your choice" : ""}): `;
+  const safe = (r: SelectedRow): string => line(head(r) + ELSEWHERE, max);
+  const reasons: string[] = [];
+  for (let i = 0; i < end.selected.length; i += each) {
+    const rows = end.selected.slice(i, i + each);
+    // M1.6 refuses a whole notice for one text that looks like a secret, also one that only a cut or the next line makes so.
+    const told = rows.map((r) => (looksSecret(r.reason) ? safe(r) : line(head(r) + r.reason, max))).join("\n");
+    reasons.push(looksSecret(told) ? rows.map(safe).join("\n") : told);
+  }
+  if (reasons.length === 0) reasons.push("Nothing in the requirements calls for a protection beyond the ones every app gets.");
+  const total = end.selected.length + end.unselected.length;
+  const out = end.unselected.map((r) => name(r.module)).join(", ");
+  const body = [
+    `DevOS chose ${end.selected.length} of ${total} groups of build rules for ${projectName(p)}. The safety rules every app gets are always on.`,
+    "This is for your information. There is nothing to approve.",
+    ...(out === "" ? [] : [`Left out: ${out}.`]),
+    `The full list with every reason is in ${SELECTION_FILE} in the project's repository.`,
+  ].join("\n");
+  return notice(p, `Build rules chosen for ${projectName(p)}`, body.slice(0, BODY_MAX), reasons);
+}
+
+/** Rule 15: no selection, so the app is not built. `budget`: the cap is spent; `refused`: no usable answer in 3 tries. */
+export function noSelectionNotice(p: NoticeProject, reason: "budget" | "refused"): NoticeInput {
+  const why = reason === "budget"
+    ? "The amount set aside for choosing the rules was used up before a choice was made."
+    : "The AI model did not give a usable answer in three tries.";
+  return notice(p, `Build rules not chosen for ${projectName(p)}`,
+    `DevOS could not choose the build rules for ${projectName(p)}, so it will not start building it. Nothing was published and nothing was lost.`, [why]);
+}

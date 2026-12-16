@@ -8,3 +8,7 @@ export interface ModelCall { kind: keyof CallCosts; round: number; attempt: numb
 /** `usd`: what the call cost, in micro-dollars; null when that is not known. */
 export interface ModelAnswer { text: string; usd: number | null }
 export type AskModel = (call: ModelCall) => Promise<ModelAnswer>;
+
+/** S5-a's selection, the parts KK's notice tells (S5-c2-c3). */
+export interface SelectedRow { module: string; level: "lite" | "full"; by: "spec" | "kk" | "auto"; requirements: string[]; reason: string }
+export interface UnselectedRow { module: string; by: "spec" | "kk"; reason: string }
