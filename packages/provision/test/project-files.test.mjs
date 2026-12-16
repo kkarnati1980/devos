@@ -1,0 +1,111 @@
+// S5-c2-c1 (docs/modules/S5.md, rule 23; AT-c11, AT-c12): DevOS's own files on a project's main, over the fake GitHub.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readdirSync } from "node:fs";
+import { CoreRepo, GitHubClient, PROJECT_FILE, allowAll, MemoryStore, blobSha, commitProjectFiles, githubRepoStep, runProvision } from "../dist/index.js";
+import { fakeProviders } from "./fakes.mjs";
+
+const P = { id: "11111111-2222-4333-8444-555555555555", slug: "acme", name: "Acme" };
+const FULL = "kkarnati1980/devos-acme";
+const REQ = "docs/requirements.md";
+const INDEX = "docs/standards/index.md";
+const mine = async () => {};
+
+/** A repo whose main holds an app's files, some of which DevOS could not write itself. */
+async function setup({ main = true } = {}) {
+  const fake = fakeProviders();
+  const gh = new GitHubClient({ token: () => "ghp_TESTONLY_not_a_real_token_0123456789", fetchImpl: fake.fetchImpl, sleep: async () => {} });
+  await runProvision(P.id, [githubRepoStep(gh, P, "kkarnati1980")], { store: new MemoryStore(), authorize: allowAll });
+  const g = fake.gitOf(FULL);
+  const put = (head, tree, files) => {
+    const entries = files.map(([path, text, mode = "100644"]) => {
+      const content = Buffer.from(text);
+      g.blobs.set(blobSha(content), content);
+      return { path, mode, type: mode === "160000" ? "commit" : "blob", sha: blobSha(content) };
+    });
+    g.trees.set(tree, entries);
+    g.commits.set(head, { tree, parents: g.main ? [g.main] : [] });
+    g.main = head;
+  };
+  const app = [["app/(shop)/[id]/page.tsx", "x"], ["vendor/lib", "y", "160000"], ["run.sh", "z", "100755"]];
+  if (main) put("b".repeat(40), "a".repeat(40), app);
+  fake.calls.length = 0;
+  const text = (path) => { const e = g.trees.get(g.commits.get(g.main).tree).find((x) => x.path === path); return e && g.blobs.get(e.sha).toString(); };
+  return { fake, g, app, put, text, repo: new CoreRepo(gh.http, "kkarnati1980", "devos-acme") };
+}
+const patches = (s) => s.fake.calls.filter((c) => c.method === "PATCH");
+
+test("AT-c11: one commit on top of the head, every other entry kept; the same files commit nothing; another text commits again", async () => {
+  const s = await setup();
+  const files = { [REQ]: "# Requirements — café\n", [INDEX]: "index\n" };
+  const r = await commitProjectFiles(s.repo, files, "DevOS: requirements v1", mine);
+  assert.deepEqual(r, { commit: s.g.main, changed: true });
+  assert.deepEqual(s.g.commits.get(r.commit).parents, ["b".repeat(40)]);
+  assert.equal(s.g.commits.get(r.commit).message, "DevOS: requirements v1");
+  assert.deepEqual([s.text(REQ), s.text(INDEX)], Object.values(files));
+  const entries = s.g.trees.get(s.g.commits.get(r.commit).tree);
+  for (const e of s.g.trees.get("a".repeat(40))) assert.deepEqual(entries.find((x) => x.path === e.path), e);
+  assert.equal(entries.length, s.app.length + 2);
+  assert.equal(patches(s)[0].body.force, false);
+
+  assert.deepEqual(await commitProjectFiles(s.repo, files, "again", mine), { commit: r.commit, changed: false });
+  assert.equal(patches(s).length, 1);
+  const two = await commitProjectFiles(s.repo, { [REQ]: "# v2\n" }, "v2", mine);
+  assert.deepEqual([two.changed, s.text(REQ), s.text(INDEX)], [true, "# v2\n", "index\n"]);
+});
+
+test("AT-c11: a commit whose reply was lost is found again by the next call", async () => {
+  const s = await setup();
+  s.fake.faults.push({ match: (m, p) => m === "PATCH" && p.endsWith("/git/refs/heads/main"), action: "timeout-after" });
+  await assert.rejects(commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine));
+  const head = s.g.main;
+  assert.deepEqual(await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine), { commit: head, changed: false });
+});
+
+test("AT-c12: a main that moved is not overwritten: the commit is made on the new head, at most 3 times", async () => {
+  const s = await setup();
+  let moves = 1;
+  let n = 0;
+  const move = async () => { if (moves-- > 0) s.put(String(++n).repeat(40), `c${n}`.padEnd(40, "0"), [...s.app, ["new.ts", `${n}`]]); };
+  const r = await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", move);
+  assert.deepEqual(s.g.commits.get(r.commit).parents, ["1".repeat(40)]);
+  assert.deepEqual([s.text("new.ts"), s.text(REQ)], ["1", "r\n"]);
+  moves = 9;
+  await assert.rejects(commitProjectFiles(s.repo, { [REQ]: "other\n" }, "m", move), (e) => e.code === "main_moved");
+  assert.equal(patches(s).length, 2 + 3);
+  assert.equal(s.fake.calls.filter((c) => c.path.endsWith("/git/blobs")).length, 2, "each text is uploaded once per call");
+  assert.equal(s.text("new.ts"), "4", "what the others wrote stands");
+});
+
+test("AT-c12: an update GitHub refuses for another reason is that error, asked once", async () => {
+  const s = await setup();
+  for (const status of [403, 409, 422]) {
+    s.fake.faults.push({ match: (m, p) => m === "PATCH" && p.endsWith("/git/refs/heads/main"), action: { status } });
+    const before = patches(s).length;
+    await assert.rejects(commitProjectFiles(s.repo, { [REQ]: `${status}\n` }, "m", mine), (e) => e.status === status);
+    assert.equal(patches(s).length, before + 1);
+  }
+  assert.equal(s.g.main, "b".repeat(40));
+});
+
+test("AT-c12: a path that is not DevOS's, a bad text, an empty set, an unprovisioned repo or a lost lock changes nothing", async () => {
+  const s = await setup();
+  const head = s.g.main;
+  const bad = [{}, { "README.md": "x" }, { "docs/standards/modules/SM-19.md": "x" }, { "docs/standards/modules/../../x.md": "x" }, { [`${REQ}\n`]: "x" }, { [REQ]: "" }, { [REQ]: "\ud800" }, { [REQ]: "x".repeat(1_000_001) }];
+  for (const files of bad) await assert.rejects(commitProjectFiles(s.repo, files, "m", mine), (e) => e.code === "bad_files");
+  for (const message of ["", "a\nb"]) await assert.rejects(commitProjectFiles(s.repo, { [REQ]: "x" }, message, mine), (e) => e.code === "bad_files");
+  assert.equal(s.fake.calls.length, 0);
+  await assert.rejects(commitProjectFiles(s.repo, { [REQ]: "x" }, "m", async () => { throw new Error("lock lost"); }), /lock lost/);
+  assert.equal(s.g.main, head);
+  const none = await setup({ main: false });
+  await assert.rejects(commitProjectFiles(none.repo, { [REQ]: "x" }, "m", mine), (e) => e.code === "no_main");
+  none.fake.state.gitEmpty409 = false; // a repo with commits and no main answers 404
+  await assert.rejects(commitProjectFiles(none.repo, { [REQ]: "x" }, "m", mine), (e) => e.code === "no_main");
+  assert.ok(none.fake.calls.every((c) => c.method === "GET"));
+});
+
+test("every standards file of this build may be written", () => {
+  const modules = readdirSync(new URL("../../../docs/standards/modules/", import.meta.url));
+  assert.equal(modules.length, 24);
+  for (const f of modules) assert.match(`docs/standards/modules/${f}`, PROJECT_FILE);
+});

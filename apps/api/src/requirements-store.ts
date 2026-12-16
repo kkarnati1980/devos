@@ -117,7 +117,7 @@ export class PrismaRequirementsStore implements RequirementsStore {
       });
       await tx.requirementsDoc.updateMany({ where: { projectId: pid, status: "draft" }, data: { status: "superseded" } });
       const doc = await tx.requirementsDoc.create({
-        data: { projectId: pid, version: docVersion, repoPath: input.repoPath, status: "draft", ...(input.preflight ? { preflight: input.preflight } : {}) },
+        data: { projectId: pid, version: docVersion, repoPath: input.repoPath, status: "draft", content: input.content?.(specVersion) ?? null, ...(input.preflight ? { preflight: input.preflight } : {}) },
         select: { id: true },
       });
       // ADR-0012 rule 4: a new version in continuous-run mode re-opens the pre-flight, under the same project lock.
