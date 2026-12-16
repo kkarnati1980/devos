@@ -55,6 +55,9 @@ test("AT27: a failed scan, a failed test and a test that does not count are red,
   for (const r of [a, b]) assert.ok(!JSON.stringify(r).includes(SECRET));
   const c = await job([done()], { input: { tests: base.tests.map((t, i) => (i === 0 ? { ...t, ok: false } : t)) } });
   assert.deepEqual([c.end.state, c.end.failed], ["red", [{ check: tested[0], total: 1, findings: [], reason: "test_failed" }]]);
+  // Told once, and never for another commit.
+  const twice = await job([done({ tests: [{ check: "F2-2", reason: "test_changed" }] })], { input: { tests: [...base.tests.map((t) => (t.check === "F2-2" ? { ...t, ok: false } : t)), { check: tested[0], sha: "b".repeat(40), ok: false, evidence: null }] } });
+  assert.deepEqual(twice.end.failed, [{ check: "F2-2", total: 1, findings: [], reason: "test_changed" }]);
   assert.equal((await job([done()], { saved: "differs" })).end.saved, "differs");
 });
 
@@ -98,6 +101,8 @@ test("AT27: a service that is silent, busy or at work for too long is an outage,
   let n = 0;
   const loop = await job(new Proxy([], { get: (_, k) => (k === "length" ? Infinity : say((n += 1) % 30 === 0 ? "no_answer" : "running")) }));
   assert.deepEqual([loop.end, loop.slept.length], [{ state: "outage", cause: "running", tries: 1 }, 4 * 360]);
+  const swap = await job(new Proxy([], { get: (_, k) => (k === "length" ? Infinity : say((n += 1) % 2 === 0 ? "busy" : "running")) }));
+  assert.equal(swap.end.state, "outage");
   // An outage ends the old run: the next one has its own time.
   const long = Array(1_000).fill(say("running"));
   assert.equal((await job([...long, out("image"), ...long, done()])).end.state, "green");
