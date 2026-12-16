@@ -20,7 +20,7 @@ async function main(): Promise<void> {
   // R3-a: read the certificate files before anything else starts, so a missing file stops start-up early.
   const tls = loadTls(process.env, config.secureCookies);
   const kkSessions = new KkSessionRegistry();
-  const { grants, readiness, setup, notify, deadLetters, approvals, requirements, requirementsSync, analystSweep, isolation, cardBatch, runnerWatchdog, provisionSweep, selection, provision, teardown, teardownSweep, linearSync, linearLinks, projectList, reviewVerdicts } = await buildRuntime(process.env, {
+  const { grants, readiness, setup, notify, deadLetters, approvals, requirements, requirementsSync, analystSweep, isolation, cardBatch, runnerWatchdog, provisionSweep, selection, selectionRoute, provision, teardown, teardownSweep, linearSync, linearLinks, projectList, reviewVerdicts } = await buildRuntime(process.env, {
     outboundTimeoutMs: config.outboundTimeoutMs,
     kkSessions,
     loadLinear: async (apiKey) => {
@@ -105,6 +105,7 @@ async function main(): Promise<void> {
     approvals,
     requirements,
     provision,
+    selection: selectionRoute,
     teardown,
     linearLinks,
     projectList,

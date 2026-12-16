@@ -36,11 +36,15 @@ after(() => { for (const s of servers) s.close(); rmSync(top, { recursive: true,
 const core = provision.coreTemplateFiles(apply, { devosSha: "0".repeat(40) });
 let n = 0;
 
+const commitFile = async (s, text) => {
+  const gh = new s.w.mod.GitHubClient({ token: async () => s.keys.github_token });
+  await provision.commitProjectFiles(new provision.CoreRepo(gh.http, "kkarnati1980", "devos-acme"), { [FILE]: text }, "a change", async () => {});
+};
 async function setup(over = {}) {
   const s = { asked: [], notices: [], logs: [], archived: false, live: true, spentMicro: 0, decided: [], outcome: "allow", journal: new provision.MemoryStore(), fake: fakeProviders(), runs: new runEngineModule.MemoryRunStore() };
   const socket = join(top, `${n++}.sock`);
   const never = async () => { throw new Error("not asked"); };
-  const server = createReviewServer({ runners: { review: never, tieBreak: never, challenge: async (req) => { s.asked.push("codex"); s.head = req.head; s.onCodex?.(); return { usage: CODEX, text: JSON.stringify({ sha: req.head, items: [] }) }; } } });
+  const server = createReviewServer({ runners: { review: never, tieBreak: never, challenge: async (req) => { s.asked.push("codex"); await s.onCodexAsync?.(); s.head = req.head; s.onCodex?.(); return { usage: CODEX, text: JSON.stringify({ sha: req.head, items: [] }) }; } } });
   servers.push(server);
   if (!over.down) await new Promise((r) => server.listen(socket, r));
   s.git = () => s.fake.gitOf(REPO);
@@ -64,8 +68,8 @@ async function setup(over = {}) {
     notify: async (x) => { const v = parseNotice(x); assert.equal(typeof v, "object", String(v)); s.notices.push(v); }, log: (e) => s.logs.push(e.msg),
     env: { DEVOS_REVIEW_SOCKET: socket, DEVOS_GITHUB_OWNER: "kkarnati1980" },
     rows: {
-      due: async () => ((await s.journal.getStep(P.id, SELECTION_STEP.key)) ? [] : [P]),
-      source: async () => (s.live ? { requirements: REQUIREMENTS, head: HEAD, spentMicro: s.spentMicro } : null),
+      due: async () => { const r = await s.journal.getStep(P.id, SELECTION_STEP.key); return r && r.status !== "pending" ? [] : [{ ...P, again: Boolean(r?.externalId) }]; },
+      source: async () => (s.live ? { requirements: REQUIREMENTS, head: HEAD, spentMicro: s.spentMicro, last: (await s.journal.getStep(P.id, SELECTION_STEP.key))?.externalId ?? null, kk: s.kk ?? [], capMicro: s.capMicro ?? null } : null),
       isArchived: async () => s.archived,
     },
     runRows: {
@@ -163,6 +167,64 @@ test("AT-c20: a refused commit leaves no journal row and is made later without a
   Date.now = () => at;
   try { assert.equal(await s.job.tick(), 1, s.logs.join()); } finally { Date.now = now; }
   assert.deepEqual([s.asked.length, (await s.step()).status, s.notices.length], [2, "done", 1]);
+});
+
+/** What the route does to the journal. */
+const ask = async (s, kk, capMicro) => { Object.assign(await raw(s), { status: "pending", lastError: null }); s.kk = kk; s.capMicro = capMicro; };
+const raw = async (s) => s.journal.steps.get(`${P.id}/${SELECTION_STEP.key}`) ?? assert.fail("no journal row");
+const DROP = { module: "SM-15", do: "drop", reason: "KK: we only show the link." };
+const ADD = { module: "SM-10", do: "add", level: "full", reason: "KK wants flags." };
+
+test("AT-c22 (AT6): KK's add and drop run the selection again from the file on main, and both stand in the committed file", async () => {
+  const s = await setup();
+  await s.job.tick();
+  const first = s.git().main;
+  // A build's pull request added a module meanwhile.
+  const { selection } = selector.autoAdd(selector.parseSelection(s.text(FILE)), [{ module: "SM-17", signal: "upload", file: "app/upload.ts", sha: "b".repeat(40), dropped: false }]);
+  await commitFile(s, selector.renderSelection(selection));
+  await ask(s, [DROP, ADD], null);
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  const file = selector.parseSelection(s.text(FILE));
+  assert.deepEqual(file.selected.map((r) => [r.module, r.by]).sort(), [["SM-10", "kk"], ["SM-17", "auto"]]);
+  assert.equal(file.unselected.find((r) => r.module === "SM-15").by, "kk");
+  const row = await s.step();
+  assert.deepEqual([row.status, row.externalId], ["done", s.git().main]);
+  assert.notEqual(row.externalId, first);
+  assert.match(s.notices[1].reasons.join(), /your choice/);
+});
+
+test("AT-c22: a file that nobody can read any more is replaced from the last one DevOS made; one that changed during the run is read again", async () => {
+  const s = await setup();
+  await s.job.tick();
+  await commitFile(s, "broken\n");
+  await ask(s, [ADD], null);
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  assert.deepEqual(selector.parseSelection(s.text(FILE)).selected.map((r) => r.module).sort(), ["SM-10", "SM-15"]);
+  const t = await setup();
+  await t.job.tick();
+  await ask(t, [ADD], null);
+  const { selection } = selector.autoAdd(selector.parseSelection(t.text(FILE)), [{ module: "SM-17", signal: "upload", file: "app/upload.ts", sha: "b".repeat(40), dropped: false }]);
+  let once = true;
+  t.onCodexAsync = async () => { if (once) { once = false; await commitFile(t, selector.renderSelection(selection)); } };
+  assert.equal(await t.job.tick(), 0);
+  assert.equal((await t.step()).status, "pending");
+  assert.equal(await t.job.tick(), 1, t.logs.join());
+  assert.deepEqual(selector.parseSelection(t.text(FILE)).selected.map((r) => r.module).sort(), ["SM-10", "SM-15", "SM-17"]);
+});
+
+test("AT-c22: the cap holds for the new run too; a higher one that KK set makes it possible; the earlier choice stays until then", async () => {
+  const s = await setup();
+  await s.job.tick();
+  const before = s.text(FILE);
+  s.spentMicro = selector.DEFAULT_CAP;
+  await ask(s, [ADD], null);
+  assert.equal(await s.job.tick(), 1);
+  const row = await s.step();
+  assert.deepEqual([row.status, row.lastError, s.text(FILE) === before, s.asked.length], ["failed", "selection_budget", true, 2]);
+  assert.match(s.notices[1].body, /earlier choice for Acme stays in force/);
+  await ask(s, [ADD], 1_000_000);
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  assert.equal((await s.step()).status, "done");
 });
 
 test("AT-c21: the ids are those of the approved text, also as M2.2 writes it", () => {
