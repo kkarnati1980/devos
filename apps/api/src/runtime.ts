@@ -291,7 +291,7 @@ export async function buildRuntime(
   const provisionSweep = "off" in sweep ? null : sweep;
   if ("off" in sweep) log({ level: "warn", msg: "provision-sweep-off", code: sweep.off });
   // S5-c2-c3-c: the first selection of each project. It spends money, so it is off until the server sets the socket.
-  const selecting = env[REVIEW_SOCKET] ? (opts.loadSelection ? await opts.loadSelection().catch(() => null) : null) : undefined;
+  const selecting = (env[REVIEW_SOCKET] || "off") !== "off" ? (opts.loadSelection ? await opts.loadSelection().catch(() => null) : null) : undefined;
   const sj = selecting === undefined ? { off: "selection-socket-not-set" } : !selecting || !loaded?.standards ? { off: "selection-load-failed" }
     : buildSelectionJob({ ...selecting, mod: loaded.mod as unknown as SelectionProvisionModule, db, databaseUrl, timeoutMs: t, vault, policy: engine as unknown as ProvisionWiring["policy"], standards: loaded.standards, notify: (n) => notifier.notify(n), log, env });
   if ("off" in sj) log({ level: selecting === undefined ? "info" : "warn", msg: "selection-off", code: sj.off });

@@ -30,6 +30,7 @@ One Coolify **Docker Compose** application built from this repo:
 | `DEVOS_LINEAR_SYNC` | default empty (= off) | M2.6 Linear mirror; `on` mirrors active projects into the Devos Linear team every 10 minutes and lets archive and purge close them in Linear. `listed` (M2.6-d) mirrors only the projects in `DEVOS_LINEAR_SYNC_PROJECTS` and is off when that list is blank or missing (`linear-sync-projects-missing`). `listed:<slug>[,<slug>]` (M2.6-e) carries its own list and ignores `DEVOS_LINEAR_SYNC_PROJECTS`. Spends Linear capacity, so it is set only on KK's answer (M2.6 decision 2, M2.6-c) |
 | `DEVOS_LINEAR_TEAM_KEY` | default empty (= `DEVOS`) | M2.6 Linear team key |
 | `DEVOS_LINEAR_SYNC_PROJECTS` | default empty (with `on`: every active project; with `listed`: mirror off; ignored with `listed:<slugs>`) | M2.6-c: comma-separated project slugs; with it, the mirror syncs only those projects (the G2 test uses one throwaway project). A malformed list turns the mirror off (`linear-sync-projects-invalid`) |
+| `DEVOS_REVIEW_SOCKET` | `/run/devos-review/review.sock` = on; default empty, or `off` = off | M3.4-c3-c-2a: the host review service's socket as the api sees it. It turns on model calls that cost money (S5's first selection of each project), so it is set only once `scripts/server/install-reviewd.sh` has installed the service |
 | `API_INTERNAL_PORT` | default `3002` | host loopback port of the isolation state listener (`127.0.0.1` only). The container port stays 3002. Change it only together with `API_INTERNAL_PORT=` in the host's `/root/.devos/server-agent.conf`, which `isolation-apply.sh` reads |
 | `DEVOS_API_PORT`, `DASHBOARD_PORT` | default `3001`, `3000` | host ports on `DEVOS_BIND_IP` |
 | `DEVOS_TAILSCALE_SOCKET_HOST` | default `/var/run/tailscale/tailscaled.sock` | mounted read-only into the api |
@@ -57,6 +58,10 @@ f="/data/coolify/applications/$(sed -n 's/^COOLIFY_APP_UUID=//p' /root/.devos/co
 
 ## TLS certificate
 The api and the dashboard each terminate HTTPS themselves with the same `tailscale cert` files (M1.3-a, R3-a), mounted read-only at `/certs`. An HTTPS dashboard page cannot call a plain-HTTP API (browsers block mixed content). The files must be readable by the container user (uid 1000). Renewal is automatic (R3-d, DEVOS-87): the server agent runs `tailscale cert` once a day and, only when the files change, keeps their owner and mode and restarts the api and dashboard containers. It finds the files as the single `*.crt` and `*.key` in `DEVOS_TLS_DIR`; if there are more, set `TLS_CERT_NAME=` and `TLS_KEY_NAME=` (file names) in `/root/.devos/server-agent.conf`. The result is in `/root/.devos/agent/cert-renew.state`.
+
+## Review service socket
+
+The api mounts `/var/lib/devos-review-api/socket` read-only at `/run/devos-review`: the host review service's socket (M3.4-c3-c-2a). Docker makes the directory if it is missing, so a deploy does not need the service; until it is installed the directory is empty. Do not remove the directory while the api runs: its mount would keep the removed one until the api is restarted.
 
 ## Server checks
 `scripts/server/checks/health-sha.sh` (this module; since R3 it calls `https://<MagicDNS name>:<API_PORT>/health` with the certificate verified) and `dashboard-tailnet-only.sh` (server agent) run after each deploy and post `server-check` on the SHA.

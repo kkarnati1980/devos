@@ -289,8 +289,9 @@ test("AT-c21: the API loads the loop only when the socket is set, and says why i
     } finally { process.stdout.write = write; }
   };
   assert.equal((await start({})).selection, null);
+  assert.equal((await start({ DEVOS_REVIEW_SOCKET: "off" })).selection, null);
   assert.equal(loads, 0);
   assert.equal((await start({ DEVOS_REVIEW_SOCKET: "/run/x.sock" })).selection, null);
   assert.equal(loads, 1);
-  assert.deepEqual(logs.map((l) => { try { return JSON.parse(l); } catch { return {}; } }).filter((l) => l.msg === "selection-off").map((l) => l.code), ["selection-socket-not-set", "selection-load-failed"]);
+  assert.deepEqual(logs.map((l) => { try { return JSON.parse(l); } catch { return {}; } }).filter((l) => l.msg === "selection-off").map((l) => l.code), ["selection-socket-not-set", "selection-socket-not-set", "selection-load-failed"]);
 });
