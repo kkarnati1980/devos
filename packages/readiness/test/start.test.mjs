@@ -14,6 +14,7 @@ import { askScans } from "../dist/scan-request.js";
 import { githubRemote, parseScanConfig, startScanService } from "../dist/start.js";
 
 const house = fileURLToPath(new URL("../../..", import.meta.url));
+const here = fileURLToPath(new URL(".", import.meta.url));
 const asRoot = process.getuid() === 0 ? "" : "sudo -n ";
 let gitleaks;
 const open = [];
@@ -105,7 +106,7 @@ function host(more = {}) {
   const dir = mkdtempSync(join(root, "host-")), own = join(dir, "own"), tokenFile = join(dir, "token"), config = join(dir, "config.json");
   mkdirSync(join(dir, "api"), { mode: 0o750 });
   writeFileSync(tokenFile, `${TOKEN}\n`, { mode: 0o600 });
-  writeFileSync(config, JSON.stringify({ socket: join(dir, "api", "socket", "scan.sock"), root: own, github: { owner: "kk", tokenFile }, ...more }));
+  writeFileSync(config, JSON.stringify({ socket: join(dir, "api", "socket", "scan.sock"), root: own, user: { uid: process.getuid() || 65534, gid: process.getgid() || 65534 }, github: { owner: "kk", tokenFile }, ...more }));
   return { dir, own, tokenFile, config, socket: join(dir, "api", "socket", "scan.sock") };
 }
 /** Starts it as the unit does, with `TMPDIR` as its own folder. */
@@ -113,7 +114,7 @@ async function start(h, { paths = {}, env = h.own, ...over } = {}) {
   const log = [], had = process.env.TMPDIR;
   process.env.TMPDIR = env;
   try {
-    const server = await startScanService({ config: h.config, house, gitleaks, ...paths }, (l) => log.push(l), { docker: DOCKER(), iptables: ["/bin/false"], offline: [program('exec "$@"')], free: 1, ...over });
+    const server = await startScanService({ config: h.config, house, gitleaks, ...paths }, (l) => log.push(l), { docker: DOCKER(), iptables: ["/bin/false"], offline: [program('exec "$@"')], free: 1, unprivileged: true, ...over });
     open.push(server);
     return { server, log };
   } finally { if (had === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = had; }
@@ -141,7 +142,7 @@ test("AT22: the service starts whole: it clears what an earlier one left, listen
   assert.deepEqual(listed(), [...theirs].sort());
   assert.equal(existsSync(join(h.own, "s6-job-old")), false);
   assert.equal(existsSync(join(h.dir, "api", "socket", ".sandboxd-bind-old")), false);
-  assert.deepEqual([h.own, join(h.dir, "api", "socket"), h.socket].map((f) => statSync(f).mode & 0o777), [0o700, 0o755, 0o666]);
+  assert.deepEqual([h.own, join(h.dir, "api", "socket"), h.socket].map((f) => statSync(f).mode & 0o777), [0o710, 0o755, 0o666]);
 
   const ask = async (id) => {
     const req = { project: "shop", sha: p.sha, since: null, checks: [{ id, module: "FLOOR", how: "auto" }], env: [], approved: [] };
@@ -188,6 +189,7 @@ test("AT22: a start that is not whole says why in one word, and nothing listens"
   await refused("config", host({ extra: 1 }));
   await refused("config", host({ root: "/var/lib/../etc" }));
   await refused("config", host({ github: { owner: "kk/x", tokenFile: "/t" } }));
+  for (const user of [{ uid: 0, gid: 1 }, { uid: 1, gid: 0 }, { uid: 1 }, { uid: "1", gid: 1 }]) await refused("config", host({ user }));
   await refused("token", changed((h) => chmodSync(h.tokenFile, 0o640)));
   await refused("token", changed((h) => writeFileSync(h.tokenFile, "two\nlines")));
   await refused("token", changed((h) => { const to = join(h.dir, "t2"); symlinkSync(h.tokenFile, to); writeFileSync(h.config, readFileSync(h.config, "utf8").replace(h.tokenFile, to)); }));
@@ -219,4 +221,12 @@ test("AT22: git gets the project's address and the token in its environment only
   const next = `ghs_${"b2".repeat(15)}`;
   writeFileSync(h.tokenFile, next);
   assert.equal((await githubRemote(github, "shop")).env.GIT_CONFIG_VALUE_0, basic(next));
+});
+
+test("AT24: the scans that need no Docker run as their own account, which reaches neither Docker, the token nor the network", () => {
+  // Only root may give a program another account: the server's service is root, and CI becomes root for this one program.
+  const me = [process.execPath, join(here, "as-user.mjs"), gitleaks];
+  const [cmd, ...args] = process.getuid() === 0 ? me : ["sudo", "-n", `PATH=${process.env.PATH}`, ...me];
+  const said = execFileSync(cmd, args, { encoding: "utf8", timeout: 120_000, env: { ...process.env, NODE_TEST_CONTEXT: "" } });
+  assert.match(said, /^as-user: ok$/m);
 });
