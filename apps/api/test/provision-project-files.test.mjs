@@ -1,0 +1,104 @@
+// S5-c2-c2-b-2 (docs/modules/S5.md, rule 23; AT-c13, AT-c14): the project's files as the provisioner wires them, with the real
+// @devos/provision step over the fake GitHub. The Postgres half is test-db/provision-project-files.test.mjs.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { parse } from "yaml";
+import * as real from "@devos/provision";
+import { apply } from "../../../scripts/template/apply.mjs";
+import { fakeProviders } from "../../../packages/provision/test/fakes.mjs";
+import { buildProvisioner, buildProvisionSweep } from "../dist/provision-runtime.js";
+import { readStandardFiles } from "../dist/standard-files.js";
+import { stepViews } from "../dist/provision-routes.js";
+
+const ROOT = new URL("../../../", import.meta.url);
+const P = { id: "11111111-2222-4333-8444-555555555555", slug: "acme", name: "Acme" };
+const REQ = "docs/requirements.md";
+
+/** The provisioner with real steps for the repo, its core and its files; the Coolify steps are left out. */
+function wire({ approvedText, projectFiles } = {}) {
+  const fake = fakeProviders();
+  const store = new real.MemoryStore();
+  const none = () => [];
+  const noop = (key) => ({ key, provider: "coolify", kind: "project", name: key, action: "x", lookup: async () => ({ externalId: key, name: key, owned: true }), create: async () => assert.fail("not created") });
+  const mod = {
+    ...real,
+    GitHubClient: class extends real.GitHubClient { constructor(o) { super({ ...o, fetchImpl: fake.fetchImpl, sleep: async () => {} }); } },
+    PrismaStore: class { constructor() { return store; } },
+    coolifyProjectStep: () => noop("coolify/project"), backupScheduleStep: () => noop("backup_schedule/nightly"),
+    stackSteps: none, deployKeySteps: none, applicationSteps: none, appSecretSteps: none,
+  };
+  const built = [];
+  const logs = [];
+  const w = {
+    mod, apply, afterStack: async () => ({ compose: {} }), db: {}, databaseUrl: "postgresql://x@localhost/devos",
+    vault: { reveal: async () => "ghp_TESTONLY_not_a_real_token_0123456789", hasProject: async () => true, putProject: async () => {}, matchesProject: async () => true },
+    policy: { decide: async () => ({ enforcedOutcome: "allow" }) },
+    rows: { listProvisioning: async (ex) => (built.length || ex.includes(P.id) ? [] : [P]), markBuilding: async (id) => { built.push(id); } },
+    projectFiles: projectFiles === undefined ? { approvedText, standards: readStandardFiles(ROOT) } : projectFiles,
+    raiseCard: async () => {}, log: (e) => logs.push(e),
+    env: { DEVOS_GITHUB_OWNER: "kkarnati1980", DEVOS_COOLIFY_URL: "http://c:8000", DEVOS_COOLIFY_SERVER_UUID: "srv-1", DEVOS_TAILNET_IP: "100.64.0.7", GIT_SHA: "0".repeat(40) },
+  };
+  const text = (path) => { const g = fake.gitOf("kkarnati1980/devos-acme"); const e = g.trees.get(g.commits.get(g.main).tree).find((x) => x.path === path); return e && g.blobs.get(e.sha).toString(); };
+  return { fake, store, w, built, logs, text, sweep: buildProvisionSweep(w) };
+}
+test("AT-c13/AT-c14: the sweep commits the approved text and the whole standard as its last step, then the project is building", async () => {
+  const asked = [];
+  const s = wire({ approvedText: async (id) => { asked.push(id); return "# Approved — café\n"; } });
+  assert.equal(await s.sweep.tick(), 1, JSON.stringify(s.logs));
+  assert.deepEqual([asked, s.built], [[P.id], [P.id]]);
+  assert.equal(s.text(REQ), "# Approved — café\n");
+  for (const path of ["docs/standards/index.md", "docs/standards/modules/F1.md", "docs/standards/modules/SM-C3.md"]) assert.equal(s.text(path), readFileSync(new URL(path, ROOT), "utf8"), path);
+  const row = await s.store.getStep(P.id, "github/project_files");
+  assert.deepEqual([row.status, row.externalId], ["done", s.fake.gitOf("kkarnati1980/devos-acme").main]);
+});
+
+test("AT-c14: no stored text stops the project with its own code, before it is building; a failed read is tried again by the next tick", async () => {
+  const none = wire({ approvedText: async () => null });
+  assert.equal(await none.sweep.tick(), 0);
+  assert.deepEqual([none.built, none.sweep.isParked(P.id), none.logs.at(-1).code, none.text(REQ)], [[], true, "no_stored_text", undefined]);
+  let fail = true;
+  const s = wire({ approvedText: async () => { if (fail) throw new Error("db down"); return "# Approved\n"; } });
+  assert.equal(await s.sweep.tick(), 0);
+  assert.equal(s.sweep.isParked(P.id), false);
+  fail = false;
+  assert.equal(await s.sweep.tick(), 1);
+  assert.equal(s.text(REQ), "# Approved\n");
+});
+
+test("rule 23: the AT13 probe's list is the sweep's without the project's files", () => {
+  const keys = (w) => buildProvisioner(w).steps(P).map((x) => x.key);
+  const sweep = keys(wire({ approvedText: async () => "x" }).w);
+  assert.equal(sweep.at(-1), real.PROJECT_FILES_STEP);
+  assert.deepEqual(keys(wire({ projectFiles: null }).w), sweep.slice(0, -1));
+  assert.match(readFileSync(new URL("../src/provision-probe-wiring.ts", import.meta.url), "utf8"), /^ {4}projectFiles: null,$/m);
+});
+
+test("rule 23: the standard's files are the index and every module of the catalogue, each one the step may write; a broken set is refused", () => {
+  const files = readStandardFiles(ROOT);
+  const catalogue = parse(readFileSync(new URL("docs/standards/build-standard.yaml", ROOT), "utf8"));
+  const modules = catalogue.modules.map((m) => `docs/standards/modules/${m.id}.md`);
+  assert.deepEqual(Object.keys(files).sort(), ["docs/standards/index.md", ...modules].sort());
+  for (const path of Object.keys(files)) assert.match(path, real.PROJECT_FILE);
+  const dir = mkdtempSync(join(tmpdir(), "std-"));
+  try {
+    const root = pathToFileURL(`${dir}/`);
+    assert.throws(() => readStandardFiles(root), "nothing there");
+    mkdirSync(join(dir, "docs/standards/modules"), { recursive: true });
+    const put = (f, t = "x\n") => writeFileSync(join(dir, "docs/standards", f), t);
+    put("index.md"); put("modules/F1.md"); put("modules/F2.md"); put("modules/F3.md");
+    assert.throws(() => readStandardFiles(root), /standard-files-incomplete/, "only the floor");
+    put("modules/SM-01.md"); put("modules/notes.txt");
+    assert.equal(Object.keys(readStandardFiles(root)).length, 5);
+    put("modules/SM-01.md", "");
+    assert.throws(() => readStandardFiles(root), /standard-file-empty/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("rule 23: the status lists the step last", () => {
+  const row = (key) => ({ key, provider: "github", kind: "x", status: "done", attempts: 1, lastError: null, updatedAt: new Date(0) });
+  assert.deepEqual(stepViews([row("github/project_files"), row("backup_schedule/nightly"), row("github/core")]).map((v) => v.key), ["github/core", "backup_schedule/nightly", "github/project_files"]);
+});
