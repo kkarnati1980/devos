@@ -4,7 +4,6 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { createDb } from "@devos/db";
-import * as provision from "@devos/provision";
 import { PrismaAnalystRunRows, PrismaAnalystRunSweeper, analystEnvelope } from "../dist/analyst-runner.js";
 import { SELECTION_TITLE } from "../dist/selection-calls.js";
 import { PrismaSelectionRows, SELECTION_STEP } from "../dist/selection-runtime.js";
@@ -40,13 +39,12 @@ test("AT-c20: due is a live project that is building, with the commit of its app
   assert.deepEqual([await rows.isArchived(p.id), await rows.isArchived(not[1].id), await rows.isArchived(not[2].id)], [false, false, true]);
 });
 
-test("AT-c20: the journal's own writes end it, done or failed", async () => {
-  const store = new provision.PrismaStore(db, { databaseUrl: url });
-  const [a, b] = [await project(), await project()];
-  await store.markDone(a.id, SELECTION_STEP, HEAD);
-  await store.markFailed(b.id, SELECTION_STEP, "selection_budget");
-  assert.deepEqual([await isDue(a), await isDue(b)], [false, false]);
-  assert.deepEqual([(await store.getStep(a.id, SELECTION_STEP.key)).externalId, (await store.getStep(b.id, SELECTION_STEP.key)).lastError], [HEAD, "selection_budget"]);
+test("AT-c20: a journal row ends it, done or failed", async () => {
+  for (const data of [{ status: "done", externalId: HEAD }, { status: "failed", lastError: "selection_budget" }]) {
+    const p = await project();
+    await db.provisionStep.create({ data: { projectId: p.id, ...SELECTION_STEP, ...data } });
+    assert.equal(await isDue(p), false);
+  }
 });
 
 test("AT-c20: what counts is this project's selection runs, also one that was paid without usage and followed by a restart", async () => {
@@ -72,7 +70,8 @@ test("AT-c20: a call cut off by a restart keeps its project waiting until the sw
   await db.run.update({ where: { id: run }, data: { status: "running", startedAt: new Date(Date.now() - 60 * 60_000) } });
   await db.budgetReservation.create({ data: { projectId: p.id, runId: run, provider: "anthropic", reservedUsd: "0.12", reservedTokens: 200_000 } });
   assert.equal(await isDue(p), false);
-  assert.ok((await new PrismaAnalystRunSweeper(db, 5000).staleRunIds(1000)).includes(run));
-  await runRows.finishTask(run, false);
+  const sweeper = new PrismaAnalystRunSweeper(db, 5000);
+  assert.ok((await sweeper.staleRunIds(1000)).includes(run));
+  assert.equal(await sweeper.closeStale(run), true);
   assert.deepEqual([await isDue(p), (await rows.source(p.id)).spentMicro], [true, 120_000]);
 });

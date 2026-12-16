@@ -188,6 +188,8 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
     commit: (p, file) => store.withProjectLock(p.id, async () => {
       const decision = await notArchived(rows, p.id, policyAuthorizer(w.policy, p.id))("provision.github.project_files", `project:${p.id}`);
       if (decision !== "allow") throw new Error("selection-commit-refused");
+      // Paused while the last call ran: not a skip, so the paid answer is kept, and committed once it is resumed.
+      if (!(await rows.source(p.id))) throw new Error("selection-project-waits");
       // With the standard's files, so the repo holds the catalogue this selection was made from, also after a deploy of DevOS.
       const { commit } = await mod.commitProjectFiles(new mod.CoreRepo(gh.http, owner, `devos-${p.slug}`), { ...standards, [SELECTION_FILE]: file }, "DevOS: build standard selection", () => store.assertLockHeld(p.id));
       await journal(p.id, "done", () => store.markDone(p.id, SELECTION_STEP, commit));

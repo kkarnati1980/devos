@@ -40,7 +40,7 @@ async function setup(over = {}) {
   const s = { asked: [], notices: [], logs: [], archived: false, live: true, spentMicro: 0, decided: [], outcome: "allow", journal: new provision.MemoryStore(), fake: fakeProviders(), runs: new runEngineModule.MemoryRunStore() };
   const socket = join(top, `${n++}.sock`);
   const never = async () => { throw new Error("not asked"); };
-  const server = createReviewServer({ runners: { review: never, tieBreak: never, challenge: async (req) => { s.asked.push("codex"); s.head = req.head; return { usage: CODEX, text: JSON.stringify({ sha: req.head, items: [] }) }; } } });
+  const server = createReviewServer({ runners: { review: never, tieBreak: never, challenge: async (req) => { s.asked.push("codex"); s.head = req.head; s.onCodex?.(); return { usage: CODEX, text: JSON.stringify({ sha: req.head, items: [] }) }; } } });
   servers.push(server);
   if (!over.down) await new Promise((r) => server.listen(socket, r));
   s.git = () => s.fake.gitOf(REPO);
@@ -132,6 +132,20 @@ test("AT-c20: a project archived or paused between two calls pays for no more; o
   t.archived = true;
   await t.job.tick();
   assert.deepEqual([t.asked.length, t.logs, await t.step(), t.git().main, t.notices], [2, ["selection-skipped"], null, before, []]);
+});
+
+test("AT-c20: a project paused during the last call gets no commit; once resumed it gets it without a new call", async () => {
+  const s = await setup();
+  const before = s.git().main;
+  s.onCodex = () => { s.live = false; };
+  await s.job.tick();
+  assert.deepEqual([s.asked.length, s.logs, await s.step(), s.git().main, s.notices], [2, ["selection-failed"], null, before, []]);
+  s.live = true;
+  const now = Date.now;
+  const at = now() + 6 * 60_000;
+  Date.now = () => at;
+  try { assert.equal(await s.job.tick(), 1, s.logs.join()); } finally { Date.now = now; }
+  assert.deepEqual([s.asked.length, (await s.step()).status, s.notices.length], [2, "done", 1]);
 });
 
 test("AT-c20: a refused commit leaves no journal row and is made later without a new call; a lost reply to the journal is not a failure", async () => {
