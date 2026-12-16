@@ -1,6 +1,6 @@
 // S6-c2-b-3a (docs/modules/S6.md, decision 19): the scan service's start-up. A function of its paths, so the test starts
 // what the service starts. It starts whole or not at all; what only a build needs is proved before each build instead.
-import { accessSync, chmodSync, constants, lstatSync, mkdirSync, readFileSync } from "node:fs";
+import { accessSync, chmodSync, chownSync, constants, lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { open, statfs } from "node:fs/promises";
 import type { Server } from "node:net";
 import { tmpdir } from "node:os";
@@ -9,6 +9,7 @@ import { listenPrivate, sweepBindDirs } from "@devos/sandbox";
 import type { Remote } from "./clone.js";
 import { bridgeGuarded, dockerEnv, groupLimited, SLICE } from "./host-proof.js";
 import { imageBuilder } from "./image-build.js";
+import { asUser, MAIN, type ScanUser } from "./scan-process.js";
 import { createScanServer, OFFLINE, type ScanServiceOptions } from "./scan-service.js";
 import { run } from "./source-scan.js";
 
@@ -18,6 +19,8 @@ export interface ScanConfig {
   socket: string;
   /** The service's own folder, its `TMPDIR` too. */
   root: string;
+  /** The account of the scans that need no Docker: one of their own, in no other group. */
+  user: ScanUser;
   github: { owner: string; tokenFile: string };
 }
 export interface StartPaths {
@@ -27,7 +30,7 @@ export interface StartPaths {
   gitleaks: string;
 }
 /** Tests only: how the outside world is reached. */
-export interface StartOverrides { service?: Partial<ScanServiceOptions>; docker?: string; iptables?: readonly string[]; cgroups?: string; offline?: readonly string[]; free?: number }
+export interface StartOverrides { service?: Partial<ScanServiceOptions>; docker?: string; iptables?: readonly string[]; cgroups?: string; offline?: readonly string[]; free?: number; /** The start is not root, so it cannot give the scans another account. */ unprivileged?: boolean }
 export type Log = (line: Record<string, unknown>) => void;
 
 /** Why the service did not start: a fixed word, never a path's content. */
@@ -48,10 +51,11 @@ export function parseScanConfig(text: string): ScanConfig {
   const exact = (v: unknown, keys: string): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v) && Object.keys(v).sort().join() === keys;
   const path = (v: unknown): v is string => typeof v === "string" && v.length <= 200 && PATH.test(v);
   const c: unknown = JSON.parse(text);
-  if (!exact(c, "github,root,socket") || !path(c.socket) || !path(c.root)) throw new Error("config");
-  const g = c.github;
+  if (!exact(c, "github,root,socket,user") || !path(c.socket) || !path(c.root)) throw new Error("config");
+  const g = c.github, u = c.user, id = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) > 0 && (v as number) < 2 ** 31;
+  if (!exact(u, "gid,uid") || !id(u.uid) || !id(u.gid)) throw new Error("config");
   if (!exact(g, "owner,tokenFile") || !path(g.tokenFile) || typeof g.owner !== "string" || !OWNER.test(g.owner)) throw new Error("config");
-  return { socket: c.socket, root: c.root, github: { owner: g.owner, tokenFile: g.tokenFile } };
+  return { socket: c.socket, root: c.root, user: { uid: u.uid, gid: u.gid }, github: { owner: g.owner, tokenFile: g.tokenFile } };
 }
 
 /** The token from its file: a regular file (no link) of the service's own user, closed to others. Read at each use, so a new one applies at once. */
@@ -75,11 +79,12 @@ export async function githubRemote(g: ScanConfig["github"], project: string): Pr
   };
 }
 
-/** Makes `dir` if it is missing (never its parent), proves it a real directory of this user, and sets its mode. */
-function ownDir(dir: string, mode: number): void {
+/** Makes `dir` if it is missing (never its parent), proves it a real directory of this user, and sets its group and mode. */
+function ownDir(dir: string, mode: number, gid = -1): void {
   try { mkdirSync(dir, { mode: 0o700 }); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
   const st = lstatSync(dir);
   if (!st.isDirectory() || st.uid !== process.getuid?.()) throw new Error("not ours");
+  chownSync(dir, -1, gid);
   chmodSync(dir, mode);
 }
 
@@ -109,6 +114,7 @@ export async function startScanService(paths: StartPaths, log: Log, over: StartO
   const step = async <T>(reason: string, fn: () => T | Promise<T>): Promise<T> => { try { return await fn(); } catch { throw new StartError(reason); } };
   const docker = over.docker ?? "docker", free = over.free ?? FREE, offline = over.offline ?? OFFLINE;
   const c = await step("config", () => parseScanConfig(readFileSync(paths.config, "utf8")));
+  const as = over.unprivileged === true ? [] : asUser(c.user);
   await step("token", () => readToken(c.github.tokenFile));
   const at = (p: string): string => join(paths.house, p);
   const files: ScanServiceOptions["files"] = {
@@ -117,14 +123,19 @@ export async function startScanService(paths: StartPaths, log: Log, over: StartO
     licenceCheck: at("scripts/security/licence-check.mjs"), licencePolicy: at("docs/security/licence-policy.json"),
   };
   await step("files", () => { for (const f of Object.values(files)) accessSync(f, f === files.gitleaks ? constants.X_OK : constants.R_OK); });
-  // The clones hold the apps' code, so nobody else enters.
-  await step("root", () => ownDir(c.root, 0o700));
+  // The clones hold the apps' code: only the scans' account enters, and it cannot list what is there.
+  await step("root", () => ownDir(c.root, 0o710, c.user.gid));
   await step("tmpdir", async () => {
     if (tmpdir() !== c.root) throw new Error("elsewhere");
     const s = await statfs(c.root);
     if (IN_MEMORY.includes(s.type) || s.blocks * s.bsize < free) throw new Error("too small");
   });
-  await step("offline", async () => { if ((await run(offline[0]!, [...offline.slice(1), "true"], { timeoutMs: DOCKER_MS })).code !== 0) throw new Error("offline"); });
+  // As each scan starts: without a network, as the scans' account, which reads all that a scan reads and has no Docker. The token is closed to it already.
+  await step("offline", async () => {
+    const proof = over.unprivileged === true ? 'exec "$0" --version' : 'sock=$1; shift; [ ! -w "$sock" ] && for f; do [ -r "$f" ] || exit 1; done && exec "$0" --version';
+    const [cmd, ...args] = [...offline, ...as, "sh", "-c", proof, process.execPath, (process.env.DOCKER_HOST ?? "unix:///var/run/docker.sock").replace(/^unix:\/\//, ""), MAIN, ...Object.values(files)] as [string, ...string[]];
+    if ((await run(cmd, args, { timeoutMs: DOCKER_MS })).code !== 0) throw new Error("offline");
+  });
   // Docker's folder is asked of Docker, so the disk that is watched is the one that fills.
   const dockerRoot = await step("docker", async () => {
     const r = await run(docker, ["info", "--format", "{{.DockerRootDir}}"], { timeoutMs: DOCKER_MS, env: dockerEnv() }), dir = r.out.toString("utf8").trim();
@@ -143,7 +154,7 @@ export async function startScanService(paths: StartPaths, log: Log, over: StartO
     return network && limits;
   };
   const server = await step("service", () => createScanServer({
-    root: c.root, files, log, remoteOf: (project) => githubRemote(c.github, project),
+    root: c.root, files, log, ...(over.unprivileged === true ? {} : { user: c.user }), remoteOf: (project) => githubRemote(c.github, project),
     build: imageBuilder({ guarded, cgroup: SLICE, disk: { path: dockerRoot, free }, docker }),
     ...over.service,
   }));

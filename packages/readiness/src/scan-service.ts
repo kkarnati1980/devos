@@ -1,13 +1,13 @@
 // S6-c2-b-1 (docs/modules/S6.md, decision 17): the host's scan service. It makes the clone, runs the asked scans one
 // after the other and keeps the answer until it is asked for. It stores nothing and holds none of DevOS's keys but the
 // one that reads the repos, which only git sees.
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { chmod, chown, mkdtemp, readdir, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:net";
 import { join } from "node:path";
 import { cloneCommits, type CloneOptions, type Remote } from "./clone.js";
 import type { DependencyTools } from "./change-scan.js";
 import { provenBy, ReadinessError } from "./index.js";
-import { runScan } from "./scan-process.js";
+import { runScan, type ScanUser } from "./scan-process.js";
 import { MAX_ANSWER, MAX_REQUEST, parseScanRequest, scanned, type OutageCause, type ScanAnswer, type ScanRequest, type ScansDone } from "./scan-request.js";
 import { MAX_FINDINGS, type Finding, type ScanResult, type SourceInput } from "./source-scan.js";
 
@@ -22,6 +22,8 @@ export interface ScanServiceOptions {
   build: (src: SourceInput) => Promise<BuiltImage | null>;
   /** Paths of DevOS's own programs, rules and template; never files of an app. */
   files: Pick<DependencyTools, "depsCheck" | "licenceCheck" | "licencePolicy"> & { gitleaks: string; floorCheck: string; migrationsCheck: string; template: string };
+  /** The account of every scan that needs no Docker. The caller lets its group enter `root`. */
+  user?: ScanUser;
   /** For tests: the docker and npm programs, and the program that takes the network away. */
   programs?: { docker?: string; npm?: string; offline?: readonly string[] };
   /** Ids and fixed words only. */
@@ -51,7 +53,8 @@ export async function createScanServer(o: ScanServiceOptions): Promise<Server> {
   const log = (line: Record<string, unknown>): void => { try { o.log?.(line); } catch { /* a log never changes an answer */ } };
   const left = await sweep(o.root);
   if (left > 0) log({ event: "scan-sweep-left", count: left });
-  const within = o.programs?.offline ?? OFFLINE;
+  const user = o.user === undefined ? {} : { user: o.user };
+  const alone = { within: o.programs?.offline ?? OFFLINE, ...user };
   const { gitleaks, floorCheck, migrationsCheck, template, ...deps } = o.files;
 
   async function scans(req: ScanRequest, home: string, at: (step: OutageCause) => void): Promise<ScansDone> {
@@ -64,22 +67,22 @@ export async function createScanServer(o: ScanServiceOptions): Promise<Server> {
     at("clone");
     const src: SourceInput = { repo: join(home, "repo.git"), sha: req.sha };
     await cloneCommits(src.repo, await o.remoteOf(req.project), req.since === null ? [req.sha] : [req.sha, req.since], o.clone);
-    if (wanted.has("F1-1")) { at("secrets"); add(await runScan({ scan: "secrets", src, gitleaks }, { within })); }
+    if (wanted.has("F1-1")) { at("secrets"); add(await runScan({ scan: "secrets", src, gitleaks }, alone)); }
     if (wanted.has("F2-1") || wanted.has("F1-4")) {
       at("floor");
-      const r = await runScan({ scan: "floor", src, floorCheck }, { within });
+      const r = await runScan({ scan: "floor", src, floorCheck }, alone);
       add(r.clients); add(r.browser);
     }
-    if (tested.length > 0) { at("tests"); done.tests = await runScan({ scan: "tests", src, template, checks: tested }, { within }); }
+    if (tested.length > 0) { at("tests"); done.tests = await runScan({ scan: "tests", src, template, checks: tested }, alone); }
     if (wanted.has("SM-06-L2")) {
       at("migrations");
-      const r = await runScan({ scan: "migrations", src, since: req.since, migrationsCheck }, { within });
+      const r = await runScan({ scan: "migrations", src, since: req.since, migrationsCheck }, alone);
       add(r);
       done.contracts = r.contracts.slice(0, MAX_FINDINGS).map(short);
     }
     if (wanted.has("SM-14-L1") || wanted.has("SM-14-F1")) {
       at("dependencies");
-      const r = await runScan({ scan: "dependencies", src, tools: { ...deps, approved: req.approved, ...(o.programs?.npm === undefined ? {} : { npm: o.programs.npm }) } });
+      const r = await runScan({ scan: "dependencies", src, tools: { ...deps, approved: req.approved, ...(o.programs?.npm === undefined ? {} : { npm: o.programs.npm }) } }, user);
       add(r.audit); add(r.licences);
       if (wanted.has("SM-14-F1")) done.licences = r.licences.report;
     }
@@ -105,6 +108,8 @@ export async function createScanServer(o: ScanServiceOptions): Promise<Server> {
     let answer: ScanAnswer;
     try {
       home = await mkdtemp(join(o.root, "s6-job-"));
+      // The scans read the clone and can change nothing in it.
+      if (o.user !== undefined) { await chown(home, -1, o.user.gid); await chmod(home, 0o750); }
       answer = await scans(req, home, (step) => { cause = step; });
       if (Buffer.byteLength(JSON.stringify(answer)) >= MAX_ANSWER) answer = { state: "outage", cause: cause = "too_large" };
     } catch (e) {

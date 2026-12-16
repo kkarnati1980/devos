@@ -1,7 +1,7 @@
 // S6-c1 (docs/modules/S6.md, decision 15): each scan in a process group of its own, with limits that the kernel holds.
 // What an app's repo or image holds can then use up neither DevOS's memory nor its disk, nor keep its event loop busy.
 import { spawn } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { chownSync, mkdtempSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,7 +27,13 @@ export interface ProcessLimits {
   timeoutMs?: number;
   /** A program, with its arguments, that starts the scan's command in its place: c2-b takes the network away with it. */
   within?: readonly string[];
+  /** The account that the scan runs as, after `within`. Without it the scan has the service's own rights. */
+  user?: ScanUser;
 }
+export interface ScanUser { uid: number; gid: number }
+
+/** Starts a program as `user` with no other group and no way back, so it reaches neither Docker's socket nor the service's files. */
+export const asUser = ({ uid, gid }: ScanUser): string[] => ["setpriv", `--reuid=${uid}`, `--regid=${gid}`, "--clear-groups", "--inh-caps=-all", "--no-new-privs", "--"];
 
 /** Each program of a scan has it for itself, and a scan runs one program at a time beside its own. */
 export const MAX_MEMORY = 2 * 1024 ** 3;
@@ -36,17 +42,18 @@ const TIMEOUT_MS = 30 * 60_000;
 const MAX_RESULT = 64 * 1024 * 1024;
 /** All that a scan sees of DevOS's environment: where programs and Docker are, and how the registry is reached. */
 const PASSED = ["PATH", "DOCKER_HOST", "HTTPS_PROXY", "NO_PROXY", "NODE_USE_ENV_PROXY", "NODE_EXTRA_CA_CERTS"];
-const MAIN = fileURLToPath(new URL("./scan-main.js", import.meta.url));
+export const MAIN = fileURLToPath(new URL("./scan-main.js", import.meta.url));
 
 /** Runs one scan. A scan that a limit or the deadline ended gives no result: `scan_failed`, like any scan that did not finish. */
-export async function runScan<J extends ScanJob>(job: J, { memory = MAX_MEMORY, timeoutMs = TIMEOUT_MS, within = [] }: ProcessLimits = {}): Promise<ScanResults[J["scan"]]> {
+export async function runScan<J extends ScanJob>(job: J, { memory = MAX_MEMORY, timeoutMs = TIMEOUT_MS, within = [], user }: ProcessLimits = {}): Promise<ScanResults[J["scan"]]> {
   // The scan's own folder: a scan that is killed cannot tidy up after itself.
   const dir = mkdtempSync(join(tmpdir(), "s6-scan-"));
   try {
+    if (user !== undefined) chownSync(dir, user.uid, user.gid);
     const env = { ...Object.fromEntries(PASSED.filter((n) => process.env[n] !== undefined).map((n) => [n, process.env[n]])), TMPDIR: dir, HOME: dir };
     const said = await new Promise<Buffer>((resolve, reject) => {
       const [sh, rest] = limited(process.execPath, [MAIN], { memory: Math.min(memory, MAX_MEMORY), file: MAX_IMAGE });
-      const [cmd, ...args] = [...within, sh, ...rest] as [string, ...string[]];
+      const [cmd, ...args] = [...within, ...(user === undefined ? [] : asUser(user)), sh, ...rest] as [string, ...string[]];
       // `detached`: the group is the scan and all that it starts, so nothing of it outlives the scan.
       const child = spawn(cmd, args, { env, cwd: dir, detached: true, stdio: ["pipe", "pipe", "ignore"] });
       const end = (): void => { if (child.pid !== undefined) try { process.kill(-child.pid, "SIGKILL"); } catch { /* the group is gone */ } };
