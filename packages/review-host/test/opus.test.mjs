@@ -98,6 +98,7 @@ test("the prompt: instructions first, both sides as JSON, a code found in no bod
   const block = p.split(`BEGIN REVIEW DATA ${code2} disputes\n`)[1].split(`\nEND REVIEW DATA ${code2} disputes`)[0];
   assert.deepEqual(JSON.parse(block).map((d) => [d.finding, d.builder_reason]), [["F1", evil], ["F3", "the route checks it"]]);
   for (const g of ["", "no section", `${guidelines}\n\n## Other\n\ntext`]) assert.throws(() => tieBreakPrompt(REQ, { contract: "# M1", diff: "+x" }, g), (e) => e.why === "prompt_refused");
+  for (const big of [{ contract: "c".repeat(200_001), diff: "+x" }, { contract: "# M1", diff: "d".repeat(2_000_001) }]) assert.throws(() => tieBreakPrompt(REQ, big, guidelines), (e) => e.why === "prompt_refused");
   assert.throws(() => tieBreakPrompt(REQ, { contract: "# M1", diff }, guidelines, () => code1), (e) => e.why === "prompt_refused");
 });
 
