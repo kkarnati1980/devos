@@ -67,6 +67,12 @@ const LIVE = { stage: { in: [...SELECTION_STAGES] }, pausedAt: null, archivedAt:
 const READY = { status: "approved", commitSha: { not: null }, content: { not: null } } as const;
 const OURS = { title: { startsWith: SELECTION_TITLE } } as const;
 
+/** What every selection run of the project has cost (rule 24), in micro-dollars. */
+export async function spentMicro(tx: any, projectId: string): Promise<number> {
+  const sum: { _sum: { usd: unknown } } = await tx.costEntry.aggregate({ where: { projectId, run: { task: OURS } }, _sum: { usd: true } });
+  return Math.round(Number(sum._sum.usd ?? 0) * 1e6);
+}
+
 /** Each call is one bounded transaction (ADR-0011 §9). */
 export class PrismaSelectionRows implements SelectionRows {
   constructor(private readonly db: Db, private readonly timeoutMs: number) {}
@@ -97,11 +103,10 @@ export class PrismaSelectionRows implements SelectionRows {
       if (!(await tx.project.findFirst({ where: { id: projectId, ...LIVE }, select: { id: true } }))) return null;
       const doc: { content: string; commitSha: string } | null = await tx.requirementsDoc.findFirst({ where: { projectId, ...READY }, select: { content: true, commitSha: true } });
       if (!doc) return null;
-      const sum: { _sum: { usd: unknown } } = await tx.costEntry.aggregate({ where: { projectId, run: { task: OURS } }, _sum: { usd: true } });
       const row: { status: unknown; externalId: string | null } | null = await tx.provisionStep.findUnique({ where: { projectId_key: { projectId, key: SELECTION_STEP.key } }, select: { status: true, externalId: true } });
       const asked = row ? await lastOverride(tx, projectId) : null;
       return {
-        requirements: doc.content, head: doc.commitSha, spentMicro: Math.round(Number(sum._sum.usd ?? 0) * 1e6), last: row?.externalId ?? null,
+        requirements: doc.content, head: doc.commitSha, spentMicro: await spentMicro(tx, projectId), last: row?.externalId ?? null,
         kk: asked && String(row?.status) === "pending" ? asked.instructions : [], capMicro: asked?.capUsd == null ? null : Math.round(asked.capUsd * 1e6),
       };
     });

@@ -1,9 +1,10 @@
 // S5-c3-a (docs/modules/S5.md, rule 26): KK's override of a project's build-rule selection. POST only asks for the run:
 // his words go into the audit trail and the journal row goes back to `pending`, in one transaction. The job does the rest.
-import { Body, Controller, HttpCode, Inject, Param, Post } from "@nestjs/common";
+import { Body, Controller, Get, HttpCode, Inject, Param, Post } from "@nestjs/common";
 import { httpError } from "./auth.js";
+import { errorCode } from "./provision-routes.js";
 import { looksSecret } from "./notify.js";
-import { OVERRIDE_ACTION, SELECTION_STAGES, SELECTION_STEP, lastOverride, type Override } from "./selection-runtime.js";
+import { OVERRIDE_ACTION, SELECTION_STAGES, SELECTION_STEP, lastOverride, spentMicro, type Override } from "./selection-runtime.js";
 import type { KkInstruction } from "./selector-port.js";
 import { writeAudit } from "./settings.js";
 
@@ -12,18 +13,21 @@ export const SELECTION = Symbol("devos:selection");
 export const CAP_MIN = 0.5;
 export const CAP_MAX = 5;
 const REASON_MAX = 500;
+const SLUG = /^[a-z0-9-]{2,40}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+/** What the project page shows. `status` is null before the first run has ended; `code` is the fixed code of a failed one. */
+export interface SelectionState { projectId: string; status: "pending" | "done" | "failed" | null; code: string | null; capUsd: number; spentUsd: number }
 export type OverrideResult = "queued" | "not-found" | "not-building" | "not-chosen-yet" | "pending";
 export interface SelectionServices {
   /** Null when the job is off. */
-  store: { request(projectId: string, o: Override): Promise<OverrideResult> } | null;
-  /** The modules KK may name: the catalogue without the floor, which is always on. */
-  modules: ReadonlySet<string>;
+  store: { request(projectId: string, o: Override): Promise<OverrideResult>; state(slug: string): Promise<SelectionState | null> } | null;
+  /** The modules KK may name, with their plain names: the catalogue without the floor, which is always on. */
+  modules: ReadonlyMap<string, string>;
 }
 
 /** The body, or the fixed code of what is wrong with it. */
-export function parseOverride(body: unknown, modules: ReadonlySet<string>): Override | string {
+export function parseOverride(body: unknown, modules: { has(id: string): boolean; size: number }): Override | string {
   const record = (v: unknown, keys: readonly string[]): Record<string, unknown> | null =>
     typeof v === "object" && v !== null && !Array.isArray(v) && Object.keys(v).every((k) => keys.includes(k)) ? (v as Record<string, unknown>) : null;
   const b = record(body, ["instructions", "capUsd"]);
@@ -49,6 +53,16 @@ export function parseOverride(body: unknown, modules: ReadonlySet<string>): Over
 export class SelectionController {
   constructor(@Inject(SELECTION) private readonly svc: SelectionServices) {}
 
+  /** S5-c3-b: the project page's panel. A job that is off is an ordinary answer, as for the Linear links. */
+  @Get("by-slug/:slug/selection")
+  async state(@Param("slug") slug: string) {
+    if (!SLUG.test(slug)) throw httpError(400, "invalid:slug");
+    if (!this.svc.store) return { enabled: false };
+    const s = await this.svc.store.state(slug).catch(() => { throw httpError(503, "selection-store-failed"); });
+    if (!s) throw httpError(404, "project-not-found");
+    return { enabled: true, ...s, capMaxUsd: CAP_MAX, modules: [...this.svc.modules].map(([id, name]) => ({ id, name })) };
+  }
+
   @Post(":id/selection")
   @HttpCode(202)
   async override(@Param("id") id: string, @Body() body: unknown) {
@@ -65,6 +79,17 @@ export class SelectionController {
 
 export class PrismaSelectionOverrides {
   constructor(private readonly db: { $transaction<T>(fn: (tx: any) => Promise<T>, o?: { timeout?: number; maxWait?: number }): Promise<T> }, private readonly timeoutMs: number) {}
+
+  state(slug: string): Promise<SelectionState | null> {
+    return this.db.$transaction(async (tx: any) => {
+      await tx.$queryRaw`SELECT set_config('statement_timeout', ${String(Math.floor(this.timeoutMs))}, true) AS statement_timeout`;
+      const p: { id: string } | null = await tx.project.findUnique({ where: { slug }, select: { id: true } });
+      if (!p) return null;
+      const row: { status: unknown; lastError: string | null } | null = await tx.provisionStep.findUnique({ where: { projectId_key: { projectId: p.id, key: SELECTION_STEP.key } }, select: { status: true, lastError: true } });
+      const last = await lastOverride(tx, p.id);
+      return { projectId: p.id, status: row ? (String(row.status) as "done") : null, code: row ? errorCode(row.lastError) : null, capUsd: last?.capUsd ?? CAP_MIN, spentUsd: (await spentMicro(tx, p.id)) / 1e6 };
+    }, { timeout: this.timeoutMs, maxWait: this.timeoutMs });
+  }
 
   async request(projectId: string, o: Override): Promise<OverrideResult> {
     return this.db.$transaction(async (tx: any) => {

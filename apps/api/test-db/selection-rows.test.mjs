@@ -128,3 +128,14 @@ test("AT-c24: two requests at the same moment: one is queued", async () => {
   assert.deepEqual(r.sort(), ["pending", "queued"]);
   assert.equal(await audits(p), 1);
 });
+
+test("AT-c25: the panel's state: nothing before the first run has ended, then its status, the cap in force and what was spent", async () => {
+  const p = await project();
+  assert.equal(await overrides.state(`missing-${randomBytes(3).toString("hex")}`), null);
+  assert.deepEqual(await overrides.state(p.slug), { projectId: p.id, status: null, code: null, capUsd: 0.5, spentUsd: 0 });
+  await cost(p, await call(p), "0.47");
+  await step(p, { status: "failed", lastError: "selection_budget" });
+  assert.deepEqual(await overrides.state(p.slug), { projectId: p.id, status: "failed", code: "selection_budget", capUsd: 0.5, spentUsd: 0.47 });
+  await overrides.request(p.id, { instructions: [], capUsd: 1.25 });
+  assert.deepEqual(await overrides.state(p.slug), { projectId: p.id, status: "pending", code: null, capUsd: 1.25, spentUsd: 0.47 });
+});

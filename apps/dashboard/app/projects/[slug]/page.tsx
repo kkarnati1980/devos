@@ -7,6 +7,7 @@ import { parseApiOrigin } from "../../../lib/headers.mjs";
 import { PreflightPanel } from "./preflight-panel";
 import { ProvisioningPanel } from "./provisioning/provisioning-panel";
 import { BatchesPanel } from "./batches-panel";
+import { SelectionPanel } from "./selection-panel";
 import { RemovePanel } from "./remove/remove-panel";
 import { LinearPanel } from "./linear-panel";
 
@@ -91,6 +92,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ slug: 
       {apiOrigin ? <BatchesPanel apiOrigin={apiOrigin} slug={project.slug} /> : null}
 
       {apiOrigin ? <ProvisioningPanel apiOrigin={apiOrigin} slug={project.slug} /> : null}
+      {apiOrigin ? <SelectionPanel apiOrigin={apiOrigin} slug={project.slug} /> : null}
       {apiOrigin ? <RemovePanel apiOrigin={apiOrigin} slug={project.slug} /> : null}
 
       <ReadinessPanel scope={project.slug} />
@@ -113,6 +115,7 @@ function ApiProjectPage({ apiOrigin, slug }: { apiOrigin: string; slug: string }
       <PreflightPanel apiOrigin={apiOrigin} slug={slug} />
       <BatchesPanel apiOrigin={apiOrigin} slug={slug} />
       <ProvisioningPanel apiOrigin={apiOrigin} slug={slug} />
+      <SelectionPanel apiOrigin={apiOrigin} slug={slug} />
       <RemovePanel apiOrigin={apiOrigin} slug={slug} />
       <ReadinessPanel scope={slug} />
     </>

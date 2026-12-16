@@ -15,6 +15,7 @@ const ENV = { DEVOS_KK_LOGIN: KK, DEVOS_SESSION_KEY: "test-only-session-key-0123
 const P = "4b7d1c1e-2f6a-4a8e-9d55-0c1f2a3b4c5d";
 const ADD = { module: "SM-10", do: "add", level: "lite", reason: "KK wants flags." };
 const DROP = { module: "SM-13", do: "drop", reason: "KK: not here." };
+const STATE = { projectId: P, status: "failed", code: "selection_budget", capUsd: 0.5, spentUsd: 0.47 };
 const apps = [];
 after(async () => { for (const a of apps) await a.close(); });
 
@@ -30,9 +31,11 @@ async function start(selection) {
   await app.listen(0, "127.0.0.1");
   const base = `http://127.0.0.1:${app.getHttpServer().address().port}`;
   const headers = await signIn(base);
-  return (body, over = {}, id = P) => fetch(`${base}/projects/${id}/selection`, { method: "POST", headers: { ...headers, "content-type": "application/json", ...over }, body: JSON.stringify(body) }).then(async (r) => [r.status, await r.json()]);
+  const post = (body, over = {}, id = P) => fetch(`${base}/projects/${id}/selection`, { method: "POST", headers: { ...headers, "content-type": "application/json", ...over }, body: JSON.stringify(body) }).then(async (r) => [r.status, await r.json()]);
+  post.get = (slug, h = { cookie: headers.cookie }) => fetch(`${base}/projects/by-slug/${slug}/selection`, { headers: h }).then(async (r) => [r.status, await r.json()]);
+  return post;
 }
-const services = (result = "queued") => { const asked = []; return { asked, modules: new Set(["SM-10", "SM-13"]), store: { request: async (id, o) => { asked.push([id, o]); if (result instanceof Error) throw result; return result; } } }; };
+const services = (result = "queued") => { const asked = []; return { asked, modules: new Map([["SM-10", "Feature flags"], ["SM-13", "Search"]]), store: { state: async (slug) => (slug === "shop" ? STATE : null), request: async (id, o) => { asked.push([id, o]); if (result instanceof Error) throw result; return result; } } }; };
 const codeOf = ([status, body]) => [status, body.code ?? body.error ?? body.message];
 
 test("AT-c23: KK's words reach the store as he gave them; without his session or the CSRF token nothing does", async () => {
@@ -72,4 +75,13 @@ test("AT-c23: the API document has the route's bounds", () => {
   const p = doc.paths["/projects/{id}/selection"].post.requestBody.content["application/json"].schema.properties;
   assert.deepEqual([p.capUsd.minimum, p.capUsd.maximum], [CAP_MIN, CAP_MAX]);
   assert.ok(["SM-01", "SM-C3"].every((m) => new RegExp(p.instructions.items.properties.module.pattern).test(m)));
+});
+
+test("AT-c25: the panel's state needs KK's session; a job that is off is an ordinary answer", async () => {
+  const { get } = await start(services());
+  assert.deepEqual(await get("shop"), [200, { enabled: true, ...STATE, capMaxUsd: CAP_MAX, modules: [{ id: "SM-10", name: "Feature flags" }, { id: "SM-13", name: "Search" }] }]);
+  assert.equal((await get("shop", {}))[0], 401);
+  assert.deepEqual(codeOf(await get("other")), [404, "project-not-found"]);
+  assert.deepEqual(codeOf(await get("No_Slug")), [400, "invalid:slug"]);
+  assert.deepEqual(await (await start(undefined)).get("shop"), [200, { enabled: false }]);
 });
