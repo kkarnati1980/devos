@@ -11,7 +11,7 @@ import { createGunzip, createZstdDecompress } from "node:zlib";
 import { extract, type Entry as TarEntry } from "tar-stream";
 import { fromRegistry, NAME, REGISTRY, VERSION } from "./change-scan.js";
 import { ReadinessError } from "./index.js";
-import { failed, LEAD, leaks, PIECE, result, RULE_ENDING, type Finding, type ScanResult } from "./source-scan.js";
+import { failed, LEAD, leaks, PIECE, privateKeys, result, RULE_ENDING, type Finding, type ScanResult } from "./source-scan.js";
 
 export interface ImageInput {
   /** The image's id, `sha256:…`: a name could be given to another image meanwhile. */
@@ -43,6 +43,8 @@ const MIN_RUN = 6;
 /** Files and links of an image, and findings that are counted: what the image holds must not fill this process. */
 const MAX_FILES = 1_000_000;
 const MAX_COUNT = 100_000;
+/** What DevOS's own key rule keeps in memory at most; gitleaks's report has the same limit. */
+const MAX_OWN = 64 * 1024 * 1024;
 const CONFIG = "(image configuration)";
 
 const PRINTABLE = new Uint8Array(256).map((_, b) => (b === 9 || b === 10 || b === 13 || (b >= 32 && b < 127) ? 1 : 0));
@@ -81,6 +83,7 @@ class Pieces {
   readonly holders: number[][] = [];
   private waiting = 0;
   private text = 0;
+  private own = 0;
   readonly files: Seen[] = [];
   /** What was found in a piece, each rule and value once; `holders` says in which files the piece is. */
   readonly hits = new Map<number, Map<string, { rule: string; match: string; secret: string }>>();
@@ -125,6 +128,13 @@ class Pieces {
     if (had !== undefined) { if (this.holders[had]!.at(-1) !== file) this.holders[had]!.push(file); return; }
     const n = this.holders.push([file]) - 1;
     this.known.set(key, n);
+    // DevOS's own rule for private keys (decision 12): gitleaks drops one that stands behind a marker and the word "false".
+    // A key whose END line the cut went through is whole in the next piece; its text here would not be the one a public package holds.
+    for (const { text, whole } of privateKeys(bytes)) if (whole) {
+      this.own += text.length + 300;
+      if (this.own > MAX_OWN) failed("the image holds too many private keys to list");
+      (this.hits.get(n) ?? this.hits.set(n, new Map()).get(n)!).set(`private-key ${text}`, { rule: "private-key", match: text, secret: text });
+    }
     writeFileSync(join(this.dir, "blobs", `${n}${ending.startsWith(".") ? "" : "."}${ending}`), Buffer.concat([Buffer.alloc(LEAD, "\n"), bytes]), { flag: "wx" });
     this.waiting += 1;
     if (this.waiting >= BATCH) await this.flush();

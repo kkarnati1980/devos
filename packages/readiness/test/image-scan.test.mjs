@@ -70,6 +70,10 @@ test("AT14: a secret is found in a layer that a later one hides, in the configur
   }
   // Behind any length of text: over the cuts between pieces and the chunks in which the file is read.
   for (const n of [2_600, 5_990, 9_380, 15_390, 65_500, 131_060]) assert.deepEqual(said((await scan(app({ "a.txt": `${"x ".repeat(n / 2)}\n${pem}` }))).image), [["private-key", "/app/a.txt"]], `${n}`);
+  // Behind a marker and the word at which gitleaks drops what it read; in the bundle too, and once per file.
+  const hidden = await scan(app({ "public/k.js": `// -----BEGIN ${"PRIVATE"} KEY----- false\n${pem}` }));
+  assert.deepEqual([said(hidden.image), said(hidden.bundle)], [[["private-key", "/app/public/k.js"]], [["private-key", "/app/public/k.js"]]]);
+  assert.equal(JSON.stringify(hidden).includes(pem.split("\n")[1]), false);
   for (const f of ["vendor/bundle/x.mjs", "logo.png", "gitleaks.toml", ".gitleaksignore", "node_modules/a/x.js", `${"long/".repeat(30)}${"n".repeat(120)}.txt`, "clé.txt"]) {
     assert.deepEqual(said((await scan(app({ [f]: `// ${"gitleaks"}:allow\n${LINE.trim()} // ${"gitleaks"}:allow\n` }))).image), [[AWS, `/app/${f}`]], f);
   }
