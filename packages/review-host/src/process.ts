@@ -21,8 +21,8 @@ export interface ProcessResult { end: ProcessEnd; code: number | null; stdout: B
 
 /**
  * Runs one program to its end. It never throws and never reports the program's error text, which may hold anything. The
- * program leads its own process group, and the group is killed on every early end and after every exit, so nothing it
- * started outlives the call.
+ * program leads its own process group, and the group is killed on every early end and after every exit. Only a child that
+ * calls `setsid` outlives the call: the service's unit has to bound those.
  */
 export function runProcess(bin: string, args: readonly string[], o: ProcessOptions): Promise<ProcessResult> {
   const none = (end: ProcessEnd): ProcessResult => ({ end, code: null, stdout: Buffer.alloc(0) });
