@@ -391,6 +391,7 @@ model Project {
   approvalGrants     ApprovalGrant[]
   budgetReservations BudgetReservation[]
   notifications      Notification[]
+  testOutputs        TestOutput[]
 
   @@map("project")
 }
@@ -1374,4 +1375,17 @@ model RunnerWatchdogState {
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   @@map("runner_watchdog_state")
+}
+
+/// M3.3-c2-b-2b (docs/modules/M3.3.md, decision 18): what a test printed, redacted and capped. `id` is the sandbox run's.
+model TestOutput {
+  id        String   @id @db.Uuid
+  projectId String   @map("project_id") @db.Uuid
+  body      String
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Restrict)
+
+  @@index([projectId, createdAt])
+  @@map("test_output")
 }
