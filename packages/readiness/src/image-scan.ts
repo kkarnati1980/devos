@@ -23,7 +23,7 @@ export interface ImageInput {
   /** The deadline of each step (default 5 minutes). */
   timeoutMs?: number;
 }
-export interface ImageTools { gitleaks: string; /** For tests. */ docker?: string; fetch?: typeof fetch; /** Text that is read at most. */ maxText?: number; /** Bytes that one package's archive unpacks to at most. */ maxUnpacked?: number }
+export interface ImageTools { gitleaks: string; /** For tests. */ docker?: string; fetch?: typeof fetch; /** Text that is read at most. */ maxText?: number; /** Bytes that one package's archive unpacks to at most. */ maxUnpacked?: number; /** Bytes of one image that are written to the disk at most. */ maxImage?: number }
 /** F1-2 and F1-3. */
 export interface ImageScans { image: ScanResult; bundle: ScanResult }
 
@@ -38,6 +38,8 @@ const MAX_JSON = 16 * 1024 * 1024;
 const MAX_TARBALL = 256 * 1024 * 1024;
 /** A package that unpacks to more proves nothing. */
 const MAX_UNPACKED = 2 * 1024 * 1024 * 1024;
+/** What `docker save` may give for one image: it goes to the disk before it is read. */
+export const MAX_IMAGE = 4 * 1024 * 1024 * 1024;
 /** Shorter runs of printable bytes in a program hold no secret. */
 const MIN_RUN = 6;
 /** Files and links of an image, and findings that are counted: what the image holds must not fill this process. */
@@ -168,8 +170,8 @@ async function entries(from: Readable, use: (e: TarEntry) => Promise<void>): Pro
   await fed;
 }
 
-/** Writes what `docker save` gives for one image into `dir`, and reads its list of layers and its configuration. */
-async function save(id: string, dir: string, docker: string, timeoutMs = TIMEOUT_MS): Promise<Image> {
+/** Writes what `docker save` gives for one image into `dir`, and reads its list of layers and its configuration. Null: it gives more than `max` bytes. */
+async function save(id: string, dir: string, docker: string, max: number, timeoutMs = TIMEOUT_MS): Promise<Image | null> {
   mkdirSync(dir);
   const { PATH, DOCKER_HOST } = process.env;
   const child = spawn(docker, ["save", id], { env: { PATH, HOME: dir, ...(DOCKER_HOST === undefined ? {} : { DOCKER_HOST }) }, stdio: ["ignore", "pipe", "ignore"] });
@@ -177,14 +179,19 @@ async function save(id: string, dir: string, docker: string, timeoutMs = TIMEOUT
   const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
   const code = new Promise<number | null>((done) => { child.on("error", () => done(null)); child.on("close", done); }).finally(() => clearTimeout(timer));
   const files = new Map<string, string>();
+  let size = 0;
+  // Counted on its way in, so never more than `max` is on the disk.
+  const counted = async function* (): AsyncGenerator<Buffer> {
+    for await (const c of child.stdout) { size += (c as Buffer).length; if (size > max) throw new Error("too large"); yield c as Buffer; }
+  };
   try {
-    await entries(child.stdout, async (e) => {
+    await entries(Readable.from(counted()), async (e) => {
       if (e.header.type !== "file") return;
       const to = join(dir, String(files.size)); // the names are Docker's, but no name of the tar becomes a path here
       await pipeline(e, createWriteStream(to, { flags: "wx" }));
       files.set(e.header.name, to);
     });
-  } catch (e) { child.kill("SIGKILL"); throw e; }
+  } catch (e) { child.kill("SIGKILL"); if (size > max) return null; throw e; }
   if ((await code) !== 0) failed("docker save did not finish");
   const text = (name: string): unknown => JSON.parse(readFileSync(files.get(name) ?? failed("docker save left a file out"), "utf8"));
   const list = text("manifest.json") as { Config: string; Layers: string[] }[];
@@ -353,16 +360,21 @@ export async function imageScan(input: ImageInput, tools: ImageTools): Promise<I
   if (![image, ...bases].every((i) => ID.test(i))) throw new ReadinessError("bad_input", "an image is named by its id, sha256 and 64 hex characters");
   if (!env.every((n) => /^[A-Za-z_][A-Za-z0-9_]{0,199}$/.test(n))) throw new ReadinessError("bad_input", "env must be names of variables");
   const server = env.filter((n) => !PUBLIC_NAME.test(n) && !ORDINARY.has(n));
-  const dir = mkdtempSync(join(tmpdir(), "s6-image-")), docker = tools.docker ?? "docker";
+  const dir = mkdtempSync(join(tmpdir(), "s6-image-")), docker = tools.docker ?? "docker", max = Math.min(tools.maxImage ?? MAX_IMAGE, MAX_IMAGE);
+  const tooLarge = (): ImageScans => {
+    const big = (check: string): ScanResult => result(check, [{ rule: "image_too_large", file: CONFIG, line: null, object: null }]);
+    return { image: big("F1-2"), bundle: big("F1-3") };
+  };
   try {
     const publicLayers = new Set<string>(), publicStrings = new Set<string>();
     for (const [i, b] of bases.entries()) {
-      const at = join(dir, `base-${i}`), base = await save(b, at, docker, timeoutMs);
+      const at = join(dir, `base-${i}`), base = await save(b, at, docker, max, timeoutMs) ?? failed("a base image is too large to read");
       for (const l of base.layers) publicLayers.add(l.name); // named by its content
       for (const s of base.strings) publicStrings.add(s);
       rmSync(at, { recursive: true });
     }
-    const own = await save(image, join(dir, "image"), docker, timeoutMs);
+    const own = await save(image, join(dir, "image"), docker, max, timeoutMs);
+    if (own === null) return tooLarge();
     if (own.layers.some((l) => !/[0-9a-f]{64}/.test(l.name))) failed("docker save did not name a layer by its content");
     const stop = Date.now() + (timeoutMs ?? TIMEOUT_MS) * 4;
     const pieces = new Pieces(dir, server.length === 0 ? null : new RegExp(`(?<![A-Za-z0-9_])(?:${server.join("|")})(?![A-Za-z0-9_])`, "g"), tools, stop, timeoutMs);
@@ -386,10 +398,7 @@ export async function imageScan(input: ImageInput, tools: ImageTools): Promise<I
         await pieces.add(path, Readable.from([bytes]));
       });
     }
-    if (pieces.tooMuch || tooMany) {
-      const big = (check: string): ScanResult => result(check, [{ rule: "image_too_large", file: CONFIG, line: null, object: null }]);
-      return { image: big("F1-2"), bundle: big("F1-3") };
-    }
+    if (pieces.tooMuch || tooMany) return tooLarge();
     await pieces.flush();
 
     const { files, hits, holders } = pieces, served = bundleOf(files, links), named = files.filter((f) => f.names !== null && served(f.path));

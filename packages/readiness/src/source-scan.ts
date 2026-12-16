@@ -39,10 +39,21 @@ const STEP = 2_800;
 
 export const failed = (message: string): never => { throw new ReadinessError("scan_failed", message); };
 
+/** Hard limits that the kernel holds a program to: its writable memory, and the size of any file that it writes. In bytes. */
+export interface Limits { memory: number; file: number }
+/**
+ * Puts limits on a program. The shell sets them on itself and then becomes the program, so whatever that starts has them
+ * too, and nothing of the app is in the shell's text. `ulimit` counts memory in KiB and files in blocks of 512 bytes.
+ */
+export const limited = (cmd: string, args: readonly string[], { memory, file }: Limits): [string, string[]] =>
+  ["/bin/sh", ["-c", 'ulimit -c 0 && ulimit -d "$1" && ulimit -f "$2" && shift 2 && exec "$@"', "sh", String(Math.floor(memory / 1024)), String(Math.floor(file / 512)), cmd, ...args]];
+/** Gitleaks keeps every match in memory and then writes them all, so the app decides how much it asks for (decision 15). A report longer than `MAX_OUTPUT` would not be read. */
+const GITLEAKS_LIMITS: Limits = { memory: 1024 ** 3, file: MAX_OUTPUT + 512 };
+
 interface Ran { code: number; out: Buffer; err: string }
-export function run(cmd: string, args: string[], { timeoutMs = TIMEOUT_MS, input, maxBuffer = MAX_OUTPUT, env = {}, cwd }: { timeoutMs?: number; input?: string; maxBuffer?: number; env?: Record<string, string | undefined>; cwd?: string } = {}): Promise<Ran> {
+export function run(cmd: string, args: string[], { timeoutMs = TIMEOUT_MS, input, maxBuffer = MAX_OUTPUT, env = {}, cwd, limits }: { timeoutMs?: number; input?: string; maxBuffer?: number; env?: Record<string, string | undefined>; cwd?: string; limits?: Limits } = {}): Promise<Ran> {
   return new Promise((resolve, reject) => {
-    const child = execFile(cmd, args, {
+    const child = execFile(...(limits === undefined ? [cmd, args] as [string, string[]] : limited(cmd, args, limits)), {
       // No setting of the host, of the user or of an earlier command reaches git or the scanner.
       env: { PATH: process.env.PATH, HOME: devNull, GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1", LC_ALL: "C", ...env },
       cwd,
@@ -78,7 +89,7 @@ export async function tree(src: SourceInput): Promise<Entry[]> {
 const shown = (path: string): string => Buffer.from(path, "latin1").toString("utf8");
 
 const MAX_BATCH = 32 * 1024 * 1024;
-/** The most that a scan itself writes to the disk. A small clone can hold far more than its size. What gitleaks takes is for the caller to limit (decision 12). */
+/** The most that a scan itself writes to the disk. A small clone can hold far more than its size. What gitleaks takes has limits of its own (decision 15). */
 export const MAX_WRITTEN = 2 * 1024 ** 3;
 const BLOCK = 4_096;
 /** A file takes whole blocks, and one more for its entry. */
@@ -167,7 +178,7 @@ export async function leaks(gitleaks: string, dir: string, timeoutMs?: number, r
   const r = await run(gitleaks, [
     "dir", join(dir, "blobs"), "--config", config, "--gitleaks-ignore-path", none, "--ignore-gitleaks-allow", ...(redact ? ["--redact=100"] : []), "--no-banner", "--no-color",
     "--exit-code", String(LEAKS), "--report-format", "json", "--report-path", report,
-  ], { timeoutMs });
+  ], { timeoutMs, limits: GITLEAKS_LIMITS });
   // The scanner's own error code is 1; some read errors it only logs.
   if ((r.code !== 0 && r.code !== LEAKS) || /\b(ERR|FTL)\b/.test(r.err) || !existsSync(report)) failed("gitleaks did not finish");
   if (statSync(report).size > MAX_OUTPUT) failed("gitleaks found more than can be read");
@@ -244,11 +255,14 @@ const [dir, out, check] = process.argv.slice(1);
 const { floorCheck } = await import(pathToFileURL(check).href);
 writeFileSync(out, JSON.stringify({ fails: floorCheck(dir) }));`;
 
+/** F2-1, and what the same check finds for F1-4. */
+export interface FloorScans { clients: ScanResult; browser: ScanResult }
+export const rawClientScan = async (src: SourceInput, floorCheck: string): Promise<ScanResult> => (await floorScan(src, floorCheck)).clients;
 /**
- * F2-1: S3's static check over the commit's files. `floorCheck` is the path of DevOS's own `scripts/template/floor-check.mjs`;
+ * F2-1 and F1-4: S3's static check over the commit's files. `floorCheck` is the path of DevOS's own `scripts/template/floor-check.mjs`;
  * it runs as a program, because text of the app can keep a pattern busy for ever and only a program can be stopped.
  */
-export async function rawClientScan(src: SourceInput, floorCheck: string): Promise<ScanResult> {
+export async function floorScan(src: SourceInput, floorCheck: string): Promise<FloorScans> {
   const files = await tree(src);
   const dir = mkdtempSync(join(tmpdir(), "s6-source-"));
   try {
@@ -278,16 +292,17 @@ export async function rawClientScan(src: SourceInput, floorCheck: string): Promi
     if (r.code !== 0 || !existsSync(report)) failed("floor-check did not finish");
     const { fails } = JSON.parse(readFileSync(report, "utf8")) as { fails: string[] };
     const read = new Map([...byId.values()].flat().map((f) => [shown(f.path), f]));
-    const hits = new Map<string, Finding>(); // one per file, however many ways it reaches the network
+    // One per file, however many ways it reaches the network.
+    const hits: Record<string, Map<string, Finding>> = { "F2-1": new Map(), "F1-4": new Map() };
     for (const line of fails) {
-      if (!line.startsWith("FAIL F2-1 ")) continue;
-      const rest = line.slice("FAIL F2-1 ".length);
+      const [, check = "", rest = ""] = /^FAIL (F2-1|F1-4) ([^]*)$/.exec(line) ?? [];
+      if (check === "") continue;
       let end = rest.lastIndexOf(": "); // a file's name may hold ": " itself, so the longest name that fits
       while (end > 0 && !read.has(rest.slice(0, end))) end = rest.lastIndexOf(": ", end - 1);
       const f = read.get(rest.slice(0, Math.max(end, 0))) ?? failed("floor-check named a file that it was not given");
-      hits.set(f.path, at("raw_http_client", f));
+      hits[check]!.set(f.path, at(check === "F2-1" ? "raw_http_client" : "server_value_in_browser", f));
     }
-    return result("F2-1", [...await notAsStored(src, files), ...odd, ...hits.values()]);
+    return { clients: result("F2-1", [...await notAsStored(src, files), ...odd, ...hits["F2-1"]!.values()]), browser: result("F1-4", [...hits["F1-4"]!.values()]) };
   } catch (e) {
     if (e instanceof ReadinessError) throw e;
     return failed("the commit's files could not be written");

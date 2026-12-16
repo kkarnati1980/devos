@@ -22,6 +22,10 @@
     "./image-scan": {
       "types": "./dist/image-scan.d.ts",
       "default": "./dist/image-scan.js"
+    },
+    "./scan-process": {
+      "types": "./dist/scan-process.d.ts",
+      "default": "./dist/scan-process.js"
     }
   },
   "scripts": {
@@ -34,6 +38,7 @@
     "tar-stream": "3.1.7"
   },
   "devDependencies": {
+    "@devos/build-loop": "workspace:*",
     "@types/semver": "7.7.1",
     "@types/tar-stream": "3.1.4",
     "@types/node": "^22.7.0",

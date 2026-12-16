@@ -9,7 +9,7 @@ import { before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { install } from "../../../scripts/security/install-gitleaks.mjs";
 import { project, root } from "./project.mjs";
-import { MAX_WRITTEN, rawClientScan, secretScan, templateTests } from "../dist/source-scan.js";
+import { floorScan, MAX_WRITTEN, rawClientScan, secretScan, templateTests } from "../dist/source-scan.js";
 
 const TEMPLATE = fileURLToPath(new URL("../../../templates/golden-path", import.meta.url));
 // Built at run time, so the repo's own secret scan never meets it (decision 0024).
@@ -172,6 +172,16 @@ test("AT6: a raw HTTP client fails F2-1, also in a folder that the static check 
   assert.deepEqual(odd.findings.map((f) => [f.rule, f.file]), [["raw_http_client", "src/a: b\n.mjs"]]);
   const longer = await clients(project({ steps: [(s) => { s.put("src/a.mjs", "1;\n"); s.put("src/a.mjs: b.mjs", "fetch(1);\n"); }] }));
   assert.deepEqual(longer.findings.map((f) => f.file), ["src/a.mjs: b.mjs"]);
+});
+
+test("what the static check finds for F1-4 is reported, and is no finding of F2-1", async () => {
+  const p = project({ steps: [(s) => { s.put("public/app.js", "alert(process.env.TOKEN);\n"); s.put("src/conf.mjs", 'const CLIENT_CONFIG_KEYS = ["API_SECRET_KEY"];\n'); }] });
+  const r = await floorScan(p, FLOOR_CHECK);
+  assert.deepEqual([r.browser.check, r.browser.ok, r.browser.findings.map((f) => [f.rule, f.file])], ["F1-4", false, [["server_value_in_browser", "public/app.js"], ["server_value_in_browser", "src/conf.mjs"]]]);
+  assert.deepEqual(r.clients, await clients(p));
+  assert.equal(r.clients.ok, true);
+  assert.equal(JSON.stringify(r).includes("API_SECRET_KEY"), false);
+  assert.deepEqual((await floorScan(project(), FLOOR_CHECK)).browser, { check: "F1-4", ok: true, total: 0, findings: [] });
 });
 
 test("the static check's list is read whole, whatever the app makes it print", async () => {
