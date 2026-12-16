@@ -379,6 +379,7 @@ model Project {
   costEntries        CostEntry[]
   commits            Commit[]
   deploys            Deploy[]
+  releaseMerges      ReleaseMerge[]
   healthChecks       HealthCheck[]
   approvals          Approval[]
   resources          Resource[]
@@ -569,6 +570,7 @@ model Module {
   requirements ModuleRequirement[]
   tasks        Task[]
   commits      Commit[]
+  merges       ReleaseMerge[]
 
   @@unique([projectId, key])
   @@index([milestoneId])
@@ -743,6 +745,8 @@ model Commit {
   testEvidences TestEvidence[]
   verdicts      ReviewVerdict[]
   deploys       Deploy[]
+  merges        ReleaseMerge[]
+  releasePlan   ReleasePlan?
 
   @@unique([projectId, sha])
   @@index([moduleId])
@@ -841,6 +845,40 @@ model Deploy {
   @@index([approvalId])
   @@index([rolledBackToId])
   @@map("deploy")
+}
+
+/// M3.5 decision 12: a merge is stored before `main` is moved, and closed with its outcome.
+model ReleaseMerge {
+  id        String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  projectId String    @map("project_id") @db.Uuid
+  moduleId  String    @map("module_id") @db.Uuid
+  commitId  String    @map("commit_id") @db.Uuid
+  fromSha   String    @map("from_sha")
+  /// `open | merged | dropped` (CHECK in the migration); one open merge per project (partial unique index).
+  status    String    @default("open")
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  closedAt  DateTime? @map("closed_at") @db.Timestamptz(6)
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  module  Module  @relation(fields: [moduleId], references: [id], onDelete: Restrict)
+  commit  Commit  @relation(fields: [commitId], references: [id], onDelete: Restrict)
+
+  @@index([projectId, createdAt])
+  @@index([moduleId])
+  @@index([commitId])
+  @@map("release_merge")
+}
+
+/// M3.5 decision 5: the joined test plan of a commit, stored before its first test and never changed.
+model ReleasePlan {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  commitId  String   @unique @map("commit_id") @db.Uuid
+  plan      String
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  commit Commit @relation(fields: [commitId], references: [id], onDelete: Restrict)
+
+  @@map("release_plan")
 }
 
 model HealthCheck {

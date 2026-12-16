@@ -2,6 +2,8 @@
 // DevOS's database and GitHub; nothing here trusts a fact about one commit for another.
 
 export * from "./github.js";
+export * from "./coolify.js";
+export * from "./smoke.js";
 
 export class ReleaseError extends Error {
   constructor(readonly code: "bad_input", message: string) { super(message); this.name = "ReleaseError"; }
