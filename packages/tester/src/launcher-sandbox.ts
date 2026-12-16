@@ -152,11 +152,12 @@ async function inSandbox(o: LauncherSandboxOptions, r: OneRun, signal?: AbortSig
       let a: Awaited<ReturnType<LauncherPort["start"]>> | "aborted";
       for (;;) {
         if (o.mayStart !== undefined && !(await o.mayStart())) { free = true; return { kind: "no_result", reason: "project-stopped" }; }
+        if (signal?.aborted) { free = true; return { kind: "no_result", reason: "cancelled" }; }
+        deadline = performance.now() + limitMs;
         a = await orAborted(o.launcher.start({ runId, projectSlug: o.projectSlug, worktree, role: "tester", limits: { wallMinutes } }), signal);
         if (a === "aborted" || a.ok || a.error !== "busy" || performance.now() >= busyUntil) break;
         // A busy launcher has registered nothing, so the same run may be asked for again.
         await sleep(o.busyPollMs ?? 15_000, undefined, { signal }).catch(() => undefined);
-        if (signal?.aborted) { free = true; return { kind: "no_result", reason: "cancelled" }; }
       }
       if (a === "aborted") why = "cancelled";
       else if (!a.ok) {
@@ -201,7 +202,8 @@ async function inSandbox(o: LauncherSandboxOptions, r: OneRun, signal?: AbortSig
 function endOf(s: RunStatus | null, why: Why, late: number): SandboxEnd {
   const timedOut: SandboxEnd = { kind: "ended", exitCode: null, timedOut: true };
   if (why === "overran") return timedOut; // whatever it did after its limit, and whatever the launcher still knows
-  if (s === null) return { kind: "no_result", reason: "run-lost" };
+  // A cancel may have come while the launcher was saying `busy`: then it never knew the run.
+  if (s === null) return { kind: "no_result", reason: why === "cancelled" ? "cancelled" : "run-lost" };
   switch (s.reason) {
     case "exited":
       // The launcher gives no time of the exit. A failure is one either way; a pass must be known to be in time.
