@@ -147,12 +147,12 @@ export class LauncherClient {
           if (a.error === "cleanup-failed") throw new LauncherError("not_stopped");
           if (a.error !== "cancel_pending" && a.error !== "internal") throw new LauncherError("bad_answer");
           pending = a.error === "cancel_pending";
-          failed = new LauncherError("not_stopped");
+          failed = known = new LauncherError("not_stopped");
         }
       } catch (e) {
         if (!(e instanceof LauncherError) || e.code === "not_stopped" || e.code === "bad_answer") throw e;
         // The last question gets only what is left of the limit. When that cuts it off, the answer before it stands.
-        failed = left() <= 0 ? known ?? e : e;
+        failed = e.code === "no_answer" && left() <= this.#pollMs ? known ?? e : e;
         pending = false; // the launcher may be a new one: ask it to cancel again
       }
       if (left() <= this.#pollMs) throw failed;
