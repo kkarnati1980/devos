@@ -143,7 +143,7 @@ export const MAX_USD = 999_999.99;
 /** The smallest USD amount cost_entry.usd stores as non-zero (one micro-dollar): anything smaller would be written as 0. */
 export const MIN_USD = 0.000001;
 
-function costOf(u: ReviewUsage, prices: Readonly<Record<string, ReviewPrice>>, estimateUsd: number): number {
+export function costOf(u: ReviewUsage, prices: Readonly<Record<string, ReviewPrice>>, estimateUsd: number): number {
   // A price map that throws when read (a getter, a Proxy) is the worker's bad configuration: charged the estimate, never
   // a throw after the paid call.
   try { return priceOf(u, prices, estimateUsd); } catch { return estimateUsd; }
