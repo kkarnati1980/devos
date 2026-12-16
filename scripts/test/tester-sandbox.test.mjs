@@ -188,6 +188,7 @@ test("decision 12: busy, a failed start, a lost run, no launcher and a failed ch
 test("decision 19: a busy launcher is asked again in the same folder; a project that may not run starts nothing more, also after its install", OPT, async (t) => {
   const w = await world(t, { opt: { busyPollMs: 5 } });
   const stop = new AbortController();
+  t.after(() => stop.abort());
   const held = [1, 2].map(() => w.sandbox(SHA, entry("setInterval(() => {}, 1000)"), stop.signal));
   await until(() => [...w.boxes.values()].filter((b) => b.child).length === 2);
   const third = w.sandbox(SHA, entry("process.exit(3)"));
@@ -210,6 +211,17 @@ test("decision 19: a busy launcher is asked again in the same folder; a project 
   assert.deepEqual([paused.creates.length, paused.left().length], [1, 1], "the install ran, the test did not");
   await i.close();
   assert.deepEqual(paused.left(), []);
+  const late = new AbortController();
+  const asking = await world(t, { opt: { mayStart: async () => { late.abort(); return true; } } });
+  assert.deepEqual(await asking.sandbox(SHA, entry("1"), late.signal), { kind: "no_result", reason: "cancelled" });
+  assert.deepEqual([asking.creates.length, asking.left()], [0, []], "a stop during the question starts nothing");
+  // The wait for a place is no part of the test's limit, also when the start's answer is lost.
+  let n = 0;
+  const waited = await world(t, { opt: { secondMs: 10, busyPollMs: 100 }, client: (c, l) => ({ status: (x) => c.status(x), cancel: (x) => c.cancel(x), start: async (q) => {
+    if (n++ < 60) return { ok: false, error: "busy" };
+    await c.start(q); await until(() => [...l.runs.values()].some((x) => x.state === "ended")); throw new LauncherError("no_answer");
+  } }) });
+  assert.equal((await waited.sandbox(SHA, entry("process.exit(0)"))).exitCode, 0);
   const broken = await world(t, { opt: { mayStart: async () => { throw new Error("db"); } } });
   await assert.rejects(broken.sandbox(SHA, entry("1")), /db/);
   assert.deepEqual([broken.creates.length, broken.left()], [0, []]);
