@@ -561,6 +561,7 @@ for (const [name, host, want] of [
   ["no review service on the host", () => {}, "off"],
   ["a build that was installed and never proved", (r) => { fs.mkdirSync(path.join(r, "builds/b1"), { recursive: true }); fs.writeFileSync(path.join(r, "builds/b1/config.json"), "{}"); fs.symlinkSync("builds/b1", path.join(r, "current")); }, "off"],
   ["a proved link whose build is gone", (r) => { fs.mkdirSync(r); fs.symlinkSync("builds/b1", path.join(r, "proved")); }, "off"],
+  ["a proved directory that is no link", (r) => { fs.mkdirSync(path.join(r, "proved"), { recursive: true }); fs.writeFileSync(path.join(r, "proved/config.json"), "{}"); }, "off"],
   ["a proved build", (r) => { fs.mkdirSync(path.join(r, "builds/b1"), { recursive: true }); fs.writeFileSync(path.join(r, "builds/b1/config.json"), "{}"); fs.symlinkSync("builds/b1", path.join(r, "proved")); }, "/run/devos-review/review.sock"],
 ]) {
   test(`v1.12.0 (DEVOS-20): ${name} sends DEVOS_REVIEW_SOCKET=${want}, runtime, in place of what is stored`, async () => {
