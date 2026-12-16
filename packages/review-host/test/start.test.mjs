@@ -149,6 +149,16 @@ test("S5-c2-a: a selection challenge through the started service: Codex as its o
   const { seen } = s.calls[0].body;
   assert.deepEqual([s.calls.length, seen.uid, seen.stdin, seen.files], [1, model.uid, "which modules?", []]);
   await until(() => readdirSync(t.config.root).length === 0);
+  // No key, or no place to run in: nothing was sent, and the client is told so.
+  const ask = { kind: "challenge", head, prompt: "which modules?" };
+  const k = await started({}, { ...overrides(), codex: { ...overrides().codex, apiKey: async () => { throw new Error("sk-secret"); } } });
+  assert.deepEqual(await requestChallenge(k.config.socket, ask, later()), { status: "error", reason: "not_sent" });
+  assert.equal(k.logs.at(-1).why, "no_key");
+  await until(() => readdirSync(k.config.root).length === 0);
+  rmSync(t.config.root, { recursive: true });
+  assert.deepEqual(await requestChallenge(t.config.socket, ask, later()), { status: "error", reason: "not_sent" });
+  assert.equal(t.logs.at(-1).why, "no_directory");
+  assert.equal(s.calls.length, 1);
 });
 
 test("what cannot be reviewed is never sent, never charged, and leaves nothing behind", async () => {

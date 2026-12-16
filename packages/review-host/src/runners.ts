@@ -1,5 +1,5 @@
 // M3.4-c3-b-3b (docs/modules/M3.4.md, design note "The service is put together in one place and starts only whole"): the
-// two runners behind the socket. Each opens the asked commit, asks its model once and removes the commit.
+// three runners behind the socket. Each opens the asked commit (a challenge: an empty directory), asks its model once and removes it.
 import type { ReviewRunners } from "@devos/review";
 import { challengeCodex, runCodex, type CodexOptions } from "./codex.js";
 import { openCommit, openEmpty, type CommitOptions, type CommitRequest, type ReviewedCommit } from "./commit.js";
