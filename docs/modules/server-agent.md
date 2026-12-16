@@ -190,3 +190,12 @@ On a connection error curl prints `%{http_code}` as `000` itself, and the old `|
 | AT-TL3 | Free text, a bad id or a bad timestamp drops the line (counted, never printed); a code or reason not on the exact list or grammar (a token, or text made of allowed words) is shown as `?`; a start record alone counts nothing as dropped |
 | AT-TL4 | Only the newest 15 valid lines are shown; rejected records after a valid one never hide it |
 | AT-TL5 | A docker failure or timeout, or jq missing or failing, is exit 1; a log over the byte cap keeps its newest lines, exit 0 |
+
+## v1.12.0 (16 Dec 2026, DEVOS-20 M3.4-c3-c-2b, runner A): the api's switch for paid model calls
+- **What:** the upsert before each deploy also sends `DEVOS_REVIEW_SOCKET`: `/run/devos-review/review.sock` when this host has a proved build of the review service (`/root/.devos/review/proved`, a link its installer sets only after a start that proved itself, to a build that is still there), else `off`. It is read back like the others: a missing or second value starts no deploy, nor does a wrong one where Coolify returns values (the server's token does not see them, as for the other variables).
+- **To switch it off by hand:** remove the link `/root/.devos/review/proved`; the next deploy sends `off`. Stopping the service alone does not: its callers check that it listens before anything is paid.
+- **Why the agent:** the setting must follow the host's state, not somebody's memory. `off` is always sent, so a value that was set once does not stay when the proved build is gone, and Coolify never gets a blank value, which it may drop (DEVOS-81).
+- **Why not at start-up of the api from the socket's presence:** a service that is being restarted would then decide whether the api works for days.
+- **When it takes effect:** at the first deploy after the installer ran (and after this version is the running agent). A service that stops later changes nothing here: its callers get a refused connection, which sends and costs nothing.
+- **Order:** merges after c3-c-2a, which gives the api the mount and makes it read `off`, and after the launcher's v1.11.0.
+- **Tests:** `server-agent.test.mjs` "v1.12.0 (DEVOS-20)": no service, an unproved build, a link to a removed build and a `proved` that is no link send `off`; a proved build sends the path; each replaces a stored value; a read-back with another value starts no deploy.

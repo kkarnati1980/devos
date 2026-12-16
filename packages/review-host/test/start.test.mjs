@@ -128,7 +128,8 @@ test("a review through the started service: Codex runs as its own user on the ex
   assert.deepEqual(t.logs.map(({ ms, ...l }) => l), [{ event: "review-listening" }, { event: "review", kind: "review", head, outcome: "answered" }]);
   const st = statSync(t.config.root);
   assert.deepEqual([st.mode & 0o7777, st.gid], [0o750, model.gid]);
-  assert.equal(statSync(t.config.socket).mode & 0o777, 0o660);
+  // Root on the host is behind the socket's parent; in the API's container the mount decides, so any user may ask there.
+  assert.deepEqual([dirname(t.config.socket), t.config.socket].map((p) => statSync(p).mode & 0o7777), [0o755, 0o666]);
 });
 
 test("a tie-break through the started service: Opus gets both sides, and the answer names the head", async () => {
@@ -203,9 +204,39 @@ test("an answer does not wait for its checkout's removal; the next commit does; 
   assert.deepEqual(order, ["open", "open", "left", "open"]);
 });
 
+test("the socket's directory is made once and taken over ever after, so a mount of it sees every later start", async () => {
+  const t = setup();
+  const dir = dirname(t.config.socket);
+  rmSync(dir, { recursive: true });
+  mkdirSync(dir, { mode: 0o700 }); // as Docker makes it, or with another mode: the service sets its own
+  const made = statSync(dir).ino;
+  mkdirSync(join(dir, ".sandboxd-bind-old"));
+  const start = () => startReviewService({ config: t.file, house }, () => {}, overrides());
+  const first = await start();
+  servers.push(first);
+  const old = statSync(t.config.socket).ino;
+  const second = await start(); // the first one's socket file is still there, as after a kill
+  servers.push(second);
+  assert.deepEqual([statSync(dir).ino, statSync(dir).mode & 0o7777, readdirSync(dir)], [made, 0o755, ["review.sock"]]);
+  assert.notEqual(statSync(t.config.socket).ino, old);
+  assert.equal((await requestReview(t.config.socket, REQ, later())).status, "verdict");
+  // Missing, it is made; a link in its place is never followed.
+  const u = setup();
+  rmSync(dirname(u.config.socket), { recursive: true });
+  servers.push(await startReviewService({ config: u.file, house }, () => {}, overrides()));
+  assert.equal(statSync(dirname(u.config.socket)).mode & 0o7777, 0o755);
+  const v = setup();
+  rmSync(dirname(v.config.socket), { recursive: true });
+  const other = mkdtempSync(join(top, "other-"));
+  symlinkSync(other, dirname(v.config.socket));
+  await assert.rejects(startReviewService({ config: v.file, house }, () => {}, overrides()).then((x) => servers.push(x)), (e) => e.reason === "socket");
+  assert.deepEqual([readdirSync(other), statSync(other).mode & 0o777], [[], 0o700]);
+});
+
 test("the start is whole or not at all: a fixed reason, and no socket", async () => {
   const refuse = async (t, reason, h = house) => {
-    await assert.rejects(startReviewService({ config: t.file, house: h }, () => {}, overrides()), (e) => { assert.equal(e.name, "StartError"); assert.equal(e.reason, reason); return true; });
+    // One that does start is closed with the others, so a failure here is shown and never hangs the run.
+    await assert.rejects(startReviewService({ config: t.file, house: h }, () => {}, overrides()).then((x) => servers.push(x)), (e) => { assert.equal(e.name, "StartError"); assert.equal(e.reason, reason); return true; });
     assert.ok(!existsSync(t.config.socket));
   };
   const t = setup();
@@ -224,9 +255,12 @@ test("the start is whole or not at all: a fixed reason, and no socket", async ()
   const unproved = setup({ codex: { ...setup().config.codex, bin: executable(join(top, "bin", "no-sandbox"), codexWith("process.exit(101)")) } });
   await refuse(unproved, "sandbox");
   assert.deepEqual(readdirSync(unproved.config.root), [], "the proof leaves nothing");
-  const noRun = setup();
-  rmSync(join(noRun.dir, "run"), { recursive: true });
-  await refuse(noRun, "listen");
+  // The socket's directory is made, its parent never: on the host that one is the unit's.
+  const at = setup().dir;
+  await refuse(setup({ socket: join(at, "none", "socket", "review.sock") }), "socket");
+  assert.ok(!existsSync(join(at, "none")));
+  // A name too long to bind.
+  await refuse(setup({ socket: join(at, "x".repeat(100), "review.sock") }), "listen");
   // What an earlier service left is swept before the first request.
   const swept = setup();
   mkdirSync(join(swept.config.root, "review-old"), { recursive: true });

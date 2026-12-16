@@ -20,7 +20,7 @@ let n = 0;
 /** A host. `starts[id]` says what a start of that build does: the journal lines, and whether it ends by itself. */
 function makeHost({ apparmor = "Y" } = {}) {
   const dir = join(top, `h${n += 1}`);
-  const h = { dir, calls: [], groups: {}, users: {}, starts: {}, fail: null, invocation: 0, journal: {}, running: null, enabled: false, loaded: null };
+  const h = { dir, calls: [], users: {}, starts: {}, fail: null, invocation: 0, journal: {}, running: null, enabled: false, loaded: null };
   h.at = (p) => join(dir, p);
   for (const f of ["usr/sbin/nft", "usr/bin/flock", "usr/bin/git"]) put(h.at(f), "");
   for (const k of ["openai", "anthropic", "github"]) put(h.at(`${REVIEW}/keys/${k}`), "fake_value_0123456789\n", 0o600);
@@ -44,9 +44,8 @@ function makeHost({ apparmor = "Y" } = {}) {
     h.calls.push(c);
     if (h.fail?.(c)) throw new Error("secret detail");
     const [cmd, a, b] = argv;
-    if (cmd === "getent" && b === undefined) return Object.values(a === "group" ? h.groups : h.users).join("");
-    if (cmd === "getent") { const v = (a === "group" ? h.groups : h.users)[b]; if (!v) throw new Error("2"); return v; }
-    if (cmd === "groupadd") { h.groups[argv.at(-1)] = `${argv.at(-1)}:x:991:\n`; return ""; }
+    if (cmd === "getent" && b === undefined) return Object.values(h.users).join("");
+    if (cmd === "getent") { const v = h.users[b]; if (!v) throw new Error("2"); return v; }
     if (cmd === "useradd") { h.users[argv.at(-1)] = `${argv.at(-1)}:x:992:993::/nonexistent:/usr/sbin/nologin\n`; return ""; }
     if (cmd === "cp" || cmd === "chmod") { assert.equal(spawnSync(cmd, argv.slice(1)).status, 0); return ""; }
     if (cmd === "apparmor_parser") return "";
@@ -80,15 +79,15 @@ function makeHost({ apparmor = "Y" } = {}) {
 const serves = (id) => ({ current: `builds/${id}`, proved: `builds/${id}`, running: id, builds: [id], codex: [id] });
 const refused = (p, reason, live) => assert.rejects(p, (e) => { assert.deepEqual([e.name, e.reason, e.live, e.message], ["InstallError", reason, live, `reviewd-install-${reason}`]); return true; });
 
-test("a first install: accounts, Codex outside /root, the configuration in the build, the profile, then the switch", async () => {
+test("a first install: the account, Codex outside /root, the configuration in the build, the profile, then the switch", async () => {
   const h = makeHost();
-  assert.deepEqual(await h.install(A), { socketGid: 991 });
+  await h.install(A);
   assert.deepEqual(h.state(), serves(A));
   assert.equal(h.enabled, true);
   const file = h.at(`${REVIEW}/builds/${A}/config.json`);
   const c = parseConfig(readFileSync(file, "utf8"));
   assert.equal(statSync(file).mode & 0o777, 0o600);
-  assert.deepEqual([c.socket, c.root, c.codex.bin, c.codex.uid, c.codex.gid], ["/run/devos-review/review.sock", "/var/lib/devos-review", `/opt/devos-review/${A}/bin/codex`, 992, 993]);
+  assert.deepEqual([c.socket, c.root, c.codex.bin, c.codex.uid, c.codex.gid], ["/var/lib/devos-review-api/socket/review.sock", "/var/lib/devos-review", `/opt/devos-review/${A}/bin/codex`, 992, 993]);
   assert.deepEqual([c.codex.keyFile, c.opus.keyFile, c.github.tokenFile], ["openai", "anthropic", "github"].map((k) => `/root/.devos/review/keys/${k}`));
   assert.equal(statSync(h.at(`opt/devos-review/${A}/codex-resources/bwrap`)).mode & 0o777, 0o755);
   assert.equal(statSync(h.at(`${REVIEW}/lock`)).mode & 0o777, 0o700);
@@ -99,13 +98,13 @@ test("a first install: accounts, Codex outside /root, the configuration in the b
   assert.ok(at("apparmor_parser") !== -1 && at("apparmor_parser") < at("systemctl"));
 });
 
-test("an upgrade replaces the build and removes the old one; the accounts are made once", async () => {
+test("an upgrade replaces the build and removes the old one; the account is made once", async () => {
   const h = makeHost();
   await h.install(A);
   h.build(C); // left by a run that died before its switch
   await h.install(B);
   assert.deepEqual(h.state(), serves(B));
-  assert.equal(h.calls.filter((c) => /^(useradd|groupadd)/.test(c)).length, 2);
+  assert.equal(h.calls.filter((c) => /^useradd/.test(c)).length, 1);
 });
 
 test("a new build that does not prove itself is undone: the last proved build runs again, with its own unit", async () => {

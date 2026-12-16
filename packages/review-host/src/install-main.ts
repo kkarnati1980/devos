@@ -8,8 +8,8 @@ import { InstallError, installReviewd } from "./install.js";
 process.umask(0o022);
 try {
   const build = join(dirname(realpathSync(fileURLToPath(import.meta.url))), "../..");
-  const { socketGid } = await installReviewd({ id: basename(build) });
-  console.log(`reviewd-installed build=${basename(build)} socket-gid=${socketGid}`);
+  await installReviewd({ id: basename(build) });
+  console.log(`reviewd-installed build=${basename(build)}`);
 } catch (e) {
   const f = e instanceof InstallError ? e : new InstallError("unknown", "unknown");
   console.error(`reviewd-install-failed ${f.reason} live=${f.live}`);
