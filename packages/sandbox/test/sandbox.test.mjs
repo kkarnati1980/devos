@@ -105,6 +105,8 @@ test("AT1: readCatalogue refuses unpinned images, bad hosts, caps above the ceil
     { ...CAT, caps: { ...CAT.caps, gpus: 1 } },
     { ...CAT, worktreeRoot: "srv/worktrees" },
     { ...CAT, worktreeRoot: "/srv/../root" },
+    // AT16zb: the start-up gives this directory to the sandbox's user, so a parent or a directory of another name is refused.
+    ...["/srv", "/srv/devos", "/worktrees", "/srv/devos/worktrees/x", "/srv/devos/myworktrees"].map((worktreeRoot) => ({ ...CAT, worktreeRoot })),
     { ...CAT, modelKeyFile: "/root/./key" },
   ];
   for (const b of bad) assert.equal(code(() => readCatalogue(b)), "bad_catalogue", JSON.stringify(b).slice(0, 120));

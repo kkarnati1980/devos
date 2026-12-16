@@ -10,7 +10,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Launcher, LauncherClient, LauncherError, sandboxEnv } from "../../packages/sandbox/dist/index.js";
+import { hostWorktree, Launcher, LauncherClient, LauncherError, sandboxEnv } from "../../packages/sandbox/dist/index.js";
 import { capped, evidenceFor, FolderRoot, installedSandbox, launcherSandbox, parseEvidence, runPlan, testPlan, testsOn } from "../../packages/tester/dist/index.js";
 
 const ENTRY = fileURLToPath(new URL("../../packages/tester/dist/entry-main.js", import.meta.url));
@@ -22,7 +22,7 @@ const until = async (f) => { for (let i = 0; i < 1000; i++) { if (f()) return; a
 /** Launcher, socket, folders and port. `repo(dir)` fills a checkout; `docker(argv)` may answer a call itself. */
 async function world(t, { repo = () => {}, docker = () => null, opt = {}, client: wrap = (c) => c, registry, folders } = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), "tsb-"));
-  const work = path.join(root, "w");
+  const work = path.join(root, "worktrees");
   mkdirSync(work);
   const sock = path.join(root, "s.sock");
   const ok = { code: 0, stdout: "", timeout: false };
@@ -49,7 +49,7 @@ async function world(t, { repo = () => {}, docker = () => null, opt = {}, client
   };
   const launcher = new Launcher({
     catalogue: { images: { builder: img("b"), tester: img("t"), architect: img("a") }, proxyImage: img("p"), hosts: { builder: [], tester: [], architect: [] }, caps: { wallMinutes: 45, memoryMb: 2048, cpus: 2, pids: 512, concurrent: 2 }, worktreeRoot: work, modelKeyFile: "/root/.devos/sandbox/model-key" },
-    docker: run, keys: { async put() {}, async remove() {} }, log: () => {}, settleMs: 5, callTimeoutMs: 2_000,
+    worktree: hostWorktree(work), docker: run, keys: { async put() {}, async remove() {} }, log: () => {}, settleMs: 5, callTimeoutMs: 2_000,
   });
   const server = launcher.server();
   await new Promise((r) => server.listen(sock, r));

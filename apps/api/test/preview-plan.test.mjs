@@ -35,6 +35,7 @@ test("AT12b: the same check in another shape, a repeated or an over-long id is t
     assert.deepEqual(joinTests([a], mod("b", check("F2-2", ["FR-2"], o)), DUE), { fix: "plan_conflict", test: "F2-2" }, JSON.stringify(o));
   }
   assert.deepEqual(joinTests([a], mod("b", t("AT1", ["FR-1"]), t("at1", ["FR-1"])), DUE), { fix: "plan_conflict", test: "at1" });
+  assert.deepEqual(joinTests([], mod("b", check("SM-02-L2", ["FR-1"], { module: "SM-05" })), ["SM-02-L2"]), { fix: "plan_conflict", test: "SM-02-L2" }, "testPlan would leave it out without an error");
   const long = `A${"x".repeat(30)}`;
   assert.deepEqual(joinTests([a], mod("b", t(long, ["FR-1"])), DUE), { fix: "plan_conflict", test: long });
   planOf(joinTests([a], mod("b", t(long.slice(0, 30), ["FR-1"])), DUE));

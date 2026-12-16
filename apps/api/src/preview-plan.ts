@@ -46,7 +46,9 @@ export function joinTests(merged: readonly ModuleTests[], candidate: ModuleTests
       const id = t.module === undefined ? mark + t.id : t.id;
       const key = id.toLowerCase(); // `testPlan` compares ids so
       const had = at.get(key);
-      if (id.length > MAX_ID) return { fix: "plan_conflict", test: t.id };
+      // A check's id starts with its module's. `testPlan` would drop one under another module's tag, and nobody would miss it.
+      const astray = t.module !== undefined && t.module !== t.id.slice(0, t.id.lastIndexOf("-"));
+      if (astray || id.length > MAX_ID) return { fix: "plan_conflict", test: t.id };
       if (had === undefined) {
         at.set(key, out.length);
         out.push({ ...t, id, requirementIds: [...t.requirementIds] });
@@ -60,7 +62,7 @@ export function joinTests(merged: readonly ModuleTests[], candidate: ModuleTests
   }
   const gap = due.find((id) => !at.has(id.toLowerCase()));
   if (gap !== undefined) return { fix: "plan_gap", test: gap };
-  for (const t of out) t.requirementIds = t.requirementIds.slice(0, MAX_REQS);
+  for (const t of out) if (t.module !== undefined) t.requirementIds = t.requirementIds.slice(0, MAX_REQS);
   const tests = JSON.stringify(out);
   if (out.length > MAX_TESTS || tests.length > MAX_TEXT) return { fix: "plan_too_large", test: null };
   return { tests };
