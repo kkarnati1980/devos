@@ -66,7 +66,9 @@ export function projectFilesStep(gh: GitHubClient, p: { id: string; slug: string
     // Nothing to look up: `create` finds the files that are there already and then commits nothing.
     lookup: async () => null,
     create: async () => {
-      const t = await texts();
+      let t: ProjectTexts;
+      // A failed read is not the project's fault: the next run reads again. A final error would park the project.
+      try { t = await texts(); } catch (e) { throw new StepError(PROJECT_FILES_STEP, "provider_error", true, true, "the approved text could not be read", e); }
       if (t.requirements === null) throw new StepError(PROJECT_FILES_STEP, "no_stored_text", false, true, "the approved requirements version has no stored text");
       try {
         const { commit } = await commitProjectFiles(repo, { ...t.standards, "docs/requirements.md": t.requirements }, "DevOS: approved requirements and build standard", assertLock);

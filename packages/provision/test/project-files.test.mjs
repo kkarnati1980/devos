@@ -143,6 +143,24 @@ test("AT-c16: a lost reply is settled by the next run; no stored text stops the 
   await assert.rejects(s.run(), (e) => e instanceof StepError && e.code === "create_unconfirmed" && e.retryable);
   const head = s.fake.gitOf(FULL).main;
   assert.equal((await s.run())[2].externalId, head);
+  // A text that could not be read, and a main that never stops moving, are tried again by the next run.
+  let down = true;
+  const flaky = provisioned(async () => { if (down) throw new Error("db timeout"); return TEXTS; });
+  await assert.rejects(flaky.run(), (e) => e instanceof StepError && e.code === "provider_error" && e.retryable && !e.message.includes("db timeout"));
+  down = false;
+  assert.equal((await flaky.run())[2].outcome, "created");
+  const busy = new MemoryStore();
+  let moves = 0;
+  const b = provisioned(async () => { moves = 9; return TEXTS; }, busy);
+  busy.assertLockHeld = async () => {
+    if (moves-- <= 0) return;
+    const g = b.fake.gitOf(FULL);
+    const id = `${moves}`.repeat(40);
+    g.commits.set(id, { tree: g.commits.get(g.main).tree, parents: [g.main] });
+    g.main = id;
+  };
+  await assert.rejects(b.run(), (e) => e instanceof StepError && e.code === "create_unconfirmed" && e.retryable);
+  moves = 0;
   const none = provisioned(async () => ({ ...TEXTS, requirements: null }));
   await assert.rejects(none.run(), (e) => e instanceof StepError && e.code === "no_stored_text" && !e.retryable);
   assert.equal(none.text(REQ), undefined);
