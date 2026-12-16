@@ -7,10 +7,12 @@ import { before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { install } from "../../../scripts/security/install-gitleaks.mjs";
 import { project, root } from "./project.mjs";
+import { dependencyScan, migrationScan } from "../dist/change-scan.js";
 import { MAX_MEMORY, runScan } from "../dist/scan-process.js";
 import { floorScan, secretScan } from "../dist/source-scan.js";
 
-const FLOOR_CHECK = fileURLToPath(new URL("../../../scripts/template/floor-check.mjs", import.meta.url));
+const at = (p) => fileURLToPath(new URL(`../../../${p}`, import.meta.url));
+const FLOOR_CHECK = at("scripts/template/floor-check.mjs");
 const letters = (n, seed) => Array.from({ length: n }, (_, i) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[(seed * (i + 3) * 7 + i * i) % 32]).join("");
 const SECRET = `${"AK"}${"IA"}${letters(16, 5)}`;
 
@@ -37,7 +39,7 @@ async function tidy(use) {
 const alive = (mark) => readdirSync("/proc").filter((p) => /^\d+$/.test(p)).filter((p) => { try { return readFileSync(`/proc/${p}/environ`, "latin1").includes(mark); } catch { return false; } });
 
 test("AT15: a scan in a process of its own gives what the scan itself gives, and leaves nothing behind", async () => {
-  const p = project({ steps: [(s) => { s.put("src/pay.mjs", `const k = "${SECRET}";\n`); s.put("src/raw.mjs", "fetch(1);\n"); s.put("public/app.js", "alert(process.env.TOKEN);\n"); }] });
+  const p = project({ steps: [(s) => { s.put("src/pay.mjs", `const k = "${SECRET}";\n`); s.put("src/raw.mjs", "fetch(1);\n"); s.put("public/app.js", "alert(process.env.TOKEN);\n"); s.put("migrations/0009_drop.sql", "DROP TABLE users;\n"); }] });
   const left = await tidy(async () => {
     const secrets = await runScan({ scan: "secrets", src: bytes(p), gitleaks });
     assert.deepEqual(secrets, await secretScan(p, gitleaks));
@@ -45,8 +47,13 @@ test("AT15: a scan in a process of its own gives what the scan itself gives, and
     const floor = await runScan({ scan: "floor", src: bytes(p), floorCheck: FLOOR_CHECK });
     assert.deepEqual(floor, await floorScan(p, FLOOR_CHECK));
     assert.deepEqual([floor.clients.findings[0].file, floor.browser.findings[0].file], ["src/raw.mjs", "public/app.js"]);
-    const moves = await runScan({ scan: "migrations", src: bytes(p), since: null, migrationsCheck: fileURLToPath(new URL("../../../templates/golden-path/addons/SM-06/files/scripts/migrations-check.mjs", import.meta.url)) });
-    assert.deepEqual([moves.check, moves.ok, moves.contracts], ["SM-06-L2", true, []]);
+    const migrationsCheck = at("templates/golden-path/addons/SM-06/files/src/migrations-check.mjs");
+    const moves = await runScan({ scan: "migrations", src: bytes(p), since: null, migrationsCheck });
+    assert.deepEqual(moves, await migrationScan(p, null, migrationsCheck));
+    assert.deepEqual([moves.ok, moves.findings[0].file], [false, "migrations/0009_drop.sql"]);
+    const locked = project({ select: ["SM-14"] });
+    const tools = { depsCheck: at("templates/golden-path/addons/SM-14/files/scripts/deps-check.mjs"), licenceCheck: at("scripts/security/licence-check.mjs"), licencePolicy: at("docs/security/licence-policy.json") };
+    assert.deepEqual(await runScan({ scan: "dependencies", src: bytes(locked), tools }), await dependencyScan(locked, tools));
     await assert.rejects(runScan({ scan: "secrets", src: { repo: p.repo, sha: "main" }, gitleaks }), { name: "ReadinessError", code: "bad_input" });
     await assert.rejects(runScan({ scan: "image", input: { image: "app:latest", env: [] }, tools: { gitleaks } }), { code: "bad_input" });
     await assert.rejects(runScan({ scan: "secrets", src: { repo: p.repo, sha: "d".repeat(40) }, gitleaks }), { code: "scan_failed" });
@@ -61,13 +68,14 @@ test("AT15: a small file that makes gitleaks take gigabytes is no result, and ta
   // Stands in front of the real one and tells the most memory it held.
   const watched = program(`"${gitleaks}" "$@" & p=$!
 peak=0
-while kill -0 $p 2>/dev/null; do m=$(awk '/VmData/{print $2}' /proc/$p/status 2>/dev/null); [ "\${m:-0}" -gt $peak ] && peak=$m; sleep 0.1; done
+while kill -0 $p 2>/dev/null; do m=$(awk '/VmHWM/{print $2}' /proc/$p/status 2>/dev/null); [ "\${m:-0}" -gt $peak ] && peak=$m; sleep 0.1; done
 echo $peak > ${seen}
 wait $p`);
   const left = await tidy(() => assert.rejects(runScan({ scan: "secrets", src: bytes(p), gitleaks: watched }), { code: "scan_failed" }));
   assert.deepEqual(left, []);
   const peak = Number(readFileSync(seen, "utf8"));
-  assert.ok(peak > 100_000 && peak <= 1024 * 1024, `gitleaks held ${peak} KiB`);
+  // Without a limit it holds 1.8 GB. The kernel counts by whole mappings, so a program can end a little above its limit.
+  assert.ok(peak > 100_000 && peak < 1.25 * 1024 * 1024, `gitleaks held ${peak} KiB`);
 });
 
 test("AT15: the limits hold for gitleaks itself, for the scan, and for what either starts", async () => {
@@ -86,6 +94,10 @@ test("AT15: the limits hold for gitleaks itself, for the scan, and for what eith
   const writes = program(`for a in "$@"; do r=$a; done\nhead -c 200000000 /dev/zero > "$r"\nstat -c %s "$r" > ${size}\nexit 0`);
   await assert.rejects(runScan({ scan: "secrets", src: bytes(p), gitleaks: writes }), { code: "scan_failed" });
   assert.equal(Number(readFileSync(size, "utf8")), 64 * 2 ** 20 + 512);
+  // A caller's lower limit holds for both, and an ordinary repo still passes under it.
+  await assert.rejects(runScan({ scan: "secrets", src: bytes(p), gitleaks: tells }, { memory: 512 * 2 ** 20 }), { code: "scan_failed" });
+  assert.deepEqual([limit(told, "Max data size"), limit(`${told}-scan`, "Max data size")], [2 ** 29, 2 ** 29]);
+  assert.equal((await runScan({ scan: "secrets", src: bytes(p), gitleaks }, { memory: 512 * 2 ** 20 })).ok, true);
   // A limit that the scan's own process meets is no result either: the file is read whole, and is larger than that.
   const large = project({ steps: [(s) => s.put("big.txt", "0123456789abcde\n".repeat(8 * 2 ** 20))] });
   await assert.rejects(runScan({ scan: "floor", src: bytes(large), floorCheck: FLOOR_CHECK }, { memory: 100 * 2 ** 20 }), { code: "scan_failed" });

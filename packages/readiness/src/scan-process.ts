@@ -1,7 +1,8 @@
 // S6-c1 (docs/modules/S6.md, decision 15): each scan in a process group of its own, with limits that the kernel holds.
 // What an app's repo or image holds can then use up neither DevOS's memory nor its disk, nor keep its event loop busy.
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -60,5 +61,5 @@ export async function runScan<J extends ScanJob>(job: J, { memory = MAX_MEMORY, 
     try { answer = JSON.parse(said.toString("utf8")) as typeof answer; } catch { return failed("the scan's result could not be read"); }
     if (answer.error !== undefined) throw new ReadinessError(answer.error.code, answer.error.message);
     return answer.result === undefined ? failed("the scan gave no result") : answer.result as ScanResults[J["scan"]];
-  } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 3 }); }
 }

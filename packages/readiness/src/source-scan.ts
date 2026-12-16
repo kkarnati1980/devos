@@ -43,10 +43,10 @@ export const failed = (message: string): never => { throw new ReadinessError("sc
 export interface Limits { memory: number; file: number }
 /**
  * Puts limits on a program. The shell sets them on itself and then becomes the program, so whatever that starts has them
- * too, and nothing of the app is in the shell's text. `ulimit` counts memory in KiB and files in blocks of 512 bytes.
+ * too, and nothing of the app is in the shell's text. A lower memory limit that is there already stays. `ulimit` counts memory in KiB and files in blocks of 512 bytes.
  */
 export const limited = (cmd: string, args: readonly string[], { memory, file }: Limits): [string, string[]] =>
-  ["/bin/sh", ["-c", 'ulimit -c 0 && ulimit -d "$1" && ulimit -f "$2" && shift 2 && exec "$@"', "sh", String(Math.floor(memory / 1024)), String(Math.floor(file / 512)), cmd, ...args]];
+  ["/bin/sh", ["-c", 'ulimit -c 0; has=$(ulimit -d); if [ "$has" = unlimited ] || [ "$has" -gt "$1" ]; then ulimit -d "$1"; fi && ulimit -f "$2" && shift 2 && exec "$@"', "sh", String(Math.floor(memory / 1024)), String(Math.floor(file / 512)), cmd, ...args]];
 /** Gitleaks keeps every match in memory and then writes them all, so the app decides how much it asks for (decision 15). A report longer than `MAX_OUTPUT` would not be read. */
 const GITLEAKS_LIMITS: Limits = { memory: 1024 ** 3, file: MAX_OUTPUT + 512 };
 
