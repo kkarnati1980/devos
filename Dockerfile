@@ -26,10 +26,12 @@ COPY packages/policy/package.json packages/policy/
 COPY packages/provision/package.json packages/provision/
 COPY packages/readiness/package.json packages/readiness/
 COPY packages/review/package.json packages/review/
+COPY packages/review-host/package.json packages/review-host/
 COPY packages/run-engine/package.json packages/run-engine/
 COPY packages/shared/package.json packages/shared/
 COPY packages/teardown/package.json packages/teardown/
 COPY packages/tester/package.json packages/tester/
+COPY packages/selector/package.json packages/selector/
 RUN pnpm install --frozen-lockfile
 COPY apps apps
 COPY packages packages
@@ -38,6 +40,9 @@ COPY packages packages
 COPY scripts/template scripts/template
 COPY templates templates
 COPY docs/standards/build-standard.yaml docs/standards/build-standard.yaml
+# S5 rule 23: the standard's index and modules, which the provisioner commits to each project's repo.
+COPY docs/standards/index.md docs/standards/index.md
+COPY docs/standards/modules docs/standards/modules
 RUN pnpm -r --workspace-concurrency=1 build
 
 FROM base AS runtime

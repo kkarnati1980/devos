@@ -14,3 +14,6 @@ docs
 scripts/phase0
 # DEVOS-224: the provisioner's S3 apply() reads the build-standard catalogue (the rest of docs stays out).
 !docs/standards/build-standard.yaml
+# S5 rule 23: the provisioner commits these to each project's repo.
+!docs/standards/index.md
+!docs/standards/modules

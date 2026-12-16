@@ -53,6 +53,9 @@ importers:
       '@devos/run-engine':
         specifier: workspace:*
         version: link:../../packages/run-engine
+      '@devos/selector':
+        specifier: workspace:*
+        version: link:../../packages/selector
       '@devos/teardown':
         specifier: workspace:*
         version: link:../../packages/teardown
@@ -309,6 +312,25 @@ importers:
         specifier: ^5.6.3
         version: 5.9.3
 
+  packages/review-host:
+    dependencies:
+      '@devos/review':
+        specifier: workspace:*
+        version: link:../review
+      '@devos/sandbox':
+        specifier: workspace:*
+        version: link:../sandbox
+      '@devos/selector':
+        specifier: workspace:*
+        version: link:../selector
+    devDependencies:
+      '@types/node':
+        specifier: ^22.7.0
+        version: 22.20.5
+      typescript:
+        specifier: ^5.6.3
+        version: 5.9.3
+
   packages/run-engine:
     dependencies:
       '@devos/db':
@@ -332,6 +354,19 @@ importers:
         version: 5.9.3
 
   packages/sandbox:
+    devDependencies:
+      '@types/node':
+        specifier: ^22.7.0
+        version: 22.20.5
+      typescript:
+        specifier: ^5.6.3
+        version: 5.9.3
+
+  packages/selector:
+    dependencies:
+      '@devos/review':
+        specifier: workspace:*
+        version: link:../review
     devDependencies:
       '@types/node':
         specifier: ^22.7.0

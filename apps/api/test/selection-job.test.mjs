@@ -1,0 +1,122 @@
+// S5-c2-c3-b (docs/modules/S5.md, rule 24; AT-c19; AT4's order): the first selection of each project, over fake ports.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { ProvisionSkip } from "../dist/provision-sweep.js";
+import { parseNotice } from "../dist/notify.js";
+import { SelectionJob } from "../dist/selection-job.js";
+
+const MIN = 60_000;
+const A = { id: "11111111-1111-4111-8111-111111111111", slug: "a", name: "A" };
+const B = { id: "22222222-2222-4222-8222-222222222222", slug: "b", name: "B" };
+const chosen = (p) => ({ status: "selected", file: `file of ${p.slug}`, selection: { selected: [{ module: "SM-01", level: "lite", by: "spec", requirements: [], reason: "It has forms." }], unselected: [] } });
+
+function world(projects = [A], over = {}) {
+  const w = { calls: [], finished: new Set(), archived: new Set(), clock: 0, logs: [] };
+  const on = (name, body) => async (...a) => { w.calls.push([name, ...a]); return (over[name] ?? body)(...a); };
+  w.job = new SelectionJob({
+    due: async () => { if (over.due) return over.due(); return projects.filter((p) => !w.finished.has(p.id) && !w.archived.has(p.id)); },
+    select: on("select", chosen),
+    commit: async (p, f) => { w.calls.push(["commit", p, f]); await over.commit?.(p, f); w.finished.add(p.id); },
+    fail: async (p, r) => { w.calls.push(["fail", p, r]); await over.fail?.(p, r); w.finished.add(p.id); },
+    notify: on("notify", async () => {}),
+    names: new Map([["SM-01", "Input checks"]]), log: (e) => w.logs.push(e), now: () => w.clock,
+  });
+  w.names = () => w.calls.map((c) => c[0]);
+  w.titles = () => w.calls.filter((c) => c[0] === "notify").map((c) => { assert.deepEqual(parseNotice(c[1]), c[1]); return c[1].title; });
+  return w;
+}
+
+test("AT-c19: each due project is selected once, its file committed, then KK told; a run without a selection is journalled and told too", async () => {
+  const w = world([A, B], { select: async (p) => (p === A ? chosen(p) : { status: "no_selection", reason: "budget" }) });
+  assert.equal(await w.job.tick(), 2);
+  assert.deepEqual(w.names(), ["select", "commit", "notify", "select", "fail", "notify"]);
+  assert.deepEqual([w.calls[1][2], w.calls[4][2]], ["file of a", "budget"]);
+  assert.deepEqual(w.titles(), ["Build rules chosen for A", "Build rules not chosen for B"]);
+  assert.equal(await w.job.tick(), 0);
+  assert.equal(w.calls.length, 6);
+});
+
+test("AT-c19: a commit or a journal write that fails is tried again later, and no model is asked again", async () => {
+  for (const [name, select] of [["commit", chosen], ["fail", () => ({ status: "no_selection", reason: "refused" })]]) {
+    let bad = true;
+    const w = world([A], { select, [name]: async () => { if (bad) throw new Error("secret detail"); } });
+    assert.equal(await w.job.tick(), 0);
+    assert.deepEqual(w.names(), ["select", name]);
+    bad = false;
+    w.clock = 5 * MIN;
+    assert.equal(await w.job.tick(), 1);
+    assert.deepEqual(w.names(), ["select", name, name, "notify"]);
+    assert.ok(!JSON.stringify(w.logs).includes("secret detail"));
+  }
+});
+
+test("AT-c19: a project that is not due for a while keeps its paid answer and its failures", async () => {
+  let bad = true;
+  const w = world([A], { commit: async () => { if (bad) throw new Error("down"); } });
+  await w.job.tick();
+  w.archived.add(A.id);
+  w.clock = MIN;
+  await w.job.tick();
+  w.archived.clear();
+  bad = false;
+  assert.equal(await w.job.tick(), 0, "it still waits");
+  w.clock = 5 * MIN;
+  assert.equal(await w.job.tick(), 1);
+  assert.deepEqual(w.names(), ["select", "commit", "commit", "notify"]);
+});
+
+test("AT-c19: a notice that fails is sent again by the next tick, also when nothing is due, and holds back no other", async () => {
+  let bad = A.id;
+  const w = world([A, B], { notify: async (n) => { if (n.projectId === bad) throw new Error("down"); } });
+  assert.equal(await w.job.tick(), 2);
+  assert.deepEqual(w.titles().filter((t) => t.endsWith(" B")).length, 1);
+  bad = null;
+  w.calls.length = 0;
+  assert.equal(await w.job.tick(), 0);
+  assert.deepEqual(w.titles(), ["Build rules chosen for A"]);
+  await w.job.tick();
+  assert.equal(w.calls.length, 1);
+});
+
+test("AT-c19: failed calls wait 5 minutes, then twice as long, at most an hour; KK is told once, at the fifth; another project goes on", async () => {
+  let down = true;
+  const w = world([A, B], { select: async (p) => { if (p === A && down) throw new Error("down"); return chosen(p); } });
+  const tries = [];
+  for (; w.clock <= 280 * MIN; w.clock += MIN) {
+    const before = w.calls.filter((c) => c[0] === "select" && c[1] === A).length;
+    await w.job.tick();
+    if (w.calls.filter((c) => c[0] === "select" && c[1] === A).length > before) tries.push(w.clock / MIN);
+  }
+  assert.deepEqual(tries, [0, 5, 15, 35, 75, 135, 195, 255]);
+  assert.deepEqual(w.titles(), ["Build rules chosen for B", "Choosing build rules is delayed for A"]);
+  down = false;
+  w.clock = 315 * MIN;
+  assert.equal(await w.job.tick(), 1);
+  assert.equal(w.titles().at(-1), "Build rules chosen for A");
+});
+
+test("AT-c19: a project archived during its run is dropped without a failure, and starts afresh when it is restored", async () => {
+  const w = world([A], { commit: async () => { if (w.calls.filter((c) => c[0] === "commit").length === 1) { w.archived.add(A.id); throw new ProvisionSkip("provision-project-archived"); } } });
+  assert.equal(await w.job.tick(), 0);
+  assert.equal(w.logs.at(-1).msg, "selection-skipped");
+  await w.job.tick();
+  w.archived.clear();
+  assert.equal(await w.job.tick(), 1, "no wait is left from before");
+  assert.deepEqual(w.names(), ["select", "commit", "select", "commit", "notify"]);
+});
+
+test("AT-c19: ticks never overlap, a list that cannot be read ends the tick, and after stop no further project is started", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const w = world([A, B], { select: async (p) => { await gate; return chosen(p); } });
+  const first = w.job.tick();
+  assert.equal(await w.job.tick(), 0);
+  while (w.calls.length === 0) await new Promise((r) => setImmediate(r));
+  w.job.stop();
+  release();
+  assert.equal(await first, 1, "the project in hand is finished");
+  assert.deepEqual(w.names(), ["select", "commit", "notify"]);
+  const bad = world([A], { due: async () => { throw new Error("db"); } });
+  assert.equal(await bad.job.tick(), 0);
+  assert.equal(bad.logs[0].msg, "selection-list-failed");
+});

@@ -76,6 +76,12 @@ export interface PreflightView {
 /** M2.4-d2 (DEVOS-225): provisioning status; `code` is a fixed error code only. */
 export interface ProvisionStepView { key: string; provider: string; kind: string; status: "pending" | "done" | "failed"; attempts: number; code: string | null; updatedAt: string }
 export interface ProvisionView { projectId: string; stage: string; parked: boolean; steps: ProvisionStepView[] }
+/** S5-c3-b: the project's build-rule selection (apps/api selection-routes.ts). */
+export type SelectionView = { enabled: false } | {
+  enabled: true; projectId: string; paused: boolean; status: "pending" | "done" | "failed" | null; code: string | null; inForce: boolean; kept: string[];
+  capUsd: number; spentUsd: number; capMinUsd: number; capMaxUsd: number; modules: { id: string; name: string }[];
+};
+export type SelectionInstruction = { module: string; do: "add"; level: "lite" | "full"; reason: string } | { module: string; do: "drop"; reason: string };
 /** M2.6-b2b3 (DEVOS-248): Linear URLs for the project and its modules (the API sends only https://linear.app ones). */
 export interface LinearLinksView {
   enabled: boolean;
@@ -291,6 +297,12 @@ export class DevosApi {
   }
   retryProvision(projectId: string) {
     return this.call<{ queued: boolean }>("POST", `/projects/${encodeURIComponent(projectId)}/provision`);
+  }
+  selection(slug: string) {
+    return this.call<SelectionView>("GET", `/projects/by-slug/${encodeURIComponent(slug)}/selection`);
+  }
+  overrideSelection(projectId: string, body: { instructions: SelectionInstruction[]; capUsd?: number }) {
+    return this.call<{ queued: boolean }>("POST", `/projects/${encodeURIComponent(projectId)}/selection`, body);
   }
   /** DEVOS-278 (M1.3-c): one page of the project list, in slug order; pass `next` as `after` for the next page. */
   projects(after?: string | null) {

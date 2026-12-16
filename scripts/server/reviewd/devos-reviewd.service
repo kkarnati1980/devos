@@ -1,0 +1,49 @@
+# DevOS host review service (M3.4 decision 8; docs/modules/M3.4.md, "One build holds everything that runs"). Installed by
+# c3-b-3c-2b's installer from a D1-passed SHA; never edited on the host.
+[Unit]
+Description=DevOS review service (devos-reviewd)
+Wants=network-online.target
+After=network-online.target
+# A start that cannot prove its sandbox tries again until it can.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# Root, because it starts the model as another user and gives that user its home.
+# The packet filter needs a right the service itself does not get, so only this command has it (`+`).
+ExecStartPre=+/usr/sbin/nft -f /root/.devos/review/current/unit/devos-reviewer.nft
+# One instance: a second one would sweep away the checkouts of the first. `--no-fork` keeps node as the main process.
+ExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/review/lock/reviewd.lock /root/.devos/review/current/node /root/.devos/review/current/app/dist/main.js
+Restart=always
+RestartSec=10
+# A stop ends git and Codex with the service.
+KillMode=control-group
+TimeoutStopSec=20
+
+# The checkouts' directory (the service gives it to the model's group at its start), and the parent of the socket's. Both are
+# on disk and stay over a stop, an upgrade and a reboot, so a container that mounts the socket's directory always sees the
+# running service's socket. Nobody but root enters the second one: the model's user never reaches the service.
+StateDirectory=devos-review devos-review-api
+StateDirectoryMode=0750
+# The model's user reads the checkout; its parent directory decides who else can.
+UMask=0022
+
+# F3. A fetch is one file, so the first limit is the limit of a fetch.
+LimitFSIZE=1G
+LimitCORE=0
+MemoryMax=4G
+TasksMax=512
+CPUWeight=50
+OOMPolicy=continue
+
+# Codex's own sandbox makes namespaces and mounts a fresh /proc, so nothing here restricts namespaces or hides parts of
+# /proc; the service proves at every start that its sandbox still works under these settings.
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL
+ProtectSystem=strict
+ReadWritePaths=/root/.devos/review/lock
+# Codex needs a /tmp it can write in, and the host's is read-only here.
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

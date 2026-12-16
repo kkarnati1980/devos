@@ -1,0 +1,10 @@
+# M3.4-c3-b-3c-2b (docs/modules/M3.4.md, "The installer changes nothing live before the switch"): Ubuntu 24.04 takes the
+# rights of an unprivileged program's new user namespace away, and Codex's sandbox is made in one. This gives exactly the
+# installed Codex and its bwrap that right back and limits nothing else; the host-wide setting stays on. The directory is
+# root's own, so no one else can put a program there.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile devos-review-codex /opt/devos-review/*/{bin/codex,codex-resources/bwrap} flags=(unconfined) {
+  userns,
+}

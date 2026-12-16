@@ -10,6 +10,7 @@ import type { DeadLetterQueue } from "./dead-letters.js";
 import { analystModelPass, buildAnalystEngine, type RunEngineModule } from "./analyst-adapter.js";
 import { ANALYST_MAX_SECONDS } from "./analyst-runner.js";
 import { readFileSync } from "node:fs";
+import { readStandardFiles } from "./standard-files.js";
 import { isolationStateConfig, readDefaultGateway, startIsolationStateServer } from "./isolation-state.js";
 
 async function main(): Promise<void> {
@@ -19,7 +20,7 @@ async function main(): Promise<void> {
   // R3-a: read the certificate files before anything else starts, so a missing file stops start-up early.
   const tls = loadTls(process.env, config.secureCookies);
   const kkSessions = new KkSessionRegistry();
-  const { grants, readiness, setup, notify, deadLetters, approvals, requirements, requirementsSync, analystSweep, isolation, cardBatch, runnerWatchdog, provisionSweep, provision, teardown, teardownSweep, linearSync, linearLinks, projectList, reviewVerdicts } = await buildRuntime(process.env, {
+  const { grants, readiness, setup, notify, deadLetters, approvals, requirements, requirementsSync, analystSweep, isolation, cardBatch, runnerWatchdog, provisionSweep, selection, selectionRoute, provision, teardown, teardownSweep, linearSync, linearLinks, projectList, reviewVerdicts } = await buildRuntime(process.env, {
     outboundTimeoutMs: config.outboundTimeoutMs,
     kkSessions,
     loadLinear: async (apiKey) => {
@@ -36,7 +37,16 @@ async function main(): Promise<void> {
       const isolationModuleName = "@devos/isolation";
       const applyUrl = new URL("../../../scripts/template/apply.mjs", import.meta.url).href;
       const [mod, iso, tpl] = await Promise.all([import(provisionModuleName), import(isolationModuleName), import(applyUrl)]);
-      return { mod, apply: tpl.apply, isolationHook: iso.isolationHook };
+      let standards: Record<string, string> | null;
+      try { standards = readStandardFiles(new URL("../../../", import.meta.url)); } catch { standards = null; }
+      return { mod, apply: tpl.apply, isolationHook: iso.isolationHook, standards };
+    },
+    loadSelection: async () => {
+      // S5-c2-c3-c: the selection loop and the run engine its calls go through, imported at runtime like @devos/db.
+      const selectorModuleName = "@devos/selector";
+      const runEngineModuleName = "@devos/run-engine";
+      const [selector, runEngine] = await Promise.all([import(selectorModuleName), import(runEngineModuleName)]);
+      return { selector, runEngine };
     },
     loadLinearSync: async () => {
       // DEVOS-163: @devos/linear-sync's client, API and schedule, imported at runtime like @devos/teardown.
@@ -95,6 +105,7 @@ async function main(): Promise<void> {
     approvals,
     requirements,
     provision,
+    selection: selectionRoute,
     teardown,
     linearLinks,
     projectList,
@@ -121,11 +132,13 @@ async function main(): Promise<void> {
   runnerWatchdog?.start();
   // DEVOS-224: provisions approved projects, at start-up and every 60 s.
   provisionSweep?.start();
+  // S5-c2-c3-c: the first selection of each project that is ready to be built, at start-up and every 60 s.
+  selection?.start();
   teardownSweep?.start();
   linearSync?.start();
-  process.once("SIGTERM", () => { requirementsSync?.stop(); analystSweep?.stop(); cardBatch?.stop(); runnerWatchdog?.stop(); provisionSweep?.stop(); teardownSweep?.stop(); void linearSync?.stop(); isolationServer?.close(); });
-  process.once("SIGINT", () => { requirementsSync?.stop(); analystSweep?.stop(); cardBatch?.stop(); runnerWatchdog?.stop(); provisionSweep?.stop(); teardownSweep?.stop(); void linearSync?.stop(); isolationServer?.close(); });
-  stdoutSink({ ts: new Date().toISOString(), level: "info", msg: "api-started", port: config.port, tls: tls !== null, policyEngine: grants !== null, vault: setup.vault !== null, notifications: notify.notifier !== null, deadLetters: deadLetters.queue !== null, approvals: approvals.approvals !== null, requirements: requirements.pipeline !== null, requirementsSync: requirementsSync !== null, analystModelPass: analystModelPass(process.env) && requirements.pipeline !== null, analystSweep: analystSweep !== null, isolationState: isolationServer !== null, cardBatch: cardBatch !== null, runnerWatchdog: runnerWatchdog !== null, provisionSweep: provisionSweep !== null, teardownSweep: teardownSweep !== null, linearSync: linearSync !== null });
+  process.once("SIGTERM", () => { requirementsSync?.stop(); analystSweep?.stop(); cardBatch?.stop(); runnerWatchdog?.stop(); provisionSweep?.stop(); selection?.stop(); teardownSweep?.stop(); void linearSync?.stop(); isolationServer?.close(); });
+  process.once("SIGINT", () => { requirementsSync?.stop(); analystSweep?.stop(); cardBatch?.stop(); runnerWatchdog?.stop(); provisionSweep?.stop(); selection?.stop(); teardownSweep?.stop(); void linearSync?.stop(); isolationServer?.close(); });
+  stdoutSink({ ts: new Date().toISOString(), level: "info", msg: "api-started", port: config.port, tls: tls !== null, policyEngine: grants !== null, vault: setup.vault !== null, notifications: notify.notifier !== null, deadLetters: deadLetters.queue !== null, approvals: approvals.approvals !== null, requirements: requirements.pipeline !== null, requirementsSync: requirementsSync !== null, analystModelPass: analystModelPass(process.env) && requirements.pipeline !== null, analystSweep: analystSweep !== null, isolationState: isolationServer !== null, cardBatch: cardBatch !== null, runnerWatchdog: runnerWatchdog !== null, provisionSweep: provisionSweep !== null, selection: selection !== null, teardownSweep: teardownSweep !== null, linearSync: linearSync !== null });
 }
 
 main().catch((e: unknown) => {

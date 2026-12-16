@@ -88,6 +88,16 @@ export async function startStubApi(allowedOrigin) {
       state.received.push({ url, body });
       return json(202, { queued: true });
     }
+    // S5-c3-b: a selection whose last run used up its cap; a module's name carries seeded markup.
+    if (req.method === "GET" && url === "/projects/by-slug/xss-probe/selection") {
+      const pending = Boolean(state.selectionAsked);
+      return json(200, { enabled: true, projectId: "11111111-1111-4111-8111-111111111111", paused: false, status: pending ? "pending" : "failed", code: pending ? null : "selection_budget", inForce: false, kept: pending ? [] : ["SM-13"], capUsd: pending ? 1.25 : 0.5, spentUsd: 0.47, capMinUsd: 0.5, capMaxUsd: 5, ...state.selection, modules: [{ id: "SM-10", name: "Feature flags <img src=x onerror=window.__xss6=1>" }, { id: "SM-13", name: "Search" }] });
+    }
+    if (req.method === "POST" && url === "/projects/11111111-1111-4111-8111-111111111111/selection") {
+      state.selectionAsked = true;
+      state.received.push({ url, body });
+      return json(202, { queued: true });
+    }
     // ADR-0012 CR-b2c (DEVOS-216): an approved batch of 12 long questions (AT8a: all 12 listed, though the card's
     // reason clips at 2,000 characters) and a rejected batch whose blocked tasks stay stopped (AT11, page part).
     if (req.method === "GET" && url === "/projects/by-slug/xss-probe/batches") {

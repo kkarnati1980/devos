@@ -1,0 +1,168 @@
+// M3.4-c3-b-2b: one Codex review with a fake Codex and a fake provider on loopback. The real CLI (0.177.4) was run once by
+// hand against the same kind of provider (M3.4's build record); CI has none.
+import { after, test } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+const { challengeCodex, openRelay, runCodex } = await import("../dist/index.js");
+
+const KEY = "fake-provider-key-0123456789"; // not a key
+const HEAD = "a".repeat(40);
+const PASS = { verdict: "PASS", sha: HEAD, summary: "ok", findings: [] };
+const top = mkdtempSync(join(tmpdir(), "rh-"));
+let n = 0;
+
+const s = { calls: [] };
+const stream = (res) => { res.setHeader("content-type", "text/event-stream"); res.end("data: done\n\n"); };
+s.server = http.createServer((req, res) => {
+  let body = "";
+  req.on("data", (d) => { body += d; });
+  req.on("end", () => { s.calls.push({ auth: req.headers.authorization, url: req.url, body: JSON.parse(body) }); s.answer(res); });
+});
+await new Promise((r) => s.server.listen(0, "127.0.0.1", r));
+after(() => { s.server.closeAllConnections(); s.server.close(); rmSync(top, { recursive: true, force: true }); });
+const open = (address, headers) => { s.address = address; return http.request({ host: "127.0.0.1", port: s.server.address().port, method: "POST", path: "/v1/responses", headers, agent: false }); };
+
+/** A Codex that runs `body` with `call(over)` (one model call; its status, or "cut"), `say`, `done(usage)`, `stdin`, `env`. */
+const bin = join(top, "codex");
+writeFileSync(bin, `#!${process.execPath}
+const fs = require("node:fs");
+const env = process.env, stdin = fs.readFileSync(0, "utf8"), toml = fs.readFileSync(env.CODEX_HOME + "/config.toml", "utf8");
+const url = /base_url = "(.*)"/.exec(toml)[1], model = /^model = "(.*)"/m.exec(toml)[1];
+const call = async (over = {}, token = env.RELAY_TOKEN) => { try { const r = await fetch(url + "/responses", { method: "POST", headers: { authorization: "Bearer " + token }, body: JSON.stringify({ model, store: false, stream: true, tools: [{ type: "function", name: "exec_command" }], ...over }) }); await r.text(); return r.status; } catch { return "cut"; } };
+const out = (o) => console.log(JSON.stringify(o));
+const say = (text) => out({ type: "item.completed", item: { type: "agent_message", text } });
+const done = (usage = { input_tokens: 100, cached_input_tokens: 40, cache_write_input_tokens: 25, output_tokens: 7 }) => out({ type: "turn.completed", usage });
+const save = (v) => fs.writeFileSync(env.CODEX_HOME + "/saved", JSON.stringify(v));
+(async () => { ${"$"}{BODY} })();
+`.replace("${BODY}", "await eval(fs.readFileSync(__dirname + '/body.js', 'utf8'))"));
+chmodSync(bin, 0o755);
+
+async function review(body, over = {}, run = {}) {
+  const home = join(top, `h${n++}`);
+  mkdirSync(join(home, "repo"), { recursive: true });
+  writeFileSync(join(top, "body.js"), `(async () => { ${body} })()`);
+  s.calls = [];
+  s.answer = over.answer ?? stream;
+  s.home = home;
+  const { answer: _a, challenge = false, unchanged = async () => true, ...o } = over;
+  const opts = { bin, model: "gpt-x", effort: "medium", apiKey: async () => KEY, lookupAll: async () => ["203.0.114.9"], open, ...o };
+  if (challenge) return challengeCodex(opts, join(home, "repo"), "the prompt", { signal: new AbortController().signal, timeoutMs: 20_000, mayStart: () => true, ...run });
+  return runCodex(opts, { dir: join(home, "repo"), head: HEAD, unchanged }, "the prompt", { signal: new AbortController().signal, timeoutMs: 20_000, mayStart: () => true, ...run });
+}
+const saved = () => JSON.parse(readFileSync(join(s.home, "codex", "saved"), "utf8"));
+const OK = `await call(); say(${JSON.stringify(JSON.stringify(PASS))}); done();`;
+const notStarted = (p, why) => assert.rejects(p, (e) => { assert.equal(e.name, "NotStarted"); assert.equal(e.why, why); return true; });
+const paid = (p, message) => assert.rejects(p, (e) => { assert.equal(e.message, message); return true; });
+
+test("the review: the prompt on stdin, the key only at the provider, the tokens of the whole turn", async () => {
+  const r = await review(`save({ stdin, env, argv: process.argv.slice(2), toml }); ${OK}`);
+  assert.deepEqual(r, { usage: { model: "gpt-x", inputTokens: 35, outputTokens: 7, cacheReadTokens: 40, cacheWriteTokens: 25 }, verdict: PASS });
+  assert.deepEqual(s.calls.map((c) => [c.auth, c.url]), [[`Bearer ${KEY}`, "/v1/responses"]]);
+  assert.equal(s.address, "203.0.114.9");
+  const seen = saved();
+  assert.equal(seen.stdin, "the prompt");
+  assert.ok(!JSON.stringify(seen).includes(KEY), "nothing Codex can read holds the key");
+  assert.deepEqual(Object.keys(seen.env).filter((k) => !k.startsWith("GIT_") && k !== "__CF_USER_TEXT_ENCODING").sort(), ["CODEX_HOME", "HOME", "LC_ALL", "PATH", "RELAY_TOKEN"]);
+  assert.deepEqual(seen.argv.slice(0, 6), ["exec", "--json", "--ephemeral", "--strict-config", "--sandbox", "read-only"]);
+  assert.ok(seen.toml.includes(`"safe.directory", GIT_CONFIG_VALUE_0 = ${JSON.stringify(join(s.home, "repo"))}`), "the model's own git commands may read the checkout");
+  for (const line of ['approval_policy = "never"', 'web_search = "disabled"', "project_doc_max_bytes = 0", "multi_agent = false", "include_instructions = false", "plugins = false", "apps = false", "[analytics]\nenabled = false", "[agents]\nenabled = false"]) assert.ok(seen.toml.includes(`${line}\n`), line);
+});
+
+test("a final text that is not a verdict for this head is null with its usage", async () => {
+  for (const said of ["I approve", JSON.stringify({ ...PASS, sha: "b".repeat(40) }), '{"verdict":"PASS","verdict":"PASS"}']) {
+    const r = await review(`await call(); say(${JSON.stringify(said)}); done();`);
+    assert.equal(r.verdict, null);
+    assert.equal(r.usage.outputTokens, 7);
+  }
+  assert.equal((await review("await call(); done();")).verdict, null);
+});
+
+test("S5-c2-a: a challenge is one JSON value, written again, with its own schema and no repository", async () => {
+  const CH = { sha: HEAD, items: [{ module: "SM-15", verdict: "add", reason: "a pasted link", requirement_ids: ["FR-1"] }] };
+  const ask = (said, more = "") => review(`${more} await call(); say(${JSON.stringify(said)}); done();`, { challenge: true });
+  const r = await ask(JSON.stringify(CH, null, 2), "save({ stdin, env, argv: process.argv.slice(2), schema: JSON.parse(fs.readFileSync(process.argv[process.argv.indexOf('--output-schema') + 1], 'utf8')) });");
+  assert.deepEqual(r, { usage: { model: "gpt-x", inputTokens: 35, outputTokens: 7, cacheReadTokens: 40, cacheWriteTokens: 25 }, text: JSON.stringify(CH) });
+  const seen = saved();
+  assert.equal(seen.stdin, "the prompt");
+  assert.ok(!JSON.stringify(seen).includes(KEY));
+  assert.deepEqual(seen.argv.slice(0, 6), ["exec", "--json", "--ephemeral", "--strict-config", "--sandbox", "read-only"]);
+  assert.ok(seen.argv.includes("--skip-git-repo-check"));
+  assert.deepEqual(seen.schema.required, ["sha", "items"]);
+  for (const said of ["I agree", '{"sha":"a","sha":"b"}', `{"a":"${"x".repeat(200_000)}"}`]) assert.deepEqual(await ask(said), { usage: r.usage, text: "" });
+  assert.deepEqual(await review("await call(); done();", { challenge: true }), { usage: r.usage, text: "" });
+});
+
+test("S5-c2-a: a challenge follows a review's rules: nothing started is said so, a failure after a call is charged, no answer holds the key", async () => {
+  await notStarted(review(OK, { challenge: true, apiKey: async () => { throw new Error(KEY); } }), "no_key");
+  await notStarted(review(OK, { challenge: true }, { mayStart: () => false }), "codex_made_no_call");
+  await paid(review("await call(); process.exit(1);", { challenge: true }), "codex-failed");
+  const escaped = `{"sha":"\\u0066${KEY.slice(1)}"}`;
+  assert.ok(!escaped.includes(KEY) && JSON.parse(escaped).sha === KEY);
+  await paid(review(`await call(); say(${JSON.stringify(escaped)}); done();`, { challenge: true }), "codex-answer-holds-key");
+});
+
+test("nothing was started: no key, an internal address, no Codex, a Codex that never calls, too late, a refusal by the provider", async () => {
+  await notStarted(review(OK, { apiKey: async () => { throw new Error(KEY); } }), "no_key");
+  for (const a of [[], ["203.0.114.9", "169.254.1.1"]]) await notStarted(review(OK, { lookupAll: async () => a }), "no_address");
+  await notStarted(review(OK, { model: 'x"\nsandbox_mode = "danger-full-access' }), "bad_model");
+  await notStarted(review(OK, { bin: "/nonexistent/codex" }), "codex_missing");
+  await notStarted(review("done();"), "codex_made_no_call");
+  await notStarted(review(OK, {}, { mayStart: () => false }), "codex_made_no_call");
+  await notStarted(review("await new Promise((r) => setTimeout(r, 30000));", {}, { signal: AbortSignal.timeout(300) }), "stopped");
+  assert.equal(s.calls.length, 0);
+  await notStarted(review("save(await call()); process.exit(1);", { answer: (res) => { res.statusCode = 429; res.end(KEY); } }), "codex_made_no_call");
+  assert.equal(saved(), 429);
+});
+
+test("after a call was sent, every failure is charged", async () => {
+  await paid(review("await call(); process.exit(1);"), "codex-failed");
+  await paid(review("await call(); out({ type: 'turn.failed' });"), "codex-failed");
+  await paid(review("await call(); say('x');"), "codex-no-usage");
+  await paid(review("await call(); console.log('{');"), "codex-bad-events");
+  await paid(review(OK, { unchanged: async () => false }), "codex-checkout-changed");
+  await paid(review("await call(); await new Promise((r) => setTimeout(r, 30000));", {}, { timeoutMs: 1_000 }), "codex-failed");
+  await paid(review("save(await call()); process.exit(1);", { answer: (res) => { res.write("data"); setTimeout(() => res.destroy(), 30); } }), "codex-failed");
+  assert.equal(saved(), "cut", "a cut stream looks cut");
+  const leak = JSON.stringify({ ...PASS, summary: `it is ${KEY}` });
+  await paid(review(`await call(); say(${JSON.stringify(leak)}); done();`), "codex-answer-holds-key");
+});
+
+test("the relay sends only this run's own calls: its token, its model, no stored answer, no tool at the provider", async () => {
+  const r = review(`save([await call({}, "x"), await call({ model: "gpt-other" }), await call({ store: true }), await call({ tools: [{ type: "web_search" }] }), await call({ tools: {} }),
+    (await fetch(url + "/files", { method: "POST", headers: { authorization: "Bearer " + env.RELAY_TOKEN } })).status, await call()]); process.exit(1);`);
+  await paid(r, "codex-failed");
+  assert.deepEqual(saved(), [401, 403, 403, 403, 403, 404, 200]);
+  assert.equal(s.calls.length, 1);
+});
+
+test("a tool at the provider is refused in every place a call can name one; Codex's own tool search is not", async () => {
+  const web = { type: "web_search" };
+  const own = [{ type: "tool_search", execution: "client" }, { type: "namespace", tools: [{ type: "function" }] }];
+  const r = review(`save([${[{ tools: [{ type: "namespace", tools: [web] }] }, { input: [{ type: "additional_tools", tools: [web] }] }, { tools: [{ type: ["function"] }] }, { tools: [{ type: "tool_search" }] }, { tools: [null] }, { tools: own }].map((o) => `await call(${JSON.stringify(o)})`).join(", ")},
+    (await fetch(url + "/responses", { method: "POST", headers: { authorization: "Bearer " + env.RELAY_TOKEN }, body: '{"model":"gpt-x","store":false,"tools":[{"type":"web_search"}],"tools":[]}' })).status]); process.exit(1);`);
+  await paid(r, "codex-failed");
+  assert.deepEqual(saved(), [403, 403, 403, 403, 403, 200, 200]);
+  assert.deepEqual(s.calls.map((c) => c.body.tools), [own, []], "what was checked is what is sent");
+});
+
+test("a provider that answers with an upgrade is a failed call, at once", async () => {
+  const answer = (res) => res.socket.end("HTTP/1.1 101 Switching Protocols\r\nupgrade: x\r\nconnection: upgrade\r\n\r\n");
+  await paid(review("save(await call()); process.exit(1);", { answer }), "codex-failed");
+  assert.equal(saved(), 502);
+});
+
+test("a closed relay takes no call, and a stop ends the one in flight", async () => {
+  const c = new AbortController();
+  s.answer = (res) => { res.write("data: 1\n\n"); };
+  const relay = await openRelay({ key: KEY, model: "m", address: "203.0.114.9", signal: c.signal, mayStart: () => true, open });
+  const ask = () => fetch(`${relay.baseUrl}/responses`, { method: "POST", headers: { authorization: `Bearer ${relay.token}` }, body: JSON.stringify({ model: "m", store: false }) }).then((r) => r.text());
+  const held = ask();
+  setTimeout(() => c.abort(), 100);
+  await assert.rejects(held);
+  assert.equal(relay.started(), true);
+  await relay.close();
+  await assert.rejects(ask());
+});

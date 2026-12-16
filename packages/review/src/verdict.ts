@@ -1,7 +1,7 @@
 // M3.4-a (docs/modules/M3.4.md, decisions 2 and 3): M0.3's verdict schema (plus two storage rules, Codex PR392-r1), and the verdict-per-SHA rule.
 import { ReviewError } from "./errors.js";
 import { readJsonText } from "./json-text.js";
-import { verdictCopy } from "./strict-read.js";
+import { storable, verdictCopy } from "./strict-read.js";
 
 export type Severity = "high" | "medium" | "low";
 export interface Finding { severity: Severity; file: string; line: number; evidence: string; consequence: string }
@@ -26,7 +26,6 @@ const text = (v: unknown, cap: number): v is string => typeof v === "string" && 
 
 /** The largest Postgres integer (`review_finding.line`). */
 const PG_INT_MAX = 2_147_483_647;
-const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 /**
  * Decision 2: parses one verdict for the reviewed `head`. Refuses any shape outside the schema, a verdict that
  * contradicts its findings, and a verdict for another SHA. The messages name the rule only, never the text.
@@ -36,7 +35,6 @@ export function parseVerdict(raw: unknown, head: string): Verdict {
   // Codex PR392-r1 (pre-review of the fix, medium): a verdict is accepted only if M3.4-b's store can keep it, so a paid
   // verdict is never refused after the call (a store failure must only ever be a store that was down). Postgres text
   // and jsonb refuse NUL and unpaired surrogates, and `review_finding.line` is a Postgres integer.
-  const storable = (t: unknown): boolean => typeof t === "string" && !t.includes("\u0000") && !LONE_SURROGATE.test(t);
   if (typeof head !== "string" || !SHA_RE.test(head)) return bad("the reviewed head is not a 40-hex sha");
   // Codex PR396-r2 (medium): JSON text is checked by the same scan as the socket answer before its values are trusted,
   // so `1e-400` (read as 0) or `1.00000000000000001` (read as 1) is never a line, and a name given twice is refused.

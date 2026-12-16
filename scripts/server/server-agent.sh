@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # DevOS — server agent: self-update, deploy-on-PASS and server checks for each passing main SHA (DEVOS-74)
-# Version: 1.10.0
+# Version: 1.12.0
+# v1.12.0 (DEVOS-20, M3.4-c3-c-2b): the same upsert sets DEVOS_REVIEW_SOCKET, the api's switch for model calls that cost
+# money: the socket's path in the api's container once this host has a proved build of the review service, else `off`.
 # v1.10.0 (DEVOS-258, G2-run end): the G2 run is done (`g2-run` = pass on d466cefd, purged, Linear 0 active), so the
 # mirror goes off as v1.9.0 promised (decision 0039): the MIRROR_SYNC constant is off, sent as DEVOS_LINEAR_SYNC=off, which the api
 # reads as off (M2.6-d). DEVOS_LINEAR_SYNC_PROJECTS keeps its slug and is ignored while the sync is off.
@@ -288,6 +290,8 @@ self_update() {  # sha -> installs the allow-list at sha; 0 only if every step s
 # v1.10.0 (DEVOS-258): off again now that the G2 run is purged (decision 0039: the mirror was for that one run).
 MIRROR_SYNC='off'
 MIRROR_PROJECTS='devos-g2-run'
+# v1.12.0: where the api's container sees the host review service's socket (deploy/compose.yaml's mount).
+REVIEW_SOCKET='/run/devos-review/review.sock'
 CF_MODERN=false   # set by set_git_sha_env from the first env read of each deploy (Codex PR214-r15)
 OWNER_RE='^[A-Za-z0-9][A-Za-z0-9-]{0,38}$'
 SERVER_UUID_RE='^[A-Za-z0-9-]{1,64}$'
@@ -365,9 +369,13 @@ provision_env() {
   # Codex PR294-r3 (M2.6-e): `listed` is sent as `listed:<projects>`, so the mode and its list are one setting and one
   # write; the api ignores DEVOS_LINEAR_SYNC_PROJECTS with that form, so a stale copy of it can add no project.
   local ms="$MIRROR_SYNC"; [[ "$ms" == listed ]] && ms="listed:$MIRROR_PROJECTS"
-  jq -n --arg o "$owner" --arg u "$uuid" --arg ms "$ms" --arg mp "$MIRROR_PROJECTS" "[{key: \"DEVOS_GITHUB_OWNER\", value: \$o} + $flags]
+  # v1.12.0: `proved` is the link the service's installer sets only after a start that proved itself; a link whose build is
+  # gone is off. `off` is always sent, never left out or sent blank, so a value from an earlier deploy cannot stay.
+  local rs=off; [[ -L "$DIR/review/proved" && -s "$DIR/review/proved/config.json" ]] && rs="$REVIEW_SOCKET"
+  jq -n --arg o "$owner" --arg u "$uuid" --arg ms "$ms" --arg mp "$MIRROR_PROJECTS" --arg rs "$rs" "[{key: \"DEVOS_GITHUB_OWNER\", value: \$o} + $flags]
     + (if \$u == \"\" then [] else [{key: \"DEVOS_COOLIFY_SERVER_UUID\", value: \$u} + $flags] end)
-    + [{key: \"DEVOS_LINEAR_SYNC\", value: \$ms} + $flags, {key: \"DEVOS_LINEAR_SYNC_PROJECTS\", value: \$mp} + $flags]" > "$TMP/prov.json"
+    + [{key: \"DEVOS_LINEAR_SYNC\", value: \$ms} + $flags, {key: \"DEVOS_LINEAR_SYNC_PROJECTS\", value: \$mp} + $flags,
+       {key: \"DEVOS_REVIEW_SOCKET\", value: \$rs} + $flags]" > "$TMP/prov.json"
 }
 
 # set_git_sha_env sha -> upserts the app env GIT_SHA=<sha> as build-time AND runtime, then reads it back.
@@ -450,7 +458,7 @@ deploy() {  # sha -> 0 when Coolify finished deploying exactly this sha
       || { log "${sha:0:7}: could not set git_commit_sha; deploy not started, next tick retries"; return 2; }
     PROV_FAILED=0
     set_git_sha_env "$sha" || {
-      if [[ $PROV_FAILED -eq 1 ]]; then log "${sha:0:7}: could not set the provisioning variables (DEVOS_GITHUB_OWNER, DEVOS_COOLIFY_SERVER_UUID, DEVOS_LINEAR_SYNC, DEVOS_LINEAR_SYNC_PROJECTS) in the Coolify env; deploy not started, next tick retries"
+      if [[ $PROV_FAILED -eq 1 ]]; then log "${sha:0:7}: could not set the provisioning variables (DEVOS_GITHUB_OWNER, DEVOS_COOLIFY_SERVER_UUID, DEVOS_LINEAR_SYNC, DEVOS_LINEAR_SYNC_PROJECTS, DEVOS_REVIEW_SOCKET) in the Coolify env; deploy not started, next tick retries"
       else log "${sha:0:7}: could not set GIT_SHA in the Coolify env; deploy not started, next tick retries"; fi
       return 2; }
     touch "$ST/deploy-started.$sha" || return 1
