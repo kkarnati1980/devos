@@ -41,7 +41,8 @@ export async function commitProjectFiles(repo: CoreRepo, texts: Readonly<Record<
       await repo.fastForwardMain(commit);
       return { commit, changed: true };
     } catch (e) {
-      if (!(e instanceof ProviderError && e.code === "http" && e.status === 422)) throw e;
+      // A 422 is also GitHub's answer to a rule on the branch: only a head that did move is tried again.
+      if (!(e instanceof ProviderError && e.code === "http" && e.status === 422) || (await repo.mainHead()) === head) throw e;
     }
   }
   throw new ProjectFilesError("main_moved");

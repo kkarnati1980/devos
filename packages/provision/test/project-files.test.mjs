@@ -73,7 +73,19 @@ test("AT-c12: a main that moved is not overwritten: the commit is made on the ne
   moves = 9;
   await assert.rejects(commitProjectFiles(s.repo, { [REQ]: "other\n" }, "m", move), (e) => e.code === "main_moved");
   assert.equal(patches(s).length, 2 + 3);
+  assert.equal(s.fake.calls.filter((c) => c.path.endsWith("/git/blobs")).length, 2, "each text is uploaded once per call");
   assert.equal(s.text("new.ts"), "4", "what the others wrote stands");
+});
+
+test("AT-c12: an update GitHub refuses for another reason is that error, asked once", async () => {
+  const s = await setup();
+  for (const status of [403, 409, 422]) {
+    s.fake.faults.push({ match: (m, p) => m === "PATCH" && p.endsWith("/git/refs/heads/main"), action: { status } });
+    const before = patches(s).length;
+    await assert.rejects(commitProjectFiles(s.repo, { [REQ]: `${status}\n` }, "m", mine), (e) => e.status === status);
+    assert.equal(patches(s).length, before + 1);
+  }
+  assert.equal(s.g.main, "b".repeat(40));
 });
 
 test("AT-c12: a path that is not DevOS's, a bad text, an empty set, an unprovisioned repo or a lost lock changes nothing", async () => {
@@ -86,6 +98,8 @@ test("AT-c12: a path that is not DevOS's, a bad text, an empty set, an unprovisi
   await assert.rejects(commitProjectFiles(s.repo, { [REQ]: "x" }, "m", async () => { throw new Error("lock lost"); }), /lock lost/);
   assert.equal(s.g.main, head);
   const none = await setup({ main: false });
+  await assert.rejects(commitProjectFiles(none.repo, { [REQ]: "x" }, "m", mine), (e) => e.code === "no_main");
+  none.fake.state.gitEmpty409 = false; // a repo with commits and no main answers 404
   await assert.rejects(commitProjectFiles(none.repo, { [REQ]: "x" }, "m", mine), (e) => e.code === "no_main");
   assert.ok(none.fake.calls.every((c) => c.method === "GET"));
 });
