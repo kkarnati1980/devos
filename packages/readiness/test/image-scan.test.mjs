@@ -74,9 +74,9 @@ test("AT14: a secret is found in a layer that a later one hides, in the configur
   const hidden = await scan(app({ "public/k.js": `// -----BEGIN ${"PRIVATE"} KEY----- false\n${pem}` }));
   assert.deepEqual([said(hidden.image), said(hidden.bundle)], [[["private-key", "/app/public/k.js"]], [["private-key", "/app/public/k.js"]]]);
   assert.equal(JSON.stringify(hidden).includes(pem.split("\n")[1]), false);
-  // A key whose END line is lost counts too, whether another marker or a broken END line follows, or the file ends in it.
+  // A key whose END line is lost counts too, whether another marker or a broken END line follows, also far from the end of the file, or the file ends in it.
   const body = `// -----BEGIN ${"PRIVATE"} KEY----- false\n${pem.slice(0, pem.indexOf("-----END"))}`;
-  for (const end of [`-----BEGIN ${"PRIVATE"} KEY-----\n`, `-----END\n${"x ".repeat(100)}`, "-----END PRIV"]) assert.deepEqual(said((await scan(app({ "k.js": body + end }))).image), [["private-key", "/app/k.js"]], end);
+  for (const end of [`-----BEGIN ${"PRIVATE"} KEY-----\n`, `-----END\n${"x ".repeat(5_000)}`, "-----END PRIV"]) assert.deepEqual(said((await scan(app({ "k.js": body + end }))).image), [["private-key", "/app/k.js"]], end);
   for (const f of ["vendor/bundle/x.mjs", "logo.png", "gitleaks.toml", ".gitleaksignore", "node_modules/a/x.js", `${"long/".repeat(30)}${"n".repeat(120)}.txt`, "clé.txt"]) {
     assert.deepEqual(said((await scan(app({ [f]: `// ${"gitleaks"}:allow\n${LINE.trim()} // ${"gitleaks"}:allow\n` }))).image), [[AWS, `/app/${f}`]], f);
   }

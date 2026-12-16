@@ -130,7 +130,7 @@ class Pieces {
     this.known.set(key, n);
     // DevOS's own rule for private keys (decision 12): gitleaks drops one that stands behind a marker and the word "false".
     // A key whose END line the cut went through is whole in the next piece; its text here would not be the one a public package
-    // holds. Every other one counts, also when another BEGIN line or no END line of a key ends it.
+    // holds. Every other one counts, also when another BEGIN line or a broken END line ends it.
     for (const { text: t, cut } of privateKeys(bytes)) if (!cut || last) {
       const text = Buffer.from(t, "latin1").toString("latin1"); // a copy: a slice would hold its whole piece
       this.own += 2 * text.length + 300; // the map's key and the text itself
