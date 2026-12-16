@@ -190,7 +190,8 @@ test("AT6, AT13: a migration that the last release could not live with fails SM-
   const cases = {
     "DROP TABLE a;": "drop_object", "-- note\rDROP TABLE a;": "drop_object", "\uFEFFDROP TABLE a;": "drop_object",
     "DO $$ BEGIN DROP TABLE a; END $$;": "do_block", "-- sm06: contract nothing uses this any more\nDROP TABLE a;": "drop_object",
-    "SELECT $\u00e9$ ' $\u00e9$; DROP TABLE a; -- '": "drop_object", "SELECT E'a'\n'\\'' ; DROP TABLE a; --'": "unreadable_quoting", "SELECT 1 AS \u00e9$x$; DROP TABLE a; --$x$": "drop_object", "SELECT \u00e9E'\\'; DROP TABLE a; --'": "drop_object", "SET standard_conforming_strings=off; SELECT '\\''; DROP TABLE a; --'": "unreadable_quoting",
+    "SELECT $\u00e9$ ' $\u00e9$; DROP TABLE a; -- '": "drop_object", "SELECT E'a'\n'\\'' ; DROP TABLE a; --'": "unreadable_quoting", "SELECT 1 AS \u00e9$x$; DROP TABLE a; --$x$": "drop_object", "SELECT \u00e9E'\\'; DROP TABLE a; --'": "drop_object", "SELECT $_e9_$ ' $\u00e9$ $_e9_$; DROP TABLE a; -- $\u00e9$ '": "drop_object", "SELECT $\u00e9$ $_e9_$ ' $\u00e9$; DROP TABLE a; -- '": "drop_object",
+    "SELECT 1 AS a$E'\\'; DROP TABLE a; --'": "unreadable_quoting", [`-- ${"_".repeat(1_001)} \u00e9\nSELECT 1;`]: "unreadable_quoting", "SET standard_conforming_strings=off; SELECT '\\''; DROP TABLE a; --'": "unreadable_quoting",
   };
   for (const [text, rule] of Object.entries(cases)) {
     const r = await sql(project({ select: ["SM-06"], steps: [(s) => s.put("migrations/001.sql", text)] }));
@@ -200,7 +201,7 @@ test("AT6, AT13: a migration that the last release could not live with fails SM-
   assert.deepEqual(rules(nested).sort(), [["drop_object", "db/Migrations/1/up.SQL"], ["not_plain_sql", "migrations/002.mjs"], ["not_plain_sql", "migrations/003.sql"], ["not_plain_sql", "migrations/004.sql"]]);
   const linked = await sql(project({ select: ["SM-06"], steps: [(s) => { s.put("db/sql/001.sql", "DROP TABLE a;"); symlinkSync("db/sql", join(s.dir, "migrations")); }] }));
   assert.deepEqual(rules(linked), [["not_plain_sql", "migrations"]]);
-  assert.equal((await sql(project({ select: ["SM-06"], steps: [(s) => s.put("migrations/001.sql", "SET standard_conforming_strings = on;\n-- l'employ\u00e9e d'abord\nINSERT INTO t VALUES ('Ann\u00e9e'), ('\u20ac$5'), (E'a\\'b');\nCREATE TABLE a (id int);\r\nALTER TABLE a ADD b text;")] }))).ok, true);
+  assert.equal((await sql(project({ select: ["SM-06"], steps: [(s) => s.put("migrations/001.sql", "SET standard_conforming_strings = on;\n-- ____ l'employ\u00e9e d'abord\nINSERT INTO t VALUES ('Ann\u00e9e'), ('\u20ac$5'), (E'a\\'b');\nCREATE TABLE a (id int);\r\nALTER TABLE a ADD b text;")] }))).ok, true);
 });
 
 test("AT13: only what the last release did not have is judged, and a declared contract step is passed on", async () => {

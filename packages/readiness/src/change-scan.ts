@@ -247,14 +247,22 @@ const CHECK = `import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 const [dir, out, check] = process.argv.slice(1);
 const { checkSql, statements } = await import(pathToFileURL(check).href);
-// To Postgres every character beyond ASCII is a letter of a name; to these rules it is not, so it is spelled in ASCII.
-const ascii = (c) => "_" + c.codePointAt(0).toString(16) + "_";
+// To Postgres every character beyond ASCII is a letter of a name; to these rules it is not, so it is spelled in ASCII,
+// between more underscores than the file has in a row: no name or tag of the file can then equal a spelled one.
+const spelled = (raw) => {
+  let most = 0;
+  for (const [run] of raw.matchAll(/_+/g)) most = Math.max(most, run.length);
+  if (most > 1000) return null;
+  const mark = "_".repeat(most + 1);
+  return raw.replace(/[^\\x00-\\x7f]/gu, (c) => mark + c.codePointAt(0).toString(16) + mark);
+};
 const results = JSON.parse(readFileSync(dir, "utf8")).map((raw) => {
-  const sql = raw.replace(/[^\\x00-\\x7f]/gu, ascii);
+  const sql = /[^\\x00-\\x7f]/.test(raw) ? spelled(raw) : raw;
+  if (sql === null) return { refused: ["unreadable-quoting"], allowed: [] };
   const r = checkSql(sql);
   const refused = r.refused.map((x) => x.rule);
-  // Ways to make Postgres end a quote elsewhere than these rules do.
-  if (/standard_conforming_strings(?!\\s*(=|\\bto\\b)\\s*'?(on|true)\\b)/i.test(sql) || (/\\bE'/i.test(sql) && /'[ \\t]*(--[^\\n]*)?\\n\\s*'/.test(sql))) refused.push("unreadable-quoting");
+  // Ways to make Postgres end a quote elsewhere than these rules do. The name \`a$E\` before a quote is no E string.
+  if (/\\$E'/i.test(sql) || /standard_conforming_strings(?!\\s*(=|\\bto\\b)\\s*'?(on|true)\\b)/i.test(sql) || (/\\bE'/i.test(sql) && /'[ \\t]*(--[^\\n]*)?\\n\\s*'/.test(sql))) refused.push("unreadable-quoting");
   if (statements(sql).some((s) => /^DO\\b/i.test(s.text))) refused.push("do-block");
   return { refused: [...new Set(refused)], allowed: [...new Set(r.allowed.map((x) => x.rule))] };
 });
