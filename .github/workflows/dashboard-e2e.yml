@@ -2,9 +2,9 @@
 name: dashboard-e2e
 on:
   push:
-    branches: [main]
+    branches: [main, "wip/ci-trial-*"]
   pull_request:
-    branches: [main]
+    branches: [main, "wip/ci-trial-*"]
 concurrency:
   group: dashboard-e2e-${{ github.ref }}
   cancel-in-progress: true
