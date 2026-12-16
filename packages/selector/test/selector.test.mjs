@@ -77,9 +77,9 @@ test("AT-a3: the selection's rules: each module once, spec rows cite a requireme
   refuses(() => checkSelection({ ...s, requirements: "B".repeat(64) }));
 });
 
-test("the catalogue's signals find an outside call and an upload however the code writes them, and not an app's own calls", () => {
+test("the catalogue's signals find an outside call and an upload in their other common forms, and not an app's own calls", () => {
   const found = (id, line) => detect(signals, base({ selected: [] }), change(["a.ts", line])).some((h) => h.module === id);
-  for (const l of ["const axios = require('axios');", 'const S = require("stripe")', "await fetch('https://api.example.com/v1')", "fetch(`https://${host}/x`)"]) assert.ok(found("SM-04", l), l);
+  for (const l of ["const axios = require('axios');", 'const S = require( "stripe" )', "await import('undici')", "await fetch('https://api.example.com/v1')", "fetch(`https://${host}/x`)"]) assert.ok(found("SM-04", l), l);
   for (const l of ["await fetch(`${base}/notes`)", "fetch('/api/notes')", "fetch('http://localhost:3000/x')", "fetch('http://127.0.0.1:3000')", "require('./axios-like')", "prefetch('https://a.example')"]) assert.ok(!found("SM-04", l), l);
   for (const l of ["const form = await request.formData();", "await req.formData()"]) assert.ok(found("SM-17", l), l);
   for (const l of ["export async function save(formData: FormData) {", "await response.formData()"]) assert.ok(!found("SM-17", l), l);
