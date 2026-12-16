@@ -96,7 +96,7 @@ test("S5-c2-c2: a requirements version's text is fixed once written, and is writ
     const set = "UPDATE requirements_doc SET content = $2 WHERE id = $1";
     const d = await one(c, ins, [f.project, 1, "v1"]);
     const old = await one(c, ins, [f.project, 2, null]);
-    for (const text of ["other", null]) await rejects(c, set, [d.id, text], { code: CHECK, message: /has its text already/ });
+    for (const text of ["other", null]) await rejects(c, set, [d.id, text], { code: CHECK, message: /its text is fixed/ });
     await c.query("UPDATE requirements_doc SET status = 'approved', content = 'v1' WHERE id = $1", [d.id]);
     await rejects(c, set, [d.id, "other"], { code: CHECK });
     await c.query(set, [old.id, "late"]);
