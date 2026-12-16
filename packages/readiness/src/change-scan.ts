@@ -252,8 +252,9 @@ const { checkSql, statements } = await import(pathToFileURL(check).href);
 const spelled = (raw) => {
   let most = 0;
   for (const [run] of raw.matchAll(/_+/g)) most = Math.max(most, run.length);
-  if (most > 1000) return null;
-  const mark = "_".repeat(most + 1);
+  const mark = "_".repeat(most + 1), many = (raw.match(/[^\\x00-\\x7f]/gu) ?? []).length;
+  // Long runs and many such characters together would make a small file take gigabytes.
+  if (most > 1000 || (most > 100 && many * mark.length > 4_000_000)) return null;
   return raw.replace(/[^\\x00-\\x7f]/gu, (c) => mark + c.codePointAt(0).toString(16) + mark);
 };
 const results = JSON.parse(readFileSync(dir, "utf8")).map((raw) => {
