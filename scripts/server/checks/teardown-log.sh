@@ -75,7 +75,7 @@ def codes: [
   "provision-standard-files-missing",
   "provision-tailnet-ip-not-set","provision-tailnet-ip-not-tailnet","provision-vault-not-configured",
   "purge-already-approved","purge-due","purge-running","purge-stopped","purge-waits-for-daily-run","require_approval",
-  "same-source-owed","scan-error","scan_incomplete","skipped","stage-archived","stage-building","stage-intake",
+  "same-source-owed","scan-error","scan_incomplete","selection-load-failed","selection-socket-not-set","skipped","stage-archived","stage-building","stage-intake",
   "stage-live","stage-preview","stage-provisioning","stage-purged","stop-owed","stop-superseded",
   "teardown-approvals-off","teardown-approved-pass-failed","teardown-due-pass-failed","teardown-failed",
   "teardown-keep-pass-failed","teardown-not-loaded","teardown-purge-failed","teardown-purge-timeout",
