@@ -30,6 +30,8 @@ import type { ModelRunner } from "@devos/analyst";
 import { ANTHROPIC_KEY_NAME } from "./analyst-adapter.js";
 import { buildProvisionSweep, PrismaProvisioningRows, type ProvisionModule, type ProvisionWiring } from "./provision-runtime.js";
 import type { ProvisionSweepJob } from "./provision-sweep.js";
+import type { SelectionJob } from "./selection-job.js";
+import { REVIEW_SOCKET, buildSelectionJob, type SelectionProvisionModule, type SelectionWiring } from "./selection-runtime.js";
 import { PrismaProvisionReader, type ProvisionServices } from "./provision-routes.js";
 import type { TeardownServices } from "./teardown-routes.js";
 import { buildTeardownServices, buildTeardownSweep, type TeardownRuntimeModule, type TeardownSweepCards } from "./teardown-runtime.js";
@@ -98,6 +100,8 @@ export interface Runtime {
   runnerWatchdog: RunnerWatchdogJob | null;
   /** DEVOS-224 (M2.4-d1): provisions approved projects (start-up and every 60 s); null when off. main.ts starts it. */
   provisionSweep: ProvisionSweepJob | null;
+  /** S5-c2-c3-c: makes each project's first selection; null when off (logged `selection-off`). main.ts starts it. */
+  selection: SelectionJob | null;
   /** DEVOS-225 (M2.4-d2): the status and retry routes; null parts → 503 `provision-not-configured`. */
   provision: ProvisionServices;
   /** DEVOS-244 (M2.5-b1): archive/restore routes; null parts → 503 `teardown-not-configured`. */
@@ -145,6 +149,8 @@ export async function buildRuntime(
      * `standards` (S5-c2-c2-b): the build standard's files; null → only the sweep is off, never the teardown.
      */
     loadProvision?: () => Promise<{ mod: ProvisionModule; apply: ProvisionWiring["apply"]; isolationHook: (o: { store: PrismaIsolationStore }) => ProvisionWiring["afterStack"]; standards: Readonly<Record<string, string>> | null }>;
+    /** S5-c2-c3-c: @devos/selector and the run engine, imported at runtime; asked only when the host review service's socket is set. */
+    loadSelection?: () => Promise<Pick<SelectionWiring, "selector" | "runEngine">>;
     /** DEVOS-244: @devos/teardown, imported at runtime like @devos/provision. Absent or failing → the archive/restore routes answer 503. */
     loadTeardown?: () => Promise<TeardownRuntimeModule>;
     /** DEVOS-163: @devos/linear-sync for the scheduled sync, imported at runtime. Absent or failing → the sync is off. */
@@ -165,7 +171,7 @@ export async function buildRuntime(
   const noDead: DeadLetterServices = { queue: null, audit: null };
   const noApprovals: ApprovalRouteServices = { approvals: null, grantsFor: null, revokeGrant: null };
   const noRequirements: RequirementsServices = { pipeline: null, store: null, cards: null };
-  const off = { setup: noSetup, notify: noNotify, deadLetters: noDead, approvals: noApprovals, requirements: noRequirements, requirementsSync: null, analystSweep: null, cardBatch: null, cardBatchQueue: null, isolation: null, runnerWatchdog: null, provisionSweep: null, provision: { reader: null, sweep: null }, teardown: { reader: null, actions: null } as TeardownServices, teardownSweep: null, linearSync: null, linearLinks: null, projectList: null, reviewVerdicts: null };
+  const off = { setup: noSetup, notify: noNotify, deadLetters: noDead, approvals: noApprovals, requirements: noRequirements, requirementsSync: null, analystSweep: null, cardBatch: null, cardBatchQueue: null, isolation: null, runnerWatchdog: null, provisionSweep: null, selection: null, provision: { reader: null, sweep: null }, teardown: { reader: null, actions: null } as TeardownServices, teardownSweep: null, linearSync: null, linearLinks: null, projectList: null, reviewVerdicts: null };
   if (!databaseUrl) return { grants: null, readiness: notReady("database-not-configured"), ...off };
   if (!hmac) return { grants: null, readiness: notReady("policy-not-configured"), ...off };
   const db = await opts.loadDb(databaseUrl);
@@ -280,6 +286,12 @@ export async function buildRuntime(
     : { off: loaded ? "provision-standard-files-missing" : opts.loadProvision ? "provision-load-failed" : "provision-not-loaded" };
   const provisionSweep = "off" in sweep ? null : sweep;
   if ("off" in sweep) log({ level: "warn", msg: "provision-sweep-off", code: sweep.off });
+  // S5-c2-c3-c: the first selection of each project. It spends money, so it is off until the server sets the socket.
+  const selecting = env[REVIEW_SOCKET] ? (opts.loadSelection ? await opts.loadSelection().catch(() => null) : null) : undefined;
+  const sj = selecting === undefined ? { off: "selection-socket-not-set" } : !selecting || !loaded?.standards ? { off: "selection-load-failed" }
+    : buildSelectionJob({ ...selecting, mod: loaded.mod as unknown as SelectionProvisionModule, db, databaseUrl, timeoutMs: t, vault, policy: engine as unknown as ProvisionWiring["policy"], standards: loaded.standards, notify: (n) => notifier.notify(n), log, env });
+  if ("off" in sj) log({ level: selecting === undefined ? "info" : "warn", msg: "selection-off", code: sj.off });
+  const selection = "off" in sj ? null : sj;
   // DEVOS-163/247 (M2.6-b2b): @devos/linear-sync, used by the sync job and by every teardown (AT7).
   const lsMod = opts.loadLinearSync ? await opts.loadLinearSync().catch(() => null) : null;
   // DEVOS-97 follow-up: one LinearClient for the sync, the teardown parts and the links, so a rate-limit pause is shared.
@@ -314,7 +326,7 @@ export async function buildRuntime(
   const ll = buildLinearLinks({ mod: lsMod as Partial<LinearLinksModule> | null, db, vault, env, client: linearClient });
   if ("off" in ll && ll.off !== "linear-sync-disabled") log({ level: "warn", msg: "linear-links-off", code: ll.off });
   const linearLinks = "off" in ll ? null : ll;
-  return { grants, readiness: dbReadiness(db, opts.outboundTimeoutMs), setup, notify: { notifier }, deadLetters, approvals, requirements, requirementsSync, analystSweep, cardBatch, cardBatchQueue, isolation, runnerWatchdog, provisionSweep,
+  return { grants, readiness: dbReadiness(db, opts.outboundTimeoutMs), setup, notify: { notifier }, deadLetters, approvals, requirements, requirementsSync, analystSweep, cardBatch, cardBatchQueue, isolation, runnerWatchdog, provisionSweep, selection,
     provision: { reader: provisionSweep ? new PrismaProvisionReader(db, t) : null, sweep: provisionSweep }, teardown: teardownRoutes, teardownSweep, linearSync, linearLinks,
     projectList: new PrismaProjectListStore(db as unknown as PrismaListTxLike, t),
     reviewVerdicts: new PrismaReviewVerdictStore(db as unknown as PrismaVerdictTxLike, t) };

@@ -12,6 +12,8 @@ const CODE_TEXT: Record<string, string> = {
   port_range_exhausted: "no free port left",
   compose_drift: "the deploy file was changed by hand",
   no_stored_text: "the requirements you approved were not saved with this project, so it cannot be built. Trying again will not help: start a new project with the same spec",
+  selection_budget: "the amount set aside for choosing the build rules was used up before a choice was made, so the app is not built yet",
+  selection_refused: "the AI model gave no usable answer when choosing the build rules, so the app is not built yet",
 };
 
 export function stepText(s: ProvisionStepView): string {
