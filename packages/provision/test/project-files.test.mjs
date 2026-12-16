@@ -2,7 +2,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readdirSync } from "node:fs";
-import { CoreRepo, GitHubClient, PROJECT_FILE, allowAll, MemoryStore, blobSha, commitProjectFiles, githubRepoStep, runProvision } from "../dist/index.js";
+import { CoreRepo, GitHubClient, PROJECT_FILE, StepError, allowAll, MemoryStore, blobSha, commitProjectFiles, coreTemplateFiles, githubCoreStep, githubRepoStep, projectFilesStep, runProvision } from "../dist/index.js";
+import { apply } from "../../../scripts/template/apply.mjs";
 import { fakeProviders } from "./fakes.mjs";
 
 const P = { id: "11111111-2222-4333-8444-555555555555", slug: "acme", name: "Acme" };
@@ -108,4 +109,41 @@ test("every standards file of this build may be written", () => {
   const modules = readdirSync(new URL("../../../docs/standards/modules/", import.meta.url));
   assert.equal(modules.length, 24);
   for (const f of modules) assert.match(`docs/standards/modules/${f}`, PROJECT_FILE);
+});
+
+/** The repo's steps as the provisioner runs them, with the project's files last. */
+function provisioned(texts, store = new MemoryStore(), fake = fakeProviders()) {
+  const gh = new GitHubClient({ token: () => "ghp_TESTONLY_not_a_real_token_0123456789", fetchImpl: fake.fetchImpl, sleep: async () => {} });
+  const lock = () => store.assertLockHeld(P.id);
+  const steps = [githubRepoStep(gh, P, "kkarnati1980"), githubCoreStep(gh, P, "kkarnati1980", coreTemplateFiles(apply, { devosSha: "0".repeat(40) }), "0.1.0", lock), projectFilesStep(gh, P, "kkarnati1980", texts, lock)];
+  const run = () => runProvision(P.id, steps, { store, authorize: allowAll });
+  const text = (path) => { const g = fake.gitOf(FULL); const e = g.trees.get(g.commits.get(g.main).tree).find((x) => x.path === path); return e && g.blobs.get(e.sha).toString(); };
+  return { fake, store, run, text };
+}
+const TEXTS = { requirements: "# Approved\n", standards: { [INDEX]: "index\n", "docs/standards/modules/F1.md": "f1\n" } };
+
+test("AT-c16: the step commits the approved bytes after the core, once; a lost journal adopts both", async () => {
+  const s = provisioned(async () => TEXTS);
+  const out = await s.run();
+  assert.deepEqual(out.map((o) => o.outcome), ["created", "created", "created"]);
+  assert.equal(out[2].externalId, s.fake.gitOf(FULL).main);
+  assert.deepEqual([s.text(REQ), s.text(INDEX), s.text("docs/standards/modules/F1.md")], ["# Approved\n", "index\n", "f1\n"]);
+  assert.deepEqual((await s.run()).map((o) => o.outcome), ["recorded", "recorded", "recorded"]);
+  const fresh = new MemoryStore();
+  fresh.resources.push(...s.store.resources);
+  const again = await provisioned(async () => TEXTS, fresh, s.fake).run();
+  assert.equal(again[1].outcome, "adopted", "the core is still seen under the project's files");
+  assert.equal(again[2].externalId, out[2].externalId, "no second commit");
+});
+
+test("AT-c16: a lost reply is settled by the next run; no stored text stops the project with its own code and writes nothing", async () => {
+  const s = provisioned(async () => TEXTS);
+  let patched = 0;
+  s.fake.faults.push({ match: (m, p) => m === "PATCH" && p.endsWith("/git/refs/heads/main") && ++patched === 2, action: "timeout-after" });
+  await assert.rejects(s.run(), (e) => e instanceof StepError && e.code === "create_unconfirmed" && e.retryable);
+  const head = s.fake.gitOf(FULL).main;
+  assert.equal((await s.run())[2].externalId, head);
+  const none = provisioned(async () => ({ ...TEXTS, requirements: null }));
+  await assert.rejects(none.run(), (e) => e instanceof StepError && e.code === "no_stored_text" && !e.retryable);
+  assert.equal(none.text(REQ), undefined);
 });
