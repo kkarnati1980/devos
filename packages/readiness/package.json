@@ -35,6 +35,10 @@
       "types": "./dist/scan-service.d.ts",
       "default": "./dist/scan-service.js"
     },
+    "./image-build": {
+      "types": "./dist/image-build.d.ts",
+      "default": "./dist/image-build.js"
+    },
     "./report-store": {
       "types": "./dist/report-store.d.ts",
       "default": "./dist/report-store.js"
