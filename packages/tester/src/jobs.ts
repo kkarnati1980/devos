@@ -8,18 +8,15 @@ export interface TestJob { projectId: string; projectSlug: string; sha: string; 
 
 export interface TesterJobsDeps {
   store: EvidenceStore;
-  /** A new sandbox for one job (`installedSandbox`). */
-  sandboxFor(job: Readonly<TestJob>): { sandbox: TestSandbox; close(): Promise<void> };
-  /** Whether the project may still run code: false when it is paused, archived or purged. Read before every test. */
+  /** A new sandbox for one job (`installedSandbox`), which asks `mayStart` right before every start, the install's too. */
+  sandboxFor(job: Readonly<TestJob>, mayStart: () => Promise<boolean>): { sandbox: TestSandbox; close(): Promise<void> };
+  /** Whether the project may still run code: false when it is paused, archived or purged. Read before every sandbox run. */
   mayRun(projectId: string): Promise<boolean>;
   /** Removes what earlier jobs left (`FolderRoot.sweep`); resolves the names that are still there. */
   sweep(): Promise<readonly string[]>;
   /** Fixed codes only. */
   log(e: { level: "info" | "warn"; msg: string; projectId?: string; reason?: string }): void;
   now?: () => number;
-  /** How long a busy launcher is asked again within one job, and the wait between two questions (ms). */
-  busyMs?: number;
-  busyPollMs?: number;
 }
 
 /** `waiting`: the last job gave no result, and the next may start at `until`. `failures` counts them in a row. */
@@ -80,12 +77,12 @@ export class TesterJobs {
     let reason: string;
     try {
       await this.#sweep();
-      const box = this.#d.sandboxFor(job);
+      const box = this.#d.sandboxFor(job, () => this.#d.mayRun(job.projectId));
       try {
-        const r = await runPlan(job, { store: this.#d.store, sandbox: this.#guarded(job, box.sandbox), signal });
+        const r = await runPlan(job, { store: this.#d.store, sandbox: box.sandbox, signal });
         if (r.status === "done") {
           this.#waits.delete(key);
-          this.#d.log({ level: "info", msg: "tester-done", projectId: job.projectId });
+          this.#log({ level: "info", msg: "tester-done", projectId: job.projectId });
           return;
         }
         reason = CODE_RE.test(r.reason) ? r.reason : "unknown";
@@ -96,28 +93,18 @@ export class TesterJobs {
     this.#waits.delete(key); // so the order of the map is the order of the last failures
     this.#waits.set(key, { failures, reason, until: this.#now() + Math.min(FIRST_WAIT_MS * 2 ** (failures - 1), MAX_WAIT_MS) });
     if (this.#waits.size > MAX_WAITS) this.#waits.delete(this.#waits.keys().next().value as string);
-    this.#d.log({ level: "warn", msg: "tester-no-result", projectId: job.projectId, reason });
+    this.#log({ level: "warn", msg: "tester-no-result", projectId: job.projectId, reason });
   }
 
-  /** The job's sandbox, for a project that may still run code, and patient while the Builder's runs hold every place. */
-  #guarded(job: Readonly<TestJob>, sandbox: TestSandbox): TestSandbox {
-    return async (sha, entry, signal) => {
-      const until = performance.now() + (this.#d.busyMs ?? 30 * 60_000);
-      for (;;) {
-        if (!(await this.#d.mayRun(job.projectId))) return { kind: "no_result", reason: "project-stopped" };
-        const end = await sandbox(sha, entry, signal);
-        if (end.kind === "ended" || end.reason !== "busy" || performance.now() >= until) return end;
-        await pause(this.#d.busyPollMs ?? 15_000, signal);
-        if (signal?.aborted) return { kind: "no_result", reason: "cancelled" };
-      }
-    };
+  #log(e: Parameters<TesterJobsDeps["log"]>[0]): void {
+    try { this.#d.log(e); } catch { /* a log that fails ends no job */ }
   }
 
   async #sweep(): Promise<void> {
     if (this.#now() - this.#sweptAt < SWEEP_EVERY_MS) return;
     this.#sweptAt = this.#now();
     const left = await this.#d.sweep().catch(() => null);
-    if (left === null || left.length > 0) this.#d.log({ level: "warn", msg: "tester-sweep-incomplete" });
+    if (left === null || left.length > 0) this.#log({ level: "warn", msg: "tester-sweep-incomplete" });
   }
 }
 
@@ -130,13 +117,3 @@ export async function testsState(jobs: TesterJobs, store: EvidenceStore, project
 }
 
 const keyOf = (projectId: string, sha: string): string => `${projectId}:${sha}`;
-
-/** Resolves after `ms`, or at once when the job is stopped. */
-function pause(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    if (signal?.aborted) return resolve();
-    const done = (): void => { clearTimeout(timer); signal?.removeEventListener("abort", done); resolve(); };
-    const timer = setTimeout(done, ms);
-    signal?.addEventListener("abort", done, { once: true });
-  });
-}

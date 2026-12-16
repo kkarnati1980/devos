@@ -161,7 +161,7 @@ test("decision 12: busy, a failed start, a lost run, no launcher and a failed ch
   const failing = await world(t, { docker: (a) => (a[0] === "image" ? { code: 1, stdout: "", timeout: false } : null) });
   assert.deepEqual(await failing.sandbox(SHA, entry("1")), none("start-failed"));
 
-  const full = await world(t);
+  const full = await world(t, { opt: { busyMs: 0 } });
   const stop = new AbortController();
   const held = [1, 2].map(() => full.sandbox(SHA, entry("setInterval(() => {}, 1000)"), stop.signal));
   await until(() => [...full.boxes.values()].filter((b) => b.child).length === 2);
@@ -183,6 +183,36 @@ test("decision 12: busy, a failed start, a lost run, no launcher and a failed ch
   const bad = await world(t, { opt: { projectSlug: "Not A Slug" } });
   await assert.rejects(bad.sandbox(SHA, entry("1")), (e) => e.code === "bad_request");
   assert.deepEqual(bad.left(), []);
+});
+
+test("decision 19: a busy launcher is asked again in the same folder; a project that may not run starts nothing more, also after its install", OPT, async (t) => {
+  const w = await world(t, { opt: { busyPollMs: 5 } });
+  const stop = new AbortController();
+  const held = [1, 2].map(() => w.sandbox(SHA, entry("setInterval(() => {}, 1000)"), stop.signal));
+  await until(() => [...w.boxes.values()].filter((b) => b.child).length === 2);
+  const third = w.sandbox(SHA, entry("process.exit(3)"));
+  const leave = new AbortController();
+  const fourth = w.sandbox(SHA, entry("1"), leave.signal);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(w.made.length, 4);
+  leave.abort();
+  assert.deepEqual(await fourth, { kind: "no_result", reason: "cancelled" });
+  stop.abort();
+  assert.equal((await third).exitCode, 3);
+  await Promise.all(held);
+  assert.deepEqual([w.made.length, w.creates.length, w.left()], [4, 3, []]);
+
+  const r = await registry(t);
+  let asked = 0;
+  const paused = await world(t, { registry: r.url, repo: r.app(), opt: { mayStart: async () => ++asked === 1 } });
+  const i = paused.installed();
+  assert.deepEqual(await i.sandbox(SHA, entry("1")), { kind: "no_result", reason: "project-stopped" });
+  assert.deepEqual([paused.creates.length, paused.left().length], [1, 1], "the install ran, the test did not");
+  await i.close();
+  assert.deepEqual(paused.left(), []);
+  const broken = await world(t, { opt: { mayStart: async () => { throw new Error("db"); } } });
+  await assert.rejects(broken.sandbox(SHA, entry("1")), /db/);
+  assert.deepEqual([broken.creates.length, broken.left()], [0, []]);
 });
 
 test("decision 12: a launcher that is away for a while loses nothing; a removal that is not confirmed keeps the folder", OPT, async (t) => {

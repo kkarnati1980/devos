@@ -21,9 +21,9 @@ function world({ run = async () => pass, mayRun = async () => true, sweep = asyn
     async evidenceOn(p, s) { return JSON.stringify(at(p, s)); }, ...over,
   };
   w.jobs = new TesterJobs({
-    store: w.store, mayRun, sweep: async () => { w.sweeps++; return sweep(); }, log: (e) => w.logs.push(e), now: () => w.clock, busyPollMs: 1, busyMs: 500, ...opt,
-    sandboxFor: (j) => ({
-      sandbox: async (sha, entry, signal) => { w.calls.push([j.projectId, sha[0], entry.id]); w.most = Math.max(w.most, ++w.live); try { return await run(sha, entry, signal, w); } finally { w.live--; } },
+    store: w.store, mayRun, sweep: async () => { w.sweeps++; return sweep(); }, log: (e) => w.logs.push(e), now: () => w.clock, ...opt,
+    sandboxFor: (j, mayStart) => ({
+      sandbox: async (sha, entry, signal) => { if (!(await mayStart())) return none("project-stopped"); w.calls.push([j.projectId, sha[0], entry.id]); w.most = Math.max(w.most, ++w.live); try { return await run(sha, entry, signal, w); } finally { w.live--; } },
       close: async () => { w.closed.push(j.sha[0]); },
     }),
   });
@@ -84,16 +84,6 @@ test("AT9e: no result is asked again only after a wait that doubles up to an hou
   assert.equal(w.closed.length, 10);
 });
 
-test("AT9e: a busy launcher is asked again within the job, and not for ever", async () => {
-  let n = 0;
-  const w = world({ run: async () => (n++ < 3 ? none("busy") : pass) });
-  w.jobs.start(job()); await w.idle(job());
-  assert.deepEqual([w.calls.length, w.closed.length, await w.tests(job())], [5, 1, "green"]);
-  const full = world({ run: async () => none("busy"), opt: { busyMs: 10 } });
-  full.jobs.start(job()); await full.idle(job());
-  assert.equal(full.jobs.state(P1, A).reason, "busy");
-});
-
 test("AT9e: a project that was paused or archived runs no further test", async () => {
   let on = true;
   const w = world({ mayRun: async () => on, run: async () => { on = false; return pass; } });
@@ -109,10 +99,6 @@ test("AT9e: a stop ends the running test, starts nothing more and waits for the 
   assert.deepEqual([w.calls.length, w.closed, w.live], [1, ["a"], 0]);
   assert.deepEqual([w.jobs.state(P1, A), w.jobs.state(P1, B), w.jobs.start(job())], [{ state: "idle" }, { state: "idle" }, { state: "idle" }]);
   assert.deepEqual(w.logs, []);
-  const busy = world({ run: async () => none("busy"), opt: { busyPollMs: 60_000 } });
-  busy.jobs.start(job());
-  await until(() => busy.calls.length === 1);
-  await busy.jobs.stop();
 });
 
 test("AT9e: a store, a sandbox or a job that fails costs only that job, and only codes are logged", async () => {
@@ -136,4 +122,26 @@ test("AT9e: the sweep runs before the first job, then hourly; one that fails or 
   }
   assert.equal(w.sweeps, 3);
   assert.equal(w.logs.filter((l) => l.msg === "tester-sweep-incomplete").length, 2);
+});
+
+test("AT9e: a log that throws ends no other job; a job is the caller's object as it was when it was asked", async () => {
+  const w = world({ run: async (sha) => (sha === A ? none("x") : pass), opt: { log: () => { throw new Error("log"); } } });
+  const b = job(B);
+  w.jobs.start(job()); w.jobs.start(b); b.sha = A; b.plan = "{";
+  await w.idle(job(B));
+  assert.deepEqual([w.jobs.state(P1, A).reason, await w.tests(job(B))], ["x", "green"]);
+});
+
+test("AT9e: a job that ends while its state is asked is never `none`; the waits kept are bounded", async () => {
+  let go; const gate = new Promise((r) => { go = r; });
+  const w = world({ run: async () => { await gate; return pass; } });
+  w.jobs.start(job());
+  await until(() => w.calls.length === 1);
+  const slow = { evidenceOn: async (p, s) => { const before = await w.store.evidenceOn(p, s); go(); await w.idle(job()); return before; } };
+  assert.equal(await testsState(w.jobs, slow, P1, A, plan), "running");
+  const many = world({ run: async () => none("x") });
+  const sha = (i) => i.toString(16).padStart(40, "0");
+  for (let i = 0; i <= 1_000; i++) many.jobs.start(job(sha(i)));
+  await many.idle(job(sha(1_000)));
+  assert.deepEqual([0, 1, 1_000].map((i) => many.jobs.state(P1, sha(i)).state), ["idle", "waiting", "waiting"]);
 });
