@@ -1254,7 +1254,7 @@ test("AT16zb: a run whose folder is a link, a file or missing is refused before 
     const fd = fakeDocker();
     const { l, keys } = launcher(fd, { worktree: worktreeCheck });
     assert.deepEqual(await l.handle(start(0, { worktree })), { ok: false, error: "start-failed", reason: "bad_worktree" }, `${worktree} ${worktreeCheck}`);
-    assert.ok(!fd.calls.some((c) => ["create", "start", "image"].includes(c[0]) || (c[0] === "network" && c[1] === "create")), "nothing was made");
+    assert.deepEqual(fd.calls, [], "no Docker call was made");
     assert.deepEqual(keys.puts, [], "no key was copied");
     assert.equal(l.held, 0, "its place is free");
   }
