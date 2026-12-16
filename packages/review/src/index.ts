@@ -7,6 +7,7 @@ export * from "./rounds.js";
 export * from "./client.js";
 export * from "./rule-pack.js";
 export * from "./tiebreak.js";
+export * from "./challenge-call.js";
 export * from "./serve.js";
 // S5-c1: the selector reads its models' JSON by the same rule (no member named twice, bounded before it is parsed).
 export { readJsonText, type JsonBounds } from "./json-text.js";

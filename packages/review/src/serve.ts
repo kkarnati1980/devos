@@ -3,6 +3,7 @@
 // injected runner and writes one answer. It holds no key and starts no process; the runners (c3-b) do.
 import { createServer, type Server, type Socket } from "node:net";
 import { performance } from "node:perf_hooks";
+import { parseChallengeRequest, type ChallengeRequest } from "./challenge-call.js";
 import { DEADLINE_PASSED, parseReviewRequest, parseUsage, requestExpired, type ReviewRequest, type ReviewUsage } from "./client.js";
 import { readJsonText } from "./json-text.js";
 import { readExact } from "./strict-read.js";
@@ -27,6 +28,8 @@ export class NotStarted extends Error {
 export interface ReviewRunners {
   review(req: ReviewRequest, o: RunOptions): Promise<{ usage: ReviewUsage; verdict: unknown }>;
   tieBreak(req: TieBreakRequest, o: RunOptions): Promise<{ usage: ReviewUsage; head: string; rulings: unknown }>;
+  /** S5's selection challenge: `text` is one JSON value, or empty when the model wrote something else. */
+  challenge(req: ChallengeRequest, o: RunOptions): Promise<{ usage: ReviewUsage; text: string }>;
 }
 export interface ServeOptions {
   runners: ReviewRunners;
@@ -51,7 +54,7 @@ export const MAX_REQUEST_BYTES = 6 * 1_048_576;
 /** Request, disputes, dispute; the request's 7 commas with `deadlineAt`, 99 between disputes and 6 in each. */
 const REQUEST_BOUNDS = { depth: 3, containers: 2 + MAX_DISPUTES, separators: 7 + (MAX_DISPUTES - 1) + 6 * MAX_DISPUTES, length: MAX_REQUEST_BYTES } as const;
 
-type Request = ReviewRequest | TieBreakRequest;
+type Request = ReviewRequest | TieBreakRequest | ChallengeRequest;
 /** The fixed error codes of an answer. Only `deadline_passed` means that nothing was started (and so nothing was paid). */
 export type ServeError = typeof DEADLINE_PASSED | "bad_request" | "run_failed" | "run_timeout" | "too_large";
 
@@ -59,7 +62,8 @@ export type ServeError = typeof DEADLINE_PASSED | "bad_request" | "run_failed" |
 export function parseLine(line: Buffer): Request | null {
   try {
     const v = readJsonText(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(line), REQUEST_BOUNDS);
-    return (v as { kind?: unknown } | null)?.kind === "tie-break" ? parseTieBreakRequest(v) : parseReviewRequest(v);
+    const kind = (v as { kind?: unknown } | null)?.kind;
+    return kind === "tie-break" ? parseTieBreakRequest(v) : kind === "challenge" ? parseChallengeRequest(v) : parseReviewRequest(v);
   } catch { return null; }
 }
 
@@ -83,6 +87,10 @@ async function runOnce(o: ServeOptions, req: Request, client: AbortSignal, maySt
     if (req.kind === "tie-break") {
       const [usage, head, rulings] = readExact(await o.runners.tieBreak(req, opts), ["usage", "head", "rulings"], "run");
       return { ok: true, head: head ?? null, rulings: rulings ?? null, usage: parseUsage(usage) };
+    }
+    if (req.kind === "challenge") {
+      const [usage, text] = readExact(await o.runners.challenge(req, opts), ["usage", "text"], "run");
+      return { ok: true, text: text ?? "", usage: parseUsage(usage) };
     }
     const [usage, verdict] = readExact(await o.runners.review(req, opts), ["usage", "verdict"], "run");
     // Null, not undefined: JSON would drop the key, and the client would not read the usage of an answer of another shape.
@@ -115,7 +123,7 @@ export function createReviewServer(o: ServeOptions): Server {
   const io = o.ioTimeoutMs ?? 10_000;
   const now = o.now ?? Date.now;
   let active = 0;
-  const expired = (req: Request): boolean => requestExpired(req as ReviewRequest, now());
+  const expired = (req: Request): boolean => requestExpired(req, now());
   const log = (l: Parameters<NonNullable<ServeOptions["log"]>>[0]): void => { try { o.log?.(l); } catch { /* a log never changes an answer */ } };
 
   /** The decision to start is the last thing before the start, with no await between them. */

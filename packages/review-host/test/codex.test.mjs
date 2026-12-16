@@ -6,7 +6,7 @@ import http from "node:http";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-const { openRelay, runCodex } = await import("../dist/index.js");
+const { challengeCodex, openRelay, runCodex } = await import("../dist/index.js");
 
 const KEY = "fake-provider-key-0123456789"; // not a key
 const HEAD = "a".repeat(40);
@@ -47,8 +47,10 @@ async function review(body, over = {}, run = {}) {
   s.calls = [];
   s.answer = over.answer ?? stream;
   s.home = home;
-  const { answer: _a, unchanged = async () => true, ...o } = over;
-  return runCodex({ bin, model: "gpt-x", effort: "medium", apiKey: async () => KEY, lookupAll: async () => ["203.0.114.9"], open, ...o }, { dir: join(home, "repo"), head: HEAD, unchanged }, "the prompt", { signal: new AbortController().signal, timeoutMs: 20_000, mayStart: () => true, ...run });
+  const { answer: _a, challenge = false, unchanged = async () => true, ...o } = over;
+  const opts = { bin, model: "gpt-x", effort: "medium", apiKey: async () => KEY, lookupAll: async () => ["203.0.114.9"], open, ...o };
+  if (challenge) return challengeCodex(opts, join(home, "repo"), "the prompt", { signal: new AbortController().signal, timeoutMs: 20_000, mayStart: () => true, ...run });
+  return runCodex(opts, { dir: join(home, "repo"), head: HEAD, unchanged }, "the prompt", { signal: new AbortController().signal, timeoutMs: 20_000, mayStart: () => true, ...run });
 }
 const saved = () => JSON.parse(readFileSync(join(s.home, "codex", "saved"), "utf8"));
 const OK = `await call(); say(${JSON.stringify(JSON.stringify(PASS))}); done();`;
@@ -76,6 +78,30 @@ test("a final text that is not a verdict for this head is null with its usage", 
     assert.equal(r.usage.outputTokens, 7);
   }
   assert.equal((await review("await call(); done();")).verdict, null);
+});
+
+test("S5-c2-a: a challenge is one JSON value, written again, with its own schema and no repository", async () => {
+  const CH = { sha: HEAD, items: [{ module: "SM-15", verdict: "add", reason: "a pasted link", requirement_ids: ["FR-1"] }] };
+  const ask = (said, more = "") => review(`${more} await call(); say(${JSON.stringify(said)}); done();`, { challenge: true });
+  const r = await ask(JSON.stringify(CH, null, 2), "save({ stdin, env, argv: process.argv.slice(2), schema: JSON.parse(fs.readFileSync(process.argv[process.argv.indexOf('--output-schema') + 1], 'utf8')) });");
+  assert.deepEqual(r, { usage: { model: "gpt-x", inputTokens: 35, outputTokens: 7, cacheReadTokens: 40, cacheWriteTokens: 25 }, text: JSON.stringify(CH) });
+  const seen = saved();
+  assert.equal(seen.stdin, "the prompt");
+  assert.ok(!JSON.stringify(seen).includes(KEY));
+  assert.deepEqual(seen.argv.slice(0, 6), ["exec", "--json", "--ephemeral", "--strict-config", "--sandbox", "read-only"]);
+  assert.ok(seen.argv.includes("--skip-git-repo-check"));
+  assert.deepEqual(seen.schema.required, ["sha", "items"]);
+  for (const said of ["I agree", '{"sha":"a","sha":"b"}', `{"a":"${"x".repeat(200_000)}"}`]) assert.deepEqual([(await ask(said)).text, r.usage.outputTokens], ["", 7]);
+  assert.equal((await review("await call(); done();", { challenge: true })).text, "");
+});
+
+test("S5-c2-a: a challenge follows a review's rules: nothing started is said so, a failure after a call is charged, no answer holds the key", async () => {
+  await notStarted(review(OK, { challenge: true, apiKey: async () => { throw new Error(KEY); } }), "no_key");
+  await notStarted(review(OK, { challenge: true }, { mayStart: () => false }), "codex_made_no_call");
+  await paid(review("await call(); process.exit(1);", { challenge: true }), "codex-failed");
+  const escaped = `{"sha":"\\u0066${KEY.slice(1)}"}`;
+  assert.ok(!escaped.includes(KEY) && JSON.parse(escaped).sha === KEY);
+  await paid(review(`await call(); say(${JSON.stringify(escaped)}); done();`, { challenge: true }), "codex-answer-holds-key");
 });
 
 test("nothing was started: no key, an internal address, no Codex, a Codex that never calls, too late, a refusal by the provider", async () => {
