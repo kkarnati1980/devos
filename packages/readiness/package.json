@@ -54,6 +54,10 @@
     "./install": {
       "types": "./dist/install.d.ts",
       "default": "./dist/install.js"
+    },
+    "./readiness-job": {
+      "types": "./dist/readiness-job.d.ts",
+      "default": "./dist/readiness-job.js"
     }
   },
   "scripts": {

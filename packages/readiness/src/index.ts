@@ -42,6 +42,8 @@ export interface ReadinessInput {
   checks: readonly StandardCheck[];
   unselected: readonly NotRun[];
   results: readonly CheckResult[];
+  /** The app declared a destructive migration step (decision 13): SM-06-L2 stays open for Codex. */
+  contracts?: boolean;
 }
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -85,7 +87,7 @@ export function readinessReport(input: ReadinessInput): ReadinessReport {
     const by = provenBy(c);
     const state: CheckState = r && !r.ok ? "fail" : by === "live" || by === "review" ? by : r ? "pass" : "missing";
     const open: ReportedCheck["open"] = [];
-    if (c.how !== "auto" || EDITED_CHECKS.includes(c.id)) open.push("codex");
+    if (c.how !== "auto" || EDITED_CHECKS.includes(c.id) || (c.id === "SM-06-L2" && input.contracts === true)) open.push("codex");
     if (by === "live" || HALF_LIVE_CHECKS.includes(c.id)) open.push("live");
     return { id: c.id, module: c.module, level: c.level, state, open, evidence: r?.evidence ?? null };
   });
