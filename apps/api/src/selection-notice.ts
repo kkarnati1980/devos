@@ -28,10 +28,10 @@ export interface NoticeProject { id: string; name: string }
 /** A finished selection. `selected` and `unselected` are its rows, as the file has them. */
 export interface SelectionEnd { selected: readonly SelectedRow[]; unselected: readonly UnselectedRow[] }
 
-/** A project's name is KK's own text: one that M1.6 would refuse is left out, so that the notice still reaches him. */
+/** A project's name is KK's own text: one that M1.6 would refuse is left out, so that the notice still reaches him. The x stands for what follows it in a sentence. */
 const projectName = (p: NoticeProject): string => {
   const n = line(p.name, NAME_MAX);
-  return n === "" || looksSecret(p.name) || looksSecret(n) ? "your project" : n;
+  return n === "" || looksSecret(p.name) || looksSecret(`${n}${"x".repeat(40)}`) ? "your project" : n;
 };
 const notice = (p: NoticeProject, title: string, body: string, reasons: string[]): NoticeInput =>
   ({ kind: "standard_selection", title: line(title, TITLE_MAX), body, reasons, projectId: p.id, approvalId: null });
