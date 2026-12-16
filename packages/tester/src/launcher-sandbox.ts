@@ -24,6 +24,8 @@ export interface RunFolders {
   make(worktree: string, sha: string, signal?: AbortSignal): Promise<string>;
   /** Removes it; also when it was never made or only half made. */
   remove(worktree: string): Promise<void>;
+  /** This job is done with it, but its run may still be there: the folder stays until the sweep has asked about the run. */
+  leave(worktree: string): void;
 }
 
 export interface LauncherSandboxOptions {
@@ -117,7 +119,7 @@ async function inSandbox(o: LauncherSandboxOptions, r: OneRun, signal?: AbortSig
   const secondMs = o.secondMs ?? 1_000;
   const runId = randomUUID();
   const worktree = `t-${runId}`;
-  // Only a folder no sandbox can still be using is removed; one that is left is the sweep's (c2-b).
+  // Only a folder no sandbox can still be using is removed; one that is left is the sweep's (decision 17).
   let free = true;
   let keep = false;
   try {
@@ -175,7 +177,8 @@ async function inSandbox(o: LauncherSandboxOptions, r: OneRun, signal?: AbortSig
     keep = r.keep === true && end.exitCode === 0;
     return { ...end, outputRef };
   } finally {
-    if (free && !keep) await o.folders.remove(worktree).catch(() => undefined);
+    if (!free) o.folders.leave(worktree);
+    else if (!keep) await o.folders.remove(worktree).catch(() => undefined);
   }
 }
 
