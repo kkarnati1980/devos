@@ -71,6 +71,28 @@ test("a stored verdict: one call, the run succeeded, the PR advanced once, nothi
   assert.equal(h.calls.length, 1);
 });
 
+test("a delivery that loses the marker to a twin comes back, and then gives the run's own answer", async () => {
+  for (const [answer, ends] of [[undefined, "succeeded"], [async () => ({ status: "error", reason: "timeout" }), "failed"]]) {
+    const h = harness(answer ? { answer } : {});
+    let reached, go;
+    const there = new Promise((r) => { reached = r; }), held = new Promise((r) => { go = r; });
+    const slugOf = h.deps.run.slugOf;
+    let asked = 0;
+    h.deps.run.slugOf = async () => { if (++asked === 1) { reached(); await held; } return slugOf(); };
+    const slow = handleReviewJob(h.deps, makeJob());
+    await there;
+    const twin = handleReviewJob(h.deps, makeJob(), 2);
+    if (ends === "succeeded") assert.equal((await twin).status, "succeeded"); else await assert.rejects(twin, unrecoverable);
+    const said = structuredClone(h.feed);
+    go();
+    assert.deepEqual(await slow, { status: "deferred", reason: "review-marker_failed", afterMs: RESUME_LEASE_MS, feedErrors: 0 });
+    assert.deepEqual([h.calls.length, h.status(), h.feed], [1, ends, said]);
+    const back = handleReviewJob(h.deps, makeJob(), 3);
+    if (ends === "succeeded") assert.notEqual((await back).status, "deferred"); else await assert.rejects(back, unrecoverable);
+    assert.deepEqual([h.calls.length, h.feed.some((n) => n.body.includes("marker_failed"))], [1, false]);
+  }
+});
+
 test("a failed call is settled for good after the PR advanced and the feed says why; every later delivery fails the same way", async () => {
   const h = harness({ answer: async () => ({ status: "error", reason: "timeout" }) });
   await assert.rejects(handleReviewJob(h.deps, makeJob()), unrecoverable);
