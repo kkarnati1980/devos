@@ -17,3 +17,11 @@ export interface UnselectedRow { module: string; by: "spec" | "kk"; reason: stri
 export type SelectionOutcome =
   | { status: "selected"; selection: { selected: SelectedRow[]; unselected: UnselectedRow[] }; file: string }
   | { status: "no_selection"; reason: "budget" | "refused" };
+
+/** The driver's input for a project's first selection. */
+export interface FirstSelection {
+  requirements: string; index: string; catalogue: string; head: string; requirementIds: readonly string[];
+  previous: null; mode: "intake"; kk: readonly never[]; cap: number; costs: CallCosts;
+}
+/** The parts of the package the job's wiring loads at run time. */
+export interface SelectorModule { DEFAULT_CAP: number; select(input: FirstSelection, ask: AskModel): Promise<SelectionOutcome> }
