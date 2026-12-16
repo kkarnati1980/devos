@@ -15,7 +15,7 @@ const ENV = { DEVOS_KK_LOGIN: KK, DEVOS_SESSION_KEY: "test-only-session-key-0123
 const P = "4b7d1c1e-2f6a-4a8e-9d55-0c1f2a3b4c5d";
 const ADD = { module: "SM-10", do: "add", level: "lite", reason: "KK wants flags." };
 const DROP = { module: "SM-13", do: "drop", reason: "KK: not here." };
-const STATE = { projectId: P, status: "failed", code: "selection_budget", capUsd: 0.5, spentUsd: 0.47 };
+const STATE = { projectId: P, paused: false, status: "failed", code: "selection_budget", inForce: true, kept: ["SM-10"], capUsd: 0.5, spentUsd: 0.47 };
 const apps = [];
 after(async () => { for (const a of apps) await a.close(); });
 
@@ -79,7 +79,7 @@ test("AT-c23: the API document has the route's bounds", () => {
 
 test("AT-c25: the panel's state needs KK's session; a job that is off is an ordinary answer", async () => {
   const { get } = await start(services());
-  assert.deepEqual(await get("shop"), [200, { enabled: true, ...STATE, capMaxUsd: CAP_MAX, modules: [{ id: "SM-10", name: "Feature flags" }, { id: "SM-13", name: "Search" }] }]);
+  assert.deepEqual(await get("shop"), [200, { enabled: true, ...STATE, capMinUsd: CAP_MIN, capMaxUsd: CAP_MAX, modules: [{ id: "SM-10", name: "Feature flags" }, { id: "SM-13", name: "Search" }] }]);
   assert.equal((await get("shop", {}))[0], 401);
   assert.deepEqual(codeOf(await get("other")), [404, "project-not-found"]);
   assert.deepEqual(codeOf(await get("No_Slug")), [400, "invalid:slug"]);

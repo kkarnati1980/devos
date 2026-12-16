@@ -16,8 +16,11 @@ const REASON_MAX = 500;
 const SLUG = /^[a-z0-9-]{2,40}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-/** What the project page shows. `status` is null before the first run has ended; `code` is the fixed code of a failed one. */
-export interface SelectionState { projectId: string; status: "pending" | "done" | "failed" | null; code: string | null; capUsd: number; spentUsd: number }
+/**
+ * What the project page shows. `status` is null before the first run has ended; `code` is the fixed code of a failed one;
+ * `inForce`: the project has a selection, whatever became of the last run; `kept`: the modules a failed request still asks for.
+ */
+export interface SelectionState { projectId: string; paused: boolean; status: "pending" | "done" | "failed" | null; code: string | null; inForce: boolean; kept: string[]; capUsd: number; spentUsd: number }
 export type OverrideResult = "queued" | "not-found" | "not-building" | "not-chosen-yet" | "pending";
 export interface SelectionServices {
   /** Null when the job is off. */
@@ -60,7 +63,7 @@ export class SelectionController {
     if (!this.svc.store) return { enabled: false };
     const s = await this.svc.store.state(slug).catch(() => { throw httpError(503, "selection-store-failed"); });
     if (!s) throw httpError(404, "project-not-found");
-    return { enabled: true, ...s, capMaxUsd: CAP_MAX, modules: [...this.svc.modules].map(([id, name]) => ({ id, name })) };
+    return { enabled: true, ...s, capMinUsd: CAP_MIN, capMaxUsd: CAP_MAX, modules: [...this.svc.modules].map(([id, name]) => ({ id, name })) };
   }
 
   @Post(":id/selection")
@@ -83,11 +86,15 @@ export class PrismaSelectionOverrides {
   state(slug: string): Promise<SelectionState | null> {
     return this.db.$transaction(async (tx: any) => {
       await tx.$queryRaw`SELECT set_config('statement_timeout', ${String(Math.floor(this.timeoutMs))}, true) AS statement_timeout`;
-      const p: { id: string } | null = await tx.project.findUnique({ where: { slug }, select: { id: true } });
+      const p: { id: string; pausedAt: Date | null } | null = await tx.project.findUnique({ where: { slug }, select: { id: true, pausedAt: true } });
       if (!p) return null;
-      const row: { status: unknown; lastError: string | null } | null = await tx.provisionStep.findUnique({ where: { projectId_key: { projectId: p.id, key: SELECTION_STEP.key } }, select: { status: true, lastError: true } });
+      const row: { status: unknown; lastError: string | null; externalId: string | null } | null = await tx.provisionStep.findUnique({ where: { projectId_key: { projectId: p.id, key: SELECTION_STEP.key } }, select: { status: true, lastError: true, externalId: true } });
       const last = await lastOverride(tx, p.id);
-      return { projectId: p.id, status: row ? (String(row.status) as "done") : null, code: row ? errorCode(row.lastError) : null, capUsd: last?.capUsd ?? CAP_MIN, spentUsd: (await spentMicro(tx, p.id)) / 1e6 };
+      const status = row ? (String(row.status) as "done" | "failed" | "pending") : null;
+      return {
+        projectId: p.id, paused: p.pausedAt !== null, status, code: row ? errorCode(row.lastError) : null, inForce: Boolean(row?.externalId),
+        kept: status === "failed" ? (last?.instructions ?? []).map((i) => i.module) : [], capUsd: last?.capUsd ?? CAP_MIN, spentUsd: (await spentMicro(tx, p.id)) / 1e6,
+      };
     }, { timeout: this.timeoutMs, maxWait: this.timeoutMs });
   }
 

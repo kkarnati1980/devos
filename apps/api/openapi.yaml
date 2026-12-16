@@ -412,7 +412,7 @@ paths:
       parameters:
         - { name: slug, in: path, required: true, schema: { type: string, pattern: "^[a-z0-9-]{2,40}$" } }
       responses:
-        "200": { description: "`{ enabled: false }` while the job is off, else `{ enabled: true, projectId, status, code, capUsd, spentUsd, capMaxUsd, modules: [{ id, name }] }`; `status` is null before the first run has ended" }
+        "200": { description: "`{ enabled: false }` while the job is off, else `{ enabled: true, projectId, paused, status, code, inForce, kept, capUsd, spentUsd, capMinUsd, capMaxUsd, modules: [{ id, name }] }`; `status` is null before the first run has ended, `kept` names the modules a failed request still asks for" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
