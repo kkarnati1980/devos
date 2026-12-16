@@ -2,9 +2,9 @@
 name: api-db
 on:
   push:
-    branches: [main]
+    branches: [main, "wip/ci-trial-*"]
   pull_request:
-    branches: [main]
+    branches: [main, "wip/ci-trial-*"]
 concurrency:
   group: api-db-${{ github.ref }}
   cancel-in-progress: true
