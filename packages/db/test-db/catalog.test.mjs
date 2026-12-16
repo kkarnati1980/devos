@@ -25,6 +25,8 @@ const TABLES = [
   "queued_question", "card_batch",
   // DEVOS-220 (docs/modules/runner-watchdog.md)
   "runner_watchdog_state",
+  // M3.3-c2-b-2b (docs/modules/M3.3.md)
+  "test_output",
 ];
 
 // Unique keys the contract names (table -> column lists).
@@ -71,7 +73,7 @@ const CHECKS = [
   "project_preflight_state_valid", "project_decision_source_valid",
   "queued_question_values_valid", "card_batch_ist_day_valid", "card_batch_state_valid", "card_batch_steps_valid",
   // M3.3-c1 (docs/modules/M3.3.md)
-  "test_evidence_exit_code_known", "test_evidence_tester_row",
+  "test_evidence_exit_code_known", "test_evidence_tester_row", "test_output_body_bounded",
 ];
 const TRIGGERS = [
   "requirements_doc_one_approved", "vault_secret_global_unique", "deploy_requires_pass",
@@ -83,7 +85,7 @@ const TRIGGERS = [
   "milestone_gate_approved", "approval_keeps_closed_gate",
   "capability_envelope_no_delete", "capability_envelope_no_truncate",
   // M3.3-c1 (docs/modules/M3.3.md)
-  "test_evidence_tester_immutable", "test_evidence_tester_no_delete", "test_evidence_no_truncate",
+  "test_evidence_tester_immutable", "test_evidence_tester_no_delete", "test_evidence_no_truncate", "test_output_immutable",
 ];
 
 test("AT4 every contract table exists, and no others", async () => {
