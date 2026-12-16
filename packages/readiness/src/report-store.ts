@@ -1,6 +1,6 @@
 // S6-c2-a (docs/modules/S6.md, decisions 8 and 16): the stored readiness report of a commit. One report per commit, the
 // same bytes for the same facts; Postgres refuses a change or a removal, and this never asks for one.
-import { reportText, type ReadinessReport } from "@devos/readiness";
+import { reportText, type ReadinessReport } from "./index.js";
 
 /** What `save` did: `differs` leaves the stored report as it is, and `incomplete` stores nothing. */
 export type Saved = "stored" | "same" | "differs" | "incomplete";

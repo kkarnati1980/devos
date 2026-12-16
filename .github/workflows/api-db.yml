@@ -42,3 +42,5 @@ jobs:
         run: pnpm --filter @devos/db run build
       - name: M1.4 AT14 settings and vault stores against Postgres
         run: pnpm --filter @devos/api run test:db
+      - name: S6 AT17 the stored readiness report against Postgres
+        run: pnpm --filter @devos/readiness run test:db

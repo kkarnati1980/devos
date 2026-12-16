@@ -3,8 +3,8 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { createDb } from "@devos/db";
-import { FLOOR_CHECKS, LIVE_CHECKS, readinessReport } from "@devos/readiness";
-import { PrismaReadinessStore } from "../dist/readiness-store.js";
+import { FLOOR_CHECKS, LIVE_CHECKS, readinessReport } from "../dist/index.js";
+import { PrismaReadinessStore } from "../dist/report-store.js";
 
 const url = process.env.DATABASE_URL;
 if (!url) throw new Error("DATABASE_URL is required for test:db");
