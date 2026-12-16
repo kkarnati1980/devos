@@ -56,6 +56,20 @@ test("make: the commit's own attributes change no byte", async (t) => {
   assert.equal(fs.readFileSync(path.join(dir, "repo", "a.txt"), "utf8"), "one\ntwo $Id$\n");
 });
 
+test("make: a submodule is an empty directory, whatever the commit says about it", async (t) => {
+  for (const modules of ['[submodule "m"]\n\tpath = m\n\turl = https://example.com/m\n', '[submodule "m"]\n\tpath = m\n\turl = x\n\tupdate = !touch pwned\n', "[broken"]) {
+    const w = world(t);
+    git(w.src, "update-index", "--add", "--cacheinfo", `160000,${w.old},m`);
+    fs.writeFileSync(path.join(w.src, ".gitmodules"), modules);
+    const blob = git(w.src, "hash-object", "-w", ".gitmodules");
+    git(w.src, "update-index", "--add", "--cacheinfo", `100644,${blob},.gitmodules`);
+    const sha = git(w.src, "commit-tree", "-m", "s", "-p", w.head, git(w.src, "write-tree"));
+    const repo = path.join(await w.folders.make(name(), sha), "repo");
+    assert.deepEqual(fs.readdirSync(repo).sort(), [".gitmodules", "m", "old"], modules);
+    assert.deepEqual(fs.readdirSync(path.join(repo, "m")), []);
+  }
+});
+
 test("make: refuses a bad name or id, a taken folder, a commit that is not there, another protocol and a cancel", async (t) => {
   const w = world(t);
   for (const bad of ["../x", "t-1", `t-${randomUUID()}/x`, "build", `gone-${randomUUID()}`]) await assert.rejects(w.folders.make(bad, w.head), code("bad_name"));
@@ -125,6 +139,21 @@ test("copy: what the commit's code put in the way is refused, never followed", a
     assert.deepEqual(fs.readdirSync(path.join(w.root, to)), [], what);
   }
   await assert.rejects(w.folders.copy(`../${path.basename(outside)}`, name()), code("bad_name"));
+});
+
+test("copy: a listing of millions of entries is cut off, not held in memory", async (t) => {
+  const w = world(t);
+  const { from } = await installed(w);
+  // A stand-in for `find` on a folder that holds 16 million hard links, which no test can make in good time.
+  const bin = path.join(w.base, "bin"); fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "find"), "#!/bin/sh\necho 'd 0'; yes 'f 0' | head -n 16000000\n", { mode: 0o755 });
+  const script = `import { FolderRoot } from ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)};
+    const before = process.resourceUsage().maxRSS;
+    const e = await new FolderRoot({ root: ${JSON.stringify(w.root)} }).of(async () => ({ url: "" })).copy(${JSON.stringify(from)}, ${JSON.stringify(name())}).catch((x) => x.code);
+    console.log(JSON.stringify([e, (process.resourceUsage().maxRSS - before) / 1024]));`;
+  const [end, mb] = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: { PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8" }));
+  assert.equal(end, "too_large");
+  assert.ok(mb < 100, `${mb} MB`);
 });
 
 test("copy: a folder that is taken away while it is copied gives no copy to test", async (t) => {

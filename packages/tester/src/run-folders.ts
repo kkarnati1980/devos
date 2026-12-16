@@ -30,7 +30,10 @@ export class FolderError extends Error {
 
 const CHECKOUT: TreeLimits = Object.freeze({ bytes: 512 * 1_048_576, entries: 50_000 });
 const INSTALLED: TreeLimits = Object.freeze({ bytes: 2_048 * 1_048_576, entries: 300_000 });
-const MAX_LISTING = 64 * 1_048_576;
+/** The most one step may print. A listing is read line by line from its bytes: the commit decides how many there are. */
+const MAX_OUTPUT = 20_000_000;
+/** The longest line of `find`'s listing: a letter, a space, a 64-bit size and the line's end. */
+const MAX_LINE = 22;
 const UUID = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
 const RUN_RE = new RegExp(`^t-(${UUID})$`);
 const GONE_RE = new RegExp(`^gone-${UUID}$`);
@@ -128,7 +131,7 @@ export class FolderRoot {
     // A small pack can name one large blob many times, so the sizes are added up before a file is written.
     checkTree(await git("tree_failed", ["ls-tree", "-r", "-t", "-l", "-z", "--full-tree", sha]), max);
     await git("checkout_failed", ["checkout", "-q", "--detach", sha]);
-    if ((await git("status_failed", ["status", "--porcelain", "-z", "--untracked-files=all", "--ignored"])).length > 0) throw new FolderError("checkout_not_clean");
+    if ((await git("status_failed", ["status", "--porcelain", "-z", "--untracked-files=all", "--ignored", "--ignore-submodules=all"])).length > 0) throw new FolderError("checkout_not_clean");
     await rm(store, { recursive: true });
   }
 
@@ -137,14 +140,16 @@ export class FolderRoot {
     const max = this.#o.installed ?? INSTALLED;
     const from = path.join(src, REPO_DIR);
     const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", LC_ALL: "C" };
-    const lines = (await this.#run("list_failed", "find", [from, "-printf", "%y %s\\n"], env, "/", signal)).toString("latin1").split("\n").slice(0, -1);
-    if (lines[0]?.[0] !== "d") throw new FolderError("not_a_folder"); // `repo` itself, which may have become a link
+    const listing = await this.#run("list_failed", "find", [from, "-printf", "%y %s\\n"], env, "/", signal, max.entries * MAX_LINE);
+    if (listing[0] !== 0x64) throw new FolderError("not_a_folder"); // `repo` itself, which may have become a link
     let bytes = 0;
-    for (const l of lines) {
+    let entries = 0;
+    for (const l of pieces(listing, 0x0a)) {
       if (!/^[dfl] \d+$/.test(l)) throw new FolderError("special_file");
       bytes += Number(l.slice(2));
+      entries += 1;
+      if (!(bytes <= max.bytes) || entries > max.entries) throw new FolderError("too_large");
     }
-    if (!(bytes <= max.bytes) || lines.length > max.entries) throw new FolderError("too_large");
     // The times are kept: npm trusts its own record in `node_modules` only while that is newer than the packages.
     await this.#run("copy_failed", "cp", ["-R", "-P", "--preserve=mode,timestamps,links", "--", from, path.join(dir, REPO_DIR)], env, "/", signal);
     // Another process's sweep renames a folder before it empties it. Then this copy may lack files, and must not be tested.
@@ -173,18 +178,24 @@ export class FolderRoot {
     }
   }
 
-  async #run(code: string, bin: string, args: readonly string[], env: Record<string, string>, cwd: string, signal?: AbortSignal): Promise<Buffer> {
-    const out = await runStep(bin, args, env, cwd, this.#stepMs, signal);
+  async #run(code: string, bin: string, args: readonly string[], env: Record<string, string>, cwd: string, signal?: AbortSignal, maxBytes = MAX_OUTPUT): Promise<Buffer> {
+    const out = await runStep(bin, args, env, cwd, this.#stepMs, maxBytes, signal);
+    if (out === "too_large") throw new FolderError("too_large");
     if (out === null) throw new FolderError(signal?.aborted ? "stopped" : code);
     return out;
   }
+}
+
+/** The parts of a listing, one at a time, each ended by the byte `end`. */
+function* pieces(b: Buffer, end: number): Generator<string> {
+  for (let at = 0, to = b.indexOf(end); to !== -1; at = to + 1, to = b.indexOf(end, at)) yield b.toString("latin1", at, to);
 }
 
 /** From `ls-tree -r -t -l -z`: refuses a checkout over the limits. */
 function checkTree(listing: Buffer, max: TreeLimits): void {
   let bytes = 0;
   let entries = 0;
-  for (const e of listing.toString("latin1").split("\0").slice(0, -1)) {
+  for (const e of pieces(listing, 0)) {
     const size = /^\d{6} (?:blob|commit|tree) [0-9a-f]{40} +(-|\d+)\t/.exec(e)?.[1];
     if (size === undefined) throw new FolderError("tree_failed");
     if (size !== "-") bytes += Number(size);
@@ -194,10 +205,10 @@ function checkTree(listing: Buffer, max: TreeLimits): void {
 }
 
 /**
- * One program, to its end: what it printed when it exited with 0, else null. It leads its own process group, which is
+ * One program, to its end: what it printed when it exited with 0, else null, or that it printed too much. It leads its own process group, which is
  * killed at the limit, on a cancel and after its end, so no helper of git outlives a step.
  */
-function runStep(bin: string, args: readonly string[], env: Record<string, string>, cwd: string, ms: number, signal?: AbortSignal): Promise<Buffer | null> {
+function runStep(bin: string, args: readonly string[], env: Record<string, string>, cwd: string, ms: number, maxBytes: number, signal?: AbortSignal): Promise<Buffer | null | "too_large"> {
   if (signal?.aborted) return Promise.resolve(null);
   return new Promise((resolve) => {
     const child = spawn(bin, [...args], { cwd, env, detached: true, stdio: ["ignore", "pipe", "ignore"] });
@@ -210,10 +221,10 @@ function runStep(bin: string, args: readonly string[], env: Record<string, strin
     const end = (code: number | null): void => {
       clearTimeout(timer);
       signal?.removeEventListener("abort", stop);
-      resolve(!bad && code === 0 ? Buffer.concat(chunks) : null);
+      resolve(size > maxBytes ? "too_large" : !bad && code === 0 ? Buffer.concat(chunks) : null);
     };
     signal?.addEventListener("abort", stop, { once: true });
-    child.stdout.on("data", (c: Buffer) => { size += c.length; if (size > MAX_LISTING) stop(); else chunks.push(c); });
+    child.stdout.on("data", (c: Buffer) => { size += c.length; if (size > maxBytes) stop(); else chunks.push(c); });
     child.once("error", () => { bad = true; if (child.pid === undefined) end(null); });
     child.once("exit", kill);
     child.once("close", (code) => end(code));
