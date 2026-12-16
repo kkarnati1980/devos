@@ -115,7 +115,7 @@ export async function createApp(deps: AppDeps): Promise<NestExpressApplication> 
       requirements: deps.requirements ?? { pipeline: null, store: null, cards: null },
       approvals: deps.approvals ?? { approvals: null, grantsFor: null, revokeGrant: null },
       provision: deps.provision ?? { reader: null, sweep: null },
-      selection: deps.selection ?? { store: null, modules: new Set() },
+      selection: deps.selection ?? { store: null, modules: new Map() },
       teardown: deps.teardown ?? { reader: null, actions: null },
       linearLinks: deps.linearLinks ?? null,
       projectList: deps.projectList ?? null,

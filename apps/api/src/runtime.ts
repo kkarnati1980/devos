@@ -175,7 +175,7 @@ export async function buildRuntime(
   const noDead: DeadLetterServices = { queue: null, audit: null };
   const noApprovals: ApprovalRouteServices = { approvals: null, grantsFor: null, revokeGrant: null };
   const noRequirements: RequirementsServices = { pipeline: null, store: null, cards: null };
-  const off = { setup: noSetup, notify: noNotify, deadLetters: noDead, approvals: noApprovals, requirements: noRequirements, requirementsSync: null, analystSweep: null, cardBatch: null, cardBatchQueue: null, isolation: null, runnerWatchdog: null, provisionSweep: null, selection: null, selectionRoute: { store: null, modules: new Set() } as SelectionServices, provision: { reader: null, sweep: null }, teardown: { reader: null, actions: null } as TeardownServices, teardownSweep: null, linearSync: null, linearLinks: null, projectList: null, reviewVerdicts: null };
+  const off = { setup: noSetup, notify: noNotify, deadLetters: noDead, approvals: noApprovals, requirements: noRequirements, requirementsSync: null, analystSweep: null, cardBatch: null, cardBatchQueue: null, isolation: null, runnerWatchdog: null, provisionSweep: null, selection: null, selectionRoute: { store: null, modules: new Map() } as SelectionServices, provision: { reader: null, sweep: null }, teardown: { reader: null, actions: null } as TeardownServices, teardownSweep: null, linearSync: null, linearLinks: null, projectList: null, reviewVerdicts: null };
   if (!databaseUrl) return { grants: null, readiness: notReady("database-not-configured"), ...off };
   if (!hmac) return { grants: null, readiness: notReady("policy-not-configured"), ...off };
   const db = await opts.loadDb(databaseUrl);
@@ -298,7 +298,7 @@ export async function buildRuntime(
   const selection = "off" in sj ? null : sj;
   const selectionRoute: SelectionServices = {
     store: selection ? new PrismaSelectionOverrides(db, t) : null,
-    modules: new Set([...moduleNames(loaded?.standards?.["docs/standards/index.md"] ?? "").keys()].filter((id) => id.startsWith("SM-"))),
+    modules: new Map([...moduleNames(loaded?.standards?.["docs/standards/index.md"] ?? "")].filter(([id]) => id.startsWith("SM-"))),
   };
   // DEVOS-163/247 (M2.6-b2b): @devos/linear-sync, used by the sync job and by every teardown (AT7).
   const lsMod = opts.loadLinearSync ? await opts.loadLinearSync().catch(() => null) : null;
