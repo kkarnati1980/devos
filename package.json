@@ -10,7 +10,7 @@
     "build": "pnpm -r --if-present build",
     "typecheck": "pnpm -r --if-present typecheck",
     "lint": "pnpm -r --if-present lint",
-    "test": "pnpm -r --if-present test && node --test \"scripts/test/*.test.mjs\"",
+    "test": "pnpm -r --if-present test && node --test --test-concurrency=6 \"scripts/test/*.test.mjs\"",
     "gen:rules": "node scripts/gen-rules.mjs",
     "check:rules": "node scripts/gen-rules.mjs --check",
     "gen:standard": "node scripts/standards/gen-standard.mjs",
