@@ -129,6 +129,7 @@ export class LauncherClient {
   async #cancelUntil(runId: string, until: number): Promise<void> {
     const left = (): number => Math.ceil(until - performance.now());
     let pending = false;
+    let known: LauncherError | undefined;
     for (;;) {
       let failed: LauncherError;
       try {
@@ -136,7 +137,7 @@ export class LauncherClient {
           const s = await this.#status(runId, Math.min(this.#askMs, Math.max(1, left())));
           if (s === null || s.state === "ended") return;
           if (s.state === "cleanup-failed") throw new LauncherError("not_stopped");
-          failed = new LauncherError("not_stopped");
+          failed = known = new LauncherError("not_stopped");
         } else {
           const a = await this.#ask({ op: "cancel", runId }, Math.max(1, left()));
           if (a.ok === true) {
@@ -150,7 +151,8 @@ export class LauncherClient {
         }
       } catch (e) {
         if (!(e instanceof LauncherError) || e.code === "not_stopped" || e.code === "bad_answer") throw e;
-        failed = e;
+        // The last question gets only what is left of the limit. When that cuts it off, the answer before it stands.
+        failed = left() <= 0 ? known ?? e : e;
         pending = false; // the launcher may be a new one: ask it to cancel again
       }
       if (left() <= this.#pollMs) throw failed;
