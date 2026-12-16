@@ -20,6 +20,7 @@
     "@devos/linear-sync": "workspace:*",
     "@devos/policy": "workspace:*",
     "@devos/provision": "workspace:*",
+    "@devos/readiness": "workspace:*",
     "@devos/review": "workspace:*",
     "@devos/run-engine": "workspace:*",
     "@devos/teardown": "workspace:*",

@@ -47,6 +47,9 @@ importers:
       '@devos/provision':
         specifier: workspace:*
         version: link:../../packages/provision
+      '@devos/readiness':
+        specifier: workspace:*
+        version: link:../../packages/readiness
       '@devos/review':
         specifier: workspace:*
         version: link:../../packages/review

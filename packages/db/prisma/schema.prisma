@@ -742,6 +742,7 @@ model Commit {
   testEvidences TestEvidence[]
   verdicts      ReviewVerdict[]
   deploys       Deploy[]
+  readiness     ReadinessReport?
 
   @@unique([projectId, sha])
   @@index([moduleId])
@@ -1371,4 +1372,17 @@ model RunnerWatchdogState {
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   @@map("runner_watchdog_state")
+}
+
+/// S6-c2-a (docs/modules/S6.md, decision 16): the readiness report of a commit, once and for good. `body` is the report as text.
+model ReadinessReport {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  commitId  String   @unique @map("commit_id") @db.Uuid
+  result    String
+  body      String
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  commit Commit @relation(fields: [commitId], references: [id], onDelete: Restrict)
+
+  @@map("readiness_report")
 }
