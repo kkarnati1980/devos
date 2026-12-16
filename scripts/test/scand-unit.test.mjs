@@ -16,7 +16,7 @@ test("AT26: the unit runs one instance, and its end is the end of all that it st
   assert.ok(!service.some((l) => /^Exec(StartPre|StartPost|Reload|Stop|StopPost)=/.test(l)));
   assert.deepEqual([value("Restart"), value("KillMode")], [["always"], ["control-group"]]);
   assert.ok(!service.some((l) => /^(SendSIGKILL|Delegate|RemainAfterExit|User|Group|RuntimeDirectory)=/.test(l)));
-  assert.ok(unit.includes("Wants=network-online.target devosscan.slice") && unit.includes("StartLimitIntervalSec=0"));
+  assert.ok(unit.includes("Wants=network-online.target devosscan.slice") && unit.includes("After=network-online.target docker.service devosscan.slice") && unit.includes("StartLimitIntervalSec=0"));
 });
 
 test("AT26: the unit names its folder, closes it, bounds the scans and keeps only the rights that it needs", () => {

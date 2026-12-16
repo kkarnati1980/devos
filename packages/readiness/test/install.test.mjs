@@ -19,7 +19,7 @@ let n = 0;
 
 function makeHost() {
   const dir = join(root, `host${n += 1}`), at = (p) => join(dir, p);
-  const h = { at, calls: [], asked: [], user: null, groups: "993", starts: {}, fail: null, sliced: true, invocation: 0, journal: "", running: null };
+  const h = { at, calls: [], asked: [], user: null, groups: "993", starts: {}, fail: null, sliced: true, limited: true, invocation: 0, journal: "", running: null };
   for (const f of ["usr/bin/flock", "usr/bin/git", "usr/bin/docker", "usr/bin/unshare", "usr/bin/setpriv", "usr/sbin/iptables"]) put(at(f), "");
   put(at(TOKEN), `ghs_${"a1".repeat(15)}\n`, 0o600);
   mkdirSync(at("etc/systemd/system"), { recursive: true });
@@ -44,7 +44,8 @@ function makeHost() {
     for (const f of ["devos-scand.service", "devosscan.slice"]) put(join(b, "unit", f), readFileSync(join(repo, "scripts/server/scand", f)));
     put(join(b, "settings.json"), readFileSync(join(repo, "scripts/server/reviewd/settings.json")));
     put(join(b, "base-image"), `${IMAGE}\n`);
-    return installScand({ id, host: dir, run, pollMs: 1, startMs: 200, sliced: async (image) => { h.asked.push([image, h.calls.at(-1)]); return h.sliced; } });
+    chmodSync(b, 0o700); // as Docker leaves it
+    return installScand({ id, host: dir, run, pollMs: 1, startMs: 200, limited: async () => h.limited, sliced: async (image) => { h.asked.push([image, h.calls.at(-1)]); return h.sliced; } });
   };
   h.state = () => ({ current: link("current"), proved: link("proved"), running: h.running, builds: readdirSync(at("opt/devos-scan/builds")) });
   return h;
@@ -58,6 +59,7 @@ test("AT25: an install makes the account, the configuration and the slice, prove
   assert.deepEqual(h.state(), serves(A));
   const file = h.at(`opt/devos-scan/builds/${A}/config.json`), c = parseScanConfig(readFileSync(file, "utf8"));
   assert.equal(statSync(file).mode & 0o777, 0o600);
+  assert.equal(statSync(dirname(file)).mode & 0o777, 0o755, "the scans' account enters the build");
   assert.deepEqual(c, { socket: "/var/lib/devos-scan-api/socket/scan.sock", root: "/var/lib/devos-scan", user: { uid: 992, gid: 993 }, github: { owner: "kkarnati1980", tokenFile: `/${TOKEN}` } });
   for (const f of ["devos-scand.service", "devosscan.slice"]) assert.equal(readFileSync(h.at(`etc/systemd/system/${f}`), "utf8"), readFileSync(join(repo, "scripts/server/scand", f), "utf8"));
   assert.deepEqual(h.asked, [[IMAGE, "systemctl start devosscan.slice"]]);
@@ -71,6 +73,7 @@ test("AT25: an install makes the account, the configuration and the slice, prove
 test("AT25: whatever is missing or wrong stops the install before the switch, with its own word", async () => {
   for (const [reason, spoil] of [
     ["missing-setpriv", (h) => rmSync(h.at("usr/bin/setpriv"))],
+    ["missing-iptables", (h) => rmSync(h.at("usr/sbin/iptables"))],
     ["token", (h) => rmSync(h.at(TOKEN))],
     ["token", (h) => chmodSync(h.at(TOKEN), 0o640)],
     ["token", (h) => put(h.at(TOKEN), "two\nlines_of_a_token_0123456789", 0o600)],
@@ -78,6 +81,7 @@ test("AT25: whatever is missing or wrong stops the install before the switch, wi
     ["accounts", (h) => { h.fail = (c) => c.startsWith("getent"); }],
     ["config", (h) => { h.user = "devos-scanner:x:0:0::/:/bin/sh\n"; h.groups = "0"; }],
     ["slice", (h) => { h.sliced = false; }],
+    ["slice", (h) => { h.limited = false; }],
     ["slice", (h) => { h.fail = (c) => c === "systemctl start devosscan.slice"; }],
   ]) {
     const h = makeHost();

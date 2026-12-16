@@ -1,7 +1,7 @@
 // S6-c2-b-3b (docs/modules/S6.md, decision 20): what the host scan service's install needs of its own. The steps, the
 // switch and the way back are `installHostService`, shared with the host review service.
 import { randomUUID } from "node:crypto";
-import { lstat, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { checkToken, installHostService, InstallError, readSecret, STEP_MS, type HostService, type InstallHost, type InstallOptions, type Run } from "@devos/sandbox";
@@ -56,13 +56,16 @@ export async function stepInSlice(image: string, { docker = "docker", proc = "/p
 }
 
 export interface ScanInstallOptions extends InstallOptions {
-  /** Tests only: the proof that a build's steps are held by the slice's limits. */
+  /** Tests only: whether the slice holds its limits now, and whether a build's step runs in it. */
+  limited?: () => Promise<boolean>;
   sliced?: (image: string) => Promise<boolean>;
 }
 
-const prepare = (sliced: (image: string) => Promise<boolean>) => async (h: InstallHost): Promise<void> => {
+const prepare = (held: (image: string) => Promise<boolean>) => async (h: InstallHost): Promise<void> => {
   const { at, run, step, place } = h, build = h.build(h.id);
   for (const f of ["/usr/bin/flock", "/usr/bin/git", "/usr/bin/docker", "/usr/bin/unshare", "/usr/bin/setpriv", "/usr/sbin/iptables"]) await step(`missing-${basename(f)}`, () => lstat(at(f)));
+  // Docker writes a build's files with their modes, and the folder around them closed to others.
+  await step("build", () => chmod(build, 0o755));
   await step("token", async () => checkToken(await readSecret(at(TOKEN))));
   const user = await step("accounts", () => h.account("devos-scanner"));
   // An account that can ask Docker for anything is root in all but name. The service's start proves the same of the socket.
@@ -78,13 +81,14 @@ const prepare = (sliced: (image: string) => Promise<boolean>) => async (h: Insta
     await place(at(`/etc/systemd/system/${SLICE}`), await readFile(join(build, "unit", SLICE), "utf8"), 0o644);
     await run(["systemctl", "daemon-reload"], STEP_MS);
     await run(["systemctl", "start", SLICE], STEP_MS);
-    if (!await sliced((await readFile(join(build, "base-image"), "utf8")).trim())) throw new Error("not held");
+    if (!await held((await readFile(join(build, "base-image"), "utf8")).trim())) throw new Error("not held");
   });
 };
 
 /** Installs the build. Any failure is an `InstallError`, and what ran before still runs unless it says otherwise. */
 export function installScand(o: ScanInstallOptions): Promise<void> {
-  const sliced = o.sliced ?? (async (image: string): Promise<boolean> => await groupLimited() && await stepInSlice(image));
-  const service: HostService = { name: "scand", unit: UNIT, root: ROOT, events: { listening: "scan-listening", failed: "scan-start-failed" }, prepare: prepare(sliced) };
+  const { limited = groupLimited, sliced = stepInSlice } = o;
+  const held = async (image: string): Promise<boolean> => await limited() && await sliced(image);
+  const service: HostService = { name: "scand", unit: UNIT, root: ROOT, events: { listening: "scan-listening", failed: "scan-start-failed" }, prepare: prepare(held) };
   return installHostService({ startMs: 180_000, ...o, run: o.run ?? hostRun }, service);
 }
