@@ -69,7 +69,7 @@ function clock() {
 function launcher(fd, extra = {}) {
   const logs = [];
   const keys = { removes: [], async put() {}, async remove(r) { this.removes.push(r); } };
-  const l = new Launcher({ catalogue: CAT, docker: fd.docker, keys, log: (e) => logs.push(e), settleMs: 1, wallNow: () => NOW, clock: clock(), ...extra });
+  const l = new Launcher({ catalogue: CAT, worktree: () => true, docker: fd.docker, keys, log: (e) => logs.push(e), settleMs: 1, wallNow: () => NOW, clock: clock(), ...extra });
   return { l, logs, keys };
 }
 const removals = (calls) => calls.filter((a) => a[0] === "rm" || (a[0] === "network" && a[1] === "rm"));

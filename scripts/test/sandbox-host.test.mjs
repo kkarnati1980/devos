@@ -597,13 +597,13 @@ const goodCatalogue = (dir) => {
     modelKeyFile: path.join(dir, "model-key"),
   });
 };
-const ask = (socket) => new Promise((resolve, reject) => {
+const ask = (socket, request = { op: "list" }) => new Promise((resolve, reject) => {
   const c = connect(socket);
   let buf = "";
   c.on("data", (d) => { buf += d; });
   c.on("end", () => resolve(JSON.parse(buf)));
   c.on("error", reject);
-  c.end(`${JSON.stringify({ op: "list" })}\n`);
+  c.end(`${JSON.stringify(request)}\n`);
 });
 const lastLine = (s) => JSON.parse(s.err().trim().split("\n").at(-1));
 
@@ -729,4 +729,18 @@ test("AT16za: a link, a file or another account's directory in its place fails t
     for (const p of [s.paths.socket, s.paths.workerSocket]) assert.equal(existsSync(p), false, what);
     assert.equal(existsSync(s.key), false, "the key copy was still swept");
   }
+});
+
+test("AT16zb: the real start-up checks a run's folder under the catalogue's worktree root", { timeout: 30_000 }, async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sbd-root-"));
+  const s = realStart(dir, (paths, f) => { leftovers(f); writeFileSync(f.src, goodCatalogue(dir)); });
+  t.after(() => { s.child.kill("SIGKILL"); rmSync(dir, { recursive: true, force: true }); });
+  await until(() => existsSync(s.paths.socket));
+  const root = path.join(dir, "srv", "worktrees");
+  mkdirSync(path.join(root, "real"));
+  symlinkSync(path.join(dir, "run", "keys"), path.join(root, "link"));
+  const begin = (n, worktree) => ask(s.paths.workerSocket, { op: "start", runId: run(n), projectSlug: "demo-app", worktree, role: "tester" });
+  assert.deepEqual(await begin(2, "link"), { ok: false, error: "start-failed", reason: "bad_worktree" });
+  // The fake docker prints no image config, so a real folder gets as far as the images.
+  assert.deepEqual(await begin(3, "real"), { ok: false, error: "start-failed", reason: "bad_image" });
 });

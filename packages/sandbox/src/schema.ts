@@ -158,5 +158,7 @@ export function readCatalogue(v: unknown): Catalogue {
   for (const k of ["worktreeRoot", "modelKeyFile"] as const) {
     if (!absPath(v[k])) badCat(`${k} must be an absolute path of plain segments`);
   }
+  // AT16zb: the start-up gives this directory to the sandbox's user, so a wrong value such as `/srv` must never get there.
+  if (!/^\/.+\/worktrees$/.test(v.worktreeRoot as string)) badCat("worktreeRoot must be a directory named worktrees, not directly under /");
   return { images: img, proxyImage: v.proxyImage as string, hosts: hs, caps: c, worktreeRoot: v.worktreeRoot as string, modelKeyFile: v.modelKeyFile as string };
 }

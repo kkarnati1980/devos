@@ -17,6 +17,15 @@ const MAX_OUTPUT = 64 * 1024;
  * 65-byte ids, so a labelled backlog is listed whole in practice; past that, the listing is read up to its last whole line.
  */
 export const SWEEP_LISTING_OUTPUT = 8 * 1024 * 1024;
+/**
+ * AT16zb, design note "A run's folder is a real directory" (M3.1): whether `worktree` is a directory itself under `root`,
+ * never a link. Docker follows a link in a mount's source, and the API, which fills this folder, could plant one.
+ */
+export function hostWorktree(root: string): (worktree: string) => boolean {
+  return (worktree) => {
+    try { return lstatSync(join(root, worktree)).isDirectory(); } catch { return false; }
+  };
+}
 /** The model key is one short line; a larger source is refused rather than read (Codex PR376-r2). */
 const MAX_KEY = 4096;
 

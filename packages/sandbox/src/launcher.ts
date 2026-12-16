@@ -34,6 +34,8 @@ export interface LauncherOptions {
   catalogue: unknown;
   docker: DockerRun;
   keys: RunKeys;
+  /** Whether a run's folder is a real directory under the worktree root, asked right before Docker mounts it (AT16zb). Without it no run starts. */
+  worktree: (worktree: string) => boolean;
   log: (e: LauncherLog) => void;
   /** Overrides for tests; the defaults are the contract's. */
   callTimeoutMs?: number;
@@ -326,6 +328,8 @@ class Run {
     // (design note "A deadline is checked, not only timed").
     this.#deadline = this.l.clock.now() + wallMinutes * 60_000;
     this.#wallTimer = this.l.clock.setTimer(() => void this.end("wall-clock"), wallMinutes * 60_000);
+    // AT16zb: a run whose folder is missing or is a link is refused before any Docker call.
+    if (!this.l.worktreeOk(req.worktree)) return this.end("bad_worktree");
     // Preflight: every image passes before anything is created, so a refusal needs no cleanup.
     for (const p of plan.preflight) {
       if (this.#ending) return;
@@ -353,6 +357,8 @@ class Run {
     for (const [i, argv] of steps.entries()) {
       if (this.#ending) return;
       if (this.#overdue()) return this.end("wall-clock");
+      // AT16zb, again: the last two steps create and start the sandbox, and Docker resolves the mount's source in each.
+      if (i >= steps.length - 2 && !this.l.worktreeOk(req.worktree)) return this.end("bad_worktree");
       const env = plan.stepEnv[i];
       const r = await this.#run(this.l.call(argv, undefined, this.#track, env !== undefined && Object.keys(env).length > 0 ? env : undefined));
       if (this.#ending) return;
@@ -582,6 +588,7 @@ export class Launcher {
   readonly runs = new Map<string, Run>();
   readonly docker: DockerRun;
   readonly keys: RunKeys;
+  readonly #worktree: (worktree: string) => boolean;
   readonly log: (e: LauncherLog) => void;
   readonly rmMs: number;
   readonly clock: LauncherClock;
@@ -609,10 +616,15 @@ export class Launcher {
   readonly #sweepBudgetMs: number;
   /** Per kind, the last id the sweep reached; the next sweep starts after it (design note "A sweep is one bounded pass…"). */
   readonly #sweepAfter = new Map<string, string>();
+  /** Only a plain `true` lets a run mount its folder; a check that is missing or throws refuses (fail closed). */
+  worktreeOk(worktree: string): boolean {
+    try { return this.#worktree(worktree) === true; } catch { return false; }
+  }
   constructor(o: LauncherOptions) {
     this.#cat = readCatalogue(o.catalogue);
     this.docker = o.docker;
     this.keys = o.keys;
+    this.#worktree = o.worktree;
     this.log = o.log;
     // DEVOS-290 checklist (pre-review PR385-r2, low): a non-finite or non-positive call limit falls back to the default,
     // like the other overrides, instead of failing every call at once. So does one past Node's timer limit, which
