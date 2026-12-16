@@ -50,6 +50,21 @@ test("AT-c19: a commit or a journal write that fails is tried again later, and n
   }
 });
 
+test("AT-c19: a project that is not due for a while keeps its paid answer and its failures", async () => {
+  let bad = true;
+  const w = world([A], { commit: async () => { if (bad) throw new Error("down"); } });
+  await w.job.tick();
+  w.archived.add(A.id);
+  w.clock = MIN;
+  await w.job.tick();
+  w.archived.clear();
+  bad = false;
+  assert.equal(await w.job.tick(), 0, "it still waits");
+  w.clock = 5 * MIN;
+  assert.equal(await w.job.tick(), 1);
+  assert.deepEqual(w.names(), ["select", "commit", "commit", "notify"]);
+});
+
 test("AT-c19: a notice that fails is sent again by the next tick, also when nothing is due, and holds back no other", async () => {
   let bad = A.id;
   const w = world([A, B], { notify: async (n) => { if (n.projectId === bad) throw new Error("down"); } });
