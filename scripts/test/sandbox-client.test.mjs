@@ -47,7 +47,7 @@ async function real(t, behave = () => null, more = {}) {
     if (argv[0] === "rm") for (const n of argv.slice(2)) waits.get(n)?.({ ...ok, stdout: "137\n" }); // as Docker: the wait succeeds and prints the code
     return ok;
   };
-  const l = new Launcher({ catalogue: CAT, docker, keys: { async put() {}, async remove() {} }, log: () => {}, settleMs: 5, callTimeoutMs: 300, ...more });
+  const l = new Launcher({ catalogue: CAT, worktree: () => true, docker, keys: { async put() {}, async remove() {} }, log: () => {}, settleMs: 5, callTimeoutMs: 300, ...more });
   const sock = tmp(t);
   const stop = await listen(t, l.server(), sock);
   return { l, calls, sock, stop, client: new LauncherClient(sock, FAST) };

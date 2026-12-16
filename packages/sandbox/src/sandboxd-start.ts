@@ -5,7 +5,7 @@ import { chmodSync, chownSync, lstatSync, mkdirSync, readFileSync, realpathSync 
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Launcher, restartSweep, type LauncherLog } from "./launcher.js";
-import { dockerCli, fileKeys, listenPrivate, sweepBindDirs, sweepKeyDirs, SWEEP_LISTING_OUTPUT } from "./host.js";
+import { dockerCli, fileKeys, hostWorktree, listenPrivate, sweepBindDirs, sweepKeyDirs, SWEEP_LISTING_OUTPUT } from "./host.js";
 import { KEY_RUN_ROOT } from "./plan.js";
 
 /** The paths the start-up uses. `docker` is the CLI the driver runs (the host's is `docker`, found on the driver's fixed PATH). */
@@ -170,8 +170,10 @@ export async function startSandboxd(paths: SandboxdPaths): Promise<void> {
   try {
     // Pre-review c1-b (low): the key-file read is inside the try, so a catalogue of `null` is refused with the same line.
     const keyFile = (catalogue as { modelKeyFile?: unknown } | null)?.modelKeyFile;
+    const root = (catalogue as { worktreeRoot?: unknown } | null)?.worktreeRoot;
     launcher = new Launcher({
       catalogue,
+      worktree: hostWorktree(typeof root === "string" ? root : ""),
       docker: dockerCli(paths.docker),
       sweepDocker: dockerCli(paths.docker, SWEEP_LISTING_OUTPUT),
       keys: fileKeys(typeof keyFile === "string" ? keyFile : "", paths.keyRoot),

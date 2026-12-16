@@ -5,8 +5,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
-import { rmSync } from "node:fs";
-import { Launcher } from "../../packages/sandbox/dist/index.js";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { hostWorktree, Launcher } from "../../packages/sandbox/dist/index.js";
 import { sandboxPlan } from "../../packages/sandbox/dist/plan.js";
 
 const D = "a".repeat(64);
@@ -54,7 +54,7 @@ function launcher(fd, extra = {}) {
   const logs = [];
   const keys = { puts: [], removes: [], async put(id) { this.puts.push(id); }, async remove(id) { this.removes.push(id); } };
   // The label re-checks after a timed-out step are 10 ms apart here (5 s in production) so the cases stay fast.
-  const l = new Launcher({ catalogue: CAT, docker: fd.docker, keys, log: (e) => logs.push(e), settleMs: 10, ...extra });
+  const l = new Launcher({ catalogue: CAT, worktree: () => true, docker: fd.docker, keys, log: (e) => logs.push(e), settleMs: 10, ...extra });
   return { l, logs, keys };
 }
 /** Cleanup's label checks (design note "A step's end is the daemon's, not the CLI's"): `ps` and `network ls` for the run's label. */
@@ -235,7 +235,7 @@ test("AT8 (design note \"Cleanup follows the step in flight\"): cancel during a 
     const gate = new Promise((r) => { releasePut = r; });
     const order = [];
     const keys = { async put(id) { order.push("put-start"); await gate; order.push(`put ${id}`); }, async remove(id) { order.push(`remove ${id}`); } };
-    const l = new Launcher({ catalogue: CAT, docker: fd.docker, keys, log: () => {} });
+    const l = new Launcher({ catalogue: CAT, worktree: () => true, docker: fd.docker, keys, log: () => {} });
     const starting = l.handle(start(1));
     await until(() => order.includes("put-start"));
     const cancelling = l.handle({ op: "cancel", runId: run(1) });
@@ -252,7 +252,7 @@ test("AT8 (design note \"Cleanup follows the step in flight\"): cancel during a 
     const fd = fakeDocker();
     const removes = [];
     const keys = { async put() { throw new Error("chown"); }, async remove(id) { removes.push(id); } };
-    const l = new Launcher({ catalogue: CAT, docker: fd.docker, keys, log: () => {} });
+    const l = new Launcher({ catalogue: CAT, worktree: () => true, docker: fd.docker, keys, log: () => {} });
     const a = await l.handle(start(2));
     assert.deepEqual([a.ok, a.reason], [false, "key-failed"]);
     await until(() => l.runs.get(run(2)).state === "ended");
@@ -328,7 +328,7 @@ test("AT8: the wall timer ends a running sandbox as wall-clock, cleans up once a
 
 test("AT10: a run's slot is freed even if logging its end throws", { timeout: 20_000 }, async () => {
   const fd = fakeDocker();
-  const l = new Launcher({ catalogue: CAT, docker: fd.docker, keys: { async put() {}, async remove() {} },
+  const l = new Launcher({ catalogue: CAT, worktree: () => true, docker: fd.docker, keys: { async put() {}, async remove() {} },
     log: (e) => { if (e.event === "ended") throw new Error("log down"); } });
   assert.equal((await l.handle(start(3))).ok, true);
   await l.handle({ op: "cancel", runId: run(3) });
@@ -336,7 +336,7 @@ test("AT10: a run's slot is freed even if logging its end throws", { timeout: 20
   assert.equal(l.held, 0, "the slot is free");
   // And a log that throws on "started" does not end a run that started (pre-review c1-a-i, low).
   const fd2 = fakeDocker();
-  const l2 = new Launcher({ catalogue: CAT, docker: fd2.docker, keys: { async put() {}, async remove() {} },
+  const l2 = new Launcher({ catalogue: CAT, worktree: () => true, docker: fd2.docker, keys: { async put() {}, async remove() {} },
     log: (e) => { if (e.event === "started") throw new Error("log down"); } });
   assert.equal((await l2.handle(start(4))).ok, true);
   assert.equal(l2.runs.get(run(4)).state, "running");
@@ -363,7 +363,7 @@ test("AT8 (design note \"An end is confirmed, not assumed\"): an unconfirmed rem
   }
   // A key removal that throws is unconfirmed too.
   const fd = fakeDocker();
-  const l = new Launcher({ catalogue: CAT, docker: fd.docker, log: () => {},
+  const l = new Launcher({ catalogue: CAT, worktree: () => true, docker: fd.docker, log: () => {},
     keys: { async put() {}, async remove() { throw new Error("rm"); } } });
   assert.equal((await l.handle(start(5))).ok, true);
   assert.equal((await l.handle({ op: "cancel", runId: run(5) })).error, "cleanup-failed");
@@ -546,7 +546,7 @@ test("AT8 (Codex PR376-r2, design note \"No key work outlives cleanup\"): a key 
   const fd = fakeDocker();
   const removes = [];
   const logs = [];
-  const l = new Launcher({ catalogue: CAT, docker: fd.docker, log: (e) => logs.push(e), callTimeoutMs: 100,
+  const l = new Launcher({ catalogue: CAT, worktree: () => true, docker: fd.docker, log: (e) => logs.push(e), callTimeoutMs: 100,
     keys: { put: () => new Promise(() => {}), async remove(id) { removes.push(id); } } });
   const t0 = Date.now();
   const a = await l.handle(start(6));
@@ -559,7 +559,7 @@ test("AT8 (Codex PR376-r2, design note \"No key work outlives cleanup\"): a key 
   assert.deepEqual(await l.handle({ op: "cancel", runId: run(6) }), { ok: false, error: "cleanup-failed", runId: run(6) });
   // A cancel while the copy hangs answers too, within the limits.
   const fd2 = fakeDocker();
-  const l2 = new Launcher({ catalogue: CAT, docker: fd2.docker, log: () => {}, callTimeoutMs: 200,
+  const l2 = new Launcher({ catalogue: CAT, worktree: () => true, docker: fd2.docker, log: () => {}, callTimeoutMs: 200,
     keys: { put: () => new Promise(() => {}), async remove() {} } });
   const pending = l2.handle(start(7));
   await until(() => l2.runs.get(run(7))?.state === "steps");
@@ -572,7 +572,7 @@ test("AT8 (Codex PR376-r2, design note \"No key work outlives cleanup\"): a key 
 test("AT8 (design note \"No key work outlives cleanup\", Codex PR376-r3 / PR381-r3): a copy that outlives the step's limit but settles during cleanup is removed after it settles, and the run ends", { timeout: 20_000 }, async () => {
   let finish;
   const order = [];
-  const l = new Launcher({ catalogue: CAT, docker: fakeDocker().docker, log: () => {}, callTimeoutMs: 300,
+  const l = new Launcher({ catalogue: CAT, worktree: () => true, docker: fakeDocker().docker, log: () => {}, callTimeoutMs: 300,
     keys: { put: () => new Promise((r) => { finish = () => { order.push("put"); r(); }; }), async remove(id) { order.push(`remove ${id}`); } } });
   const a = l.handle(start(9));
   // The step's limit passes (300 ms); the copy settles while cleanup waits for it.
@@ -587,7 +587,7 @@ test("AT8 (design note \"No key work outlives cleanup\", Codex PR381-r3): a fail
   for (const [what, remove] of [["throws", async () => { throw new Error("rm"); }], ["hangs", () => new Promise(() => {})]]) {
     const fd = fakeDocker();
     const logs = [];
-    const l = new Launcher({ catalogue: CAT, docker: fd.docker, log: (e) => logs.push(e), callTimeoutMs: 100, keys: { async put() {}, remove } });
+    const l = new Launcher({ catalogue: CAT, worktree: () => true, docker: fd.docker, log: (e) => logs.push(e), callTimeoutMs: 100, keys: { async put() {}, remove } });
     assert.equal((await l.handle(start(4))).ok, true, what);
     const c = await Promise.race([l.handle({ op: "cancel", runId: run(4) }), new Promise((r) => setTimeout(() => r("hung"), 3_000))]);
     assert.deepEqual(c, { ok: false, error: "cleanup-failed", runId: run(4) }, what);
@@ -622,7 +622,7 @@ test("AT8 (design note \"No key work outlives cleanup\", Codex PR381-r1): a run 
   const fd = fakeDocker();
   let puts = 0;
   const keys = { put: () => { puts += 1; return puts === 1 ? new Promise(() => {}) : Promise.resolve(); }, async remove() {} };
-  const l = new Launcher({ catalogue: CAT, docker: fd.docker, keys, log: () => {}, callTimeoutMs: 100, maxEnded: 1 });
+  const l = new Launcher({ catalogue: CAT, worktree: () => true, docker: fd.docker, keys, log: () => {}, callTimeoutMs: 100, maxEnded: 1 });
   assert.equal((await l.handle(start(1))).reason, "timeout");
   await until(() => l.runs.get(run(1)).state === "cleanup-failed");
   // Two later runs end; with maxEnded 1 the ended list prunes, but run 1 is not on it.
@@ -652,7 +652,7 @@ test("AT10 (design note \"No key work outlives cleanup\", Codex PR381-r2): stall
   const fd = fakeDocker();
   let puts = 0;
   const keys = { put: () => { puts += 1; return new Promise(() => {}); }, async remove() {} };
-  const l = new Launcher({ catalogue: CAT, docker: fd.docker, keys, log: () => {}, callTimeoutMs: 100 });
+  const l = new Launcher({ catalogue: CAT, worktree: () => true, docker: fd.docker, keys, log: () => {}, callTimeoutMs: 100 });
   for (const n of [1, 2]) {
     assert.equal((await l.handle(start(n))).reason, "timeout");
     await until(() => l.runs.get(run(n)).state === "cleanup-failed");
@@ -671,7 +671,7 @@ test("AT10 (Codex PR382-r1, low): a non-finite maxEnded override falls back to t
   const id = (n) => `0f1e2d3c-4b5a-4968-8776-${n.toString(16).padStart(12, "0")}`;
   for (const maxEnded of [Number.NaN, Number.POSITIVE_INFINITY]) {
     const fd = fakeDocker();
-    const l = new Launcher({ catalogue: CAT, docker: fd.docker, keys: { async put() {}, async remove() {} }, log: () => {}, maxEnded });
+    const l = new Launcher({ catalogue: CAT, worktree: () => true, docker: fd.docker, keys: { async put() {}, async remove() {} }, log: () => {}, maxEnded });
     for (let n = 0; n < 258; n++) {
       assert.equal((await l.handle({ ...start(0), runId: id(n) })).ok, true);
       await l.handle({ op: "cancel", runId: id(n) });
@@ -679,7 +679,7 @@ test("AT10 (Codex PR382-r1, low): a non-finite maxEnded override falls back to t
     assert.equal(l.runs.size, 256, `${maxEnded}: the default of 256 ended runs is kept`);
   }
   // 0 is clamped to 1.
-  const l0 = new Launcher({ catalogue: CAT, docker: fakeDocker().docker, keys: { async put() {}, async remove() {} }, log: () => {}, maxEnded: 0 });
+  const l0 = new Launcher({ catalogue: CAT, worktree: () => true, docker: fakeDocker().docker, keys: { async put() {}, async remove() {} }, log: () => {}, maxEnded: 0 });
   for (const n of [1, 2]) { await l0.handle(start(n)); await l0.handle({ op: "cancel", runId: run(n) }); }
   assert.deepEqual([...l0.runs.keys()], [run(2)]);
 });
@@ -1237,4 +1237,52 @@ test("Codex PR393-r1 (medium): a request whose newline arrives at or after the w
     setTimeout(() => { const base = realNow(); performance.now = () => base + 6_000; c.write("\n"); }, 50);
   });
   assert.equal(out, "", "no answer: the request completed after its deadline");
+});
+
+// AT16zb, design note "A run's folder is a real directory" (M3.1).
+test("AT16zb: a run whose folder is a link, a file or missing is refused before any Docker call; so is every run without a working check", { timeout: 20_000 }, async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "sbl-wt-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const outside = path.join(root, "outside");
+  mkdirSync(outside);
+  symlinkSync(outside, path.join(root, "link"));
+  writeFileSync(path.join(root, "file"), "x");
+  mkdirSync(path.join(root, "real"));
+  const check = hostWorktree(root);
+  const cases = [["link", check], ["file", check], ["missing", check], ["real", undefined], ["real", () => "yes"], ["real", () => { throw new Error("x"); }]];
+  for (const [worktree, worktreeCheck] of cases) {
+    const fd = fakeDocker();
+    const { l, keys } = launcher(fd, { worktree: worktreeCheck });
+    assert.deepEqual(await l.handle(start(0, { worktree })), { ok: false, error: "start-failed", reason: "bad_worktree" }, `${worktree} ${worktreeCheck}`);
+    assert.deepEqual(fd.calls, [], "no Docker call was made");
+    assert.deepEqual(keys.puts, [], "no key was copied");
+    assert.equal(l.held, 0, "its place is free");
+  }
+  const fd = fakeDocker();
+  const { l } = launcher(fd, { worktree: check });
+  assert.equal((await l.handle(start(0, { worktree: "real" }))).ok, true, "a real directory runs");
+  await l.handle({ op: "cancel", runId: run(0) });
+});
+
+test("AT16zb: a folder swapped for a link while the run is being made stops it before Docker next resolves it, and it is cleaned up", { timeout: 20_000 }, async (t) => {
+  const sandbox = `devos-sb-${run(0)}-run`;
+  const steps = [
+    ["before the sandbox is created", (a) => a[0] === "start" && a[1] !== sandbox, false],
+    ["before the sandbox is started", (a) => a[0] === "create" && a[2] === sandbox, true],
+  ];
+  for (const [when, at, created] of steps) {
+    const root = mkdtempSync(path.join(os.tmpdir(), "sbl-wt-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const dir = path.join(root, "real");
+    mkdirSync(dir);
+    let swapped = 0;
+    const fd = fakeDocker((argv) => { if (at(argv)) { swapped++; rmSync(dir, { recursive: true }); symlinkSync(os.tmpdir(), dir); } return null; });
+    const { l } = launcher(fd, { worktree: hostWorktree(root) });
+    assert.deepEqual(await l.handle(start(0, { worktree: "real" })), { ok: false, error: "start-failed", reason: "bad_worktree" }, when);
+    assert.equal(swapped, 1, when);
+    assert.equal(fd.calls.some((a) => a[0] === "create" && a[2] === sandbox), created, when);
+    assert.ok(!fd.calls.some((a) => a[0] === "start" && a[1] === sandbox), "the sandbox never started");
+    await until(() => l.held === 0);
+    assert.equal(cleanupOf(fd.calls, 0).length, 3, "the sandbox, its proxy and its network are removed");
+  }
 });
