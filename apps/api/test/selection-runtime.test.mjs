@@ -212,6 +212,36 @@ test("AT-c22: a file that nobody can read any more is replaced from the last one
   assert.deepEqual(selector.parseSelection(t.text(FILE)).selected.map((r) => r.module).sort(), ["SM-10", "SM-15", "SM-17"]);
 });
 
+test("AT-c22: a commit that landed before the journal failed is found again: no model is asked and it is no change by another", async () => {
+  const s = await setup();
+  await s.job.tick();
+  await ask(s, [ADD], null);
+  const markDone = s.journal.markDone.bind(s.journal);
+  s.journal.markDone = async () => { s.journal.markDone = markDone; throw new Error("provision_db_timeout"); };
+  assert.equal(await s.job.tick(), 0);
+  const [asked, main] = [s.asked.length, s.git().main];
+  const now = Date.now;
+  const at = now() + 6 * 60_000;
+  Date.now = () => at;
+  try { assert.equal(await s.job.tick(), 1, s.logs.join()); } finally { Date.now = now; }
+  const row = await s.step();
+  assert.deepEqual([s.asked.length, s.git().main, row.status, row.externalId], [asked, main, "done", main]);
+});
+
+test("AT-c22: a module added while the commit is being written is not lost", async () => {
+  const s = await setup();
+  await s.job.tick();
+  await ask(s, [ADD], null);
+  const { selection } = selector.autoAdd(selector.parseSelection(s.text(FILE)), [{ module: "SM-17", signal: "upload", file: "app/upload.ts", sha: "b".repeat(40), dropped: false }]);
+  const held = s.journal.assertLockHeld.bind(s.journal);
+  // The last question before `main` moves: the other change lands right after it.
+  s.journal.assertLockHeld = async (id) => { await held(id); s.journal.assertLockHeld = held; await commitFile(s, selector.renderSelection(selection)); };
+  await s.job.tick();
+  assert.equal((await s.step()).status, "pending");
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  assert.deepEqual(selector.parseSelection(s.text(FILE)).selected.map((r) => r.module).sort(), ["SM-10", "SM-15", "SM-17"]);
+});
+
 test("AT-c22: the cap holds for the new run too; a higher one that KK set makes it possible; the earlier choice stays until then", async () => {
   const s = await setup();
   await s.job.tick();

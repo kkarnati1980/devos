@@ -241,10 +241,17 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
       const s = await rows.source(p.id);
       if (!s) throw new Error("selection-project-waits");
       const r = repo(p.slug);
-      // A module added on `main` meanwhile is not in this answer: the run starts again from the new file.
-      if (s.last !== null && (await fileAt(r, await r.mainHead())) !== bases.get(p.id)) throw new ProvisionSkip("provision-project-archived");
+      // Asked right before `main` moves, at each try: a change after it makes the fast-forward fail, and then it is asked again.
+      const still = async (): Promise<void> => {
+        if (s.last !== null) {
+          const now = await fileAt(r, await r.mainHead());
+          // A module added on `main` meanwhile is not in this answer: the run starts again from the new file. Our own file, from a try whose reply was lost, is no change.
+          if (now !== bases.get(p.id) && now !== file) throw new ProvisionSkip("provision-project-archived");
+        }
+        await store.assertLockHeld(p.id);
+      };
       // With the standard's files, so the repo holds the catalogue this selection was made from, also after a deploy of DevOS.
-      const { commit } = await mod.commitProjectFiles(r, { ...standards, [SELECTION_FILE]: file }, "DevOS: build standard selection", () => store.assertLockHeld(p.id));
+      const { commit } = await mod.commitProjectFiles(r, { ...standards, [SELECTION_FILE]: file }, "DevOS: build standard selection", still);
       await journal(p.id, "done", () => store.markDone(p.id, SELECTION_STEP, commit));
     }),
     fail: (p, reason) => journal(p.id, "failed", () => store.markFailed(p.id, SELECTION_STEP, `selection_${reason}`)),
