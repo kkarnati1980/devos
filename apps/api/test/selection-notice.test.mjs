@@ -49,7 +49,7 @@ test("rule 24: a text that M1.6 would refuse never stops the notice; its module 
   const joined = split(21);
   joined.selected[0].reason = "Users type a password:";
   assert.ok(valid(selectedNotice(P, joined, names)).reasons[0].includes("docs/standards/selection.md"));
-  for (const name of [`x ${key}`, "\n\t", "a\nb", "n".repeat(500), "token: abcdefgh"]) {
+  for (const name of [`x ${key}`, "\n\t", "a\nb", "n".repeat(500), "token: abcdefgh", "token: abcde", "secret=12345", "Password: admin"]) {
     valid(selectedNotice({ ...P, name }, split(3), names));
     valid(noSelectionNotice({ ...P, name }, "budget"));
   }
