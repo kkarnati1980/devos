@@ -261,6 +261,9 @@ importers:
 
   packages/readiness:
     dependencies:
+      '@devos/sandbox':
+        specifier: workspace:*
+        version: link:../sandbox
       semver:
         specifier: 7.8.6
         version: 7.8.6

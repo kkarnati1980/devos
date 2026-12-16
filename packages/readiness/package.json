@@ -42,15 +42,24 @@
     "./report-store": {
       "types": "./dist/report-store.d.ts",
       "default": "./dist/report-store.js"
+    },
+    "./host-proof": {
+      "types": "./dist/host-proof.d.ts",
+      "default": "./dist/host-proof.js"
+    },
+    "./start": {
+      "types": "./dist/start.d.ts",
+      "default": "./dist/start.js"
     }
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p tsconfig.json && node --test \"test/*.test.mjs\"",
-    "test:db": "tsc -p tsconfig.json && node --test --test-concurrency=1 \"test-db/*.test.mjs\""
+    "typecheck": "pnpm --filter @devos/sandbox run build && tsc -p tsconfig.json --noEmit",
+    "test": "pnpm --filter @devos/sandbox run build && tsc -p tsconfig.json && node --test \"test/*.test.mjs\"",
+    "test:db": "pnpm --filter @devos/sandbox run build && tsc -p tsconfig.json && node --test --test-concurrency=1 \"test-db/*.test.mjs\""
   },
   "dependencies": {
+    "@devos/sandbox": "workspace:*",
     "semver": "7.8.6",
     "tar-stream": "3.1.7"
   },
