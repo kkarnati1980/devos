@@ -55,6 +55,10 @@ test("AT3: main goes in first, then tests, readiness and review, and only a head
     const s = at({ tests, readiness, review });
     if (s.step === "review" || s.step === "merge") assert.deepEqual([tests, readiness], ["green", "green"]);
   }
+  // A value that is none of the four (a fault in the caller) sends the head back; it never counts as green.
+  for (const name of ["tests", "readiness", "review"]) for (const v of [undefined, null, true, "ok", "GREEN"]) {
+    assert.deepEqual(at({ ...GREEN, [name]: v }), { step: "fix", module: "a", sha: A, reason: name }, `${name} ${v}`);
+  }
 });
 
 test("AT4: a proven main goes to preview before any module gets the turn; the template's commit never does", () => {

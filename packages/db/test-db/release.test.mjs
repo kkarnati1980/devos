@@ -58,6 +58,8 @@ test("AT11 one open merge per project, of its own module and commit, closed once
     const m = await one(c, MERGE, [f.project, f.module, f.commit, from]);
     await rejects(c, MERGE, [f.project, f.module, f.commit, from], { code: UNIQUE });
     await one(c, MERGE, [g.project, g.module, g.commit, from]);
+    await rejects(c, "DELETE FROM release_merge WHERE id = $1", [m.id], { code: CHECK, message: /append-only/ });
+    await rejects(c, "TRUNCATE release_merge", [], { code: CHECK, message: /append-only/ });
     await rejects(c, "UPDATE release_merge SET from_sha = $2 WHERE id = $1", [m.id, sha("1")], { code: CHECK, message: /only an open merge/ });
     await rejects(c, "UPDATE release_merge SET status = 'merged' WHERE id = $1", [m.id], { code: CHECK, constraint: "release_merge_closed_with_status" });
     await rejects(c, "UPDATE release_merge SET status = 'gone', closed_at = now() WHERE id = $1", [m.id], { code: CHECK, constraint: "release_merge_status_valid" });
@@ -77,6 +79,7 @@ test("AT11 the plan of a commit is stored once and never changed", async () => {
     await rejects(c, PLAN, [f.commit, "{}"], { code: UNIQUE });
     await rejects(c, "UPDATE release_plan SET plan = '[]' WHERE id = $1", [p.id], { code: CHECK, message: /append-only/ });
     await rejects(c, "DELETE FROM release_plan WHERE id = $1", [p.id], { code: CHECK, message: /append-only/ });
+    await rejects(c, "TRUNCATE release_plan", [], { code: CHECK, message: /append-only/ });
   });
 });
 

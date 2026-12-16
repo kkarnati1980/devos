@@ -82,12 +82,22 @@ END $$;
 CREATE TRIGGER release_merge_guard BEFORE INSERT OR UPDATE ON "release_merge"
   FOR EACH ROW EXECUTE FUNCTION devos_release_merge_guard();
 
+-- An open merge is closed, never removed, and neither table is emptied (as the other append-only tables): `main` may
+-- already have moved for it (decision 12).
+CREATE TRIGGER release_merge_no_delete BEFORE DELETE ON "release_merge"
+  FOR EACH ROW EXECUTE FUNCTION devos_reject_update();
+CREATE TRIGGER release_merge_no_truncate BEFORE TRUNCATE ON "release_merge"
+  FOR EACH STATEMENT EXECUTE FUNCTION devos_reject_update();
+
 -- Decision 5: the joined plan is a fixed fact of its commit.
 CREATE TRIGGER release_plan_immutable BEFORE UPDATE ON "release_plan"
   FOR EACH ROW EXECUTE FUNCTION devos_reject_update();
 
 CREATE TRIGGER release_plan_no_delete BEFORE DELETE ON "release_plan"
   FOR EACH ROW EXECUTE FUNCTION devos_reject_update();
+
+CREATE TRIGGER release_plan_no_truncate BEFORE TRUNCATE ON "release_plan"
+  FOR EACH STATEMENT EXECUTE FUNCTION devos_reject_update();
 
 -- D1 for both environments: the same function as before without its `live` condition.
 CREATE OR REPLACE FUNCTION devos_deploy_requires_pass() RETURNS trigger LANGUAGE plpgsql AS $$

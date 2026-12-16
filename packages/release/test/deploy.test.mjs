@@ -116,7 +116,13 @@ test("AT9: Coolify's failure or silence is a failed deploy; its success is not y
   assert.deepEqual([await blind.p, blind.checks], [pass, [[SHA, 120_000]]]);
   const bad = { ok: false, failed: ["health"], results: [] };
   assert.deepEqual(await run(coolify(), { check: bad }).p, bad);
-  assert.deepEqual(await run(coolify({ states: ["lost", "in_progress", "finished"] })).p, pass);
+  // One poll that fails ends nothing: the deploy is followed to Coolify's own end before the app is asked.
+  for (const [end, want, asked] of [["finished", pass, 1], ["failed", failed, 0]]) {
+    const c = coolify({ states: ["lost", "in_progress", end] });
+    const r = run(c);
+    assert.deepEqual([await r.p, r.checks.length], [want, asked]);
+    assert.equal(c.calls.filter((x) => x.startsWith("GET /api/v1/deployments/")).length, 3);
+  }
 });
 
 /** A real server; the address asks it as if it were the tailnet one. */

@@ -85,7 +85,8 @@ const TRIGGERS = [
   "policy_state_no_delete", "policy_state_no_truncate", "run_event_no_delete", "run_event_no_truncate",
   "milestone_gate_approved", "approval_keeps_closed_gate",
   "capability_envelope_no_delete", "capability_envelope_no_truncate",
-  "release_merge_guard", "release_plan_immutable", "release_plan_no_delete",
+  "release_merge_guard", "release_merge_no_delete", "release_merge_no_truncate",
+  "release_plan_immutable", "release_plan_no_delete", "release_plan_no_truncate",
 ];
 
 test("AT4 every contract table exists, and no others", async () => {
