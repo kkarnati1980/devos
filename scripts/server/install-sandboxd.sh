@@ -32,11 +32,10 @@
 # path or /run. The manager's reads (`list-units`, `GetUnit`), the unit-path scan (w3-b2a6, "The unit-path scan belongs to
 # the transaction it guards"), the stop, the unit, the load, the proof start and the halt all move to w3-b2b, as one locked
 # transaction.
-# M3.1 w3-b2b-1 (AT16w-1a-i-a), design note "Staging is the default run; installing is asked for by name": all of the above is
+# M3.1 w3-b2b-1 (AT16w-1a-i-a, AT16w-1a), design note "Staging is the default run; installing is asked for by name": all of the above is
 # the run with no argument. `--install` is the installing run: on a host with no installation it also asks the manager
-# (before staging) and stages as the default run does. In w3-b2b-1a-i it then stops on purpose (`install-unfinished`)
-# before anything is published, so it makes no systemd change; the publish, the load, the proof start and the halt are
-# w3-b2b-1a-ii's, enabling and `current` w3-b2b-1b's, and an upgrade over a previous install is w3-b2b-2's.
+# (before staging), then publishes, loads, proves the start, enables the unit and makes `current` (AT16w-1), and halts on
+# any failure after the publish (see the transaction below). An upgrade over a previous install is w3-b2b-2's.
 # Decision B: a /run that carries a default ACL, or a host without getfacl, is refused before anything is built.
 # Every failure prints one fixed line `sandboxd-install-failed <reason>` on stderr and exits 1, quoting nothing from Docker,
 # with one exception: a caller's SHELLOPTS, BASH_XTRACEFD or BASH_ENV that is still exported after the drop below ends the
@@ -121,7 +120,7 @@
 # `_sbd_L_PID`, `_sbd_R_PID` and `_sbd_r_PID` are assigned by `coproc` inside `release`; this check only reads their
 # attributes (Codex PR499-r3 low, ShellCheck SC2154).
 # shellcheck disable=SC2154
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${CUR_MADE@a}${WANTS_MADE@a}${WDIR_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${end@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${bad@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}${BX_RAW@a}${bp@a}${br@a}${BXQ@a}${BXK@a}${BXP@a}${BXD@a}${bw@a}${PREV@a}${OLD@a}${CUR_TMP@a}${b@a}${RAN@a}${SWEEP_DOCKER@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -244,6 +243,8 @@ readonly NODE_ALPINE='node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e
 P="${SANDBOXD_PREFIX:-}"
 DOCKER="${DOCKER:-docker}"
 GETFACL="${GETFACL:-getfacl}"
+PROC="$P/proc"
+LOCKF="$P/root/.devos/sandboxd.lock"
 # Pre-review of the #442 replacement (nit 5): a killed `dirname` must not turn the repository into `/`; every command
 # substitution here is checked by the installer itself (a substitution's subshell does not inherit the failing trap).
 SELF_DIR="$(dirname "${BASH_SOURCE[0]}")" || fail setup
@@ -292,24 +293,404 @@ rundir_clear() {
   r="$(timeout --kill-after=10 30 find -H "$RUNDIR" -mindepth 1 -maxdepth 1 -printf x -quit 2>/dev/null)" || return 1
   [ -z "$r" ]
 }
-# M3.1 w3-b2b-1, the installing run (`--install`, AT16w-1a-i-a): a first install on a host with no installation. Threat model
+# M3.1 w3-b2b-1, the installing run (`--install`, AT16w-1a-i-a, AT16w-1a): a first install on a host with no installation. Threat model
 # (design note "The installer's threat model is written down", M3.1): root on the DevOS host under the install lock; it
 # does not defend against another root process changing units, /run or /root/.devos while the lock is held. Every
 # systemctl and busctl call is time-limited, and every read is judged by its own status before it is compared.
-# w3-b2b-1a-i keeps only the manager's reads; the publish, the load, the proof start and the halt are w3-b2b-1a-ii's.
+sc() { bx 120 systemctl "$@"; }
+# Codex PR481-r1 (4): the installing run's own filesystem commands are time-limited too (the threat model's "every external
+# call time-limited"), so a stalled filesystem cannot hold the install lock, or a halt with the signals ignored, for ever.
+fsx() { bx 30 "$@"; }
+# Codex PR484-r1 (2): the staging steps the installing run shares with the default run are time-limited in the installing
+# run too (the threat model's "every external call time-limited"); the default run keeps AT16s's calls unchanged.
 ix() { if [ "$MODE" = install ]; then timeout --kill-after=5 30 "$@"; else "$@"; fi; }
+# Design note "No step of the transaction or the halt waits for end-of-file on a pipe a killed child can hold" (Codex
+# PR501-r1, M3.1): `timeout`'s KILL ends a child only once the kernel lets it go, so a `stat` (or any command) left in
+# uninterruptible I/O keeps its stdout open, and a `$(...)` that reads it, or a bash `wait` on `timeout` (which waits for
+# that child), never returns. `bx <n> [-e] <command...>` is the only way the transaction and the halt run an external
+# command: it runs `timeout -s KILL -k 1 <n> <command>` in the coproc `_sbd_X` (which first closes fds 8 and 9, the install
+# lock, and the trap's stderr fd, so a stuck child holds nothing of the run's; then waits for `go`, as every coproc of the
+# release does, so a reap before the dups changes nothing), with stdin /dev/null and stderr /dev/null (`-e`: stderr is the
+# output and stdout /dev/null), followed by its status line `e<n>`. Design note "A captured stderr is the command's, never
+# `timeout`'s" (CI on ubuntu-26.04, #501 `1291d92c`): with `-e` only the command's own stderr reaches the pipe (an `sh -c`
+# that `exec`s it with `2>&1 >/dev/null`); `timeout` itself keeps the plain form's layout (stderr /dev/null), which 26.04
+# bounds correctly, and nothing it prints joins an exact-form read. The plain form runs its command the same way (an `sh -c`
+# that `exec`s it), because CI on 26.04 (`771c40e8`) proves only that shape for the real file commands of the publish. This shell reads it with one builtin
+# `read -d '' -t <n+5>`: only end-of-file with the status line last proves the result; a read that times out, or a
+# coproc whose ends were already gone, is status 255 with no output. `BX_OUT` holds the output with its trailing newlines
+# removed (as `$(...)` would), `BX_RAW` the exact output (pre-review low: reads that must match a form byte
+# for byte use it), `BX_RC` and the return status are the command's own. A stuck child is left to init.
+# Design note "A bx child inherits no fd above 2" (CI on #501 `2159d40b`, STAT_HOLD): the first line's group redirection
+# `{_sbd_err}>&2` leaves its own fd (10) open in the shell after the group, without close-on-exec, so closing fds 8, 9 and
+# `_sbd_err` was not enough: a child left holding its stdout also held a copy of the caller's stderr, and a caller waiting
+# for that stream to close waited for the child. The coproc `_sbd_X` therefore lists its own `/proc/self/fd` (the same
+# listing the release coproc `_sbd_r` uses) and closes every fd above 2 before it waits for `go`; the command gets the
+# pipe, /dev/null and nothing else.
+# Design note "A coproc starts its command only on a `go` sent while the reader still waits" (Codex PR501-r2 (1)): the
+# coproc prints `r` once its fds are closed, and this shell sends `go` only after it has read that `r` within 10 s; with no
+# `r` in time it sends nothing and returns 255, so a coproc that stalled before `r` never finds a buffered `go` and never
+# starts its command after the halt or the release (it exits on end-of-file, or waits with nothing of the run's). A `go`
+# is therefore only ever sent while this shell's bounded read of the result is about to start. bx's whole bound is
+# 10 s for `r`, then <n>+5 s for the result.
+# Design note "The command's timer runs before `go`, and an unreadable listing starts nothing" (Codex PR503-r1; it
+# supersedes the order in the notes above): the coproc starts `timeout -s KILL -k 1 <n>` first, and its child `sh` prints
+# `r`, waits for `go` and only then `exec`s the command, as the release's removal does. So a stalled exec of `timeout`
+# gives no `r` and gets no `go`, and whatever stalls after `go` is inside a timer that already runs and ends before this
+# shell's <n>+5 s read: no command can begin after its step was reported. <n> now includes the moment between `r` and `go`.
+# The coproc also proves its fd listing: without fds 0, 1 and 2 in it (the glob did not expand), it exits before `r`.
+# Design note "The halt starts only after the last started command is proved ended" (Codex PR501-r3 (1)): a `go` makes a
+# command run that this shell then only reads about, and a signal's trap (`fail interrupted`, then the EXIT trap's halt)
+# can run in the middle of that read. So, right before `go`, bx records its in-flight read in the globals BXQ (read fd),
+# BXK (write fd), BXP (coproc pid) and BXD (deadline in SECONDS: the read's bound plus 1 s), and clears them only after the
+# result is proved (end-of-file with the status line last). `bx_settle`, the halt's first step, finishes a recorded read
+# within what is left of that bound; while a record stays unproved, bx starts nothing (it returns 255), so at most one
+# command of the run is ever in flight, and the halt is `halt-unproven` without touching the host.
+BXQ=""
+BXK=""
+BXP=""
+BXD=0
+bx() {
+  local bn="$1" be="" bq="" bk="" bo="" bp="" br="" bt
+  shift
+  [ -z "$BXQ" ] || return 255
+  if [ "$1" = -e ]; then be='2>&1 >/dev/null'; shift; fi
+  bt=$((bn + 5))
+  BX_OUT=""
+  BX_RAW=""
+  BX_RC=255
+  {
+    coproc _sbd_X {
+      exec 8>&- 9>&-
+      if [ -n "${_sbd_err-}" ]; then exec {_sbd_err}>&-; fi
+      _sbd_c=""
+      _sbd_k=""
+      for _sbd_f in /proc/self/fd/*; do
+        _sbd_f="${_sbd_f##*/}"
+        case "$_sbd_f" in 0 | 1 | 2) _sbd_k="$_sbd_k$_sbd_f" ;; "" | *[!0-9]*) ;; *) _sbd_c="$_sbd_c $_sbd_f>&-" ;; esac
+      done
+      [ "$_sbd_k" = 012 ] || exit 0
+      eval "exec 8>&- 9>&-$_sbd_c"
+      timeout -s KILL -k 1 "$bn" sh -c 'printf "r\n"; IFS= read -r _sbd_g || exit 1; [ "$_sbd_g" = go ] || exit 1; exec "$@" </dev/null '"$be" sh "$@" 2>/dev/null
+      printf '\ne%d\n' "$?"
+    }
+    bp="${_sbd_X_PID-}"
+    if [ -n "${_sbd_X[0]-}" ] && [ -n "${_sbd_X[1]-}" ] && exec {bq}<&"${_sbd_X[0]-}" && exec {bk}>&"${_sbd_X[1]-}"; then
+      if IFS= read -r -t 10 -u "$bq" br && [ "$br" = r ]; then
+        BXQ="$bq" BXK="$bk" BXP="$bp" BXD=$((SECONDS + bt + 1))
+        printf 'go\n' >&"$bk"
+        IFS= read -r -d '' -t "$bt" -u "$bq" bo; [ "$?" = 1 ] || bo=""
+      fi
+    fi
+  } 2>/dev/null
+  case "$bo" in *$'\n'e[0-9]$'\n' | *$'\n'e[0-9][0-9]$'\n' | *$'\n'e[0-9][0-9][0-9]$'\n') ;; *)
+    # A `go` was sent and its result is not proved: the record and both fds stay for `bx_settle`.
+    [ -n "$BXQ" ] && return 255
+    { [ -z "$bk" ] || exec {bk}>&-; [ -z "$bq" ] || exec {bq}<&-; } 2>/dev/null
+    return 255 ;; esac
+  # The result is proved, so the record goes first: a signal between the two lines must not find it naming a closed fd.
+  BXQ="" BXK="" BXP="" BXD=0
+  { exec {bk}>&- {bq}<&-; } 2>/dev/null
+  # Design note "A coproc is reaped before the next one starts" (CI on ubuntu-26.04, #501 `771c40e8`/`b182e999`): end-of-file
+  # with the status line last means the coproc wrote its last byte and closed its end, so it has exited; waiting for that
+  # pid returns at once and the next `coproc _sbd_X` never starts while this one exists. Never waited after a 255; a read
+  # that stops at a NUL (status 0, not end-of-file) proves nothing and is a 255, so the wait always follows a true end-of-file.
+  [ -z "$bp" ] || wait "$bp" 2>/dev/null
+  bo="${bo%$'\n'}"
+  BX_RC="${bo##*$'\n'e}"
+  bo="${bo%$'\n'e*}"
+  BX_RAW="$bo"
+  BX_OUT="${bo%"${bo##*[!$'\n']}"}"
+  return "$BX_RC"
+}
+# The halt's first step (same design note): a recorded read is finished here. The write end is closed first, so a command's `sh`
+# that never got its `go` reads end-of-file and exits without starting anything; then this shell reads the coproc's
+# output to end-of-file within what is left of the recorded bound (at least 1 s). End-of-file proves that the coproc and
+# every child holding its output pipe (the command itself) have ended; a read that times out proves nothing, and the
+# record stays, so `bx` starts nothing more and the halt is unproven. Only builtins run here.
+bx_settle() {
+  local bo bw
+  [ -n "$BXQ" ] || return 0
+  # Pre-review low: `read -u` on a closed fd also returns 1, so the recorded fd must be open for 1 to mean end-of-file.
+  [ -e "/proc/self/fd/$BXQ" ] || return 1
+  {
+    if [ -n "$BXK" ]; then exec {BXK}>&-; fi
+    BXK=""
+    if [ -n "${_sbd_X[1]-}" ]; then bw="${_sbd_X[1]}"; exec {bw}>&-; fi
+    while :; do
+      bw=$((BXD - SECONDS))
+      [ "$bw" -ge 1 ] || bw=1
+      IFS= read -r -d '' -t "$bw" -u "$BXQ" bo
+      case "$?" in
+        0) [ "$SECONDS" -lt "$BXD" ] || return 1 ;;
+        1) break ;;
+        *) return 1 ;;
+      esac
+    done
+    exec {BXQ}<&-
+    # Design note "A coproc is reaped before the next one starts": end-of-file proved it has exited, so this returns at once.
+    if [ -n "$BXP" ]; then wait "$BXP"; fi
+  } 2>/dev/null
+  BXQ="" BXP="" BXD=0
+}
 loaded_none() {
-  local s
-  s="$(timeout --kill-after=10 30 systemctl list-units --all --plain --no-legend --no-pager --full 'devos-sandboxd*' 2>/dev/null && printf x)" || return 1
-  [ "$s" = x ]
+  bx 30 systemctl list-units --all --plain --no-legend --no-pager --full 'devos-sandboxd*' || return 1
+  [ -z "$BX_RAW" ]
 }
 held_none() {
-  local t s
-  for t in service socket timer path; do
-    s="$(timeout --kill-after=10 30 env -u DBUS_SYSTEM_BUS_ADDRESS busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s "devos-sandboxd.$t" 2>&1 >/dev/null; printf 'x%d' "$?")" || return 1
-    [ "$s" = "Call failed: Unit devos-sandboxd.$t not loaded."$'\n'"x1" ] || return 1
+  local t
+  for t in "$@"; do
+    bx 30 -e env -u DBUS_SYSTEM_BUS_ADDRESS busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s "devos-sandboxd.$t"
+    [ "$BX_RC:$BX_RAW" = "1:Call failed: Unit devos-sandboxd.$t not loaded."$'\n' ] || return 1
   done
 }
+# Design note "The halt proves the refusal's state again, by reads, not by command results" (w3-b2b-1a-ii, Codex PR484-r3):
+# the installing run's refusal is one predicate, read before staging and read again as the halt's proof. Every fixed path
+# absent (the drop-in directory only never a link), systemd's own unit directories real, and the manager holding nothing.
+# Design note "No fixed path the run or its proof start touches may be a link" (Codex PR501-r3 (2)): the launcher lock
+# file, which the proof start's `flock` opens (and creates when absent), is never a link, dangling or not; the unit, wants,
+# drop-in, socket and RuntimeDirectory paths already are never links. Being part of `fresh`, this is refused (`installed`)
+# before anything is staged, and re-read by the halt's `halted` proof.
+fresh() {
+  [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] \
+    && [ ! -e "$SOCKET" ] && [ ! -L "$SOCKET" ] && cur_kept && [ ! -e "$RUNDIR" ] && [ ! -L "$RUNDIR" ] \
+    && [ -d "${UNIT%/*}" ] && [ ! -L "${UNIT%/*}" ] && [ -d "${DROPIN%/*/*}" ] && [ ! -L "${DROPIN%/*/*}" ] && [ ! -L "${DROPIN%/*}" ] \
+    && [ ! -L "$LOCKF" ] && loaded_none && held_none service socket timer path
+}
+gone() { [ -z "$1" ] || { [ ! -e "$1" ] && [ ! -L "$1" ]; }; }
+# w3-b2b-2 (AT16w-2): with no previous install (PREV empty) `current` is absent; with one it still names that build.
+cur_kept() { if [ -n "$PREV" ]; then points "$CUR" "$PREV"; else gone "$CUR"; fi; }
+down() {
+  bx 30 systemctl is-active devos-sandboxd.service
+  case "$BX_RC:$BX_RAW" in $'3:inactive\n' | $'3:failed\n' | $'4:inactive\n' | $'4:failed\n') return 0 ;; *) return 1 ;; esac
+}
+ours() {
+  { [ -f "$UNIT" ] && [ ! -L "$UNIT" ] && [ -n "$UNIT_INO" ]; } || return 1
+  fsx stat -c %i -- "$UNIT" || return 1
+  [ "$BX_OUT" = "$UNIT_INO" ]
+}
+# AT16w-1: whether $1 is a link whose text is exactly $2 (BX_RAW keeps every byte, a trailing newline of the name included).
+points() { fsx readlink -- "$1" && [ "$BX_RAW" = "$2"$'\n' ]; }
+# M3.1 w3-b2b-2 (AT16w-2), design note "An upgrade is the old install's removal, then a first install": whether this host
+# holds an installation this installer made, by reads alone. `current` is the record: an install makes it last, after its
+# proof, so it names `builds/<a build id of this script's form>`, a real directory that holds the launcher. With it, either
+# - nothing else is there (`fresh`, with `current` kept): what a halted upgrade leaves; or
+# - the unit is a regular file at its one path, the manager's unit of that name is that file with no drop-in and no other
+#   name (`unit_own`), the wants link is absent or points at it, no socket, timer or path unit has the launcher's name, and
+#   no other unit would keep the name in the manager once the launcher is gone (`alone`).
+# Anything else is not an install to upgrade, and the refusal below judges it as before. Sets PREV (what `current` names),
+# OLD (1: a unit to stop and remove) and UNIT_INO (that unit's file); on a refusal all three are cleared.
+prior() {
+  PREV="" OLD=0 UNIT_INO=""
+  prior_reads || { PREV="" OLD=0 UNIT_INO=""; return 1; }
+}
+prior_reads() {
+  local t b
+  [ -L "$CUR" ] || return 1
+  fsx readlink -- "$CUR" || return 1
+  t="${BX_RAW%$'\n'}"
+  [[ "$t" =~ ^builds/i-[0-9]{14}-[0-9a-f]{8}$ ]] && [ "$BX_RAW" = "$t"$'\n' ] || return 1
+  b="$ROOT/$t"
+  [ -d "${b%/*}" ] && [ ! -L "${b%/*}" ] && [ -d "$b" ] && [ ! -L "$b" ] \
+    && [ -f "$b/node" ] && [ -f "$b/app/dist/sandboxd-main.js" ] && [ -f "$b/catalogue.json" ] || return 1
+  PREV="$t"
+  if [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ]; then fresh; return; fi
+  [ -f "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -L "${UNIT%/*}" ] && gone "$DROPIN" && [ -d "${DROPIN%/*/*}" ] \
+    && [ ! -L "${DROPIN%/*/*}" ] && [ ! -L "${DROPIN%/*}" ] && [ ! -L "$LOCKF" ] && [ ! -L "${WANTS%/*}" ] || return 1
+  gone "$WANTS" || points "$WANTS" "${UNIT#"$P"}" || return 1
+  fsx stat -c %i -- "$UNIT" || return 1
+  UNIT_INO="$BX_OUT" OLD=1
+  alone && held_none socket timer path && unit_own ""
+}
+# Pre-review of w3-b2b-2 (medium 2): a host that could never read free after the stop is refused while its launcher still
+# runs. The manager lists no unit by the launcher's pattern but the launcher itself (none, when it is stopped and not
+# loaded), and no unit requires, wants, binds, triggers or upholds it, or starts it on failure, but the target its own link names.
+alone() {
+  local line
+  bx 30 systemctl list-units --all --plain --no-legend --no-pager --full 'devos-sandboxd*' || return 1
+  case "$BX_OUT" in "") ;; *$'\n'*) return 1 ;; "devos-sandboxd.service "*) ;; *) return 1 ;; esac
+  bx 30 systemctl show -p RequiredBy -p RequisiteOf -p WantedBy -p BoundBy -p ConsistsOf -p TriggeredBy -p UpheldBy -p OnFailureOf devos-sandboxd.service || return 1
+  while IFS= read -r line; do
+    case "$line" in "RequiredBy=" | "RequisiteOf=" | "WantedBy=" | "WantedBy=multi-user.target" | "BoundBy=" | "ConsistsOf=" | "TriggeredBy=" | "UpheldBy=" | "OnFailureOf=") ;; *) return 1 ;; esac
+  done <<<"$BX_OUT"
+}
+unit_own() {
+  local out line f="" dp="" nm="" nf=0 nd=0 nn=0
+  bx 30 systemctl show -p FragmentPath -p DropInPaths -p Names devos-sandboxd.service || return 1
+  out="$BX_OUT"
+  while IFS= read -r line; do
+    case "$line" in
+      "FragmentPath="*) f="${line#*=}"; nf=$((nf + 1)) ;;
+      "DropInPaths="*) dp="${line#*=}"; nd=$((nd + 1)) ;;
+      "Names="*) nm="${line#*=}"; nn=$((nn + 1)) ;;
+      *) return 1 ;;
+    esac
+  done <<<"$out"
+  [ "$nf:$nd:$nn" = 1:1:1 ] && [ "$f" = "${UNIT#"$P"}" ] && [ "$dp" = "$1" ] && [ "$nm" = devos-sandboxd.service ] && ours
+}
+live() {
+  local out k v a="" s="" pid="" inv=""
+  bx 30 systemctl show -p ActiveState -p SubState -p MainPID -p InvocationID devos-sandboxd.service || return 1
+  out="$BX_OUT"
+  while IFS='=' read -r k v; do
+    case "$k" in ActiveState) a="$v" ;; SubState) s="$v" ;; MainPID) pid="$v" ;; InvocationID) inv="$v" ;; esac
+  done <<<"$out"
+  [ "$a" = active ] && [ "$s" = running ] && [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] && [[ "$inv" =~ ^[0-9a-f]{32}$ ]] || return 1
+  BX_OUT="$pid $inv"
+}
+same() { live && [ "$BX_OUT" = "$FIRST" ]; }
+answers() {
+  bx 30 env SOCK="$SOCKET" "$STAGE/node" --input-type=module -e '
+    import net from "node:net";
+    const s = net.connect(process.env.SOCK);
+    const parts = [];
+    let n = 0;
+    s.on("connect", () => s.end());
+    s.on("data", (d) => { parts.push(d); n += d.length; if (n > 4096) process.exit(1); });
+    s.on("error", () => process.exit(1));
+    s.on("close", () => {
+      let buf;
+      try { buf = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(parts)); } catch { process.exit(1); }
+      const nl = buf.indexOf("\n");
+      if (nl === -1 || nl !== buf.length - 1) process.exit(1);
+      try { const v = JSON.parse(buf.slice(0, nl)); process.exit(v !== null && typeof v === "object" && !Array.isArray(v) && typeof v.ok === "boolean" ? 0 : 1); } catch { process.exit(1); }
+    });
+  '
+}
+own() {
+  local pid="${FIRST%% *}"
+  fsx readlink -- "$PROC/$pid/exe" || return 1
+  [ "$BX_RAW" = "$NEWB/node"$'\n' ] || return 1
+  bx 10 sh -c 'printf "%s\0%s\0" "$1/node" "$1/app/dist/sandboxd-main.js" | cmp -s - "$2"' sh "$NEWB" "$PROC/$pid/cmdline"
+}
+# The steps that take down a unit of the run's: the halt's, and (w3-b2b-2) the upgrade's for the previous install, whose unit
+# `prior` proved ours. No step's status is judged here; the caller proves the result by reads (`down`, `fresh`). They are
+# two functions, so the upgrade proves the unit down before its file goes: the file is what proves the unit ours, so a halt
+# after a failed stop can still send its own (pre-review of w3-b2b-2, medium 1).
+stop_own() {
+  # Codex PR481-r2 (1), design note "The halt stops its own unit even when it reads down": a unit proved ours is always
+  # sent `stop` (a queued start job is cancelled only so); a unit not proved ours is never sent one.
+  if [ "$OWNED" = 1 ] && ours; then sc stop devos-sandboxd.service; fi
+  # Codex PR484-r3 (1): `reset-failed` is best effort. systemd may already have collected the stopped unit (NoSuchUnit);
+  # either way `held_none` in the proof below reads whether the manager still holds it.
+  if [ "$OWNED" = 1 ] && down; then sc reset-failed devos-sandboxd.service; fi
+  return 0
+}
+drop_own() {
+  # Codex PR481-r1 (1): no `disable` (it removes every link of the unit's name, an operator's included). AT16w-1: the wants
+  # link at the one path the refusal read empty is removed only when the run recorded it before `enable`, and only while it
+  # points at the unit; its directory only when the run recorded that absent too, and only empty.
+  if [ "$WANTS_MADE" = 1 ] && points "$WANTS" "${UNIT#"$P"}"; then fsx rm -f -- "$WANTS"; fi
+  ours && fsx rm -f -- "$UNIT"
+  return 0
+}
+# M3.1 c2-b-ii-a-1b-ii (AT16x), design note "A launcher this install stopped has its runs reaped by this install" (Codex
+# PR428-r2 (1), r3 (2)): a stopped launcher's sandboxes run on in Docker with no wall-clock limit, and after a halt no next
+# launcher starts to reap them. So a proved halt runs the restart sweep of the build this run staged: every container and
+# network with the run label, whatever its age, each Docker call with its own limit. Passes only when nothing failed.
+# One `bx` call, so it is bounded as a whole, holds none of the run's descriptors and is in a
+# process group of its own (node itself ignores no signal: one sent to it ends the sweep, which is then `unswept`). `index.js` does not
+# export the sweep, so the two modules are named.
+sweep_runs() {
+  bx 600 env SWEEP_DOCKER="$DOCKER" "$STAGE/node" --input-type=module -e '
+    const { restartSweep } = await import(process.argv[1] + "/launcher.js");
+    const { dockerCli, SWEEP_LISTING_OUTPUT } = await import(process.argv[1] + "/host.js");
+    const bin = process.env.SWEEP_DOCKER;
+    const r = await restartSweep({ docker: dockerCli(bin), sweepDocker: dockerCli(bin, SWEEP_LISTING_OUTPUT), log: () => {} });
+    process.exit(r.failed === 0 ? 0 : 1);
+  ' "$STAGE/app/dist"
+}
+# M3.1 w3-c (AT16o), design note "Old builds go only after a good install, by this installer's own names": whether `$1` is a
+# build id of this script's form that is neither the build just installed nor the one it replaced.
+is_old() { [[ "$1" =~ ^i-[0-9]{14}-[0-9a-f]{8}$ ]] && [ "$1" != "${NEWB##*/}" ] && [ "builds/$1" != "$PREV" ]; }
+# Removes what older builds, and runs that a SIGKILL or a power cut ended, left behind: their extraction containers, image
+# tags, build directories and temp names. Called once the install stands, with the install lock still held, so no other run
+# owns any of it. Each name must be a fixed prefix and an old build id in full; anything else is left alone. Every step is a
+# `bx` call and none starts after 120 s, so the lock is held for a bounded time. A step that fails never stops the next and
+# never fails the install: it returns 1, and the next good install tries again. The one exception is a step not proved ended
+# (a child the KILL could not end): `bx` then starts nothing more, so the rest is left too. Tags are removed without `-f`, so an image
+# a container still uses is kept.
+sweep_old() {
+  local n t bad=0 end=$((SECONDS + 120))
+  bx 70 "$DOCKER" ps -a --format '{{.Names}}' || { bad=1; BX_OUT=""; }
+  for n in $BX_OUT; do
+    case "$n" in devos-sandboxd-extract-*) ;; *) continue ;; esac
+    is_old "${n#devos-sandboxd-extract-}" || continue
+    { [ "$SECONDS" -lt "$end" ] && bx 70 "$DOCKER" rm -f "$n"; } || bad=1
+  done
+  { [ "$SECONDS" -lt "$end" ] && bx 70 "$DOCKER" image ls --format '{{.Repository}}:{{.Tag}}'; } || { bad=1; BX_OUT=""; }
+  for n in $BX_OUT; do
+    case "${n%:*}" in devos-sandboxd-build | ghcr.io/devos/sandbox-agent | ghcr.io/devos/sandbox-egress) ;; *) continue ;; esac
+    is_old "${n##*:}" || continue
+    { [ "$SECONDS" -lt "$end" ] && bx 70 "$DOCKER" rmi "$n"; } || bad=1
+  done
+  for n in "$ROOT"/builds/i-*; do
+    is_old "${n##*/}" && [ -d "$n" ] && [ ! -L "$n" ] || continue
+    { [ "$SECONDS" -lt "$end" ] && fsx rm -rf -- "$n" && [ ! -e "$n" ]; } || bad=1
+  done
+  for n in "$CUR".i-*.tmp "$UNIT".i-*.tmp "$DROPIN".i-*.tmp; do
+    t="${n%.tmp}"
+    is_old "${t##*.}" && { [ -f "$n" ] || [ -L "$n" ]; } || continue
+    { [ "$SECONDS" -lt "$end" ] && fsx rm -f -- "$n" && [ ! -e "$n" ] && [ ! -L "$n" ]; } || bad=1
+  done
+  return "$bad"
+}
+# The halt (design note "The halt proves the refusal's state again, by reads, not by command results"):
+# it stops only a unit proved ours and removes only what this run made; a command's exit status decides only whether to
+# try a step, never whether the halt is proved. It is `halted` only when, after a reload that succeeded, the unit reads
+# down, the installing run's refusal (`fresh`) passes again and every path the run recorded as made is gone; otherwise
+# `halt-unproven`, and the build and its tags are kept (a unit may still name them).
+halt() {
+  trap '' INT TERM HUP
+  HALT=0
+  set +e
+  # Codex PR501-r3 (1): nothing of the halt runs, and no path is read, before the last started command is proved ended.
+  if ! bx_settle; then say "sandboxd-install-halt-unproven"; return 0; fi
+  stop_own
+  drop_own
+  if [ "$WDIR_MADE" = 1 ] && [ -d "${WANTS%/*}" ] && [ ! -L "${WANTS%/*}" ]; then fsx rmdir -- "${WANTS%/*}"; fi
+  fsx rm -f -- "$DROPIN" ${UNIT_TMP:+"$UNIT_TMP"} ${DROPIN_TMP:+"$DROPIN_TMP"}
+  if [ "$DDIR_MADE" = 1 ] && [ -d "${DROPIN%/*}" ] && [ ! -L "${DROPIN%/*}" ]; then fsx rmdir -- "${DROPIN%/*}"; fi
+  # AT16w-1: `current` only when recorded, and only while it points at this run's build; another's keeps `fresh` unproved.
+  # AT16w-2: over a previous install it is put back, by rename, to the build it named; that build is not started (AT16b).
+  if [ "$CUR_MADE" = 1 ] && points "$CUR" "builds/$BUILD"; then
+    if [ -z "$PREV" ]; then fsx rm -f -- "$CUR"; else fsx ln -sfT -- "$PREV" "$CUR_TMP" && fsx mv -fT -- "$CUR_TMP" "$CUR"; fi
+  fi
+  if [ -n "$CUR_TMP" ]; then fsx rm -f -- "$CUR_TMP"; fi
+  # Codex PR484-r3 (2): the launcher lock file the proof start made (recorded before the start) is removed only once the
+  # unit reads down, so a launcher still holding it never loses it.
+  if [ "$LOCKF_MADE" = 1 ] && down && [ -f "$LOCKF" ] && [ ! -L "$LOCKF" ]; then fsx rm -f -- "$LOCKF"; fi
+  # Codex PR481-r2 (2): without a reload that succeeded, the manager's answers may predate the removals.
+  if sc daemon-reload && down && fresh && gone "$UNIT_TMP" && gone "$DROPIN_TMP" && gone "$CUR_TMP" \
+     && { [ "$DDIR_MADE" != 1 ] || gone "${DROPIN%/*}"; } && { [ "$LOCKF_MADE" != 1 ] || gone "$LOCKF"; } \
+     && { [ "$WDIR_MADE" != 1 ] || gone "${WANTS%/*}"; } && [ -z "$BXQ" ]; then
+    INSTALLED=0
+    HALTED=1
+    say "sandboxd-install-halted"
+    # AT16x: only after the proof (a launcher that may still run owns its runs), and only when one may have run.
+    if [ "$RAN" = 1 ]; then sweep_runs || say "sandboxd-install-unswept"; fi
+  else
+    say "sandboxd-install-halt-unproven"
+  fi
+}
+HALT=0
+HALTED=0
+DDIR_MADE=0
+LOCKF_MADE=0
+WANTS_MADE=0
+WDIR_MADE=0
+CUR_MADE=0
+CUR_TMP=""
+PREV=""
+OLD=0
+RAN=0
+BUILD_GONE=0
+INSTALLED=0
+OWNED=0
+UNIT_INO=""
+UNIT_TMP=""
+DROPIN_TMP=""
+FIRST=""
+NEWB=""
 EXTRACT=""
 
 [ -n "$P" ] || [ "$(id -u)" -eq 0 ] || fail not-root
@@ -344,7 +725,11 @@ command -v "$GETFACL" >/dev/null 2>&1 || fail getfacl-missing
 # Codex PR476-r3 (medium), design note "A refusal comes before anything is staged" (w3-b2a7): the refusal runs right after
 # the lock and the getfacl check, before the build directory, any Docker call or any tag exists, so a refused run has
 # nothing of its own to release and cannot leave a tag or a staged build behind whatever Docker answers.
-{ [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] \
+# w3-b2b-2 (AT16w-2): the installing run first asks whether this is an install it can upgrade; the staging run never does.
+if [ "$MODE" = install ]; then
+  prior || true
+fi
+[ -n "$PREV" ] || { [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] && [ ! -e "$WANTS" ] && [ ! -L "$WANTS" ] && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ] \
   && [ ! -e "$SOCKET" ] && [ ! -L "$SOCKET" ] && rundir_clear; } || fail installed
 # The installing run (AT16w-1a-i-a) also refuses, before anything is staged, a `current` link left by an earlier install and
 # any unit of the launcher's name the manager holds (`list-units --all` by pattern loads nothing; `GetUnit` resolves every
@@ -354,12 +739,10 @@ command -v "$GETFACL" >/dev/null 2>&1 || fail getfacl-missing
 # unit is a directory this run's own start made.
 if [ "$MODE" = install ]; then
   # Codex PR484-r2 (1): systemd's own unit directories `etc/systemd/system` and `run/systemd/system` must already exist (they
-  # always do on a host booted with systemd), so the only directory a later step may make is the drop-in's (w3-b2b-1a-ii).
+  # always do on a host booted with systemd), so the only directory the run may make is the drop-in's, which it records.
   # Codex PR484-r1 (3): the directories the unit and the proof drop-in are written into are never links (systemd follows a
   # linked drop-in directory, so a link would load the proof drop-in into another unit's configuration).
-  { [ ! -e "$CUR" ] && [ ! -L "$CUR" ] && [ ! -e "$RUNDIR" ] && [ ! -L "$RUNDIR" ] \
-    && [ -d "${UNIT%/*}" ] && [ ! -L "${UNIT%/*}" ] && [ -d "${DROPIN%/*/*}" ] && [ ! -L "${DROPIN%/*/*}" ] && [ ! -L "${DROPIN%/*}" ] \
-    && loaded_none && held_none; } || fail installed
+  [ -n "$PREV" ] || fresh || fail installed
 fi
 
 # Staging is this install's own build directory under `$ROOT/builds` (c2-b-ii-a-1b-i-v); made after the lock (a second
@@ -433,8 +816,8 @@ fi
 # Design note "The release is recorded as failed before bash forks for it" (Codex PR498-r3): when `fork` fails, bash 5.2 retries
 # with sleeps of 1, 2, 4 and 8 s (`make_child`, FORKSLEEP_MAX 16) and then throws to top level: the non-interactive shell
 # abandons the current command and the run, and runs the EXIT trap (a trap abandoned the same way ends the shell). So:
-# - an abandoned tail release reaches the EXIT trap with RELFAIL already set, which prints `sandboxd-install-release-failed`
-#   without trying again, as for any failed tail release;
+# - a release abandoned in a run's tail would reach the EXIT trap with RELFAIL already set, which prints
+#   `sandboxd-install-release-failed` without trying again (since w3-b2b-1b only the EXIT trap releases);
 # - the release holds the lock at most 15 s longer than the 120 s read (no reporter exists during the retry, so nothing of
 #   the run's is left running); each later external step (`say`) has its own bound plus the same retry; then the shell exits
 #   and the lock is released;
@@ -583,20 +966,40 @@ cleanup() {
   trap '' INT TERM HUP
   # Pre-review of the PR428-r2 fix (low 1): nothing in the EXIT trap decides the exit status.
   set +e
+  # Pre-review low (Codex PR501-r3 (1) class): a step interrupted before HALT=1 (the transaction's first `rmi`) is settled
+  # first too, so the trap's own `bx` calls below can still run once it is proved ended.
+  [ "$MODE" != install ] || bx_settle
+  # w3-b2b-1: the halt runs first; a build a unit may still name (not proved halted) is kept with its tags.
+  [ "$HALT" != 1 ] || halt
+  [ "$INSTALLED" = 0 ] || return 0
   # Codex PR426-r3 (3): only a container this install created, by its own name, is removed.
-  if [ -n "$EXTRACT" ]; then d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || true; fi
+  if [ -n "$EXTRACT" ]; then if [ "$MODE" = install ]; then bx 70 "$DOCKER" rm -f "$EXTRACT" || true; else d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || true; fi; fi
   # Nothing ever runs from this install's tags in c2-b-ii-a-1b-i-s, so they are always released.
   # Pre-review of c2-b-ii-a-1b-i-s (low 2): the launcher's build image is this run's own tag too, released with the others.
-  if [ -n "$BUILD" ]; then d 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || true; fi
+  if [ -n "$BUILD" ]; then
+    # Codex PR481-r1 (3): after a proved halt the release is checked. A failed `rmi` (a daemon timeout or outage) prints
+    # the fixed line `sandboxd-install-release-failed`, so a halt never looks complete while this run's tags remain.
+    # Pre-review of the PR481-r1 fix (medium): the installing run already released the build tag, and `docker rmi` exits 1
+    # for a name it no longer has, so that tag is never named twice (a proved release would read as a failed one).
+    if [ "$BUILD_GONE" = 1 ]; then set -- "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD"
+    else set -- "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD"; fi
+    # Codex PR501-r2 (2), same class: in the installing run the release's `rmi` runs through `bx` too, so a Docker client
+    # stuck after its KILL never keeps the install lock (fd 9) past this run.
+    if [ "$MODE" = install ]; then bx 70 "$DOCKER" rmi "$@"; else d 60 rmi "$@" >/dev/null 2>&1; fi
+    if [ "$?" = 0 ]; then :
+    elif [ "$HALTED" = 1 ]; then say "sandboxd-install-release-failed"; HALTED=2; fi
+  fi
   # The staging directory (it holds the empty Docker client configuration) goes last, after the Docker calls above.
   # Design note "No line the installer prints can block" (pre-review low): the group's fd 2 also takes the shell's own
   # job-status line if `rm` alone is killed, which would otherwise be a blocking write with the signals ignored.
   # w3-b2b-1a-i-b (AT16w-1a-i-b): in the installing run every removal of the build directory is `release` above, bounded
-  # and reported (design note "The trap shell makes no unbounded step and signals no process by number", M3.1). A release the tail already tried and could not prove is not tried again (one bound
-  # per run); only its fixed line is printed, after the run's own.
+  # and reported (design note "The trap shell makes no unbounded step and signals no process by number", M3.1). Since w3-b2b-1b this is the only
+  # release of a run (a good install keeps its build); RELFAIL still keeps one that was tried from being tried twice.
   if [ "$MODE" = install ]; then
+    # w3-b2b-1a-ii: a failed tag release after a proved halt (HALTED=2) has already printed this line, so it is printed
+    # at most once.
     if [ -z "$RELFAIL" ] && release; then return 0; fi
-    say "sandboxd-install-release-failed"
+    [ "$HALTED" = 2 ] || say "sandboxd-install-release-failed"
     return 0
   fi
   [ -z "$STAGE" ] || { rm -rf "$STAGE"; } 2>/dev/null
@@ -747,29 +1150,145 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
 # this run staged is proved gone: this run's three tags removed by one `rmi` that exits 0 (while the empty client
 # configuration in the staging directory still exists), then the staging directory removed; otherwise the run fails
 # `cleanup` (and the EXIT trap tries again, best effort). The EXIT trap then has nothing left.
+# M3.1 w3-b2b-1 (AT16w-1): the installing run's transaction on a host with no installation. Codex PR501-r2 (2): its first
+# step, the build tag's `rmi`, runs through `bx` like every other step, so a Docker client stuck after its KILL holds
+# neither the install lock (fd 9) nor anything else of the run's. The build tag goes first
+# (nothing runs from it); the agent and egress tags stay with the install, since its catalogue pins their digests.
+if [ "$MODE" = install ]; then
+  bx 70 "$DOCKER" rmi "devos-sandboxd-build:$BUILD" || fail cleanup
+  BUILD_GONE=1
+  NEWB="/root/.devos/sandbox/builds/$BUILD"
+  # AT16w-2: the previous install is proved again right before anything of it is touched (the builds took minutes); until
+  # `HALT=1` a failure leaves it running as it was. Its unit and wants link are then the run's to take down, so a failure
+  # or a signal at any later step halts, and the halt finishes the same removal.
+  if [ -n "$PREV" ]; then
+    prior || fail installed
+    # AT16x: a launcher of that install has run; what an earlier halt could not reap may be there still, unit or no unit.
+    RAN=1
+    OWNED="$OLD" WANTS_MADE="$OLD"
+  fi
+  # Pre-review of the 1a-ii rebuild: HALT and INSTALLED are set by one simple command, so no signal's trap can run between
+  # them (bash runs traps only between commands): the EXIT trap sees both or neither.
+  HALT=1 INSTALLED=1
+  # AT16w-2: after this block the host reads as one with no installation but for `current`, so every step below is a first
+  # install's. systemd drops a stopped unit from memory in its own time, so the proof is read again for up to 10 s.
+  if [ "$OLD" = 1 ]; then
+    stop_own || true
+    down || fail stop
+    drop_own || true
+    sc daemon-reload || fail daemon-reload
+    until_s=$((SECONDS + 10))
+    until fresh; do
+      [ "$SECONDS" -lt "$until_s" ] || fail stop
+      bx 2 sleep 1 || fail stop
+    done
+    OWNED=0 WANTS_MADE=0 UNIT_INO=""
+    # AT16b: `/run`'s default ACL is read again after the stop, since the next start makes the RuntimeDirectory anew.
+    bx 30 "$GETFACL" -d -c -p "$P/run" || fail run-acl-unreadable
+    [ -z "${BX_RAW//[[:space:]]/}" ] || fail run-default-acl
+  fi
+  # Pre-review of w3-b2b-1a (medium): the drop-in's directory is a path this run may make, so whether it makes it is
+  # recorded before the `mkdir`; the halt removes it (empty only, `rmdir`) and the `halted` proof requires it gone.
+  [ -e "${DROPIN%/*}" ] || [ -L "${DROPIN%/*}" ] || DDIR_MADE=1
+  if [ "$DDIR_MADE" = 1 ]; then fsx mkdir -- "${DROPIN%/*}" || fail unit; fi
+  { [ -d "${UNIT%/*}" ] && [ ! -L "${UNIT%/*}" ] && [ -d "${DROPIN%/*}" ] && [ ! -L "${DROPIN%/*}" ] && [ ! -L "${DROPIN%/*/*}" ]; } || fail unit
+  # Design note "The installing run names everything before it makes it" (a), Codex PR481-r3 (1): every temp name is the
+  # run's own (`<path>.<build>.tmp`, never a unit type or a `.conf`), proved absent, recorded before the step that creates
+  # it, and created exclusively (`set -C`: O_EXCL), so no name is learned from a command's output and the halt can always
+  # name what this run may have made.
+  { [ ! -e "$UNIT.$BUILD.tmp" ] && [ ! -L "$UNIT.$BUILD.tmp" ] && [ ! -e "$DROPIN.$BUILD.tmp" ] && [ ! -L "$DROPIN.$BUILD.tmp" ]; } || fail unit
+  UNIT_TMP="$UNIT.$BUILD.tmp"
+  { fsx sh -c 'set -C; cat -- "$1" > "$2"' sh "$REPO/scripts/server/sandboxd/devos-sandboxd.service" "$UNIT_TMP" \
+    && fsx chmod 0644 -- "$UNIT_TMP" && [ -f "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ]; } 2>/dev/null || fail unit
+  fsx stat -c %i -- "$UNIT_TMP" || fail unit
+  UNIT_INO="$BX_OUT"
+  fsx ln -T -- "$UNIT_TMP" "$UNIT" || fail unit
+  ours || fail unit
+  { fsx rm -f -- "$UNIT_TMP" && [ ! -e "$UNIT_TMP" ] && [ ! -L "$UNIT_TMP" ]; } 2>/dev/null || fail unit
+  UNIT_TMP=""
+  DROPIN_TMP="$DROPIN.$BUILD.tmp"
+  # The drop-in is written by a time-limited `sh` that opens it exclusively (Codex PR501-r1: run by `bx`, so its own
+  # `printf` writes the text and nothing of this shell's waits on a pipe).
+  { fsx sh -c 'set -C; printf "[Service]\nExecStart=\nExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 75 /root/.devos/sandboxd.lock %s/node %s/app/dist/sandboxd-main.js\nRestart=no\nRestartForceExitStatus=\n" "$2" "$2" > "$1"' sh "$DROPIN_TMP" "$NEWB" \
+    && fsx chmod 0644 -- "$DROPIN_TMP" && [ -f "$DROPIN_TMP" ] && [ ! -L "$DROPIN_TMP" ] && fsx mv -fT -- "$DROPIN_TMP" "$DROPIN"; } 2>/dev/null || fail unit
+  DROPIN_TMP=""
+  sc daemon-reload || fail daemon-reload
+  # Design note "Ask the manager what it loaded; do not predict it": systemd's own answer must name this run's unit file,
+  # this run's drop-in only, and one name; anything else (a unit another path shadows it with, a foreign drop-in, an
+  # alias) fails `unit-foreign` before anything starts.
+  unit_own "${DROPIN#"$P"}" || fail unit-foreign
+  OWNED=1
+  bx 30 systemctl show -p Restart --value devos-sandboxd.service || fail restart-policy
+  [ "$BX_OUT" = no ] || fail restart-policy
+  # Codex PR484-r3 (2): the proof start's `flock` creates the launcher lock file when it is absent, so the run records
+  # that before the start; the halt removes it only when recorded.
+  [ -e "$LOCKF" ] || [ -L "$LOCKF" ] || LOCKF_MADE=1
+  RAN=1
+  sc start devos-sandboxd.service || fail start
+  live || fail start-exited
+  FIRST="$BX_OUT"
+  until_s=$((SECONDS + 600))
+  until [ -S "$SOCKET" ]; do
+    same || fail start-exited
+    [ "$SECONDS" -lt "$until_s" ] || fail no-socket
+    # Codex PR501-r1 (1): the pause is bounded too; a `sleep` that does not end in time fails `no-socket`.
+    bx 2 sleep 1 || fail no-socket
+  done
+  same || fail start-exited
+  answers || fail start-unanswered
+  same || fail start-exited
+  own || fail start-foreign
+  { fsx rm -f -- "$DROPIN" && [ ! -e "$DROPIN" ] && [ ! -L "$DROPIN" ]; } 2>/dev/null || fail restart-policy
+  sc daemon-reload || fail daemon-reload
+  unit_own "" || fail unit-foreign
+  bx 30 systemctl show -p Restart --value devos-sandboxd.service || fail restart-policy
+  [ "$BX_OUT" = always ] || fail restart-policy
+  WANT_EXEC='{"type":"a(sasasttttuii)","data":[["/usr/bin/flock",["/usr/bin/flock","--nonblock","--no-fork","--conflict-exit-code","75","/root/.devos/sandboxd.lock","/root/.devos/sandbox/current/node","/root/.devos/sandbox/current/app/dist/sandboxd-main.js"],[],'
+  bx 30 env -u DBUS_SYSTEM_BUS_ADDRESS busctl --json=short get-property org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/devos_2dsandboxd_2eservice org.freedesktop.systemd1.Service ExecStartEx || fail exec-start
+  execs="$BX_OUT"
+  [ "${execs:0:${#WANT_EXEC}}" = "$WANT_EXEC" ] && [[ "${execs:${#WANT_EXEC}}" =~ ^-?[0-9]{1,20}(,-?[0-9]{1,20}){6}\]\]\}$ ]] || fail exec-start
+  same || fail start-exited
+  # w3-b2b-1b (AT16w-1): enable, `current`, and one last proof. Every name is recorded before the step that makes it, so a
+  # step cut at its limit, or a signal, leaves nothing the halt cannot name. `--no-reload`: boot reads the link itself.
+  [ -e "${WANTS%/*}" ] || [ -L "${WANTS%/*}" ] || WDIR_MADE=1
+  [ ! -L "${WANTS%/*}" ] || fail enable
+  WANTS_MADE=1
+  sc enable --no-reload devos-sandboxd.service || fail enable
+  points "$WANTS" "${UNIT#"$P"}" || fail enable
+  same || fail start-exited
+  # `ln -T` without `-f` never replaces an entry. The unit names `current`, so the next start, at boot or after an exit,
+  # runs exactly the build whose start was proved.
+  CUR_MADE=1
+  if [ -z "$PREV" ]; then fsx ln -sT -- "builds/$BUILD" "$CUR" || fail current
+  else
+    # AT16w-2: switched by one rename, so `current` always names a proved build; only while it names the previous one.
+    { [ ! -e "$CUR.$BUILD.tmp" ] && [ ! -L "$CUR.$BUILD.tmp" ]; } || fail current
+    CUR_TMP="$CUR.$BUILD.tmp"
+    { fsx ln -sT -- "builds/$BUILD" "$CUR_TMP" && points "$CUR" "$PREV" && fsx mv -fT -- "$CUR_TMP" "$CUR"; } || fail current
+  fi
+  points "$CUR" "builds/$BUILD" || fail current
+  { same && own; } || fail start-exited
+  # The install stands: from here nothing halts or releases it. Until this line a signal is `interrupted` and halts. The build
+  # directory and the agent and egress tags stay (the catalogue pins their digests), so this run never reaches the tail.
+  trap '' INT TERM HUP
+  HALT=0 BUILD="" STAGE=""
+  # AT16o: bounded, with the lock still held; what it could not remove is reported and left to the next good install.
+  sweep_old || say "sandboxd-install-old-left"
+  # Codex PR444-r1, as in the tail: the lock first, then the success line under a limit.
+  exec 9>&- || true
+  { timeout --kill-after=1 5 printf '%s\n' "sandboxd-install-ok agent=${AGENT#*@} egress=${EGRESS#*@}"; } 2>/dev/null || true
+  exit 0
+fi
+
 d 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || fail cleanup
 BUILD=""
 # Same design note (Codex PR442-r3): the last removal, like the EXIT trap's, runs with INT, TERM and HUP ignored (and so
 # ignored in `rm` too), so no signal can leave half a build directory; from here the run only reports and exits 0.
 trap '' INT TERM HUP
-# w3-b2b-1a-i-b, design note "Every removal in the installing run is the bounded release" (Codex PR492-r1 (2)): in the
-# installing run this checked removal is `release` (bounded at 68 s by `timeout` inside the 120 s read, judged by the reporter's `x0` and the
-# absence check), and any failure of it is `cleanup`; the staging run keeps its AT16s removal.
-if [ "$MODE" = install ]; then
-  release || fail cleanup
-else
-  { rm -rf "$STAGE"; } 2>/dev/null && [ ! -e "$STAGE" ] || fail cleanup
-fi
+# w3-b2b-1b: only the staging run reaches this tail; an installing run ends in the transaction above, with its build kept
+# (AT16w-1) or released by the EXIT trap's `release`.
+{ rm -rf "$STAGE"; } 2>/dev/null && [ ! -e "$STAGE" ] || fail cleanup
 STAGE=""
-# M3.1 w3-b2b-1a-i (AT16w-1a-i-a), design note "The installing run ends only after the staging run's proved release"
-# (Codex PR488-r3 (1), after the review-round limit on #488): the installing run ends here, before anything is published,
-# with a fixed reason, and only once this run's tags and build directory are proved gone by the same checked steps as the
-# staging run (`rmi` exit 0, the removal and its absence check, each failing `cleanup`). No early exit of the installing
-# run skips a check the staging run makes. So a merged 1a-i makes no systemd change and leaves nothing; the transaction
-# (publish, load, proof start, halt) is w3-b2b-1a-ii's, split at the review-round limit on #484.
-if [ "$MODE" = install ]; then
-  fail install-unfinished
-fi
 # Codex PR444-r1: nothing that can block runs with the signals ignored while the install lock is held. The lock is released
 # first (the run's work is done), and the success line is written by a time-limited external `printf` (as 1b-i-t had it,
 # PR432-r2 (2)), so a full stdout pipe whose reader never reads cannot hold the run or the lock.
