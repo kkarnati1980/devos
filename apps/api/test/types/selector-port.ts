@@ -12,3 +12,4 @@ same<Same<Flat<Port.ModelAnswer>, Flat<Real.ModelAnswer>>>(true);
 export const ask = (a: Port.AskModel): Real.AskModel => a;
 same<Same<Flat<Port.SelectedRow>, Flat<Real.SelectedRow>>>(true);
 same<Same<Flat<Port.UnselectedRow>, Flat<Real.UnselectedRow>>>(true);
+export const outcome = (r: Real.SelectResult): Port.SelectionOutcome => r;
