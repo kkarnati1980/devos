@@ -6,7 +6,8 @@ import { mkdir, mkdtemp, readFile, rm, statfs, writeFile } from "node:fs/promise
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BuiltImage } from "./scan-service.js";
-import { failed, limited, run, type SourceInput } from "./source-scan.js";
+import { ReadinessError } from "./index.js";
+import { cleanEnv, failed, limited, run, type SourceInput } from "./source-scan.js";
 
 export interface BuildOptions {
   /** Whether the guard of the build's network (DEVOS-130) is proved now. Anything but true, and nothing is built. */
@@ -14,7 +15,7 @@ export interface BuildOptions {
   /** The control group that holds the memory and processor limits of the build's steps. */
   cgroup: string;
   /** Docker's folder, and how many bytes must stay free on its disk. */
-  disk: { path: string; free: number };
+  disk: { path: string; free: number; /** Free file entries (default 200,000). */ files?: number };
   /** The deadline of the build (default 30 minutes). */
   timeoutMs?: number;
   /** For tests. */
@@ -26,7 +27,7 @@ export interface BuildOptions {
  * Docker fetches a layer from, so whoever may push one there could make the server call its own services.
  */
 const IMAGES = [
-  "docker.io/library/*", "docker.io/oven/bun:*", "docker.io/denoland/deno:*", "docker.io/nginxinc/nginx-unprivileged:*", "ghcr.io/astral-sh/uv:*",
+  "docker.io/library/*", ...["docker.io/oven/bun", "docker.io/denoland/deno", "docker.io/nginxinc/nginx-unprivileged", "ghcr.io/astral-sh/uv"].flatMap((i) => [`${i}:*`, `${i}@*`]),
   "gcr.io/distroless/*", "mcr.microsoft.com/*", "public.ecr.aws/docker/library/*", "registry.k8s.io/*",
 ];
 const MAX_BASES = 5;
@@ -45,18 +46,21 @@ const OUTAGE = /timed out|deadline exceeded|connection (?:refused|reset)|unexpec
 
 /**
  * The version of Docker's own builder that the Dockerfile asks for in a `# syntax=` line, or null. Only that one image is let
- * through, so a line that is read in another way here than by Docker names a builder that is refused. Before 1.4 the builder
+ * through, so a line that Docker would read and this does not names a builder that is refused. The line must be the first of
+ * the file that says "syntax", after nothing but comments: then it is also the one that Docker takes. Before 1.4 the builder
  * knows no control group.
  */
 export function builderVersion(dockerfile: string): string | null {
-  const m = /^#[ \t]*syntax[ \t]*=[ \t]*(?:docker\.io\/)?docker\/dockerfile(?::(1(?:\.(\d{1,3})(?:\.\d{1,3})?)?(?:-labs)?))?[ \t]*\r?$/im.exec(dockerfile);
+  const m = /^(?:#(?![^\r\n]*syntax)[^\r\n]*\r?\n)*#[ \t]*syntax[ \t]*=[ \t]*(?:docker\.io\/)?docker\/dockerfile(?::(1(?:\.(\d{1,3})(?:\.\d{1,3})?)?(?:-labs)?))?[ \t]*(?:\r?\n|$)/i.exec(dockerfile);
   return m === null || (m[2] !== undefined && Number(m[2]) < 4) ? null : m[1] ?? "latest";
 }
 
-/** A file of the commit, or null when there is none that is a plain file of at most 1 MiB. */
-async function plain(src: SourceInput, path: string): Promise<Buffer | null> {
+/** A file of the commit; undefined when there is none, null when it is not a plain file of at most 1 MiB. */
+async function plain(src: SourceInput, path: string): Promise<Buffer | null | undefined> {
   const git = (...args: string[]): ReturnType<typeof run> => run("git", ["--git-dir", src.repo, ...args], { maxBuffer: MAX_FILE + 1024 });
-  const said = (await git("ls-tree", "-l", "-z", src.sha, "--", path)).out.toString("utf8");
+  const tree = await git("ls-tree", "-l", "-z", src.sha, "--", path), said = tree.out.toString("utf8");
+  if (tree.code !== 0) failed("the commit could not be read");
+  if (said === "") return undefined;
   const m = /^100(?:644|755|664) blob ([0-9a-f]{40}) +(\d+)\t/.exec(said);
   if (m === null || Number(m[2]) > MAX_FILE) return null;
   const { code, out } = await git("cat-file", "blob", m[1]!);
@@ -65,37 +69,46 @@ async function plain(src: SourceInput, path: string): Promise<Buffer | null> {
 
 export function imageBuilder(o: BuildOptions): (src: SourceInput) => Promise<BuiltImage | null> {
   const docker = o.docker ?? "docker";
-  const roomy = async (): Promise<boolean> => { const s = await statfs(o.disk.path); return s.bavail * s.bsize >= o.disk.free; };
+  /** Docker's disk and the one that this works on. A disk whose file system counts no files says 0. */
+  const roomy = async (): Promise<boolean> => {
+    for (const s of [await statfs(o.disk.path), await statfs(tmpdir())]) if (s.bavail * s.bsize < o.disk.free || (s.files > 0 && s.ffree < (o.disk.files ?? 200_000))) return false;
+    return true;
+  };
+  const FULL = "the build left too little room on the disk";
 
-  /** Runs the build in a process group of its own. Returns its last words, or null when it succeeded. */
-  function built(args: readonly string[], env: Record<string, string | undefined>): Promise<string | null> {
-    return new Promise((resolve, reject) => {
-      const child = spawn(docker, args, { env, detached: true, stdio: ["ignore", "ignore", "pipe"] });
+  /** Runs a step in a process group of its own, and ends it when the disk fills. Returns its last words, or null when it succeeded. */
+  async function watched(cmd: string, args: readonly string[], env: Record<string, string | undefined>, timeoutMs: number): Promise<string | null> {
+    const said = await new Promise<string | null>((resolve, reject) => {
+      const child = spawn(cmd, args, { env, detached: true, stdio: ["ignore", "ignore", "pipe"] });
       let tail = "", why = "";
       const end = (): void => { if (child.pid !== undefined) try { process.kill(-child.pid, "SIGKILL"); } catch { /* the group is gone */ } };
       const stop = (reason: string): void => { why ||= reason; end(); };
-      const timer = setTimeout(() => stop("the build did not finish in time"), o.timeoutMs ?? 30 * 60_000);
-      const watch = setInterval(() => void roomy().catch(() => false).then((r) => { if (!r) stop("the build left too little room on the disk"); }), 1_000);
+      const timer = setTimeout(() => stop("the build did not finish in time"), timeoutMs);
+      const watch = setInterval(() => void roomy().catch(() => false).then((r) => { if (!r) stop(FULL); }), 1_000);
       const done = (then: () => void): void => { clearTimeout(timer); clearInterval(watch); then(); };
       child.stderr.on("data", (c: Buffer) => { tail = (tail + c.toString("latin1")).slice(-65_536); });
-      child.on("error", () => done(() => reject(new Error("docker did not start"))));
+      child.on("error", () => done(() => reject(new ReadinessError("scan_failed", "a step of the build did not start"))));
       child.on("exit", end);
-      child.on("close", (code) => done(() => { if (why !== "") reject(new Error(why)); else resolve(code === 0 ? null : tail); }));
+      child.on("close", (code) => done(() => { if (why !== "") reject(new ReadinessError("scan_failed", why)); else resolve(code === 0 ? null : tail); }));
     });
+    // Also at its end: a step that failed for want of room is not the app's failure.
+    return await roomy().catch(() => false) ? said : failed(FULL);
   }
 
   return async (src) => {
     if (await o.guarded().catch(() => false) !== true) failed("the guard of the build's network is not proved");
     if (!await roomy().catch(() => false)) failed("there is too little room on the disk for a build");
     const recipe = await plain(src, "Dockerfile");
-    if (recipe === null) return null;
+    const ignore = await plain(src, "Dockerfile.dockerignore");
+    // An ignore file that Docker would read and this does not would give another image than the app's.
+    if (recipe === null || recipe === undefined || ignore === null) return null;
     const version = builderVersion(recipe.toString("utf8"));
 
     const dir = await mkdtemp(join(tmpdir(), "s6-build-"));
     const made: string[] = [], label = `devos.scan=${randomUUID()}`;
     // No login, proxy or builder of the server: the configuration is an empty folder.
     const env = { PATH: process.env.PATH, HOME: dir, DOCKER_CONFIG: join(dir, "config"), ...(process.env.DOCKER_HOST === undefined ? {} : { DOCKER_HOST: process.env.DOCKER_HOST }) };
-    const call = (args: string[], timeoutMs?: number): ReturnType<typeof run> => run(docker, args, { env, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+    const call = (args: string[]): ReturnType<typeof run> => run(docker, args, { env });
     const remove = async (): Promise<void> => {
       let left = false;
       for (const i of made.splice(0)) left = await call(["image", "rm", i]).then((r) => r.code !== 0, () => true) || left;
@@ -105,21 +118,22 @@ export function imageBuilder(o: BuildOptions): (src: SourceInput) => Promise<Bui
       const at = (name: string): string => join(dir, name);
       for (const d of ["config", "recipe", "context"]) await mkdir(at(d));
       await writeFile(at("recipe/Dockerfile"), recipe);
-      const ignore = await plain(src, "Dockerfile.dockerignore");
-      if (ignore !== null) await writeFile(at("recipe/Dockerfile.dockerignore"), ignore);
+      if (ignore !== undefined) await writeFile(at("recipe/Dockerfile.dockerignore"), ignore);
       await mkdir(join(src.repo, "info"), { recursive: true });
       await writeFile(join(src.repo, "info", "attributes"), ATTRIBUTES);
-      const packed = await run(...limited("git", ["--git-dir", src.repo, "-c", "tar.umask=0022", "archive", "--format=tar", `--output=${at("context.tar")}`, src.sha], { memory: MAX_CONTEXT, file: MAX_CONTEXT }));
-      if (packed.code !== 0) failed("the commit could not be packed");
-      if ((await run("tar", ["-xf", at("context.tar"), "--no-same-owner", "-C", at("context")])).code !== 0) failed("the commit could not be unpacked");
+      // A small repo can hold the same folders many times over, so what it unpacks to is watched like the build.
+      const step = async (why: string, cmd: string, args: readonly string[]): Promise<void> => { if (await watched(cmd, args, cleanEnv(), PULL_MS) !== null) failed(why); };
+      await step("the commit could not be packed", ...limited("git", ["--git-dir", src.repo, "-c", "tar.umask=0022", "archive", "--format=tar", `--output=${at("context.tar")}`, src.sha], { memory: MAX_CONTEXT, file: MAX_CONTEXT }));
+      await step("the commit could not be unpacked", "tar", ["-xf", at("context.tar"), "--no-same-owner", "-C", at("context")]);
       await rm(at("context.tar"));
-      const allow = ["local://*", ...[...o.images ?? IMAGES, ...(version === null ? [] : [`docker.io/docker/dockerfile:${version}`])].map((i) => `docker-image://${i}`)];
+      // Docker asks for the builder by its version, and then by the digest that it found for it.
+      const allow = ["local://*", ...[...o.images ?? IMAGES, ...(version === null ? [] : ["", "@*"].map((d) => `docker.io/docker/dockerfile:${version}${d}`))].map((i) => `docker-image://${i}`)];
       await writeFile(at("policy.json"), JSON.stringify({ version: 1, rules: [["DENY", "*"], ...allow.map((i) => ["ALLOW", i])].map(([action, identifier]) => ({ action, selector: { identifier, matchType: "WILDCARD" } })) }));
 
-      const said = await built(["buildx", "build", "--builder", "default", "--load", "--pull", "--no-cache", "--progress=plain", "--provenance=false", "--cgroup-parent", o.cgroup,
+      const said = await watched(docker, ["buildx", "build", "--builder", "default", "--load", "--pull", "--no-cache", "--progress=plain", "--provenance=false", "--cgroup-parent", o.cgroup,
         // The label makes this image one of its own: without it, it can have the id of an image that the server uses.
         "--label", label, "--build-arg", `BUILDKIT_CACHE_MOUNT_NS=${randomUUID()}`, "--metadata-file", at("record.json"), "--iidfile", at("id"), "-f", at("recipe/Dockerfile"), at("context")],
-      { ...env, EXPERIMENTAL_BUILDKIT_SOURCE_POLICY: at("policy.json"), BUILDX_METADATA_PROVENANCE: "max", BUILDX_GIT_INFO: "false" }).catch((e: Error) => failed(e.message));
+      { ...env, EXPERIMENTAL_BUILDKIT_SOURCE_POLICY: at("policy.json"), BUILDX_METADATA_PROVENANCE: "max", BUILDX_GIT_INFO: "false" }, o.timeoutMs ?? 30 * 60_000);
       if (said !== null) {
         // The client's own last line; what a step printed stands behind a number.
         const why = said.split("\n").filter((l) => l.startsWith("ERROR: ")).at(-1) ?? failed("the build ended without a reason");
@@ -142,13 +156,13 @@ export function imageBuilder(o: BuildOptions): (src: SourceInput) => Promise<Bui
       const refs = new Set<string>();
       for (const { uri = "", digest } of record["buildx.build.provenance"]?.materials ?? []) {
         const name = decodeURIComponent(/^pkg:docker\/([^@?]+)/.exec(uri)?.[1] ?? "");
-        if (/^[a-z0-9][a-z0-9._:/-]*$/.test(name) && /^[0-9a-f]{64}$/.test(digest?.sha256 ?? "")) refs.add(`${name}@sha256:${digest!.sha256}`);
+        if (name !== "docker/dockerfile" && /^[a-z0-9][a-z0-9._:/-]*$/.test(name) && /^[0-9a-f]{64}$/.test(digest?.sha256 ?? "")) refs.add(`${name}@sha256:${digest!.sha256}`);
       }
       const bases: string[] = [];
       for (const ref of [...refs].slice(0, MAX_BASES)) {
         if (await layers(ref) === null) {
-          if ((await call(["pull", "-q", ref], PULL_MS)).code !== 0) failed("a base image could not be pulled");
           made.push(ref);
+          if (await watched(docker, ["pull", "-q", ref], env, PULL_MS) !== null) { made.pop(); failed("a base image could not be pulled"); }
         }
         const base = await layers(ref) ?? failed("a base image is gone");
         if (base.first !== undefined && base.first === own.first) bases.push(base.id);
