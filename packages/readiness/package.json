@@ -26,12 +26,17 @@
     "./scan-process": {
       "types": "./dist/scan-process.d.ts",
       "default": "./dist/scan-process.js"
+    },
+    "./report-store": {
+      "types": "./dist/report-store.d.ts",
+      "default": "./dist/report-store.js"
     }
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p tsconfig.json && node --test \"test/*.test.mjs\""
+    "test": "tsc -p tsconfig.json && node --test \"test/*.test.mjs\"",
+    "test:db": "tsc -p tsconfig.json && node --test --test-concurrency=1 \"test-db/*.test.mjs\""
   },
   "dependencies": {
     "semver": "7.8.6",
@@ -39,6 +44,7 @@
   },
   "devDependencies": {
     "@devos/build-loop": "workspace:*",
+    "@devos/db": "workspace:*",
     "@types/semver": "7.7.1",
     "@types/tar-stream": "3.1.4",
     "@types/node": "^22.7.0",

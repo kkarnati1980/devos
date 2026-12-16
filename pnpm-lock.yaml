@@ -47,9 +47,6 @@ importers:
       '@devos/provision':
         specifier: workspace:*
         version: link:../../packages/provision
-      '@devos/readiness':
-        specifier: workspace:*
-        version: link:../../packages/readiness
       '@devos/review':
         specifier: workspace:*
         version: link:../../packages/review
@@ -274,6 +271,9 @@ importers:
       '@devos/build-loop':
         specifier: workspace:*
         version: link:../build-loop
+      '@devos/db':
+        specifier: workspace:*
+        version: link:../db
       '@types/node':
         specifier: ^22.7.0
         version: 22.20.5
