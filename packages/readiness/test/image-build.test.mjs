@@ -169,7 +169,7 @@ test("AT21: Docker fetches nothing but images of the listed registries, and runs
 test("AT21: only a version of Docker's own builder that holds the limits is let through", () => {
   for (const d of ["FROM a", "# syntax=evil/x", "# syntax=docker/dockerfile:1.3.1", "# syntax=docker/dockerfile:1.0-experimental", "# syntax=docker/dockerfile-evil:1", "# syntax=evil.example/docker/dockerfile:1", "# syntax=docker/dockerfile:1 evil",
     `# syntax=docker/dockerfile:1@sha256:${"a".repeat(64)}`, "# syntax=docker/dockerfile:*", "FROM a\n# syntax=docker/dockerfile:1", "#\rsyntax=docker/dockerfile:1.3\n# syntax=docker/dockerfile:1", "# syntax=evil/x\n# syntax=docker/dockerfile:1", '{"syntax":"x"}\n# syntax=docker/dockerfile:1', "// syntax=x\n# syntax=docker/dockerfile:1", "\n# syntax=docker/dockerfile:1", "# syntax=docker/dockerfile:1*"]) assert.equal(builderVersion(d), null, d);
-  for (const [d, v] of [["# syntax=docker/dockerfile:1\r\nFROM a", "1"], ["# escape=`\n#syntax = docker.io/docker/dockerfile:1.7-labs\n", "1.7-labs"], ["# syntax=docker/dockerfile", "latest"], ["# syntax=docker/dockerfile:1.4.0", "1.4.0"]]) assert.equal(builderVersion(d), v, d);
+  for (const [d, v] of [["# syntax=docker/dockerfile:1\r\nFROM a", "1"], ["# escape=`\n#syntax = docker.io/docker/dockerfile:1.7-labs\n", "1.7-labs"], ["# syntax=docker/dockerfile", "latest"], ["\uFEFF# syntax=docker/dockerfile:1", "1"], ["# syntax=docker/dockerfile:1.4.0", "1.4.0"]]) assert.equal(builderVersion(d), v, d);
 });
 
 test("AT21: a scan's build and the server's own builds share no cache mount", async () => {
