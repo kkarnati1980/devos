@@ -1,11 +1,11 @@
 // S5-c2-c1 (docs/modules/S5.md, rule 23): puts the files DevOS writes for a project (its approved requirements and its build
 // standard) on the project repo's `main`, in one commit on top of what is there. Never a force-push.
-import type { CoreRepo } from "./core-repo.js";
+import { CoreRepo } from "./core-repo.js";
+import type { GitHubClient } from "./github.js";
 import { ProviderError } from "./http.js";
-import { REPO_LIMITS, blobSha, type RepoFile } from "./repo-content.js";
+import { PROJECT_FILE, REPO_LIMITS, blobSha, type RepoFile } from "./repo-content.js";
+import { StepError, type StepSpec } from "./runner.js";
 
-/** The only paths this writes. They are DevOS's own: what an app's code put there is replaced, and stays in the history. */
-export const PROJECT_FILE = /^docs\/(?:requirements\.md|standards\/(?:index|selection)\.md|standards\/modules\/(?:F[1-3]|SM-(?:0[1-9]|1[0-8]|C[1-3]))\.md)$/;
 const TRIES = 3;
 
 /** Why `main` was not changed, as a fixed code. */
@@ -46,4 +46,38 @@ export async function commitProjectFiles(repo: CoreRepo, texts: Readonly<Record<
     }
   }
   throw new ProjectFilesError("main_moved");
+}
+
+/** What the step commits: the text KK approved (null: that version has none), and the standard's files by path. */
+export interface ProjectTexts { requirements: string | null; standards: Readonly<Record<string, string>> }
+export const PROJECT_FILES_STEP = "github/project_files";
+
+/**
+ * S5-c2-c2-b: the last step on the repo. It runs in the provisioning sweep, so after KK's approval, under the project's lock,
+ * journalled, and before the project is `building`: no build starts without its requirements in the repo. External id: a
+ * commit that holds the files. The journal row is what stops a second commit, so a later change on `main` is left alone.
+ */
+export function projectFilesStep(gh: GitHubClient, p: { id: string; slug: string }, owner: string, texts: () => Promise<ProjectTexts>, assertLock: () => Promise<void>): StepSpec {
+  const repoName = `devos-${p.slug}`;
+  const repo = new CoreRepo(gh.http, owner, repoName);
+  const name = `${owner}/${repoName}@main:docs`;
+  return {
+    key: PROJECT_FILES_STEP, provider: "github", kind: "project_files", name, action: "provision.github.project_files", inventory: false,
+    // Nothing to look up: `create` finds the files that are there already and then commits nothing.
+    lookup: async () => null,
+    create: async () => {
+      let t: ProjectTexts;
+      // A failed read is not the project's fault: the next run reads again. A final error would park the project.
+      try { t = await texts(); } catch (e) { throw new StepError(PROJECT_FILES_STEP, "provider_error", true, true, "the approved text could not be read", e); }
+      if (t.requirements === null) throw new StepError(PROJECT_FILES_STEP, "no_stored_text", false, true, "the approved requirements version has no stored text");
+      try {
+        const { commit } = await commitProjectFiles(repo, { ...t.standards, "docs/requirements.md": t.requirements }, "DevOS: approved requirements and build standard", assertLock);
+        return { externalId: commit, name, owned: true };
+      } catch (e) {
+        // Someone else is writing to `main` at this moment: the next run tries again.
+        if (e instanceof ProjectFilesError && e.code === "main_moved") throw new StepError(PROJECT_FILES_STEP, "create_unconfirmed", true, true, "main kept moving; the next run tries again");
+        throw e;
+      }
+    },
+  };
 }

@@ -87,3 +87,6 @@ export function coreTemplateFiles(apply: ApplyTemplate, opts: { devosSha: string
     fs.rmSync(root, { recursive: true, force: true });
   }
 }
+
+/** The only paths `commitProjectFiles` writes. They are DevOS's own: what an app's code put there is replaced, and stays in the history. */
+export const PROJECT_FILE = /^docs\/(?:requirements\.md|standards\/(?:index|selection)\.md|standards\/modules\/(?:F[1-3]|SM-(?:0[1-9]|1[0-8]|C[1-3]))\.md)$/;
