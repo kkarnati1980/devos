@@ -104,7 +104,7 @@ for a; do shift; [ "$a" = label=devos.scan ] && a=label=${LABEL}; set -- "$@" "$
 exec docker "$@"`);
 function host(more = {}) {
   const dir = mkdtempSync(join(root, "host-")), own = join(dir, "own"), tokenFile = join(dir, "token"), config = join(dir, "config.json");
-  mkdirSync(join(dir, "api"), { mode: 0o750 });
+  mkdirSync(join(dir, "api"), { mode: 0o700 });
   writeFileSync(tokenFile, `${TOKEN}\n`, { mode: 0o600 });
   writeFileSync(config, JSON.stringify({ socket: join(dir, "api", "socket", "scan.sock"), root: own, user: { uid: process.getuid() || 65534, gid: process.getgid() || 65534 }, github: { owner: "kk", tokenFile }, ...more }));
   return { dir, own, tokenFile, config, socket: join(dir, "api", "socket", "scan.sock") };

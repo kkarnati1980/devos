@@ -141,8 +141,8 @@ export async function startScanService(paths: StartPaths, log: Log, over: StartO
     if (user === undefined) return;
     const docker = /^unix:\/\/(\/.+)$/.exec(process.env.DOCKER_HOST ?? "unix:///var/run/docker.sock")?.[1];
     if (docker === undefined) throw new Error("docker's address is not a socket"); // the dependency scan has a network
-    const proof = '[ ! -w "$0" ] && for f; do [ -r "$f" ] || exit 1; done && git --version && npm --version';
-    const [cmd, ...args] = [...offline, ...as, "sh", "-c", proof, docker, ...(process.env.NODE_EXTRA_CA_CERTS === undefined ? [] : [process.env.NODE_EXTRA_CA_CERTS]), ...Object.values(files)] as [string, ...string[]];
+    const proof = '[ ! -w "$0" ] && [ -x "$1" ] && for f; do [ -r "$f" ] || exit 1; done && git --version && npm --version';
+    const [cmd, ...args] = [...offline, ...as, "sh", "-c", proof, docker, files.gitleaks, ...(process.env.NODE_EXTRA_CA_CERTS === undefined ? [] : [process.env.NODE_EXTRA_CA_CERTS]), ...Object.values(files)] as [string, ...string[]];
     if ((await run(cmd, args, { timeoutMs: DOCKER_MS, cwd: c.root })).code !== 0) throw new Error("offline");
   });
   // Docker's folder is asked of Docker, so the disk that is watched is the one that fills.
