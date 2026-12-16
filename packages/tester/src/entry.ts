@@ -3,7 +3,7 @@
 // command's own exit code, which the launcher reads from outside (decision 11). It reads the command before any code of
 // the commit runs. It must stay free of imports outside Node, so the image needs only this file, `entry-main.js` and the package's `package.json`.
 import { spawn } from "node:child_process";
-import { existsSync, openSync, readFileSync } from "node:fs";
+import { existsSync, openSync, readFileSync, readdirSync } from "node:fs";
 import { constants } from "node:os";
 import path from "node:path";
 
@@ -52,19 +52,23 @@ function wantsInstall(repo: string): boolean {
 
 /**
  * Decision 16: installs the checkout's locked dependencies, in two steps that tell the causes of a failure apart. The first
- * runs no script and fills the cache, so npm's own code says whose fault a failure is. The second is the ordinary install
+ * runs no script and fills the cache, so npm's own code and log say whose fault a failure is. The second is the ordinary install
  * with its scripts and without the network, so its failure is never the registry's.
  */
 async function runInstall(work: string, out: number, registry: string): Promise<number> {
   const repo = path.join(work, REPO_DIR);
   if (!wantsInstall(repo)) return 0;
   // npm 10.9's own retries never end when the bytes do not fit the lockfile, so it gets none and the fetch is tried again here.
-  // The cache lies beside the checkout: `/tmp` is small, and only `repo` is copied for the tests.
-  const args = ["ci", "--no-audit", "--no-fund", "--no-update-notifier", "--include=dev", "--include=optional", "--fetch-retries=0", "--cache", path.join(work, "npm-cache"), `--registry=${registry}`];
+  // The cache lies beside the checkout: `/tmp` is small, and only `repo` is copied for the tests. The settings after it keep
+  // the checkout's `.npmrc` from turning off the log lines that `lost` reads.
+  const args = ["ci", "--no-audit", "--no-fund", "--no-update-notifier", "--include=dev", "--include=optional", "--fetch-retries=0", "--cache", path.join(work, "npm-cache"), "--prefer-online=false", "--logs-max=10", `--registry=${registry}`];
+  const logs = (n: string): string => path.join(work, "npm-logs", n);
   for (let i = 0; ; i++) {
-    const fetched = await npm(repo, [...args, "--ignore-scripts", "--json"], "pipe", out);
-    if (fetched.code === 0 && optionalsIn(repo)) break;
-    if (fetched.code !== 0) {
+    const fetched = await npm(repo, [...args, "--ignore-scripts", "--json", "--logs-dir", logs(`fetch-${i}`)], "pipe", out);
+    if (fetched.code === 0) {
+      const check = await npm(repo, [...args, "--ignore-scripts", "--offline", "--logs-dir", logs(`check-${i}`)], "ignore", "ignore");
+      if (check.code === 0 && !lost(npmLog(logs(`fetch-${i}`)), npmLog(logs(`check-${i}`)))) break;
+    } else {
       let code: unknown;
       try { code = (JSON.parse(fetched.stdout) as { error?: { code?: unknown } }).error?.code; } catch { /* unknown */ }
       if (typeof code === "string" && COMMIT_FAULTS.has(code)) return INSTALL_REFUSED;
@@ -73,53 +77,41 @@ async function runInstall(work: string, out: number, registry: string): Promise<
     if (wait === undefined) return INSTALL_UNKNOWN;
     await new Promise((r) => setTimeout(r, wait));
   }
-  const installed = await npm(repo, [...args, "--offline"], out, out);
+  const installed = await npm(repo, [...args, "--offline", "--logs-dir", logs("install")], out, out);
   return installed.code === 0 ? 0 : installed.code === null ? INSTALL_UNKNOWN : INSTALL_REFUSED;
 }
 
-interface Locked {
-  optional?: boolean; os?: string[]; cpu?: string[]; libc?: string[]; link?: boolean; resolved?: string;
-  dependencies?: object; devDependencies?: object; optionalDependencies?: object; peerDependencies?: object;
+/** The lines of npm's own log of one run, without their numbers. npm writes it in full at every loglevel. Null: there is none. */
+function npmLog(dir: string): string[] | null {
+  const files = existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith("-debug-0.log")) : [];
+  return files.length === 1 ? readFileSync(path.join(dir, files[0] as string), "utf8").split("\n").map((l) => l.replace(/^\d+ /, "")) : null;
 }
 
 /**
- * Whether every optional package that is meant for this platform is there. npm leaves one out without a word when its
- * download fails, so without this an outage would look like a commit whose tests fail.
+ * Whether the fetch ended well without something it wanted and the registry did not answer for. npm leaves out an optional
+ * package it could not fetch, and goes on without the metadata that a version 1 lockfile lacks, so without this an outage
+ * would look like a commit whose tests fail. What is missing is what the same install, run again offline, does not find in
+ * the cache: npm decides itself what it wants here, so a package for another platform or engine is never asked for. The
+ * registry answered when it has no such package, or sent other bytes than the lockfile names: npm leaves that package out on
+ * every machine, so the tests decide.
  */
-function optionalsIn(repo: string): boolean {
-  const file = ["npm-shrinkwrap.json", "package-lock.json"].map((f) => path.join(repo, f)).find((f) => existsSync(f));
-  if (file === undefined) return true;
-  const { packages } = JSON.parse(readFileSync(file, "utf8")) as { packages?: Record<string, Locked> };
-  const glibc = (process.report.getReport() as { header?: { glibcVersionRuntime?: string } }).header?.glibcVersionRuntime;
-  // npm's rule for these lists: a name to be there, or `!name` to keep away.
-  const fits = (list: string[] | undefined, own: string): boolean =>
-    !Array.isArray(list) || list.length === 0 || list.includes("any") || (!list.includes(`!${own}`) && (list.includes(own) || list.every((v) => String(v).startsWith("!"))));
-  const locked = new Map(Object.entries(packages ?? {}));
-  // From the app and its workspaces along the lockfile: what only a left-out package needs is left out with it.
-  const seen = new Set<string>();
-  const open = [...locked.keys()].filter((at) => !/(^|\/)node_modules\//.test(at));
-  for (let at = open.pop(); at !== undefined; at = open.pop()) {
-    const p = locked.get(at);
-    if (p === undefined || seen.has(at)) continue;
-    seen.add(at);
-    if (p.optional === true) {
-      if (!(fits(p.os, process.platform) && fits(p.cpu, process.arch) && fits(p.libc, glibc ? "glibc" : "musl"))) continue;
-      if (!existsSync(path.join(repo, at))) return false;
+function lost(fetch: string[] | null, check: string[] | null): boolean {
+  if (fetch === null || check === null) return true;
+  // npm says nothing offline about a package whose lockfile entry has no integrity; its failed request shows here.
+  if (fetch.some((l) => /^http fetch GET (?!200 |304 |404 )\d{3} |^http fetch GET .+ attempt \d+ failed with (?!EINTEGRITY$)/.test(l))) return true;
+  return check.some((line) => {
+    const spec = /^silly tarball no local data for (.+@https?:\/\/.+)\. Extracting by manifest\.$/.exec(line)?.[1];
+    if (spec !== undefined) {
+      const url = spec.slice(spec.search(/@https?:\/\//) + 1);
+      return !fetch.some((l) => l.startsWith(`http fetch GET 404 ${url} `) || (l.startsWith(`warn tarball tarball data for ${spec} (`) && l.includes(" seems to be corrupted.")));
     }
-    if (p.link === true) { if (typeof p.resolved === "string") open.push(p.resolved); continue; }
-    for (const name of Object.keys({ ...p.dependencies, ...p.devDependencies, ...p.optionalDependencies, ...p.peerDependencies })) {
-      // Node's own search: below this package first, then upwards.
-      for (let dir: string | null = at; dir !== null; dir = dir === "" ? null : dir.slice(0, Math.max(0, dir.lastIndexOf("/")))) {
-        const found = dir === "" ? `node_modules/${name}` : `${dir}/node_modules/${name}`;
-        if (locked.has(found)) { open.push(found); break; }
-      }
-    }
-  }
-  return true;
+    const meta = /^warn old lockfile (Could not fetch metadata for .+) NotCachedError: /.exec(line)?.[1];
+    return meta !== undefined && !fetch.some((l) => l.startsWith(`warn old lockfile ${meta} HttpErrorGeneral: 404 `));
+  });
 }
 
 /** `code` is null when npm could not start or was killed. */
-function npm(cwd: string, args: string[], stdout: "pipe" | number, log: number): Promise<{ code: number | null; stdout: string }> {
+function npm(cwd: string, args: string[], stdout: "pipe" | "ignore" | number, log: "ignore" | number): Promise<{ code: number | null; stdout: string }> {
   return new Promise((resolve) => {
     const child = spawn("npm", args, { cwd, stdio: ["ignore", stdout, log], shell: false });
     let text = "";
