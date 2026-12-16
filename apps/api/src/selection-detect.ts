@@ -5,7 +5,7 @@ import { notArchived, policyAuthorizer, type ProvisionPolicy } from "./provision
 import { SELECTION_FILE, autoAddedNotice, droppedSignalNotice } from "./selection-notice.js";
 import type { SelectionProject } from "./selection-job.js";
 import type { SelectionProvisionModule, SelectionRows, SelectionStore, selectionFiles } from "./selection-runtime.js";
-import type { DetectorModule, PrChange } from "./selector-port.js";
+import type { DetectorModule, PrChange, SignalHit } from "./selector-port.js";
 
 export interface DetectorDeps {
   files: ReturnType<typeof selectionFiles>;
@@ -22,7 +22,7 @@ export interface DetectorDeps {
 }
 
 export class SelectionDetector {
-  /** Notices M1.6 did not take yet, and the dropped groups KK was told of, each once while this process runs. */
+  /** Notices M1.6 did not take yet, and what KK was told of while this process runs: dropped groups, and the heads whose added groups were told. */
   private owed: NoticeInput[] = [];
   private readonly told = new Set<string>();
 
@@ -35,17 +35,26 @@ export class SelectionDetector {
   async checked(p: SelectionProject, change: PrChange): Promise<string[]> {
     const { files, selector, store, rows } = this.d;
     await this.tell();
-    const { hits, added } = await store.withProjectLock(p.id, async () => {
+    const head = `${p.id} ${change.sha}`;
+    const { hits, added, news } = await store.withProjectLock(p.id, async () => {
       const s = await rows.source(p.id);
       if (!s || s.last === null) throw new Error("selection-not-in-force");
       const before = await files.previous(p.slug, s.last);
       const hits = selector.detect(this.d.signals, before.selection, change);
       const { selection, added } = selector.autoAdd(before.selection, hits);
-      if (added.length === 0) return { hits, added };
+      const moved = (commit: string): Promise<void> => rows.moved(p.id, commit).catch(() => this.d.log({ level: "warn", msg: "selection-journal-failed", projectId: p.id }));
+      const r = files.repo(p.slug);
+      if (added.length === 0) {
+        // A commit for this very head that landed while its reply was lost, or before a restart: the file says so, and KK was not told.
+        const landed = this.told.has(head) ? [] : (before.selection.autoAdded as SignalHit[]).filter((h) => h.sha === change.sha);
+        // Never a `main` whose file nobody can read: the journal must keep the commit that replaces it.
+        const main = landed.length > 0 && before.text === selector.renderSelection(before.selection) ? await r.mainHead() : null;
+        if (main !== null) await moved(main);
+        return { hits, added, news: landed };
+      }
       const decision = await notArchived(rows, p.id, policyAuthorizer(this.d.policy, p.id))("provision.github.project_files", `project:${p.id}`);
       if (decision !== "allow") throw new Error("selection-commit-refused");
       const file = selector.renderSelection(selection);
-      const r = files.repo(p.slug);
       // Only the selection: the standard's files stay those of the catalogue this selection names.
       const { commit } = await this.d.mod.commitProjectFiles(r, { [SELECTION_FILE]: file }, `DevOS: build standard, ${added.join(", ")} added`, async () => {
         const now = await files.fileAt(r, await r.mainHead());
@@ -53,14 +62,15 @@ export class SelectionDetector {
         await store.assertLockHeld(p.id);
       });
       // Only where a broken file is replaced from (rule 26), so a failure here does not undo the commit.
-      await rows.moved(p.id, commit).catch(() => this.d.log({ level: "warn", msg: "selection-journal-failed", projectId: p.id }));
-      return { hits, added };
+      await moved(commit);
+      return { hits, added, news: hits.filter((h) => added.includes(h.module)) };
     });
     const fresh = hits.filter((h) => h.dropped && !this.told.has(`${p.id} ${h.module}`));
     for (const h of fresh) this.told.add(`${p.id} ${h.module}`);
-    if (added.length > 0) {
+    if (news.length > 0) {
+      this.told.add(head);
       this.d.log({ level: "info", msg: "selection-auto-added", projectId: p.id });
-      this.owed.push(autoAddedNotice(p, hits.filter((h) => added.includes(h.module)), this.d.names));
+      this.owed.push(autoAddedNotice(p, news, this.d.names));
     }
     if (fresh.length > 0) this.owed.push(droppedSignalNotice(p, fresh, this.d.names));
     await this.tell();

@@ -189,7 +189,7 @@ export function selectionFiles(mod: Pick<SelectionProvisionModule, "CoreRepo">, 
     return blob ? (await r.blobContent(blob.sha)).toString("utf8") : null;
   };
   /** The selection in force: the one on `main`, which a build's pull request may have added a module to; when someone broke that file, the one DevOS committed last. */
-  const previous = async (slug: string, last: string): Promise<{ text: string | null; selection: unknown }> => {
+  const previous = async (slug: string, last: string): Promise<{ text: string | null; selection: any }> => {
     const r = repo(slug);
     const text = await fileAt(r, await r.mainHead());
     try { if (text !== null) return { text, selection: selector.parseSelection(text) }; } catch { /* not a valid file */ }

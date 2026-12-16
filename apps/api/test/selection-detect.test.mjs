@@ -89,6 +89,20 @@ test("AT-c26: what cannot be checked or committed is an error and tells nobody; 
   assert.equal(s.notices.length, 1);
 });
 
+test("AT-c26: a commit whose reply was lost is told at the next try, and becomes the last one", async () => {
+  const s = await setup();
+  const real = s.d.d.mod.commitProjectFiles;
+  s.d.d.mod = { commitProjectFiles: async (...a) => { await real(...a); s.d.d.mod = provision; throw new Error("network"); } };
+  await assert.rejects(s.d.checked(P, UPLOAD), /network/);
+  assert.deepEqual([s.notices, s.moved], [[], []]);
+  assert.deepEqual(await s.d.checked(P, UPLOAD), []);
+  assert.equal(s.notices.length, 1);
+  assert.ok(s.notices[0].reasons.some((r) => r.startsWith(names.get("SM-17"))));
+  assert.deepEqual(s.moved, [[P.id, s.main()]]);
+  await s.d.checked(P, UPLOAD);
+  assert.equal(s.notices.length, 1);
+});
+
 test("AT-c26: a selection that changed while this one was being committed is not overwritten", async () => {
   const s = await setup();
   const held = s.store.assertLockHeld.bind(s.store);

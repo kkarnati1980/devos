@@ -82,23 +82,23 @@ export function waitingNotice(p: NoticeProject): NoticeInput {
 }
 
 /** One line for each group found in a pull request, as many as M1.6 takes; the rest are counted. */
-function found(hits: readonly SignalHit[], names: ReadonlyMap<string, string>): string[] {
+function found(hits: readonly SignalHit[], names: ReadonlyMap<string, string>, elsewhere: string, more: string): string[] {
   const told = hits.length > REASONS_MAX ? hits.slice(0, REASONS_MAX - 1) : hits;
   const lines = told.map((h) => {
     const t = line(`${names.get(h.module) ?? h.module}: found in ${h.file} (${h.signal})`, REASON_MAX);
-    return looksSecret(t) ? line(`${names.get(h.module) ?? h.module}: ${ELSEWHERE}`, REASON_MAX) : t;
+    return looksSecret(t) ? line(`${names.get(h.module) ?? h.module}: ${elsewhere}`, REASON_MAX) : t;
   });
-  return told.length < hits.length ? [...lines, `${hits.length - told.length} more: see ${SELECTION_FILE}`] : lines;
+  return told.length < hits.length ? [...lines, `${hits.length - told.length} more${more}`] : lines;
 }
 
 /** AT5: a pull request brought in something the spec did not foresee, so its rules are added. */
 export function autoAddedNotice(p: NoticeProject, hits: readonly SignalHit[], names: ReadonlyMap<string, string>): NoticeInput {
   return notice(p, `Build rules added for ${projectName(p)}`,
-    `The code of ${projectName(p)} now does something the requirements did not mention, so DevOS added the basic build rules for it. This is for your information. There is nothing to approve.`, found(hits, names));
+    `The code of ${projectName(p)} now does something the requirements did not mention, so DevOS added the basic build rules for it. This is for your information. There is nothing to approve.`, found(hits, names, ELSEWHERE, `: see ${SELECTION_FILE}`));
 }
 
 /** Rule 10: KK dropped the group, so it stays out, and he is told that the code now shows it. */
 export function droppedSignalNotice(p: NoticeProject, hits: readonly SignalHit[], names: ReadonlyMap<string, string>): NoticeInput {
   return notice(p, `Build rules you left out for ${projectName(p)}`,
-    `You left out build rules that the code of ${projectName(p)} now seems to need. Your choice stands, and nothing was changed. To add them, open the project's page, go to Build rules and choose Add.`, found(hits, names));
+    `You left out build rules that the code of ${projectName(p)} now seems to need. Your choice stands, and nothing was changed. To add them, open the project's page, go to Build rules and choose Add.`, found(hits, names, "found in the app's code", ""));
 }
