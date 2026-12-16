@@ -378,6 +378,7 @@ test("AT-c25 (S5-c3-b): the Build rules panel says where the choice stands, and 
   assert.match(await at("money").innerText(), /\$0\.47 of \$0\.50/);
   await at("change").click();
   assert.equal(await at("send").isDisabled(), true, "nothing to ask for yet");
+  assert.match(await at("kept").innerText(), /your change to Search\./);
   for (const [module, want, reason] of [["SM-10", "full", "KK wants <b>flags</b>"], ["SM-13", "drop", "No search here"]]) {
     await at("module").selectOption(module);
     await at("want").selectOption(want);
@@ -385,7 +386,7 @@ test("AT-c25 (S5-c3-b): the Build rules panel says where the choice stands, and 
     await at("add").click();
   }
   assert.deepEqual((await at("item").allInnerTexts()).map((t) => t.replace(/\s*Take off$/, "")), ["Add (full): Feature flags <img src=x onerror=window.__xss6=1> — KK wants <b>flags</b>", "Leave out: Search — No search here"]);
-  assert.match(await at("kept").innerText(), /your change to Search\./);
+  assert.equal(await at("kept").count(), 0, "the list replaces what was asked for last time");
   await at("cap").fill("0.47");
   assert.deepEqual([await at("too-little").count(), await at("send").isDisabled()], [1, true], "not more than what is used");
   await at("cap").fill("1.25");

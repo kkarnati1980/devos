@@ -1,0 +1,109 @@
+// S5-c3-c (docs/modules/S5.md, rule 28; AT5, AT-c26): a pull request's signals, with the real detector, catalogue and
+// provisioning package over the fake GitHub. The row it moves is tested in test-db/selection-rows.test.mjs.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { parse } from "yaml";
+import * as provision from "@devos/provision";
+import * as selector from "@devos/selector";
+import { apply } from "../../../scripts/template/apply.mjs";
+import { fakeProviders } from "../../../packages/provision/test/fakes.mjs";
+import { parseNotice } from "../dist/notify.js";
+import { SelectionDetector } from "../dist/selection-detect.js";
+import { moduleNames } from "../dist/selection-notice.js";
+import { selectionFiles } from "../dist/selection-runtime.js";
+
+const ROOT = new URL("../../../", import.meta.url);
+const P = { id: "11111111-2222-4333-8444-555555555555", slug: "acme", name: "Acme" };
+const FILE = "docs/standards/selection.md";
+const SHA = "b".repeat(40);
+const core = provision.coreTemplateFiles(apply, { devosSha: "0".repeat(40) });
+const signals = selector.readSignals(parse(readFileSync(new URL("docs/standards/build-standard.yaml", ROOT), "utf8")));
+const names = moduleNames(readFileSync(new URL("docs/standards/index.md", ROOT), "utf8"));
+const all = [...selector.SELECTABLE, ...selector.OPT_IN];
+const none = (by = {}) => selector.checkSelection({ catalogue: "1.0.0", requirements: "c".repeat(64), selected: [], unselected: all.map((module) => ({ module, by: by[module] ?? "spec", reason: "Not needed." })), autoAdded: [] });
+const UPLOAD = { sha: SHA, files: [{ path: "app/api/upload/route.ts", added: ['import busboy from "busboy";'] }] };
+const PLAIN = { sha: SHA, files: [{ path: "app/title.ts", added: ["export const title = 'Shop';"] }] };
+
+async function setup(selection = none()) {
+  const s = { notices: [], logs: [], moved: [], outcome: "allow", live: true, fail: 0, fake: fakeProviders(), store: new provision.MemoryStore() };
+  const gh = new provision.GitHubClient({ token: async () => "ghp_TESTONLY_not_a_real_token_0123456789", fetchImpl: s.fake.fetchImpl, sleep: async () => {} });
+  await provision.runProvision(P.id, [provision.githubRepoStep(gh, P, "kkarnati1980"), provision.githubCoreStep(gh, P, "kkarnati1980", core, "v1", async () => {})], { store: s.store, authorize: provision.allowAll });
+  s.put = (text) => provision.commitProjectFiles(new provision.CoreRepo(gh.http, "kkarnati1980", "devos-acme"), { [FILE]: text }, "x", async () => {});
+  const { commit } = await s.put(selector.renderSelection(selection));
+  s.files = selectionFiles(provision, selector, gh.http, "kkarnati1980");
+  s.main = () => s.fake.gitOf("kkarnati1980/devos-acme").main;
+  s.read = async () => selector.parseSelection(await s.files.fileAt(s.files.repo("acme"), s.main()));
+  s.d = new SelectionDetector({
+    files: s.files, mod: provision, selector, signals, store: s.store, names, log: (e) => s.logs.push(e.msg),
+    rows: { source: async () => (s.live ? { last: commit } : null), isArchived: async () => false, moved: async (id, c) => { s.moved.push([id, c]); } },
+    policy: { decide: async () => ({ enforcedOutcome: s.outcome }) },
+    notify: async (n) => { if (s.fail-- > 0) throw new Error("down"); const v = parseNotice(n); assert.equal(typeof v, "object", String(v)); s.notices.push(v); },
+  });
+  return s;
+}
+
+test("AT5: a seeded upload route adds SM-17 at Lite in the committed file, and KK is told; the same pull request adds nothing again", async () => {
+  const s = await setup();
+  const added = await s.d.checked(P, UPLOAD);
+  assert.ok(added.includes("SM-17"), added.join());
+  const file = await s.read();
+  const row = file.selected.find((r) => r.module === "SM-17");
+  assert.deepEqual([row.level, row.by], ["lite", "auto"]);
+  assert.deepEqual(file.autoAdded.filter((r) => r.module === "SM-17").map((r) => [r.file, r.sha]), [["app/api/upload/route.ts", SHA]]);
+  assert.deepEqual(s.moved, [[P.id, s.main()]]);
+  assert.deepEqual([s.notices.length, s.notices[0].kind, s.notices[0].approvalId, s.notices[0].reasons.length], [1, "standard_selection", null, added.length]);
+  assert.ok(s.notices[0].reasons.some((r) => r.startsWith(names.get("SM-17")) && r.includes("app/api/upload/route.ts")));
+  const main = s.main();
+  assert.deepEqual(await s.d.checked(P, UPLOAD), []);
+  assert.deepEqual([s.main(), s.notices.length], [main, 1]);
+});
+
+test("AT-c26: a pull request without a signal changes nothing; a group KK left out stays out, and he is told once", async () => {
+  const s = await setup();
+  const main = s.main();
+  assert.deepEqual(await s.d.checked(P, PLAIN), []);
+  assert.deepEqual([s.main(), s.notices], [main, []]);
+  const kk = await setup(none(Object.fromEntries(all.map((m) => [m, "kk"]))));
+  const before = kk.main();
+  for (let i = 0; i < 2; i++) assert.deepEqual(await kk.d.checked(P, UPLOAD), []);
+  assert.deepEqual([kk.main(), kk.notices.length], [before, 1]);
+  assert.match(kk.notices[0].body, /Your choice stands/);
+});
+
+test("AT-c26: what cannot be checked or committed is an error and tells nobody; a notice that was not taken is sent again", async () => {
+  const s = await setup();
+  const main = s.main();
+  s.outcome = "deny";
+  await assert.rejects(s.d.checked(P, UPLOAD), /selection-commit-refused/);
+  s.outcome = "allow";
+  s.live = false;
+  await assert.rejects(s.d.checked(P, UPLOAD), /selection-not-in-force/);
+  s.live = true;
+  await assert.rejects(s.d.checked(P, { ...UPLOAD, sha: "main" }), /40-hex/);
+  assert.deepEqual([s.main(), s.notices], [main, []]);
+  s.fail = 1;
+  assert.ok((await s.d.checked(P, UPLOAD)).length > 0);
+  assert.equal(s.notices.length, 0);
+  await s.d.checked(P, PLAIN);
+  assert.equal(s.notices.length, 1);
+});
+
+test("AT-c26: a selection that changed while this one was being committed is not overwritten", async () => {
+  const s = await setup();
+  const held = s.store.assertLockHeld.bind(s.store);
+  const other = selector.renderSelection(selector.autoAdd(none(), [{ module: "SM-10", signal: "x", file: "a.ts", sha: SHA, dropped: false }]).selection);
+  s.store.assertLockHeld = async (id) => { await held(id); s.store.assertLockHeld = held; await s.put(other); };
+  await assert.rejects(s.d.checked(P, UPLOAD), /selection-changed/);
+  assert.deepEqual((await s.read()).selected.map((r) => r.module), ["SM-10"]);
+  const added = await s.d.checked(P, UPLOAD);
+  assert.deepEqual((await s.read()).selected.map((r) => r.module).sort(), ["SM-10", ...added].sort());
+});
+
+test("AT-c26: however many groups a pull request shows, the notice keeps M1.6's limits", async () => {
+  const s = await setup();
+  const hits = selector.SELECTABLE.map((module) => ({ module, signal: "s".repeat(300), file: "f".repeat(200), sha: SHA, dropped: false }));
+  const { autoAddedNotice, droppedSignalNotice } = await import("../dist/selection-notice.js");
+  for (const make of [autoAddedNotice, droppedSignalNotice]) for (const n of [1, 10, 18]) assert.equal(typeof parseNotice(make(P, hits.slice(0, n), names)), "object");
+  assert.ok(s);
+});

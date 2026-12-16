@@ -70,10 +70,12 @@ export function SelectionPanel({ apiOrigin, slug }: { apiOrigin: string; slug: s
   const left = on?.modules.filter((m) => !list.some((i) => i.module === m.id)) ?? [];
 
   const typed = module !== "" || reason.trim() !== "";
-  const tooLittle = on !== null && cap.trim() !== "" && Number(cap) <= on.spentUsd;
+  const tooLittle = on !== null && (cap.trim() ? Number(cap) : on.capUsd) <= on.spentUsd;
   // A run that gave no answer can simply be asked for again, with the amount that is allowed already.
   const plainRetry = on?.status === "failed" && on.code !== "selection_budget";
   const nothing = list.length === 0 && !cap.trim() && !plainRetry;
+
+  const kept = on?.kept.filter((id) => !list.some((i) => i.module === id)) ?? [];
 
   const add = (e: FormEvent) => {
     e.preventDefault();
@@ -137,9 +139,9 @@ export function SelectionPanel({ apiOrigin, slug }: { apiOrigin: string; slug: s
               <input type="number" inputMode="decimal" min={on.capMinUsd} max={on.capMaxUsd} step={0.01} value={cap} onChange={(e) => setCap(e.target.value)} data-testid="selection-cap" />
             </label>
             <p className="muted small">By estimate, a new choice costs $0.10 to $0.30. Every change on the list is made in one go.</p>
-            {on.kept.length > 0 ? <p className="small" data-testid="selection-kept">Also asked for, from last time: your change to {on.kept.map(name).join(", ")}. To change one of these, put it on the list again.</p> : null}
+            {kept.length > 0 ? <p className="small" data-testid="selection-kept">Also asked for, from last time: your change to {kept.map(name).join(", ")}. To change one of these, put it on the list again.</p> : null}
             {typed ? <p className="small" data-testid="selection-typed">You have typed a change that is not on the list yet. Put it on the list, or clear it.</p> : null}
-            {tooLittle ? <p className="small" data-testid="selection-too-little">That is not more than what is used already ({usd(on.spentUsd)}). Allow more.</p> : null}
+            {tooLittle ? <p className="small" data-testid="selection-too-little">What you allow in total must be more than what is used already ({usd(on.spentUsd)}).</p> : null}
             <button type="button" onClick={() => void send()} disabled={busy || nothing || typed || tooLittle} data-testid="selection-send">Choose again</button>
           </div>
         </details>

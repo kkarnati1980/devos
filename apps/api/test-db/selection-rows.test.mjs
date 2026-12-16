@@ -145,3 +145,13 @@ test("AT-c25: the panel's state: nothing before the first run has ended, then it
   await db.project.update({ where: { id: p.id }, data: { pausedAt: new Date() } });
   assert.deepEqual(await overrides.state(p.slug), { projectId: p.id, paused: true, status: "failed", code: "selection_refused", inForce: true, kept: ["SM-13"], capUsd: 1.25, spentUsd: 0.47 });
 });
+
+test("AT-c26: the PR hook's commit becomes the last one of a finished selection, and never ends a request that is open", async () => {
+  const p = await project();
+  await step(p, { status: "done", externalId: HEAD });
+  await rows.moved(p.id, "d".repeat(40));
+  assert.equal((await rows.source(p.id)).last, "d".repeat(40));
+  await overrides.request(p.id, { instructions: [ADD], capUsd: null });
+  await rows.moved(p.id, "e".repeat(40));
+  assert.deepEqual([await isDue(p), (await rows.source(p.id)).last], [true, "d".repeat(40)]);
+});
