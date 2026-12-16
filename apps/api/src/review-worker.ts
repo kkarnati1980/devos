@@ -222,6 +222,9 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown, deli
   }
   // Answered before the run's log is read, whatever its row says: the worker's own setting is wrong, not this run.
   if (result.status === "failed" && result.reason === "review-bad_estimate") return defer(deps, job, delivery, result.reason);
+  // Another delivery of this job wrote the run's marker first, so this is not the run's result, even if the run has ended
+  // meanwhile: the next delivery answers from the log.
+  if (result.status === "failed" && result.reason === "review-marker_failed") return defer(deps, job, delivery, result.reason);
   // Rule 4, asked of the row itself and not of the result: a run refused for the worker's own bad settings is open too.
   if ((await rowState(deps, job)) !== "ended") return defer(deps, job, delivery, result.status === "failed" ? result.reason : "review-row_open");
   const advanced = async (): Promise<Advanced | WorkerOutcome> => {
