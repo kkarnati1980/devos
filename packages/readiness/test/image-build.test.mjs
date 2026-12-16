@@ -133,10 +133,8 @@ test("AT21: nothing is built without a proved guard or with too little room", as
   await assert.rejects(builder({ disk: { path: "/", get free() { return (looks += 1) <= 2 ? 1 : 2 ** 60; } }, docker: never })(src), { code: "scan_failed", message: /left too little room/ });
   assert.equal(existsSync(join(root, "docker-ran")), false);
   // A step that failed while the disk filled is not the app's failure.
-  const disk = { path: "/", free: 1, files: 1 }, fills = program('case "$1" in buildx) sleep 0.3; echo "ERROR: process did not complete successfully: exit code: 1" >&2; exit 1 ;; esac');
-  const ends = assert.rejects(builder({ docker: fills, disk: { path: "/", free: 1, get files() { return existsSync(join(root, "full")) ? 2 ** 60 : 1; } } })(src), { code: "scan_failed", message: /left too little room/ });
-  writeFileSync(join(root, "full"), "");
-  await ends;
+  const disk = { path: "/", free: 1, files: 1 }, fills = program('case "$1" in buildx) touch ' + join(root, "full") + '; echo "ERROR: process did not complete successfully: exit code: 1" >&2; exit 1 ;; esac');
+  await assert.rejects(builder({ docker: fills, disk: { path: "/", free: 1, get files() { return existsSync(join(root, "full")) ? 2 ** 60 : 1; } } })(src), { code: "scan_failed", message: /left too little room/ });
   assert.equal(await builder({ docker: fills, disk })(src), null);
 });
 
