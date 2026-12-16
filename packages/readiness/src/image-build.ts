@@ -51,7 +51,7 @@ const OUTAGE = /timed out|deadline exceeded|connection (?:refused|reset)|unexpec
  * knows no control group.
  */
 export function builderVersion(dockerfile: string): string | null {
-  const m = /^(?:#(?![^\r\n]*syntax)[^\r\n]*\r?\n)*#[ \t]*syntax[ \t]*=[ \t]*(?:docker\.io\/)?docker\/dockerfile(?::(1(?:\.(\d{1,3})(?:\.\d{1,3})?)?(?:-labs)?))?[ \t]*(?:\r?\n|$)/i.exec(dockerfile);
+  const m = /^\uFEFF?(?:#(?![^\r\n]*syntax)[^\r\n]*\r?\n)*#[ \t]*syntax[ \t]*=[ \t]*(?:docker\.io\/)?docker\/dockerfile(?::(1(?:\.(\d{1,3})(?:\.\d{1,3})?)?(?:-labs)?))?[ \t]*(?:\r?\n|$)/i.exec(dockerfile);
   return m === null || (m[2] !== undefined && Number(m[2]) < 4) ? null : m[1] ?? "latest";
 }
 
