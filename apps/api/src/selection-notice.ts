@@ -70,3 +70,10 @@ export function noSelectionNotice(p: NoticeProject, reason: "budget" | "refused"
   return notice(p, `Build rules not chosen for ${projectName(p)}`,
     `DevOS could not choose the build rules for ${projectName(p)}, so it will not start building it. Nothing was published and nothing was lost.`, [why]);
 }
+
+/** Rule 24: told once when the calls keep failing, so that a project that waits is not silent. */
+export function waitingNotice(p: NoticeProject): NoticeInput {
+  return notice(p, `Choosing build rules is delayed for ${projectName(p)}`,
+    `DevOS cannot choose the build rules for ${projectName(p)} yet, so building it has not started. It keeps trying by itself. There is nothing to approve.`,
+    ["The last five tries failed before a choice was finished."]);
+}
