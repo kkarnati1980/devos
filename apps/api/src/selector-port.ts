@@ -27,3 +27,13 @@ export interface SelectionInput {
 }
 /** The parts of the package the job's wiring loads at run time. */
 export interface SelectorModule { DEFAULT_CAP: number; parseSelection(text: string): unknown; select(input: SelectionInput, ask: AskModel): Promise<SelectionOutcome> }
+
+/** S5-a's detector: one pull request's head and added lines, and what was found in them. */
+export interface PrChange { sha: string; files: readonly { path: string; added: readonly string[] }[] }
+export interface SignalHit { module: string; signal: string; file: string; sha: string; dropped: boolean }
+/** The parts of the package the PR hook uses. `selection` and `signals` are the package's own values, handed back as they are. */
+export interface DetectorModule {
+  detect(signals: any, selection: any, change: PrChange): SignalHit[];
+  autoAdd(selection: any, hits: readonly SignalHit[]): { selection: any; added: string[] };
+  renderSelection(selection: any): string;
+}

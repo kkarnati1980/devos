@@ -59,6 +59,8 @@ export interface SelectionRows {
   /** The project's approved text, its commit and what its earlier selection runs cost; null when it is in no stage of `SELECTION_STAGES`, or is paused or archived. */
   source(projectId: string): Promise<SelectionSource | null>;
   isArchived(projectId: string): Promise<boolean>;
+  /** The commit of the last finished selection is now this one (the PR hook's); a row that waits for a new choice stays as it is. */
+  moved(projectId: string, commit: string): Promise<void>;
 }
 
 type Tx = { $queryRaw(s: TemplateStringsArray, ...v: unknown[]): Promise<unknown>; project: any; requirementsDoc: any; costEntry: any; provisionStep: any };
@@ -118,15 +120,19 @@ export class PrismaSelectionRows implements SelectionRows {
       return !p || p.archivedAt !== null || ["archived", "purged"].includes(String(p.stage));
     });
   }
+
+  async moved(projectId: string, commit: string): Promise<void> {
+    await this.tx(async (tx) => tx.provisionStep.updateMany({ where: { projectId, key: SELECTION_STEP.key, status: "done" }, data: { externalId: commit } }));
+  }
 }
 
 type Spec = typeof SELECTION_STEP;
-interface SelectionRepo {
+export interface SelectionRepo {
   mainHead(): Promise<string | null>;
   treeOf(commit: string): Promise<Map<string, { sha: string }>>;
   blobContent(id: string): Promise<Buffer>;
 }
-interface SelectionStore {
+export interface SelectionStore {
   withProjectLock<T>(projectId: string, fn: () => Promise<T>): Promise<T>;
   assertLockHeld(projectId: string): Promise<void>;
   getStep(projectId: string, key: string): Promise<{ status: string } | null>;
@@ -175,6 +181,23 @@ function listening(path: string, timeoutMs: number): Promise<boolean> {
 export const REVIEW_SOCKET = "DEVOS_REVIEW_SOCKET";
 const SOCKET = /^(?:\/[A-Za-z0-9._-]+)+$/;
 
+/** How the job and the PR hook read a project's selection. */
+export function selectionFiles(mod: Pick<SelectionProvisionModule, "CoreRepo">, selector: Pick<SelectorModule, "parseSelection">, http: unknown, owner: string) {
+  const repo = (slug: string): SelectionRepo => new mod.CoreRepo(http, owner, `devos-${slug}`) as SelectionRepo;
+  const fileAt = async (r: SelectionRepo, commit: string | null): Promise<string | null> => {
+    const blob = commit === null ? undefined : (await r.treeOf(commit)).get(SELECTION_FILE);
+    return blob ? (await r.blobContent(blob.sha)).toString("utf8") : null;
+  };
+  /** The selection in force: the one on `main`, which a build's pull request may have added a module to; when someone broke that file, the one DevOS committed last. */
+  const previous = async (slug: string, last: string): Promise<{ text: string | null; selection: unknown }> => {
+    const r = repo(slug);
+    const text = await fileAt(r, await r.mainHead());
+    try { if (text !== null) return { text, selection: selector.parseSelection(text) }; } catch { /* not a valid file */ }
+    return { text, selection: selector.parseSelection((await fileAt(r, last)) ?? "") };
+  };
+  return { repo, fileAt, previous };
+}
+
 /** The job, or `{ off }` with a fixed code. */
 export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: string } {
   const socket = w.env[REVIEW_SOCKET] ?? "";
@@ -193,20 +216,9 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
   const store = new mod.PrismaStore(w.db, { databaseUrl: w.databaseUrl }) as SelectionStore;
   const claude: MessagesQueryOptions = { apiKey: () => vault.reveal(ANTHROPIC_KEY_NAME), timeoutMs: ANALYST_MAX_SECONDS * 1000, ...w.claude };
 
-  const repo = (slug: string): SelectionRepo => new mod.CoreRepo(gh.http, owner, `devos-${slug}`) as SelectionRepo;
-  const fileAt = async (r: SelectionRepo, commit: string | null): Promise<string | null> => {
-    const blob = commit === null ? undefined : (await r.treeOf(commit)).get(SELECTION_FILE);
-    return blob ? (await r.blobContent(blob.sha)).toString("utf8") : null;
-  };
+  const { repo, fileAt, previous } = selectionFiles(mod, selector, gh.http, owner);
   /** The file each paid answer was made from, as it stood on `main`. */
   const bases = new Map<string, string | null>();
-  /** The selection in force: the one on `main`, which a build's pull request may have added a module to; when someone broke that file, the one DevOS committed last. */
-  const previous = async (slug: string, last: string): Promise<{ text: string | null; selection: unknown }> => {
-    const r = repo(slug);
-    const text = await fileAt(r, await r.mainHead());
-    try { if (text !== null) return { text, selection: selector.parseSelection(text) }; } catch { /* not a valid file */ }
-    return { text, selection: selector.parseSelection((await fileAt(r, last)) ?? "") };
-  };
   /** A write whose reply was lost has still been made: the row says so, and then the job must not do it again. */
   const journal = async (id: string, status: "done" | "failed", write: () => Promise<void>): Promise<void> => {
     try { await write(); } catch (e) {
