@@ -12,3 +12,8 @@ export type AskModel = (call: ModelCall) => Promise<ModelAnswer>;
 /** S5-a's selection, the parts KK's notice tells (S5-c2-c3). */
 export interface SelectedRow { module: string; level: "lite" | "full"; by: "spec" | "kk" | "auto"; requirements: string[]; reason: string }
 export interface UnselectedRow { module: string; by: "spec" | "kk"; reason: string }
+
+/** S5-c1's result, the parts the job reads. */
+export type SelectionOutcome =
+  | { status: "selected"; selection: { selected: SelectedRow[]; unselected: UnselectedRow[] }; file: string }
+  | { status: "no_selection"; reason: "budget" | "refused" };
