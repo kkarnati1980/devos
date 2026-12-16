@@ -36,6 +36,7 @@ import { buildTeardownServices, buildTeardownSweep, type ProjectRunCancel, type 
 import type { TeardownSweepJob } from "./teardown-sweep.js";
 import { buildLinearLinks, type LinearLinksModule, type LinearLinksService } from "./linear-links.js";
 import { buildLinearSync, buildLinearTeardown, linearKeyReader, sharedLinearClient, type LinearSyncJob, type LinearSyncModule, type LinearTeardownModule } from "./linear-sync-runtime.js";
+import { buildTester, type Tester, type TesterModules } from "./tester-runtime.js";
 import { AnalystRunSweepJob, PrismaAnalystRunRows, PrismaAnalystRunSweeper, runEngineModelRunner, type AnalystRowsDb, type RunExecutor } from "./analyst-runner.js";
 
 /** The subset of the Prisma client the API needs. */
@@ -112,6 +113,8 @@ export interface Runtime {
   projectList: ProjectListReader | null;
   /** DEVOS-286 (M3.4-b): the review badge's verdict reader; null without a database (503 `review-verdicts-not-configured`). */
   reviewVerdicts: ReviewVerdictReader | null;
+  /** M3.3-c2-b-2d: the Tester that M3.5-d asks; null when off (logged `tester-off`). main.ts stops it with the process. */
+  tester: Tester | null;
 }
 
 const notReady = (code: string): ReadinessProbe => async () => {
@@ -150,6 +153,8 @@ export async function buildRuntime(
     loadRunCancel?: (db: DbClient) => Promise<ProjectRunCancel>;
     /** DEVOS-163: @devos/linear-sync for the scheduled sync, imported at runtime. Absent or failing → the sync is off. */
     loadLinearSync?: () => Promise<LinearSyncModule>;
+    /** M3.3-c2-b-2d: @devos/tester and @devos/sandbox, imported at runtime. Absent or failing → no Tester. */
+    loadTester?: () => Promise<TesterModules>;
   },
 ): Promise<Runtime> {
   const databaseUrl = env.DATABASE_URL;
@@ -166,7 +171,7 @@ export async function buildRuntime(
   const noDead: DeadLetterServices = { queue: null, audit: null };
   const noApprovals: ApprovalRouteServices = { approvals: null, grantsFor: null, revokeGrant: null };
   const noRequirements: RequirementsServices = { pipeline: null, store: null, cards: null };
-  const off = { setup: noSetup, notify: noNotify, deadLetters: noDead, approvals: noApprovals, requirements: noRequirements, requirementsSync: null, analystSweep: null, cardBatch: null, cardBatchQueue: null, isolation: null, runnerWatchdog: null, provisionSweep: null, provision: { reader: null, sweep: null }, teardown: { reader: null, actions: null } as TeardownServices, teardownSweep: null, linearSync: null, linearLinks: null, projectList: null, reviewVerdicts: null };
+  const off = { setup: noSetup, notify: noNotify, deadLetters: noDead, approvals: noApprovals, requirements: noRequirements, requirementsSync: null, analystSweep: null, cardBatch: null, cardBatchQueue: null, isolation: null, runnerWatchdog: null, provisionSweep: null, provision: { reader: null, sweep: null }, teardown: { reader: null, actions: null } as TeardownServices, teardownSweep: null, linearSync: null, linearLinks: null, projectList: null, reviewVerdicts: null, tester: null };
   if (!databaseUrl) return { grants: null, readiness: notReady("database-not-configured"), ...off };
   if (!hmac) return { grants: null, readiness: notReady("policy-not-configured"), ...off };
   const db = await opts.loadDb(databaseUrl);
@@ -314,10 +319,11 @@ export async function buildRuntime(
   const ll = buildLinearLinks({ mod: lsMod as Partial<LinearLinksModule> | null, db, vault, env, client: linearClient });
   if ("off" in ll && ll.off !== "linear-sync-disabled") log({ level: "warn", msg: "linear-links-off", code: ll.off });
   const linearLinks = "off" in ll ? null : ll;
+  const tester = await buildTester({ load: opts.loadTester, db, vault, timeoutMs: t, env, log });
   return { grants, readiness: dbReadiness(db, opts.outboundTimeoutMs), setup, notify: { notifier }, deadLetters, approvals, requirements, requirementsSync, analystSweep, cardBatch, cardBatchQueue, isolation, runnerWatchdog, provisionSweep,
     provision: { reader: provisionSweep ? new PrismaProvisionReader(db, t) : null, sweep: provisionSweep }, teardown: teardownRoutes, teardownSweep, linearSync, linearLinks,
     projectList: new PrismaProjectListStore(db as unknown as PrismaListTxLike, t),
-    reviewVerdicts: new PrismaReviewVerdictStore(db as unknown as PrismaVerdictTxLike, t) };
+    reviewVerdicts: new PrismaReviewVerdictStore(db as unknown as PrismaVerdictTxLike, t), tester };
 }
 
 /**

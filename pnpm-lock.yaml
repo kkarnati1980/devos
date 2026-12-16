@@ -53,9 +53,15 @@ importers:
       '@devos/run-engine':
         specifier: workspace:*
         version: link:../../packages/run-engine
+      '@devos/sandbox':
+        specifier: workspace:*
+        version: link:../../packages/sandbox
       '@devos/teardown':
         specifier: workspace:*
         version: link:../../packages/teardown
+      '@devos/tester':
+        specifier: workspace:*
+        version: link:../../packages/tester
       '@nestjs/common':
         specifier: 11.2.8
         version: 11.2.8(reflect-metadata@0.2.2)(rxjs@7.8.2)
@@ -75,6 +81,9 @@ importers:
         specifier: 7.8.2
         version: 7.8.2
     devDependencies:
+      '@devos/release':
+        specifier: workspace:*
+        version: link:../../packages/release
       '@types/express':
         specifier: 5.0.6
         version: 5.0.6

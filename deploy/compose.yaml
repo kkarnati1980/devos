@@ -140,7 +140,10 @@ services:
     depends_on:
       migrate: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
-    mem_limit: 512m
+    # M3.3-c2-b-2d: a stop waits up to 30 s for the test that is running to be cancelled. Git, which the Tester runs here,
+    # needs memory beside the API's own.
+    stop_grace_period: 45s
+    mem_limit: 1g
 
   dashboard:
     build: { <<: *build, target: dashboard }

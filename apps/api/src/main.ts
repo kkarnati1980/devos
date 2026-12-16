@@ -20,7 +20,7 @@ async function main(): Promise<void> {
   // R3-a: read the certificate files before anything else starts, so a missing file stops start-up early.
   const tls = loadTls(process.env, config.secureCookies);
   const kkSessions = new KkSessionRegistry();
-  const { grants, readiness, setup, notify, deadLetters, approvals, requirements, requirementsSync, analystSweep, isolation, cardBatch, runnerWatchdog, provisionSweep, provision, teardown, teardownSweep, linearSync, linearLinks, projectList, reviewVerdicts } = await buildRuntime(process.env, {
+  const { grants, readiness, setup, notify, deadLetters, approvals, requirements, requirementsSync, analystSweep, isolation, cardBatch, runnerWatchdog, provisionSweep, provision, teardown, teardownSweep, linearSync, linearLinks, projectList, reviewVerdicts, tester } = await buildRuntime(process.env, {
     outboundTimeoutMs: config.outboundTimeoutMs,
     kkSessions,
     loadLinear: async (apiKey) => {
@@ -48,6 +48,13 @@ async function main(): Promise<void> {
       // DEVOS-244: @devos/teardown, imported at runtime like @devos/provision.
       const teardownModuleName = "@devos/teardown";
       return import(teardownModuleName);
+    },
+    loadTester: async () => {
+      // M3.3-c2-b-2d: the Tester's jobs and the launcher's client, imported at runtime like @devos/provision.
+      const testerModuleName = "@devos/tester";
+      const sandboxModuleName = "@devos/sandbox";
+      const [testerModule, sandboxModule] = await Promise.all([import(testerModuleName), import(sandboxModuleName)]);
+      return { tester: testerModule, sandbox: sandboxModule };
     },
     loadRunCancel: async (db) => {
       // M3.1 AT15: Archive ends the project's runs through M1.5's store, imported at runtime like @devos/db.
@@ -107,6 +114,8 @@ async function main(): Promise<void> {
     projectList,
     reviewVerdicts,
     tls,
+    // M3.3-c2-b-2d: Nest ends the process once its shutdown hooks have settled, so the wait for a cancelled test is one.
+    onShutdown: async () => { await tester?.stop(); },
   });
   app.enableShutdownHooks();
   await app.listen(config.port, config.host);
@@ -132,7 +141,7 @@ async function main(): Promise<void> {
   linearSync?.start();
   process.once("SIGTERM", () => { requirementsSync?.stop(); analystSweep?.stop(); cardBatch?.stop(); runnerWatchdog?.stop(); provisionSweep?.stop(); teardownSweep?.stop(); void linearSync?.stop(); isolationServer?.close(); });
   process.once("SIGINT", () => { requirementsSync?.stop(); analystSweep?.stop(); cardBatch?.stop(); runnerWatchdog?.stop(); provisionSweep?.stop(); teardownSweep?.stop(); void linearSync?.stop(); isolationServer?.close(); });
-  stdoutSink({ ts: new Date().toISOString(), level: "info", msg: "api-started", port: config.port, tls: tls !== null, policyEngine: grants !== null, vault: setup.vault !== null, notifications: notify.notifier !== null, deadLetters: deadLetters.queue !== null, approvals: approvals.approvals !== null, requirements: requirements.pipeline !== null, requirementsSync: requirementsSync !== null, analystModelPass: analystModelPass(process.env) && requirements.pipeline !== null, analystSweep: analystSweep !== null, isolationState: isolationServer !== null, cardBatch: cardBatch !== null, runnerWatchdog: runnerWatchdog !== null, provisionSweep: provisionSweep !== null, teardownSweep: teardownSweep !== null, linearSync: linearSync !== null });
+  stdoutSink({ ts: new Date().toISOString(), level: "info", msg: "api-started", port: config.port, tls: tls !== null, policyEngine: grants !== null, vault: setup.vault !== null, notifications: notify.notifier !== null, deadLetters: deadLetters.queue !== null, approvals: approvals.approvals !== null, requirements: requirements.pipeline !== null, requirementsSync: requirementsSync !== null, analystModelPass: analystModelPass(process.env) && requirements.pipeline !== null, analystSweep: analystSweep !== null, isolationState: isolationServer !== null, cardBatch: cardBatch !== null, runnerWatchdog: runnerWatchdog !== null, provisionSweep: provisionSweep !== null, teardownSweep: teardownSweep !== null, linearSync: linearSync !== null, tester: tester !== null });
 }
 
 main().catch((e: unknown) => {

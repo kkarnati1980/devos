@@ -122,8 +122,9 @@ export class FolderRoot {
       GIT_ATTR_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1", GIT_ALLOW_PROTOCOL: this.#o.protocols ?? "https",
     };
     const git = (code: string, args: readonly string[], env: Record<string, string> = {}): Promise<Buffer> =>
-      // `ulimit -f` counts blocks of 512 bytes. It bounds the pack while it is written; nothing else does.
-      this.#run(code, "sh", ["-c", 'ulimit -f "$0" && exec git "$@"', String(Math.ceil(max.bytes / 512)), ...CONFIG, ...args], { ...env, ...base }, repo, signal);
+      // `ulimit -f` counts blocks of 512 bytes. It bounds the pack while it is written; nothing else does. Git holds a whole
+      // file of the commit in memory at times, so when the container runs out, git is what the kernel ends, not the API.
+      this.#run(code, "sh", ["-c", 'echo 1000 > /proc/self/oom_score_adj; ulimit -f "$0" && exec git "$@"', String(Math.ceil(max.bytes / 512)), ...CONFIG, ...args], { ...env, ...base }, repo, signal);
     await git("init_failed", ["init", "-q", "--template="]);
     await mkdir(path.join(store, "info"), { recursive: true });
     await writeFile(path.join(store, "info", "attributes"), ATTRIBUTES);

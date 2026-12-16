@@ -22,7 +22,9 @@
     "@devos/provision": "workspace:*",
     "@devos/review": "workspace:*",
     "@devos/run-engine": "workspace:*",
+    "@devos/sandbox": "workspace:*",
     "@devos/teardown": "workspace:*",
+    "@devos/tester": "workspace:*",
     "@nestjs/common": "11.2.8",
     "@nestjs/core": "11.2.8",
     "@nestjs/platform-express": "11.2.8",
@@ -31,6 +33,7 @@
     "rxjs": "7.8.2"
   },
   "devDependencies": {
+    "@devos/release": "workspace:*",
     "@types/express": "5.0.6",
     "@types/node": "^22.7.0",
     "@types/pg": "8.15.6",

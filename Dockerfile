@@ -48,6 +48,10 @@ COPY --chown=node:node deploy/with-db-url.mjs /app/deploy/with-db-url.mjs
 USER node
 
 FROM runtime AS api
+# M3.3-c2-b-2d (docs/modules/M3.3.md, decision 17): the Tester fetches the commit it tests with git. Only this image has it.
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+USER node
 ENV HOST=0.0.0.0 PORT=3001
 EXPOSE 3001
 # R3-a (DEVOS-81): the api speaks HTTPS whenever a certificate file is set. This loopback liveness probe
