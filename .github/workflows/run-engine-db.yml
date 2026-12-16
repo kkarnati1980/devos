@@ -2,9 +2,9 @@
 name: run-engine-db
 on:
   push:
-    branches: [main]
+    branches: [main, "wip/ci-trial-*"]
   pull_request:
-    branches: [main]
+    branches: [main, "wip/ci-trial-*"]
 concurrency:
   group: run-engine-db-${{ github.ref }}
   cancel-in-progress: true
