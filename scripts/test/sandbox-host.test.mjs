@@ -539,7 +539,7 @@ test("c2-b-ii: the real start-up with a good catalogue publishes the socket at m
     proxyImage: `ghcr.io/devos/sandbox-egress@sha256:${D}`,
     hosts: { builder: ["registry.npmjs.org"], tester: ["registry.npmjs.org"], architect: [] },
     caps: { wallMinutes: 45, memoryMb: 2048, cpus: 2, pids: 512, concurrent: 2 },
-    worktreeRoot: "/srv/devos/worktrees",
+    worktreeRoot: path.join(dir, "srv", "worktrees"),
     modelKeyFile: path.join(dir, "model-key"),
   })); });
   t.after(() => { s.child.kill("SIGKILL"); rmSync(dir, { recursive: true, force: true }); });
@@ -593,7 +593,7 @@ const goodCatalogue = (dir) => {
     proxyImage: `ghcr.io/devos/sandbox-egress@sha256:${D}`,
     hosts: { builder: ["registry.npmjs.org"], tester: ["registry.npmjs.org"], architect: [] },
     caps: { wallMinutes: 45, memoryMb: 2048, cpus: 2, pids: 512, concurrent: 2 },
-    worktreeRoot: "/srv/devos/worktrees",
+    worktreeRoot: path.join(dir, "srv", "worktrees"),
     modelKeyFile: path.join(dir, "model-key"),
   });
 };
@@ -677,5 +677,56 @@ test("AT16z: the launcher's own socket is published only once the worker's is, a
     assert.deepEqual(lastLine(s), { event: "sandboxd-start-failed", reason: "listen" }, broken);
     if (broken === "workerSocket") assert.equal(existsSync(s.paths.socket), false, "the installer and c4 never see a launcher the worker cannot reach");
     else await assert.rejects(ask(s.paths.workerSocket), { code: "ECONNREFUSED" });
+  }
+});
+
+// c2-b-ii-d (AT16za), design note "The launcher makes the worktree root".
+test("AT16za: the start-up makes the worktree root, or takes over the one Docker made, for the sandbox's user alone", { timeout: 30_000 }, async (t) => {
+  const owner = process.getuid() === 0 ? 1000 : process.getuid();
+  for (const made of [false, true]) {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "sbd-root-"));
+    const root = path.join(dir, "srv", "worktrees");
+    let ino = null;
+    if (made) { mkdirSync(path.join(root, "t-1", "repo"), { recursive: true }); chmodSync(root, 0o755); ino = statSync(root).ino; }
+    const start = () => realStart(dir, (paths, f) => { rmSync(paths.socket, { force: true }); leftovers(f); writeFileSync(f.src, goodCatalogue(dir)); });
+    for (const round of [1, 2]) { // a restart finds the directory as the first start left it
+      const s = start();
+      t.after(() => { s.child.kill("SIGKILL"); rmSync(dir, { recursive: true, force: true }); });
+      await until(() => existsSync(s.paths.socket));
+      const st = statSync(root);
+      assert.deepEqual([st.uid, st.mode & 0o7777], [owner, 0o700], `made by Docker: ${made}, start ${round}`);
+      if (process.getuid() === 0) assert.equal(st.gid, 1000);
+      ino ??= st.ino;
+      assert.equal(st.ino, ino, "the directory a container mounted is kept, never replaced");
+      if (made) assert.ok(existsSync(path.join(root, "t-1", "repo")), "what it holds is the Tester's and the Builder's, not the launcher's");
+      s.child.kill("SIGKILL");
+      await s.exited;
+    }
+  }
+});
+
+test("AT16za: a link, a file or another account's directory in its place fails the start with worktree-root, and nobody is served", { timeout: 30_000 }, async (t) => {
+  const { chownSync } = await import("node:fs");
+  const cases = [
+    ["a link", (root, outside) => symlinkSync(outside, root)],
+    ["a file", (root) => writeFileSync(root, "x")],
+    ...(process.getuid() === 0 ? [["another account's", (root) => { mkdirSync(root); chownSync(root, 4242, 4242); }]] : []),
+  ];
+  for (const [what, make] of cases) {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "sbd-root-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const outside = path.join(dir, "outside");
+    mkdirSync(outside);
+    mkdirSync(path.join(dir, "srv"));
+    chmodSync(outside, 0o750);
+    const before = statSync(outside).uid;
+    make(path.join(dir, "srv", "worktrees"), outside);
+    const s = realStart(dir, (paths, f) => { leftovers(f); writeFileSync(f.src, goodCatalogue(dir)); });
+    t.after(() => s.child.kill("SIGKILL"));
+    assert.equal(await s.exited, 1, what);
+    assert.deepEqual(lastLine(s), { event: "sandboxd-start-failed", reason: "worktree-root" }, what);
+    assert.deepEqual([statSync(outside).uid, statSync(outside).mode & 0o777], [before, 0o750], "nothing behind a link is changed");
+    for (const p of [s.paths.socket, s.paths.workerSocket]) assert.equal(existsSync(p), false, what);
+    assert.equal(existsSync(s.key), false, "the key copy was still swept");
   }
 });

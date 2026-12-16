@@ -60,7 +60,9 @@ The api and the dashboard each terminate HTTPS themselves with the same `tailsca
 
 ## Sandbox launcher socket
 
-The worker mounts `/var/lib/devos-sandbox/worker` read-only at `/run/devos-sandbox`: the sandbox launcher's socket for the worker (M3.1 c2-b-ii-b). Docker makes the directory if it is missing, so a deploy does not need the launcher; until the launcher is installed the directory is empty and no sandbox run can start. Do not remove the directory while the worker runs: its mount would keep the removed one until the worker is restarted.
+The worker and the api mount `/var/lib/devos-sandbox/worker` read-only at `/run/devos-sandbox`: the sandbox launcher's socket for them (M3.1 c2-b-ii-b, c2-b-ii-d). Docker makes the directory if it is missing, so a deploy does not need the launcher; until the launcher is installed the directory is empty and no sandbox run can start. Do not remove the directory while the worker or the api runs: its mount would keep the removed one until that container is restarted.
+
+The api also mounts `/srv/devos/worktrees`, at the same path: the folders that the sandboxes work in. The launcher makes it, or takes over the one Docker made, for user 1000 alone. Do not remove this directory either; folders named `t-…` or `gone-…` inside it are the Tester's, and it removes them itself.
 
 ## Server checks
 `scripts/server/checks/health-sha.sh` (this module; since R3 it calls `https://<MagicDNS name>:<API_PORT>/health` with the certificate verified) and `dashboard-tailnet-only.sh` (server agent) run after each deploy and post `server-check` on the SHA.

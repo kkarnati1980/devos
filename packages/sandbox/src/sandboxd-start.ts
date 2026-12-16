@@ -1,7 +1,7 @@
 // M3.1-c1/c2-b: the host launcher's start-up (`devos-sandboxd`), run by `sandboxd-main.ts` with the host's paths. It is a
 // function of its paths only so that c2-b-ii's real entry-point start (sandbox-host.test.mjs) runs exactly this code
 // against a temporary directory and a fake `docker`; the service never takes a path from its environment.
-import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { chmodSync, chownSync, lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Launcher, restartSweep, type LauncherLog } from "./launcher.js";
@@ -18,7 +18,7 @@ export const BUILD_MAIN = /^\/root\/\.devos\/sandbox\/builds\/(i-[0-9]{14}-[0-9a
 /**
  * The host's paths for the entry point at `mainUrl` (sandboxd-main's own `import.meta.url`). Decision 1 (Codex PR376-r1):
  * the launcher's fixed socket. `workerSocket` is the one the worker's container reaches (c2-b-ii-b, design note "The worker
- * mounts a directory of its own": its directory is mounted into the worker only, and holds no key). The catalogue is the one in the entry point's own build
+ * mounts a directory of its own": its directory is mounted into the worker and the API only, and holds no key). The catalogue is the one in the entry point's own build
  * directory, so each started launcher reads the catalogue its installer checked with that build's package, never another
  * build's (a `current` link that moves while it runs changes nothing). An entry point anywhere else has no catalogue: the
  * path is empty, which no read finds, so the start still runs every cleanup and then fails `catalogue`.
@@ -112,6 +112,29 @@ export function ensureWorkerDir(workerSocket: string): boolean {
   const dir = dirname(workerSocket);
   return ensureDir(dirname(dir), 0o700) && ensureDir(dir, 0o755);
 }
+/** The user of every sandbox (plan.ts `--user`) and of the DevOS containers, which write the checkouts. */
+const SANDBOX_UID = 1000;
+/**
+ * c2-b-ii-d (AT16za), design note "The launcher makes the worktree root" (M3.1): the catalogue's `worktreeRoot`, which the
+ * API's container mounts. It belongs to the sandbox's user and is 0700, so on the host only root and that user read a
+ * project's code. One that Docker made before the first start (0755, root's) is taken over in place, because a mount holds
+ * the directory itself. A link, a file or another account's directory in its place is refused, and what it holds is never
+ * touched here. Only a test runs this as another user than root; then the directory stays that user's.
+ */
+export function ensureWorktreeRoot(root: string): boolean {
+  try {
+    const me = process.getuid?.();
+    const owner = me === 0 ? SANDBOX_UID : me;
+    if (owner === undefined) return false;
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    const st = lstatSync(root);
+    if (!st.isDirectory() || (st.uid !== me && st.uid !== owner)) return false;
+    if (me === 0) chownSync(root, owner, owner);
+    chmodSync(root, 0o700);
+    const now = lstatSync(root);
+    return now.isDirectory() && now.uid === owner && (now.mode & 0o7777) === 0o700;
+  } catch { return false; }
+}
 /** Runs the start-up: every cleanup, then the judged start, then the catalogue, then listen (see the notes above). */
 export async function startSandboxd(paths: SandboxdPaths): Promise<void> {
   const held: LauncherLog[] = [];
@@ -156,6 +179,10 @@ export async function startSandboxd(paths: SandboxdPaths): Promise<void> {
     });
   } catch {
     await failStart("catalogue");
+  }
+  // c2-b-ii-d: a launcher that serves has a folder its callers can write to. The Launcher has checked the catalogue.
+  if (!ensureWorktreeRoot((catalogue as { worktreeRoot: string }).worktreeRoot)) {
+    await failStart("worktree-root");
   }
   // c2-b-ii-b: the worker's socket is published first, so the launcher's own socket, the one the installer and the server
   // check (c4) prove, is only there once the worker's is. Each server has its own connection cap, so a worker that fills

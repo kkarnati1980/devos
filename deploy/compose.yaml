@@ -125,6 +125,18 @@ services:
         target: /certs
         read_only: true
         bind: { create_host_path: false }
+      # M3.1 c2-b-ii-d (DEVOS-290): the Tester's jobs run in this process (M3.3 decision 19). They start sandboxes through
+      # the same socket directory as the worker's, and write the checkouts those sandboxes mount. Docker may make both
+      # directories, so a deploy never depends on the launcher being installed; the launcher takes them over when it starts.
+      - type: bind
+        source: /var/lib/devos-sandbox/worker
+        target: /run/devos-sandbox
+        read_only: true
+        bind: { create_host_path: true }
+      - type: bind
+        source: /srv/devos/worktrees
+        target: /srv/devos/worktrees
+        bind: { create_host_path: true }
     depends_on:
       migrate: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
