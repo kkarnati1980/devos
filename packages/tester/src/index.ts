@@ -8,4 +8,4 @@ export * from "./redact.js";
 export * from "./store.js";
 export * from "./run-plan.js";
 export * from "./launcher-sandbox.js";
-export { COMMAND_FILE, OUTPUT_FILE, REPO_DIR } from "./entry.js";
+export { COMMAND_FILE, INSTALL_REFUSED, INSTALL_UNKNOWN, OUTPUT_FILE, REPO_DIR } from "./entry.js";
