@@ -15,3 +15,7 @@ export interface ReviewReader {
   maxRequirements: number;
   isRefusal(e: unknown): boolean;
 }
+
+/** S5-a's selection, the parts KK's notice tells (S5-c2-c3). */
+export interface SelectedRow { module: string; level: "lite" | "full"; by: "spec" | "kk" | "auto"; requirements: string[]; reason: string }
+export interface UnselectedRow { module: string; by: "spec" | "kk"; reason: string }
