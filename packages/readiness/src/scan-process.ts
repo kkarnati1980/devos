@@ -37,7 +37,7 @@ export interface ScanUser { uid: number; gid: number }
  * files. The kernel ends everything that it started, in whatever session, when it ends or when `unshare` is killed.
  */
 export const asUser = (user: ScanUser): string[] => ["unshare", "--pid", "--fork", "--kill-child", "--", ...rights(user)];
-const rights = ({ uid, gid }: ScanUser): string[] => ["setpriv", `--reuid=${uid}`, `--regid=${gid}`, "--clear-groups", "--inh-caps=-all", "--no-new-privs", "--"];
+const rights = ({ uid, gid }: ScanUser): string[] => ["setpriv", `--reuid=${uid}`, `--regid=${gid}`, "--clear-groups", "--inh-caps=-all", "--no-new-privs", "--pdeathsig=KILL", "--"];
 
 /** Each program of a scan has it for itself, and a scan runs one program at a time beside its own. */
 export const MAX_MEMORY = 2 * 1024 ** 3;
@@ -79,8 +79,12 @@ export async function runScan<J extends ScanJob>(job: J, { memory = MAX_MEMORY, 
   } finally {
     // The folder is the account's, which could put a link in it while it is emptied: so the account empties it, not root.
     if (user !== undefined) {
-      await run("/usr/bin/env", ["--", ...rights(user), "find", dir, "-mindepth", "1", "-delete"], { cwd: "/" }).catch(() => {});
-      await rmdir(dir);
+      // After a deadline the last programs may take a moment to end. A folder that stays is removed at the next start.
+      for (let left = 5, gone = false; left > 0 && !gone; left -= 1) {
+        await run("/usr/bin/env", ["--", ...rights(user), "find", dir, "-mindepth", "1", "-delete"], { cwd: "/" }).catch(() => {});
+        gone = await rmdir(dir).then(() => true, () => false);
+        if (!gone) await new Promise((r) => setTimeout(r, 200));
+      }
     } else await rm(dir, { recursive: true, force: true, maxRetries: 3 });
   }
 }
