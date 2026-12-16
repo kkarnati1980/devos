@@ -9,7 +9,8 @@ import { listenPrivate, sweepBindDirs } from "@devos/sandbox";
 import type { Remote } from "./clone.js";
 import { bridgeGuarded, dockerEnv, groupLimited, SLICE } from "./host-proof.js";
 import { imageBuilder } from "./image-build.js";
-import { asUser, MAIN, type ScanUser } from "./scan-process.js";
+import { ReadinessError } from "./index.js";
+import { asUser, runScan, type ScanUser } from "./scan-process.js";
 import { createScanServer, OFFLINE, type ScanServiceOptions } from "./scan-service.js";
 import { run } from "./source-scan.js";
 
@@ -114,6 +115,7 @@ export async function startScanService(paths: StartPaths, log: Log, over: StartO
   const step = async <T>(reason: string, fn: () => T | Promise<T>): Promise<T> => { try { return await fn(); } catch { throw new StartError(reason); } };
   const docker = over.docker ?? "docker", free = over.free ?? FREE, offline = over.offline ?? OFFLINE;
   const c = await step("config", () => parseScanConfig(readFileSync(paths.config, "utf8")));
+  process.umask(0o022); // the scans' account reads the clone; the folders' own modes decide who else can
   const as = over.unprivileged === true ? [] : asUser(c.user);
   await step("token", () => readToken(c.github.tokenFile));
   const at = (p: string): string => join(paths.house, p);
@@ -132,9 +134,16 @@ export async function startScanService(paths: StartPaths, log: Log, over: StartO
   });
   // As each scan starts: without a network, as the scans' account, which reads all that a scan reads and has no Docker. The token is closed to it already.
   await step("offline", async () => {
-    const proof = over.unprivileged === true ? 'exec "$0" --version' : 'sock=$1; shift; [ ! -w "$sock" ] && for f; do [ -r "$f" ] || exit 1; done && exec "$0" --version';
-    const [cmd, ...args] = [...offline, ...as, "sh", "-c", proof, process.execPath, (process.env.DOCKER_HOST ?? "unix:///var/run/docker.sock").replace(/^unix:\/\//, ""), MAIN, ...Object.values(files)] as [string, ...string[]];
-    if ((await run(cmd, args, { timeoutMs: DOCKER_MS })).code !== 0) throw new Error("offline");
+    const user = over.unprivileged === true ? undefined : c.user;
+    // A whole scan of nothing: its program and all that it loads are there. The answer is its own refusal of the commit.
+    await runScan({ scan: "secrets", src: { repo: c.root, sha: "none" }, gitleaks: files.gitleaks }, { within: offline, ...(user === undefined ? {} : { user }) })
+      .then(() => { throw new Error("offline"); }, (e: unknown) => { if (!(e instanceof ReadinessError) || e.code !== "bad_input") throw e; });
+    if (user === undefined) return;
+    const docker = /^unix:\/\/(\/.+)$/.exec(process.env.DOCKER_HOST ?? "unix:///var/run/docker.sock")?.[1];
+    if (docker === undefined) throw new Error("docker's address is not a socket"); // the dependency scan has a network
+    const proof = '[ ! -w "$0" ] && for f; do [ -r "$f" ] || exit 1; done && git --version && npm --version';
+    const [cmd, ...args] = [...offline, ...as, "sh", "-c", proof, docker, ...(process.env.NODE_EXTRA_CA_CERTS === undefined ? [] : [process.env.NODE_EXTRA_CA_CERTS]), ...Object.values(files)] as [string, ...string[]];
+    if ((await run(cmd, args, { timeoutMs: DOCKER_MS, cwd: c.root })).code !== 0) throw new Error("offline");
   });
   // Docker's folder is asked of Docker, so the disk that is watched is the one that fills.
   const dockerRoot = await step("docker", async () => {
@@ -161,7 +170,7 @@ export async function startScanService(paths: StartPaths, log: Log, over: StartO
   // Its directory is mounted into the API's container, where the mount decides who reaches it; on the host its parent does.
   await step("socket", () => {
     const parent = lstatSync(dirname(dirname(c.socket)));
-    if (!parent.isDirectory() || parent.uid !== process.getuid?.() || (parent.mode & 0o007) !== 0) throw new Error("open to others");
+    if (!parent.isDirectory() || parent.uid !== process.getuid?.() || (parent.mode & 0o007) !== 0 || (parent.gid === c.user.gid && (parent.mode & 0o070) !== 0)) throw new Error("open to others");
     ownDir(dirname(c.socket), 0o755);
   });
   if (sweepBindDirs(c.socket) > 0) log({ event: "scan-bind-sweep-failed" });
