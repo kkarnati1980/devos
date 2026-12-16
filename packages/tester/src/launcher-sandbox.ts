@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { open, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { COMMAND_FILE, INSTALL_REFUSED, OUTPUT_FILE } from "./entry.js";
 import { TesterError } from "./errors.js";
 import { redactLog } from "./redact.js";
@@ -36,6 +37,11 @@ export interface LauncherSandboxOptions {
   saveOutput(runId: string, text: string): Promise<string | null>;
   /** Wait between two status questions (ms, default 1 s). */
   pollMs?: number;
+  /** Asked right before every start, the install's too: false and nothing of the commit runs (reason `project-stopped`). */
+  mayStart?(): Promise<boolean>;
+  /** How long one run waits for a place when the launcher is busy, in the folder it already has (ms, default 30 min), and between two questions (default 15 s). */
+  busyMs?: number;
+  busyPollMs?: number;
   /** A second, in ms (tests shorten it): the unit of an entry's `timeoutSec`. */
   secondMs?: number;
 }
@@ -142,7 +148,16 @@ async function inSandbox(o: LauncherSandboxOptions, r: OneRun, signal?: AbortSig
     let deadline = performance.now() + limitMs;
     let seenAt: number;
     try {
-      const a = await orAborted(o.launcher.start({ runId, projectSlug: o.projectSlug, worktree, role: "tester", limits: { wallMinutes } }), signal);
+      const busyUntil = performance.now() + (o.busyMs ?? 30 * 60_000);
+      let a: Awaited<ReturnType<LauncherPort["start"]>> | "aborted";
+      for (;;) {
+        if (o.mayStart !== undefined && !(await o.mayStart())) { free = true; return { kind: "no_result", reason: "project-stopped" }; }
+        a = await orAborted(o.launcher.start({ runId, projectSlug: o.projectSlug, worktree, role: "tester", limits: { wallMinutes } }), signal);
+        if (a === "aborted" || a.ok || a.error !== "busy" || performance.now() >= busyUntil) break;
+        // A busy launcher has registered nothing, so the same run may be asked for again.
+        await sleep(o.busyPollMs ?? 15_000, undefined, { signal }).catch(() => undefined);
+        if (signal?.aborted) { free = true; return { kind: "no_result", reason: "cancelled" }; }
+      }
       if (a === "aborted") why = "cancelled";
       else if (!a.ok) {
         free = await stopped(o.launcher, runId);
