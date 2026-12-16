@@ -5,7 +5,8 @@ import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { open, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { COMMAND_FILE, OUTPUT_FILE } from "./entry.js";
+import { COMMAND_FILE, INSTALL_REFUSED, OUTPUT_FILE } from "./entry.js";
+import { TesterError } from "./errors.js";
 import { redactLog } from "./redact.js";
 import type { SandboxEnd, TestSandbox } from "./run-plan.js";
 
@@ -53,68 +54,129 @@ const GRACE_MS = 5_000;
 type Why = "seen" | "overran" | "timeout" | "cancelled" | "lost";
 
 export function launcherSandbox(o: LauncherSandboxOptions): TestSandbox {
+  return (sha, entry, signal) => inSandbox(o, {
+    make: (w) => o.folders.make(w, sha, signal), file: { command: entry.command, cwd: entry.cwd }, timeoutSec: entry.timeoutSec,
+  }, signal);
+}
+
+export interface InstalledSandboxOptions extends LauncherSandboxOptions {
+  folders: RunFolders & {
+    /**
+     * A new folder named `worktree` whose `repo` is a copy of the one in `from`, and nothing else of `from`. Code of the
+     * commit has written there: no link is followed, inside or out. Resolves the folder's path.
+     */
+    copy(from: string, worktree: string, signal?: AbortSignal): Promise<string>;
+  };
+}
+
+/** The install's own limit. One that takes longer gives no result: the network may be slow, or a script may hang. */
+const INSTALL_SEC = 15 * 60;
+
+/**
+ * Decision 16: the sandbox of one job. Before its first test it installs the commit's dependencies once, in a sandbox run
+ * of its own; every test then runs on its own copy of that folder, which no test has written to. For one commit, one call
+ * at a time, as `runPlan` makes them; `close` removes the installed folder.
+ */
+export function installedSandbox(o: InstalledSandboxOptions): { sandbox: TestSandbox; close(): Promise<void> } {
+  let done: { sha: string; worktree: string } | { sha: string; end: SandboxEnd } | null = null;
+  return {
+    async sandbox(sha, entry, signal) {
+      if (done !== null && done.sha !== sha) throw new TesterError("bad_input", "one installed sandbox serves one commit");
+      if (done === null) {
+        let base = "";
+        const end = await inSandbox(o, { make: (w) => { base = w; return o.folders.make(w, sha, signal); }, file: { install: true }, timeoutSec: INSTALL_SEC, keep: true }, signal);
+        if (end.kind !== "ended") return end;
+        if (end.exitCode === 0) done = { sha, worktree: base };
+        // The commit cannot be installed, so none of its tests can pass: each gets this end as its result.
+        else if (end.exitCode === INSTALL_REFUSED) done = { sha, end: { kind: "ended", exitCode: null, timedOut: false, error: "install-failed", outputRef: end.outputRef ?? null } };
+        else return { kind: "no_result", reason: end.timedOut ? "install-timeout" : "install-unknown" };
+      }
+      if ("end" in done) return done.end;
+      const from = done.worktree;
+      return inSandbox(o, { make: (w) => o.folders.copy(from, w, signal), file: { command: entry.command, cwd: entry.cwd }, timeoutSec: entry.timeoutSec }, signal);
+    },
+    async close() {
+      if (done !== null && "worktree" in done) await o.folders.remove(done.worktree).catch(() => undefined);
+      done = null;
+    },
+  };
+}
+
+interface OneRun {
+  make(worktree: string): Promise<string>;
+  /** What the entry point reads: the command, or the install. */
+  file: { command: readonly string[]; cwd: string } | { install: true };
+  timeoutSec: number;
+  /** The folder stays when the run ended with 0 and is confirmed gone. */
+  keep?: boolean;
+}
+
+/** One launcher run in a folder of its own. */
+async function inSandbox(o: LauncherSandboxOptions, r: OneRun, signal?: AbortSignal): Promise<SandboxEnd> {
   const pollMs = o.pollMs ?? 1_000;
   const secondMs = o.secondMs ?? 1_000;
-  return async (sha, entry, signal) => {
-    const runId = randomUUID();
-    const worktree = `t-${runId}`;
-    // Only a folder no sandbox can still be using is removed; one that is left is the sweep's (c2-b).
-    let free = true;
+  const runId = randomUUID();
+  const worktree = `t-${runId}`;
+  // Only a folder no sandbox can still be using is removed; one that is left is the sweep's (c2-b).
+  let free = true;
+  let keep = false;
+  try {
+    let dir: string;
     try {
-      let dir: string;
-      try {
-        dir = await o.folders.make(worktree, sha, signal);
-        // `wx`: the folder is new and the checkout is below `repo`, so nothing of the commit can be in this place.
-        await writeFile(path.join(dir, COMMAND_FILE), JSON.stringify({ command: entry.command, cwd: entry.cwd }), { flag: "wx", mode: 0o444 });
-      } catch {
-        return { kind: "no_result", reason: signal?.aborted ? "cancelled" : "checkout-failed" };
-      }
-      if (signal?.aborted) return { kind: "no_result", reason: "cancelled" };
-
-      free = false;
-      const limitMs = entry.timeoutSec * secondMs;
-      const wallMinutes = Math.min(MAX_WALL_MIN, Math.ceil(entry.timeoutSec / 60) + START_MIN);
-      let last: RunStatus | null = null;
-      let why: Why;
-      // Until the start's answer gives a closer time, the test began at the earliest now.
-      let deadline = performance.now() + limitMs;
-      let seenAt: number;
-      try {
-        const a = await orAborted(o.launcher.start({ runId, projectSlug: o.projectSlug, worktree, role: "tester", limits: { wallMinutes } }), signal);
-        if (a === "aborted") why = "cancelled";
-        else if (!a.ok) {
-          free = await stopped(o.launcher, runId);
-          return { kind: "no_result", reason: a.error };
-        } else {
-          deadline = performance.now() + limitMs;
-          ({ why, last } = await watch(o.launcher, runId, deadline, pollMs, signal));
-        }
-      } catch (e) {
-        // `maybeActed` is the client's own word on a lost answer. Anything else is a request the client refused to send.
-        const acted = (e as { maybeActed?: unknown } | null)?.maybeActed;
-        if (acted !== true) free = true;
-        if (typeof acted !== "boolean") throw e;
-        if (!acted) return { kind: "no_result", reason: "launcher-unreachable" };
-        why = "lost";
-      }
-
-      seenAt = performance.now();
-      // Every way out of the loop ends here: the run is confirmed gone, then asked once more how it ended. A test that
-      // ended by itself just before this port's cancel still has its own result (decision 12).
-      free = await stopped(o.launcher, runId);
-      if (why !== "overran" && last?.reason == null) {
-        // Not stopped for certain, so the launcher may not have taken the cancel: the answer below is still its last word.
-        try { last = await o.launcher.status(runId); } catch { return { kind: "no_result", reason: "launcher-unreachable" }; }
-        seenAt = performance.now();
-      }
-      const end = endOf(last, why, seenAt - deadline);
-      if (end.kind !== "ended") return end;
-      // A run that may still be there may still be writing.
-      return { ...end, outputRef: free ? await output(dir, runId, o.saveOutput) : null };
-    } finally {
-      if (free) await o.folders.remove(worktree).catch(() => undefined);
+      dir = await r.make(worktree);
+      // `wx`: the folder is new and the checkout is below `repo`, so nothing of the commit can be in this place.
+      await writeFile(path.join(dir, COMMAND_FILE), JSON.stringify(r.file), { flag: "wx", mode: 0o444 });
+    } catch {
+      return { kind: "no_result", reason: signal?.aborted ? "cancelled" : "checkout-failed" };
     }
-  };
+    if (signal?.aborted) return { kind: "no_result", reason: "cancelled" };
+
+    free = false;
+    const limitMs = r.timeoutSec * secondMs;
+    const wallMinutes = Math.min(MAX_WALL_MIN, Math.ceil(r.timeoutSec / 60) + START_MIN);
+    let last: RunStatus | null = null;
+    let why: Why;
+    // Until the start's answer gives a closer time, the test began at the earliest now.
+    let deadline = performance.now() + limitMs;
+    let seenAt: number;
+    try {
+      const a = await orAborted(o.launcher.start({ runId, projectSlug: o.projectSlug, worktree, role: "tester", limits: { wallMinutes } }), signal);
+      if (a === "aborted") why = "cancelled";
+      else if (!a.ok) {
+        free = await stopped(o.launcher, runId);
+        return { kind: "no_result", reason: a.error };
+      } else {
+        deadline = performance.now() + limitMs;
+        ({ why, last } = await watch(o.launcher, runId, deadline, pollMs, signal));
+      }
+    } catch (e) {
+      // `maybeActed` is the client's own word on a lost answer. Anything else is a request the client refused to send.
+      const acted = (e as { maybeActed?: unknown } | null)?.maybeActed;
+      if (acted !== true) free = true;
+      if (typeof acted !== "boolean") throw e;
+      if (!acted) return { kind: "no_result", reason: "launcher-unreachable" };
+      why = "lost";
+    }
+
+    seenAt = performance.now();
+    // Every way out of the loop ends here: the run is confirmed gone, then asked once more how it ended. A test that
+    // ended by itself just before this port's cancel still has its own result (decision 12).
+    free = await stopped(o.launcher, runId);
+    if (why !== "overran" && last?.reason == null) {
+      // Not stopped for certain, so the launcher may not have taken the cancel: the answer below is still its last word.
+      try { last = await o.launcher.status(runId); } catch { return { kind: "no_result", reason: "launcher-unreachable" }; }
+      seenAt = performance.now();
+    }
+    const end = endOf(last, why, seenAt - deadline);
+    if (end.kind !== "ended") return end;
+    // A run that may still be there may still be writing.
+    if (r.keep === true && end.exitCode === 0 && !free) return { kind: "no_result", reason: "not-stopped" };
+    const outputRef = free ? await output(dir, runId, o.saveOutput) : null;
+    keep = r.keep === true && end.exitCode === 0;
+    return { ...end, outputRef };
+  } finally {
+    if (free && !keep) await o.folders.remove(worktree).catch(() => undefined);
+  }
 }
 
 /** What the launcher's last word says about the test. `late`: how long after the test's limit it was heard (ms; before it, below 0). */
