@@ -84,6 +84,7 @@ const TRIGGERS = [
   "policy_state_no_delete", "policy_state_no_truncate", "run_event_no_delete", "run_event_no_truncate",
   "milestone_gate_approved", "approval_keeps_closed_gate",
   "capability_envelope_no_delete", "capability_envelope_no_truncate",
+  "requirements_doc_content_fixed",
   "review_log_no_update", "review_log_no_delete", "review_log_no_truncate",
 ];
 

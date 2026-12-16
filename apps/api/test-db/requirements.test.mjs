@@ -67,6 +67,7 @@ test("AT-D1 a submission writes spec, doc, requirement and milestone rows in one
   assert.deepEqual(ms.map((m) => m.gateName), ["G1", "G2"]);
   const doc = await db.requirementsDoc.findFirst({ where: { projectId: p.id } });
   assert.deepEqual([doc.status, doc.approvalId, doc.repoPath], ["draft", r.approvalId, "docs/requirements.md"]);
+  assert.equal(doc.content, r.markdown, "S5-c2-c2: the version keeps its exact text");
   assert.equal(await db.auditEvent.count({ where: { projectId: p.id, action: "requirements.analysed" } }), 1);
   // The row view behind GET /projects/:id/requirements.
   assert.deepEqual(await store.rows(p.id), [

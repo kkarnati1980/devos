@@ -89,6 +89,23 @@ test("AT6 at most one approved requirements doc per project", async () => {
   });
 });
 
+test("S5-c2-c2: a requirements version's text is fixed once written, and is written only while it is a draft", async () => {
+  await withTx(async (c) => {
+    const f = await fixture(c);
+    const ins = "INSERT INTO requirements_doc (project_id, version, repo_path, status, content, updated_at) VALUES ($1, $2, 'docs/requirements.md', 'draft', $3, now()) RETURNING id";
+    const set = "UPDATE requirements_doc SET content = $2 WHERE id = $1";
+    const d = await one(c, ins, [f.project, 1, "v1"]);
+    const old = await one(c, ins, [f.project, 2, null]);
+    for (const text of ["other", null]) await rejects(c, set, [d.id, text], { code: CHECK, message: /has its text already/ });
+    await c.query("UPDATE requirements_doc SET status = 'approved', content = 'v1' WHERE id = $1", [d.id]);
+    await rejects(c, set, [d.id, "other"], { code: CHECK });
+    await c.query(set, [old.id, "late"]);
+    const third = await one(c, ins, [f.project, 3, null]);
+    await c.query("UPDATE requirements_doc SET status = 'superseded' WHERE id = $1", [third.id]);
+    await rejects(c, set, [third.id, "after"], { code: CHECK });
+  });
+});
+
 test("AT6 global vault secret names are unique; per-project names are unique per project", async () => {
   await withTx(async (c) => {
     const f = await fixture(c);
