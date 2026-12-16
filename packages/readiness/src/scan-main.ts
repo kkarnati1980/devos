@@ -4,7 +4,7 @@ import { dependencyScan, migrationScan } from "./change-scan.js";
 import { imageScan } from "./image-scan.js";
 import { ReadinessError } from "./index.js";
 import type { ScanJob } from "./scan-process.js";
-import { floorScan, secretScan } from "./source-scan.js";
+import { floorScan, secretScan, templateTests } from "./source-scan.js";
 
 function scan(job: ScanJob): Promise<unknown> {
   switch (job.scan) {
@@ -12,6 +12,7 @@ function scan(job: ScanJob): Promise<unknown> {
     case "floor": return floorScan(job.src, job.floorCheck);
     case "dependencies": return dependencyScan(job.src, job.tools);
     case "migrations": return migrationScan(job.src, job.since, job.migrationsCheck);
+    case "tests": return templateTests(job.src, job.template, job.checks);
     case "image": return imageScan(job.input, job.tools);
   }
 }

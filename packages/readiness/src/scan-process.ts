@@ -8,8 +8,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DependencyScans, DependencyTools, MigrationScan } from "./change-scan.js";
 import { MAX_IMAGE, type ImageInput, type ImageScans, type ImageTools } from "./image-scan.js";
-import { ReadinessError } from "./index.js";
-import { failed, limited, type FloorScans, type ScanResult, type SourceInput } from "./source-scan.js";
+import { ReadinessError, type StandardCheck } from "./index.js";
+import { failed, limited, type FloorScans, type ScanResult, type SourceInput, type templateTests } from "./source-scan.js";
 
 /** One scan and its inputs, as plain data. */
 export type ScanJob =
@@ -17,13 +17,16 @@ export type ScanJob =
   | { scan: "floor"; src: SourceInput; floorCheck: string }
   | { scan: "dependencies"; src: SourceInput; tools: Omit<DependencyTools, "fetch"> }
   | { scan: "migrations"; src: SourceInput; since: string | null; migrationsCheck: string }
+  | { scan: "tests"; src: SourceInput; template: string; checks: readonly Pick<StandardCheck, "id" | "module" | "how">[] }
   | { scan: "image"; input: ImageInput; tools: Omit<ImageTools, "fetch"> };
-export interface ScanResults { secrets: ScanResult; floor: FloorScans; dependencies: DependencyScans; migrations: MigrationScan; image: ImageScans }
+export interface ScanResults { secrets: ScanResult; floor: FloorScans; dependencies: DependencyScans; migrations: MigrationScan; tests: Awaited<ReturnType<typeof templateTests>>; image: ImageScans }
 export interface ProcessLimits {
   /** Writable memory of each program of the scan, in bytes (default and ceiling `MAX_MEMORY`). */
   memory?: number;
   /** The deadline of the whole scan (default 30 minutes). */
   timeoutMs?: number;
+  /** A program, with its arguments, that starts the scan's command in its place: c2-b takes the network away with it. */
+  within?: readonly string[];
 }
 
 /** Each program of a scan has it for itself, and a scan runs one program at a time beside its own. */
@@ -36,13 +39,14 @@ const PASSED = ["PATH", "DOCKER_HOST", "HTTPS_PROXY", "NO_PROXY", "NODE_USE_ENV_
 const MAIN = fileURLToPath(new URL("./scan-main.js", import.meta.url));
 
 /** Runs one scan. A scan that a limit or the deadline ended gives no result: `scan_failed`, like any scan that did not finish. */
-export async function runScan<J extends ScanJob>(job: J, { memory = MAX_MEMORY, timeoutMs = TIMEOUT_MS }: ProcessLimits = {}): Promise<ScanResults[J["scan"]]> {
+export async function runScan<J extends ScanJob>(job: J, { memory = MAX_MEMORY, timeoutMs = TIMEOUT_MS, within = [] }: ProcessLimits = {}): Promise<ScanResults[J["scan"]]> {
   // The scan's own folder: a scan that is killed cannot tidy up after itself.
   const dir = mkdtempSync(join(tmpdir(), "s6-scan-"));
   try {
     const env = { ...Object.fromEntries(PASSED.filter((n) => process.env[n] !== undefined).map((n) => [n, process.env[n]])), TMPDIR: dir, HOME: dir };
     const said = await new Promise<Buffer>((resolve, reject) => {
-      const [cmd, args] = limited(process.execPath, [MAIN], { memory: Math.min(memory, MAX_MEMORY), file: MAX_IMAGE });
+      const [sh, rest] = limited(process.execPath, [MAIN], { memory: Math.min(memory, MAX_MEMORY), file: MAX_IMAGE });
+      const [cmd, ...args] = [...within, sh, ...rest] as [string, ...string[]];
       // `detached`: the group is the scan and all that it starts, so nothing of it outlives the scan.
       const child = spawn(cmd, args, { env, cwd: dir, detached: true, stdio: ["pipe", "pipe", "ignore"] });
       const end = (): void => { if (child.pid !== undefined) try { process.kill(-child.pid, "SIGKILL"); } catch { /* the group is gone */ } };
