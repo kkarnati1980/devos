@@ -52,7 +52,7 @@ test("AT-c23: a body that is not whole is refused with a fixed code, before the 
     [[], "invalid:body"], [{}, "invalid:body"], [{ instructions: [ADD], more: 1 }, "invalid:body"], [{ instructions: [ADD, DROP, ADD] }, "invalid:body"],
     [{ instructions: [] }, "invalid:instructions"], [{ instructions: [{ ...DROP, level: "lite" }] }, "invalid:instructions"], [{ instructions: [{ ...ADD, level: "max" }] }, "invalid:instructions"], [{ instructions: [{ ...ADD, do: "raise" }] }, "invalid:instructions"],
     [{ instructions: [{ ...DROP, module: "F1" }] }, "invalid:module"], [{ instructions: [ADD, { ...DROP, module: "SM-10" }] }, "invalid:module"], [{ instructions: [null] }, "invalid:module"],
-    [{ instructions: [{ ...ADD, reason: " ​" }] }, "invalid:reason"], [{ instructions: [{ ...ADD, reason: "x".repeat(501) }] }, "invalid:reason"],
+    [{ instructions: [{ ...ADD, reason: " ​" }] }, "invalid:reason"], [{ instructions: [{ ...ADD, reason: "x".repeat(501) }] }, "invalid:reason"], [{ instructions: [{ ...ADD, reason: "a\u0000" }] }, "invalid:reason"], [{ instructions: [{ ...ADD, reason: "a\ud800" }] }, "invalid:reason"],
     [{ instructions: [{ ...ADD, reason: `use sk-${"a".repeat(30)}` }] }, "reason-contains-secret"],
     [{ instructions: [ADD], capUsd: CAP_MIN - 0.01 }, "invalid:capUsd"], [{ instructions: [ADD], capUsd: CAP_MAX + 0.01 }, "invalid:capUsd"], [{ instructions: [ADD], capUsd: 0.555 }, "invalid:capUsd"], [{ instructions: [ADD], capUsd: "1" }, "invalid:capUsd"],
   ]) assert.deepEqual(codeOf(await post(body)), [400, code], JSON.stringify(body));
