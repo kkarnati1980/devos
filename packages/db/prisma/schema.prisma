@@ -1379,7 +1379,7 @@ model RunnerWatchdogState {
 
 /// M3.3-c2-b-2b (docs/modules/M3.3.md, decision 18): what a test printed, redacted and capped. `id` is the sandbox run's.
 model TestOutput {
-  id        String   @id @db.Uuid
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   projectId String   @map("project_id") @db.Uuid
   body      String
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
