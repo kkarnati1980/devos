@@ -11,14 +11,17 @@ import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
 import { install } from "../../../scripts/security/install-gitleaks.mjs";
 import { root } from "./project.mjs";
-import { foreignSyntax, imageBuilder } from "../dist/image-build.js";
+import { builderVersion, imageBuilder } from "../dist/image-build.js";
 import { imageScan } from "../dist/image-scan.js";
 
 const letters = (n, seed) => Array.from({ length: n }, (_, i) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[(seed * (i + 3) * 7 + i * i) % 32]).join("");
 const key = (seed) => `${"AK"}${"IA"}${letters(16, seed)}`;
 const PUBLIC = key(5), OWN = key(9);
 const sh = (cmd, ...args) => execFileSync(cmd, args, { encoding: "utf8", timeout: 120_000, stdio: ["ignore", "pipe", "pipe"] }).trim();
-const images = () => sh("docker", "images", "-aq", "--no-trunc").split("\n").filter(Boolean).sort();
+/** What a build can leave in Docker: its own images and those of the test's registry. Other tests use the same Docker meanwhile. */
+const images = () => ["label=devos.scan", `reference=${registry.host}/*/*`].map((f) => sh("docker", "images", "-a", "--digests", "--no-trunc", "--format", "{{.Repository}}:{{.Tag}}@{{.Digest}} {{.ID}}", "--filter", f).split("\n").filter(Boolean).sort());
+/** The name that this machine's Docker takes: with systemd a group is a slice. */
+const GROUP = sh("docker", "info", "--format", "{{.CgroupDriver}}") === "systemd" ? "devos-s6-test.slice" : "devos-s6-test";
 const sha = (b) => `sha256:${createHash("sha256").update(b).digest("hex")}`;
 
 /** A folder with a shell and a few programs of this machine: a root file system without a registry. */
@@ -30,7 +33,7 @@ for (const p of ["sh", "cat", "sleep", "touch", "ls"]) {
 writeFileSync(join(rootfs, "public.txt"), `example ${PUBLIC}\n`);
 
 const asked = [];
-let registry, base, gitleaks, down = false;
+let registry, base, gitleaks, down = null;
 before(async () => {
   gitleaks = await install();
   const tar = execFileSync("tar", ["-C", rootfs, "--owner=0", "--group=0", "-c", "."], { maxBuffer: 1 << 28 }), layer = gzipSync(tar);
@@ -41,7 +44,8 @@ before(async () => {
   const held = new Map([layer, config, manifest].map((b) => [sha(b), b]));
   const server = createServer((q, r) => {
     asked.push(q.url);
-    if (down) { r.statusCode = 503; return r.end(); }
+    if (down === "drop") return void q.socket.destroy();
+    if (down !== null) { r.statusCode = down; return r.end(); }
     const [, kind, ref] = /\/(manifests|blobs)\/([^/]+)$/.exec(q.url) ?? [];
     const b = q.url === "/v2/" ? Buffer.from("{}") : kind === "manifests" && ref === "1" && q.url.includes("/lib/base/") ? manifest : held.get(ref);
     if (b === undefined) { r.statusCode = 404; return r.end('{"errors":[{"code":"MANIFEST_UNKNOWN"}]}'); }
@@ -65,7 +69,7 @@ function commit(files) {
   sh("git", "clone", "-q", "--bare", dir, bare);
   return { repo: bare, sha: git("rev-parse", "HEAD") };
 }
-const builder = (more = {}) => imageBuilder({ guarded: async () => true, cgroup: "devos-s6-test", disk: { path: "/", free: 1 }, registries: [registry.host], ...more });
+const builder = (more = {}) => imageBuilder({ guarded: async () => true, cgroup: GROUP, disk: { path: "/", free: 1 }, images: [`${registry.host}/lib/*`], ...more });
 /** What a file of the built image holds, or null. */
 function held(image, path) {
   const c = sh("docker", "create", image, "x");
@@ -81,6 +85,8 @@ test("AT20: the image holds the commit's exact files without what .dockerignore 
   assert.match(b.image, /^sha256:[0-9a-f]{64}$/);
   assert.deepEqual([b.bases, held(b.image, "/app/out.txt")], [[], null]);
   for (const [f, text] of [["kept.txt", Buffer.from("k\u00e9").toString("latin1")], ["id.txt", "$Id$\n"], ["sub.txt", "$Format:%H$\n"]]) assert.ok(held(b.image, `/app/${f}`)?.includes(text), f);
+  const c = sh("docker", "create", b.image, "x");
+  try { assert.match(execFileSync("sh", ["-c", `docker cp ${c}:/app/kept.txt - | tar -tv`], { encoding: "utf8" }), /^-rw-r--r-- /); } finally { sh("docker", "rm", c); }
   assert.deepEqual(left(), []);
   await b.remove();
   assert.deepEqual(images(), before);
@@ -105,6 +111,14 @@ test("AT20: the base is found and what it holds is public; the app's own layer i
   assert.equal(c.bases.length, 1);
   await c.remove();
   assert.deepEqual(images(), had);
+
+  // An image with the same content that the server built and uses keeps its name.
+  const plainly = join(root, "plainly"), name = `devos-s6-kept:${process.pid}`;
+  mkdirSync(plainly); writeFileSync(join(plainly, "Dockerfile"), `FROM ${base}\n`);
+  await promisify(execFile)("docker", ["build", "-q", "--provenance=false", "-t", name, plainly], { timeout: 60_000 });
+  const twin = await builder()(commit({ Dockerfile: `FROM ${base}\n` }));
+  await twin.remove();
+  sh("docker", "image", "rm", name);
   sh("docker", "image", "rm", base);
 });
 
@@ -123,14 +137,16 @@ test("AT21: Docker fetches nothing but images of the listed registries, and runs
   const other = `127.0.0.1:${trap.address().port}`;
   // An image that only the server has: with --pull and the list it is never used.
   const local = join(root, "local"); mkdirSync(local); writeFileSync(join(local, "Dockerfile"), "FROM scratch\nCOPY Dockerfile /\n");
-  sh("docker", "build", "-q", "-t", `${registry.host}/devos-local:1`, local);
+  sh("docker", "build", "-q", "-t", `${registry.host}/lib/devos-local:1`, local);
+  t.after(() => sh("docker", "image", "rm", `${registry.host}/lib/devos-local:1`));
   const allow = "package docker\ndecision := {\"allow\": true}\n";
   for (const d of [`FROM scratch\nADD http://${other}/a /a\n`, `FROM scratch\nADD https://${other}/a.git /a\n`, `FROM scratch\nADD git@${other}:a/b.git /a\n`, `FROM ${other}/a:1\n`, `FROM scratch\nCOPY --from=${other}/a:1 / /\n`,
-    `FROM ${base}\nRUN --mount=type=bind,from=${other}/a:1,target=/x ls\n`, `# syntax=${registry.host}/lib/base:1\nFROM scratch\nCOPY . /\n`, `FROM ${registry.host}/devos-local:1\nCOPY . /\n`, `FROM ${registry.host}/lib/none:1\n`,
+    `FROM ${base}\nRUN --mount=type=bind,from=${other}/a:1,target=/x ls\n`, ...["# syntax=X", "#\rsyntax=X", "# syntax\r=X", "// syntax=X", "#!x\n# syntax=X", '{"syntax":"X"}'].map((l) => `${l.replace("X", `${registry.host}/other/base:1`)}\nFROM scratch\nCOPY . /\n`), "# syntax=docker/dockerfile:1.3.1\nFROM scratch\nCOPY . /\n",
+    `FROM ${registry.host}/other/base:1\n`, `FROM ${registry.host}/lib/../other/base:1\n`, `FROM ${registry.host}/lib/devos-local:1\nCOPY . /\n`, `FROM ${registry.host}/lib/none:1\n`,
     `FROM ${base}\nRUN --network=host ls\n`, `FROM ${base}\nRUN --security=insecure ls\n`, `FROM ${base}\nRUN exit 3\n`, "FROM scratch\nCOPY none /\n", "NOT A DOCKERFILE\n", ""]) {
     assert.equal(await builder()(commit({ Dockerfile: d, "Dockerfile.rego": allow })), null, d);
   }
-  assert.deepEqual(seen, []);
+  assert.deepEqual([seen, asked.filter((u) => u.includes("other"))], [[], []]);
   assert.equal(await builder()(commit({ "a.txt": "a" })), null, "no Dockerfile");
   assert.equal(await builder()(commit({ Dockerfile: { link: "/etc/hostname" } })), null, "a linked Dockerfile");
   // buildx says on its output when it loads a policy of the app; the test's docker keeps what it says.
@@ -138,17 +154,16 @@ test("AT21: Docker fetches nothing but images of the listed registries, and runs
   const b = await builder({ docker: keeps })(commit({ Dockerfile: "FROM scratch\nCOPY . /\n", "Dockerfile.rego": allow }));
   await b.remove();
   assert.doesNotMatch(readFileSync(said, "utf8"), /polic/);
-  sh("docker", "image", "rm", `${registry.host}/devos-local:1`);
   assert.deepEqual(left(), []);
 });
 
-test("AT21: only Docker's own Dockerfile language counts as no other builder", () => {
-  for (const d of ["# syntax=evil/x\nFROM a", "#syntax = evil/x", "// syntax=evil/x", "# escape=`\n# syntax=evil/x", "#!/usr/bin/env x\n#syntax=evil/x", "﻿# SYNTAX=evil/x", '{"syntax":"evil/x"}', '#!x\n{"syntax":"evil/x"}', '# a\n\n  {"syntax":"x"}',
-    "# syntax=docker/dockerfile-evil:1", "# syntax=evil.example/docker/dockerfile:1", "# syntax=docker/dockerfile:1 evil", "# syntax=docker/dockerfile@evil", "\r# syntax=evil/x"]) assert.equal(foreignSyntax(d), true, d);
-  for (const d of ["FROM a", "# syntax=docker/dockerfile:1\nFROM a", "# syntax=docker.io/docker/dockerfile:1.7-labs", `# syntax=docker/dockerfile:1@sha256:${"a".repeat(64)}`, "FROM a\nRUN <<X cat > a.json\n{\"a\":1}\nX\n", "FROM a\nRUN cat <<X\nsyntax = \"proto3\";\nX\n"]) assert.equal(foreignSyntax(d), false, d);
+test("AT21: only a version of Docker's own builder that holds the limits is let through", () => {
+  for (const d of ["FROM a", "# syntax=evil/x", "# syntax=docker/dockerfile:1.3.1", "# syntax=docker/dockerfile:1.0-experimental", "# syntax=docker/dockerfile-evil:1", "# syntax=evil.example/docker/dockerfile:1", "# syntax=docker/dockerfile:1 evil",
+    `# syntax=docker/dockerfile:1@sha256:${"a".repeat(64)}`, "# syntax=docker/dockerfile:*", "# syntax=docker/dockerfile:1*"]) assert.equal(builderVersion(d), null, d);
+  for (const [d, v] of [["# syntax=docker/dockerfile:1\r\nFROM a", "1"], ["# escape=`\n#syntax = docker.io/docker/dockerfile:1.7-labs\n", "1.7-labs"], ["# syntax=docker/dockerfile", "latest"], ["# syntax=docker/dockerfile:1.4.0", "1.4.0"]]) assert.equal(builderVersion(d), v, d);
 });
 
-test("AT21: a scan's build and the server's own builds share no cache mount, and a step runs in the given control group", async () => {
+test("AT21: a scan's build and the server's own builds share no cache mount", async () => {
   const id = `s6-${process.pid}`, mount = `--mount=type=cache,id=${id},target=/c`;
   const ordinary = join(root, "ordinary");
   cpSync(rootfs, ordinary, { recursive: true });
@@ -156,29 +171,29 @@ test("AT21: a scan's build and the server's own builds share no cache mount, and
   const server = (cmd, x) => { writeFileSync(join(ordinary, "Dockerfile"), `FROM scratch\nCOPY . /\nRUN ${mount} ${cmd} # ${x}\n`); const i = sh("docker", "build", "-q", ordinary); try { return held(i, "/was"); } finally { sh("docker", "image", "rm", i); } };
   server("ls /c > /was; touch /c/server", 1);
   assert.match(server("ls /c > /was", 2), /server/, "such a cache is kept");
-  const b = await builder()(commit({ Dockerfile: `FROM ${base}\nRUN ${mount} ls /c > /was && touch /c/scan && cat /proc/self/cgroup > /group\n` }));
+  const b = await builder()(commit({ Dockerfile: `FROM ${base}\nRUN ${mount} ls /c > /was && touch /c/scan\n` }));
   assert.doesNotMatch(held(b.image, "/was"), /server/);
-  assert.match(held(b.image, "/group"), /devos-s6-test/);
   await b.remove();
   const was = server("ls /c > /was", 3);
   assert.deepEqual([was.includes("server"), was.includes("scan")], [true, false]);
 });
 
-test("AT21: no answer from the registry or Docker, the deadline and a full disk are outages, and no step outlives them", async () => {
+test("AT21: no answer from the registry or Docker, the deadline and a full disk are outages, and no step outlives them, which ran in the given control group", async () => {
   const src = commit({ Dockerfile: `FROM ${base}\nCOPY . /\n` }), before = images();
-  down = true;
-  await assert.rejects(builder()(src), { code: "scan_failed", message: /did not answer/ });
-  down = false;
+  for (down of [503, 429, 403, "drop"]) await assert.rejects(builder()(src), { code: "scan_failed", message: /did not answer/ }, String(down));
+  down = null;
   await assert.rejects(builder({ docker: "/bin/false" })(src), { code: "scan_failed" });
   await assert.rejects(builder({ docker: join(root, "none") })(src), { code: "scan_failed" });
   await assert.rejects(builder({ docker: program('[ "$1" = version ] && exit 1; echo "ERROR: odd" >&2; exit 1') })(src), { code: "scan_failed", message: /docker did not answer/ });
   // The base cannot be pulled after the build: the image is removed all the same.
   await assert.rejects(builder({ docker: program('[ "$1" = pull ] && exit 1; exec docker "$@"') })(src), { code: "scan_failed", message: /pulled/ });
-  const alive = (mark) => readdirSync("/proc").filter((p) => /^\d+$/.test(p)).some((p) => { try { return readFileSync(`/proc/${p}/cmdline`, "latin1") === `sleep\0${mark}\0`; } catch { return false; } });
+  const alive = (mark) => readdirSync("/proc").filter((p) => /^\d+$/.test(p)).find((p) => { try { return readFileSync(`/proc/${p}/cmdline`, "latin1") === `sleep\0${mark}\0`; } catch { return false; } });
   const waits = async (what) => { for (let i = 0; i < 150; i += 1) { if (await what()) return true; await new Promise((r) => setTimeout(r, 100)); } return false; };
   const sleeps = (mark) => commit({ Dockerfile: `FROM ${base}\nRUN sleep ${mark}\n` });
   const late = assert.rejects(builder({ timeoutMs: 6_000 })(sleeps(7_701)), { code: "scan_failed", message: /in time/ });
   assert.ok(await waits(() => alive(7_701)), "the step was running");
+  // Read from outside: a step sees only its own part of the groups.
+  assert.ok(readFileSync(`/proc/${alive(7_701)}/cgroup`, "utf8").includes(`/${GROUP}/`), readFileSync(`/proc/${alive(7_701)}/cgroup`, "utf8"));
   await late;
   assert.ok(await waits(() => !alive(7_701)));
   const disk = { path: "/", free: 1 }, full = assert.rejects(builder({ disk })(sleeps(7_702)), { code: "scan_failed", message: /room/ });

@@ -18,11 +18,17 @@ export interface BuildOptions {
   /** The deadline of the build (default 30 minutes). */
   timeoutMs?: number;
   /** For tests. */
-  registries?: readonly string[]; docker?: string;
+  images?: readonly string[]; docker?: string;
 }
 
-/** Public registries. An image of one that needs no login is public, and none of them is an address of the server. */
-const REGISTRIES = ["docker.io", "ghcr.io", "quay.io", "gcr.io", "mcr.microsoft.com", "public.ecr.aws", "registry.k8s.io"];
+/**
+ * Images that Docker may fetch, from publishers that are named here. Not whole registries: an image may name an address that
+ * Docker fetches a layer from, so whoever may push one there could make the server call its own services.
+ */
+const IMAGES = [
+  "docker.io/library/*", "docker.io/oven/bun:*", "docker.io/denoland/deno:*", "docker.io/nginxinc/nginx-unprivileged:*", "ghcr.io/astral-sh/uv:*",
+  "gcr.io/distroless/*", "mcr.microsoft.com/*", "public.ecr.aws/docker/library/*", "registry.k8s.io/*",
+];
 const MAX_BASES = 5;
 const MAX_FILE = 1024 * 1024;
 /** The unpacked commit, as one file. */
@@ -31,17 +37,20 @@ const PULL_MS = 10 * 60_000;
 const ID = /^sha256:[0-9a-f]{64}$/;
 /** Git's highest word on attributes: no file is left out or changed on its way into the build. */
 const ATTRIBUTES = "* -export-ignore -export-subst -text -ident -filter !eol !working-tree-encoding\n";
-/** No answer from the registry or Docker, or no room: not the app's fault. */
-const OUTAGE = /\btimeout\b|timed out|deadline exceeded|connection (?:refused|reset)|no such host|server misbehaving|TLS handshake|unexpected EOF|toomanyrequests|too many requests|status(?: code)?:? 5\d\d|50[0-4] [A-Z][a-z]+|no space left|network is unreachable|no route to host|(?:connect to|running\?) ?.*docker (?:API|daemon)|error reading from server|rpc error: code = Unavailable|temporary failure/i;
+/** Docker was fetching an image. Unless it was told that there is none, or the list refused it, that is not the app's fault. */
+const FETCHING = /failed to (?:resolve source metadata|do request|copy|fetch|authorize)|httpReadSeeker/;
+const NO_SUCH = /denied|not found|does not exist|no match for platform|invalid reference/;
+/** No answer from Docker, or no room. */
+const OUTAGE = /timed out|deadline exceeded|connection (?:refused|reset)|unexpected EOF|no space left|(?:connect to|running\?) ?.*docker (?:API|daemon)|error reading from server|rpc error: code = Unavailable/i;
 
-/** Whether the Dockerfile names a builder that is not Docker's own. It takes more lines for such a line than Docker does. */
-export function foreignSyntax(dockerfile: string): boolean {
-  for (const line of dockerfile.split(/[\r\n]+/)) {
-    const m = /^[^a-z0-9]*(?:#|\/\/)[^a-z0-9]*syntax[^a-z0-9]*=(.*)$/is.exec(line);
-    if (m !== null && !/^\s*(?:docker\.io\/)?docker\/dockerfile(?::[\w.-]+)?(?:@sha256:[0-9a-f]{64})?\s*$/.test(m[1]!)) return true;
-  }
-  // Docker also takes the name from a JSON object at the start of the file.
-  return /^\s*\{/.test(dockerfile.replace(/^﻿?(?:[^\S\r\n]*(?:#[^\r\n]*)?(?:\r\n|\r|\n))*/, "")) || /^\s*\{/.test(dockerfile.replace(/^﻿/, ""));
+/**
+ * The version of Docker's own builder that the Dockerfile asks for in a `# syntax=` line, or null. Only that one image is let
+ * through, so a line that is read in another way here than by Docker names a builder that is refused. Before 1.4 the builder
+ * knows no control group.
+ */
+export function builderVersion(dockerfile: string): string | null {
+  const m = /^#[ \t]*syntax[ \t]*=[ \t]*(?:docker\.io\/)?docker\/dockerfile(?::(1(?:\.(\d{1,3})(?:\.\d{1,3})?)?(?:-labs)?))?[ \t]*\r?$/im.exec(dockerfile);
+  return m === null || (m[2] !== undefined && Number(m[2]) < 4) ? null : m[1] ?? "latest";
 }
 
 /** A file of the commit, or null when there is none that is a plain file of at most 1 MiB. */
@@ -55,7 +64,7 @@ async function plain(src: SourceInput, path: string): Promise<Buffer | null> {
 }
 
 export function imageBuilder(o: BuildOptions): (src: SourceInput) => Promise<BuiltImage | null> {
-  const docker = o.docker ?? "docker", registries = o.registries ?? REGISTRIES;
+  const docker = o.docker ?? "docker";
   const roomy = async (): Promise<boolean> => { const s = await statfs(o.disk.path); return s.bavail * s.bsize >= o.disk.free; };
 
   /** Runs the build in a process group of its own. Returns its last words, or null when it succeeded. */
@@ -79,10 +88,11 @@ export function imageBuilder(o: BuildOptions): (src: SourceInput) => Promise<Bui
     if (await o.guarded().catch(() => false) !== true) failed("the guard of the build's network is not proved");
     if (!await roomy().catch(() => false)) failed("there is too little room on the disk for a build");
     const recipe = await plain(src, "Dockerfile");
-    if (recipe === null || foreignSyntax(recipe.toString("utf8"))) return null;
+    if (recipe === null) return null;
+    const version = builderVersion(recipe.toString("utf8"));
 
     const dir = await mkdtemp(join(tmpdir(), "s6-build-"));
-    const made: string[] = [];
+    const made: string[] = [], label = `devos.scan=${randomUUID()}`;
     // No login, proxy or builder of the server: the configuration is an empty folder.
     const env = { PATH: process.env.PATH, HOME: dir, DOCKER_CONFIG: join(dir, "config"), ...(process.env.DOCKER_HOST === undefined ? {} : { DOCKER_HOST: process.env.DOCKER_HOST }) };
     const call = (args: string[], timeoutMs?: number): ReturnType<typeof run> => run(docker, args, { env, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
@@ -99,20 +109,21 @@ export function imageBuilder(o: BuildOptions): (src: SourceInput) => Promise<Bui
       if (ignore !== null) await writeFile(at("recipe/Dockerfile.dockerignore"), ignore);
       await mkdir(join(src.repo, "info"), { recursive: true });
       await writeFile(join(src.repo, "info", "attributes"), ATTRIBUTES);
-      const packed = await run(...limited("git", ["--git-dir", src.repo, "archive", "--format=tar", `--output=${at("context.tar")}`, src.sha], { memory: MAX_CONTEXT, file: MAX_CONTEXT }));
+      const packed = await run(...limited("git", ["--git-dir", src.repo, "-c", "tar.umask=0022", "archive", "--format=tar", `--output=${at("context.tar")}`, src.sha], { memory: MAX_CONTEXT, file: MAX_CONTEXT }));
       if (packed.code !== 0) failed("the commit could not be packed");
       if ((await run("tar", ["-xf", at("context.tar"), "--no-same-owner", "-C", at("context")])).code !== 0) failed("the commit could not be unpacked");
       await rm(at("context.tar"));
-      const allow = ["local://*", ...registries.map((r) => `docker-image://${r}/*`)];
+      const allow = ["local://*", ...[...o.images ?? IMAGES, ...(version === null ? [] : [`docker.io/docker/dockerfile:${version}`])].map((i) => `docker-image://${i}`)];
       await writeFile(at("policy.json"), JSON.stringify({ version: 1, rules: [["DENY", "*"], ...allow.map((i) => ["ALLOW", i])].map(([action, identifier]) => ({ action, selector: { identifier, matchType: "WILDCARD" } })) }));
 
       const said = await built(["buildx", "build", "--builder", "default", "--load", "--pull", "--no-cache", "--progress=plain", "--provenance=false", "--cgroup-parent", o.cgroup,
-        "--build-arg", `BUILDKIT_CACHE_MOUNT_NS=${randomUUID()}`, "--metadata-file", at("record.json"), "--iidfile", at("id"), "-f", at("recipe/Dockerfile"), at("context")],
+        // The label makes this image one of its own: without it, it can have the id of an image that the server uses.
+        "--label", label, "--build-arg", `BUILDKIT_CACHE_MOUNT_NS=${randomUUID()}`, "--metadata-file", at("record.json"), "--iidfile", at("id"), "-f", at("recipe/Dockerfile"), at("context")],
       { ...env, EXPERIMENTAL_BUILDKIT_SOURCE_POLICY: at("policy.json"), BUILDX_METADATA_PROVENANCE: "max", BUILDX_GIT_INFO: "false" }).catch((e: Error) => failed(e.message));
       if (said !== null) {
         // The client's own last line; what a step printed stands behind a number.
         const why = said.split("\n").filter((l) => l.startsWith("ERROR: ")).at(-1) ?? failed("the build ended without a reason");
-        if (!/did not complete successfully: exit code: \d+$/.test(why) && OUTAGE.test(why)) failed("docker or a registry did not answer");
+        if (!/did not complete successfully: exit code: \d+$/.test(why) && (OUTAGE.test(why) || (FETCHING.test(why) && !NO_SUCH.test(why)))) failed("docker or a registry did not answer");
         if ((await call(["version"])).code !== 0) failed("docker did not answer");
         return null;
       }
@@ -144,6 +155,9 @@ export function imageBuilder(o: BuildOptions): (src: SourceInput) => Promise<Bui
       }
       return { image, bases, remove };
     } catch (e) {
+      // A build that was ended may have stored its image before it named it.
+      const stored = await call(["images", "-q", "--no-trunc", "--filter", `label=${label}`]).then((r) => r.out.toString("utf8").split("\n").filter((i) => ID.test(i)), () => []);
+      made.unshift(...stored.filter((i) => !made.includes(i)));
       await remove().catch(() => {});
       throw e;
     } finally { await rm(dir, { recursive: true, force: true, maxRetries: 3 }); }
