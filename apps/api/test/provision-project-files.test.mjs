@@ -89,10 +89,12 @@ test("rule 23: the standard's files are the index and every module of the catalo
     assert.throws(() => readStandardFiles(root), "nothing there");
     mkdirSync(join(dir, "docs/standards/modules"), { recursive: true });
     const put = (f, t = "x\n") => writeFileSync(join(dir, "docs/standards", f), t);
-    put("index.md"); put("modules/F1.md"); put("modules/F2.md"); put("modules/F3.md");
-    assert.throws(() => readStandardFiles(root), /standard-files-incomplete/, "only the floor");
-    put("modules/SM-01.md"); put("modules/notes.txt");
-    assert.equal(Object.keys(readStandardFiles(root)).length, 5);
+    put("index.md");
+    assert.throws(() => readStandardFiles(root), /standard-index-unreadable/);
+    put("index.md", "| ID | Module |\n|---|---|\n| F1 | a |\n| SM-01 | b |\n"); put("modules/F1.md"); put("modules/SM-02.md");
+    assert.throws(() => readStandardFiles(root), /ENOENT.*SM-01\.md/, "a module of the index is missing");
+    put("modules/SM-01.md");
+    assert.deepEqual(Object.keys(readStandardFiles(root)), ["docs/standards/index.md", "docs/standards/modules/F1.md", "docs/standards/modules/SM-01.md"]);
     put("modules/SM-01.md", "");
     assert.throws(() => readStandardFiles(root), /standard-file-empty/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
