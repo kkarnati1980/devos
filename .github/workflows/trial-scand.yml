@@ -1,0 +1,71 @@
+name: trial-scand
+on:
+  push:
+    branches: ["wip/ci-trial-s6c2b3b*"]
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: install twice, for real
+        run: |
+          set -eux
+          docker info --format '{{.CgroupDriver}} {{.CgroupVersion}} {{.ServerVersion}}'
+          sudo git config --system --add safe.directory "$PWD"
+          sudo mkdir -p /root/.devos/review/keys && sudo chmod 700 /root/.devos/review /root/.devos/review/keys
+          sudo bash scripts/server/install-scand.sh && exit 9 || true   # no token yet
+          test ! -e /etc/systemd/system/devos-scand.service
+          printf 'ghs_%s' "$(head -c 60 /dev/zero | tr '\0' a)" | sudo install -m 600 /dev/stdin /root/.devos/review/keys/github
+          sudo bash scripts/server/install-scand.sh
+          sleep 2
+          sudo bash scripts/server/install-scand.sh
+          sudo ls -la /opt/devos-scan /opt/devos-scan/builds /var/lib/devos-scan /var/lib/devos-scan-api/socket
+          systemctl is-active devos-scand devosscan.slice; systemctl is-enabled devos-scand
+          test "$(sudo ls /opt/devos-scan/builds | wc -l)" = 1
+      - name: the proofs hold inside the unit's own limits
+        run: |
+          set -eux
+          sudo iptables -V
+          cat > /tmp/proof.mjs <<'P'
+          import { bridgeGuarded, groupLimited } from "/opt/devos-scan/current/app/dist/host-proof.js";
+          import { stepInSlice } from "/opt/devos-scan/current/app/dist/install.js";
+          import { readFileSync } from "node:fs";
+          const image = readFileSync("/opt/devos-scan/current/base-image", "utf8").trim();
+          console.log(JSON.stringify({ guarded: await bridgeGuarded().catch(String), limited: await groupLimited().catch(String), step: await stepInSlice(image) }));
+          P
+          sudo cp /tmp/proof.mjs /opt/devos-scan/proof.mjs
+          props=$(sed -n '/^\[Service\]/,/^\[Install\]/p' scripts/server/scand/devos-scand.service | grep -E '^(Environment|NoNewPrivileges|CapabilityBoundingSet|Protect[A-Za-z]*|ReadWritePaths|PrivateTmp|MemoryMax|TasksMax)=')
+          args=(); while IFS= read -r l; do args+=(-p "$l"); done <<< "$props"
+          run() { sudo systemd-run --wait --pipe --quiet "${args[@]}" -p ReadWritePaths=/var/lib/devos-scan /opt/devos-scan/current/bin/node /opt/devos-scan/proof.mjs; }
+          run | tee /tmp/before; grep -q '"guarded":false,"limited":true,"step":true' /tmp/before
+          # DEVOS-130's rules, as packages/readiness/test/start.test.mjs holds them.
+          F=DEVOS-ISO-FWD; I=DEVOS-ISO-IN; N=172.17.0.0/16
+          sudo iptables -N $F; sudo iptables -N $I
+          sudo iptables -A $F -s $N -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+          sudo iptables -A $F -s $N -d $N -j RETURN
+          for c in 100.64.0.0/10 169.254.0.0/16 127.0.0.0/8 0.0.0.0/8 224.0.0.0/4 240.0.0.0/4; do sudo iptables -A $F -s $N -d $c -j DROP; done
+          for p in udp tcp; do sudo iptables -A $F -s $N -p $p --dport 53 -j RETURN; done
+          for c in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do sudo iptables -A $F -s $N -d $c -j DROP; done
+          sudo iptables -A $I -s $N -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+          for p in udp tcp; do sudo iptables -A $I -s $N -d 172.17.0.1 -p $p --dport 53 -j ACCEPT; done
+          sudo iptables -A $I -s $N -j DROP
+          sudo iptables -I FORWARD 1 -j $F; sudo iptables -I INPUT 1 -j $I
+          run | tee /tmp/after; grep -q '"guarded":true,"limited":true,"step":true' /tmp/after
+      - name: a stop and a crash end what the service started
+        run: |
+          set -eux
+          pid=$(systemctl show -p MainPID --value devos-scand)
+          tr '\0' ' ' < /proc/$pid/cmdline || sudo cat /proc/$pid/cmdline | tr '\0' ' '
+          cg=$(systemctl show -p ControlGroup --value devos-scand)
+          sudo sh -c "setsid sleep 4711 & echo \$! > /sys/fs/cgroup$cg/cgroup.procs"
+          pgrep -f 'sleep 4711'
+          sudo kill -9 "$pid"; sleep 3
+          if pgrep -f 'sleep 4711'; then exit 1; fi
+          sleep 12; systemctl is-active devos-scand
+      - name: logs
+        if: always()
+        run: |
+          sudo journalctl -u devos-scand --no-pager | tail -40
+          sudo systemctl status devos-scand devosscan.slice --no-pager || true
+          docker system df; docker buildx inspect default | tail -30
