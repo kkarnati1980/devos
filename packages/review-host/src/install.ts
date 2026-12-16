@@ -28,7 +28,6 @@ export class InstallError extends Error {
 export const BUILD_ID = /^[0-9a-f]{12}-[0-9]{10}$/;
 export const UNIT = "devos-reviewd.service";
 const MODEL_USER = "devos-reviewer";
-const SOCKET_GROUP = "devos-review";
 const PROFILE = "devos-review-codex";
 const STEP_MS = 60_000;
 const SECRETS = ["openai", "anthropic", "github"] as const;
@@ -50,8 +49,8 @@ async function place(file: string, text: string, mode: number): Promise<void> {
   await rename(tmp, file);
 }
 
-/** Installs the build and returns the socket group's id, which the API's worker joins. Any failure is an `InstallError`. */
-export async function installReviewd(o: InstallOptions): Promise<{ socketGid: number }> {
+/** Installs the build. Any failure is an `InstallError`. */
+export async function installReviewd(o: InstallOptions): Promise<void> {
   if (!BUILD_ID.test(o.id)) throw new InstallError("build");
   const at = (p: string): string => join(o.host ?? "/", p);
   const run = o.run ?? hostRun;
@@ -117,14 +116,13 @@ export async function installReviewd(o: InstallOptions): Promise<{ socketGid: nu
 
   try {
     const before = await step("links", async () => { await target("current"); return target("proved"); });
-    const socketGid = await step("prepare", prepare);
+    await step("prepare", prepare);
     try { await activate(o.id); } catch (e) {
       const reason = e instanceof InstallError ? e.reason : "switch";
       throw new InstallError(reason, await back(before));
     }
     // The order matters: a host boots the service only once a proved build is recorded.
     await step("record", async () => { await point("proved", o.id); await run(["systemctl", "enable", UNIT], STEP_MS); }).catch(() => { throw new InstallError("record", "unknown"); });
-    return { socketGid };
   } finally { await prune(); }
 
   /** The build's AppArmor profile, loaded now and kept for the next boot. A host without AppArmor needs none: the proof at the start has the last word. */
@@ -147,19 +145,17 @@ export async function installReviewd(o: InstallOptions): Promise<{ socketGid: nu
   }
 
   /** Everything the new build needs, made beside what runs. */
-  async function prepare(): Promise<number> {
+  async function prepare(): Promise<void> {
     for (const f of ["/usr/sbin/nft", "/usr/bin/flock", "/usr/bin/git"]) await step(`missing-${basename(f)}`, () => lstat(at(f)));
     // Read as the service reads them, and nothing else is done with them.
     for (const k of SECRETS) await step(`key-${k}`, async () => { if ((await readSecret(join(root, "keys", k))).trim() === "") throw new Error("empty"); });
 
     const exists = async (db: string, name: string): Promise<boolean> => (await run(["getent", db], STEP_MS)).split("\n").some((l) => l.startsWith(`${name}:`));
     const account = await step("accounts", async () => {
-      if (!(await exists("group", SOCKET_GROUP))) await run(["groupadd", "--system", SOCKET_GROUP], STEP_MS);
       if (!(await exists("passwd", MODEL_USER))) await run(["useradd", "--system", "--user-group", "--no-create-home", "--home-dir", "/nonexistent", "--shell", "/usr/sbin/nologin", MODEL_USER], STEP_MS);
       const user = /^[^:]+:[^:]*:(\d+):(\d+):/.exec(await run(["getent", "passwd", MODEL_USER], STEP_MS));
-      const group = /^[^:]+:[^:]*:(\d+):/.exec(await run(["getent", "group", SOCKET_GROUP], STEP_MS));
-      if (!user || !group) throw new Error("accounts");
-      return { uid: Number(user[1]), gid: Number(user[2]), socketGid: Number(group[1]) };
+      if (!user) throw new Error("accounts");
+      return { uid: Number(user[1]), gid: Number(user[2]) };
     });
 
     await step("codex", async () => {
@@ -171,7 +167,7 @@ export async function installReviewd(o: InstallOptions): Promise<{ socketGid: nu
       const s = JSON.parse(await readFile(join(build, "settings.json"), "utf8")) as { concurrency: unknown; codex: object; opus: object; github: object };
       const keys = "/root/.devos/review/keys";
       const text = `${JSON.stringify({
-        socket: "/run/devos-review/review.sock", root: "/var/lib/devos-review", concurrency: s.concurrency,
+        socket: "/var/lib/devos-review-api/socket/review.sock", root: "/var/lib/devos-review", concurrency: s.concurrency,
         codex: { ...s.codex, bin: `/opt/devos-review/${o.id}/bin/codex`, uid: account.uid, gid: account.gid, keyFile: `${keys}/openai` },
         opus: { ...s.opus, keyFile: `${keys}/anthropic` }, github: { ...s.github, tokenFile: `${keys}/github` },
       }, null, 2)}\n`;
@@ -180,6 +176,5 @@ export async function installReviewd(o: InstallOptions): Promise<{ socketGid: nu
     });
     await mkdir(join(root, "lock"), { recursive: true, mode: 0o700 });
     await step("apparmor", () => profile(o.id));
-    return account.socketGid;
   }
 }

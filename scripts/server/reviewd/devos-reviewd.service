@@ -9,9 +9,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-# Root, because it starts the model as another user and gives that user its home. The group is the socket's: the API's worker
-# is the only other member.
-Group=devos-review
+# Root, because it starts the model as another user and gives that user its home.
 # The packet filter needs a right the service itself does not get, so only this command has it (`+`).
 ExecStartPre=+/usr/sbin/nft -f /root/.devos/review/current/unit/devos-reviewer.nft
 # One instance: a second one would sweep away the checkouts of the first. `--no-fork` keeps node as the main process.
@@ -22,12 +20,10 @@ RestartSec=10
 KillMode=control-group
 TimeoutStopSec=20
 
-# The socket's directory, and the checkouts' (the service gives it to the model's group at its start).
-RuntimeDirectory=devos-review
-RuntimeDirectoryMode=2750
-# Kept over a restart, so a container that mounts it still sees the new socket.
-RuntimeDirectoryPreserve=restart
-StateDirectory=devos-review
+# The checkouts' directory (the service gives it to the model's group at its start), and the parent of the socket's. Both are
+# on disk and stay over a stop, an upgrade and a reboot, so a container that mounts the socket's directory always sees the
+# running service's socket. Nobody but root enters the second one: the model's user never reaches the service.
+StateDirectory=devos-review devos-review-api
 StateDirectoryMode=0750
 # The model's user reads the checkout; its parent directory decides who else can.
 UMask=0022

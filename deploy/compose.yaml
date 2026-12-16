@@ -108,6 +108,9 @@ services:
       DEVOS_LINEAR_SYNC: ${DEVOS_LINEAR_SYNC:-}
       DEVOS_LINEAR_TEAM_KEY: ${DEVOS_LINEAR_TEAM_KEY:-}
       DEVOS_LINEAR_SYNC_PROJECTS: ${DEVOS_LINEAR_SYNC_PROJECTS:-}
+      # M3.4-c3-c-2a (DEVOS-20): the host review service's socket. It turns on work that costs money, so it is off by
+      # default: unset or `off` is off; on is /run/devos-review/review.sock, once the service is installed. Not a secret.
+      DEVOS_REVIEW_SOCKET: ${DEVOS_REVIEW_SOCKET:-}
     ports:
       # M1.2 deploy requirement: published on the host directly (no proxy), so the tailnet peer
       # address reaches the whois identity check.
@@ -120,6 +123,13 @@ services:
         target: /var/run/tailscale/tailscaled.sock
         read_only: true
         bind: { create_host_path: false }
+      # M3.4-c3-c-2a: the directory, not the socket, so the mount follows a service that was stopped, upgraded or booted
+      # later. Docker may make it, so a deploy never depends on the service being installed; the service takes it over.
+      - type: bind
+        source: /var/lib/devos-review-api/socket
+        target: /run/devos-review
+        read_only: true
+        bind: { create_host_path: true }
       - type: bind
         source: ${DEVOS_TLS_DIR:-/root/.devos/tls}
         target: /certs
