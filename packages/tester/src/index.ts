@@ -10,4 +10,5 @@ export * from "./run-plan.js";
 export * from "./launcher-sandbox.js";
 export * from "./run-folders.js";
 export * from "./output-store.js";
+export * from "./jobs.js";
 export { COMMAND_FILE, INSTALL_REFUSED, INSTALL_UNKNOWN, OUTPUT_FILE, REPO_DIR } from "./entry.js";
