@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import dns from "node:dns/promises";
 import type { ClientRequest, IncomingMessage } from "node:http";
 import https from "node:https";
-import { NotStarted, readRulingsText, reviewGuidelinesSection, type ReviewUsage, type RunOptions, type TieBreakRequest } from "@devos/review";
+import { MAX_INPUT, NotStarted, readRulingsText, reviewGuidelinesSection, type ReviewUsage, type RunOptions, type TieBreakRequest } from "@devos/review";
 import { MODEL_HOST, resolveModelHost } from "@devos/sandbox";
 import type { ReviewedCommit } from "./commit.js";
 import { holdsKey, isKey, noModelRan, orStop } from "./keys.js";
@@ -27,6 +27,8 @@ export function tieBreakPrompt(req: Sides, c: Pick<ReviewedCommit, "contract" | 
   let section = "";
   try { section = reviewGuidelinesSection(guidelines); } catch { /* refused below */ }
   if (section !== guidelines || section === "") throw new NotStarted("prompt_refused");
+  // The review prompt's own limits: a commit too big to be reviewed is too big to be ruled on.
+  if (c.contract.length > MAX_INPUT.contract || c.diff.length > MAX_INPUT.diff) throw new NotStarted("prompt_refused");
   // JSON, so no text of either side can end its own field or look like another finding.
   const disputes = JSON.stringify(req.disputes.map((d) => ({ finding: d.finding, severity: d.severity, file: d.file, line: d.line, evidence: d.evidence, consequence: d.consequence, builder_reason: d.reason })), null, 1);
   const bodies = [["RULES", "guidelines", guidelines], ["DATA", "contract", c.contract], ["DATA", "diff", c.diff], ["DATA", "disputes", disputes]] as const;
