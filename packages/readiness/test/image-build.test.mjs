@@ -123,11 +123,21 @@ test("AT20: the base is found and what it holds is public; the app's own layer i
 });
 
 test("AT21: nothing is built without a proved guard or with too little room", async () => {
-  const src = commit({ Dockerfile: "FROM scratch\nCOPY . /\n" }), never = program(`echo x >> ${join(root, "docker-ran")}; exit 1`);
+  const src = commit({ Dockerfile: "FROM scratch\nCOPY . /\n" }), never = program(`[ "$1" = buildx ] && echo x >> ${join(root, "docker-ran")}; exit 1`);
   for (const guarded of [async () => false, async () => undefined, async () => "yes", async () => { throw new Error("x"); }]) await assert.rejects(builder({ guarded, docker: never })(src), { code: "scan_failed", message: /guard/ });
   await assert.rejects(builder({ disk: { path: "/", free: 2 ** 60 }, docker: never })(src), { code: "scan_failed", message: /room/ });
   await assert.rejects(builder({ disk: { path: "/none", free: 1 }, docker: never })(src), { code: "scan_failed", message: /room/ });
+  await assert.rejects(builder({ disk: { path: "/", free: 1, files: 2 ** 60 }, docker: never })(src), { code: "scan_failed", message: /room/ });
+  // Room at the start and none after the commit was packed: Docker is not asked.
+  let looks = 0;
+  await assert.rejects(builder({ disk: { path: "/", get free() { return (looks += 1) <= 2 ? 1 : 2 ** 60; } }, docker: never })(src), { code: "scan_failed", message: /left too little room/ });
   assert.equal(existsSync(join(root, "docker-ran")), false);
+  // A step that failed while the disk filled is not the app's failure.
+  const disk = { path: "/", free: 1, files: 1 }, fills = program('case "$1" in buildx) sleep 0.3; echo "ERROR: process did not complete successfully: exit code: 1" >&2; exit 1 ;; esac');
+  const ends = assert.rejects(builder({ docker: fills, disk: { path: "/", free: 1, get files() { return existsSync(join(root, "full")) ? 2 ** 60 : 1; } } })(src), { code: "scan_failed", message: /left too little room/ });
+  writeFileSync(join(root, "full"), "");
+  await ends;
+  assert.equal(await builder({ docker: fills, disk })(src), null);
 });
 
 test("AT21: Docker fetches nothing but images of the listed registries, and runs no builder, policy or step that it should not", async (t) => {
@@ -149,6 +159,7 @@ test("AT21: Docker fetches nothing but images of the listed registries, and runs
   assert.deepEqual([seen, asked.filter((u) => u.includes("other"))], [[], []]);
   assert.equal(await builder()(commit({ "a.txt": "a" })), null, "no Dockerfile");
   assert.equal(await builder()(commit({ Dockerfile: { link: "/etc/hostname" } })), null, "a linked Dockerfile");
+  for (const v of [{ link: "other" }, "#".repeat(1024 * 1024 + 1)]) assert.equal(await builder()(commit({ Dockerfile: "FROM scratch\nCOPY . /\n", ".dockerignore": "a\n", other: "b\n", a: "a", "Dockerfile.dockerignore": v })), null, "an ignore file that is not read");
   // buildx says on its output when it loads a policy of the app; the test's docker keeps what it says.
   const said = join(root, "said"), keeps = program(`case "$1" in buildx) exec docker "$@" 2>&1 | tee ${said} >&2 ;; *) exec docker "$@" ;; esac`);
   const b = await builder({ docker: keeps })(commit({ Dockerfile: "FROM scratch\nCOPY . /\n", "Dockerfile.rego": allow }));
@@ -159,7 +170,7 @@ test("AT21: Docker fetches nothing but images of the listed registries, and runs
 
 test("AT21: only a version of Docker's own builder that holds the limits is let through", () => {
   for (const d of ["FROM a", "# syntax=evil/x", "# syntax=docker/dockerfile:1.3.1", "# syntax=docker/dockerfile:1.0-experimental", "# syntax=docker/dockerfile-evil:1", "# syntax=evil.example/docker/dockerfile:1", "# syntax=docker/dockerfile:1 evil",
-    `# syntax=docker/dockerfile:1@sha256:${"a".repeat(64)}`, "# syntax=docker/dockerfile:*", "# syntax=docker/dockerfile:1*"]) assert.equal(builderVersion(d), null, d);
+    `# syntax=docker/dockerfile:1@sha256:${"a".repeat(64)}`, "# syntax=docker/dockerfile:*", "FROM a\n# syntax=docker/dockerfile:1", "#\rsyntax=docker/dockerfile:1.3\n# syntax=docker/dockerfile:1", "# syntax=evil/x\n# syntax=docker/dockerfile:1", '{"syntax":"x"}\n# syntax=docker/dockerfile:1', "// syntax=x\n# syntax=docker/dockerfile:1", "\n# syntax=docker/dockerfile:1", "# syntax=docker/dockerfile:1*"]) assert.equal(builderVersion(d), null, d);
   for (const [d, v] of [["# syntax=docker/dockerfile:1\r\nFROM a", "1"], ["# escape=`\n#syntax = docker.io/docker/dockerfile:1.7-labs\n", "1.7-labs"], ["# syntax=docker/dockerfile", "latest"], ["# syntax=docker/dockerfile:1.4.0", "1.4.0"]]) assert.equal(builderVersion(d), v, d);
 });
 
