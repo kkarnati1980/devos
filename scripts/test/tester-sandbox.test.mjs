@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Launcher, LauncherClient, LauncherError, sandboxEnv } from "../../packages/sandbox/dist/index.js";
-import { capped, evidenceFor, installedSandbox, launcherSandbox, parseEvidence, runPlan, testPlan, testsOn } from "../../packages/tester/dist/index.js";
+import { capped, evidenceFor, FolderRoot, installedSandbox, launcherSandbox, parseEvidence, runPlan, testPlan, testsOn } from "../../packages/tester/dist/index.js";
 
 const ENTRY = fileURLToPath(new URL("../../packages/tester/dist/entry-main.js", import.meta.url));
 const img = (n) => `ghcr.io/devos/${n}@sha256:${"a".repeat(64)}`;
@@ -20,7 +20,7 @@ const OPT = { timeout: 60_000 };
 const until = async (f) => { for (let i = 0; i < 1000; i++) { if (f()) return; await new Promise((r) => setTimeout(r, 5)); } assert.fail("never"); };
 
 /** Launcher, socket, folders and port. `repo(dir)` fills a checkout; `docker(argv)` may answer a call itself. */
-async function world(t, { repo = () => {}, docker = () => null, opt = {}, client: wrap = (c) => c, registry } = {}) {
+async function world(t, { repo = () => {}, docker = () => null, opt = {}, client: wrap = (c) => c, registry, folders } = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), "tsb-"));
   const work = path.join(root, "w");
   mkdirSync(work);
@@ -57,19 +57,22 @@ async function world(t, { repo = () => {}, docker = () => null, opt = {}, client
   const made = [];
   const client = wrap(new LauncherClient(sock, { askMs: 2_000, startMs: 10_000, cancelMs: 5_000, pollMs: 10 }), launcher);
   const copies = [];
+  const kept = [];
   const options = {
     launcher: client, projectSlug: "demo-app", pollMs: 10,
     folders: {
       async make(w, sha) { made.push([w, sha]); const d = path.join(work, w); mkdirSync(path.join(d, "repo"), { recursive: true }); repo(path.join(d, "repo"), d); return d; },
+      leave(w) { kept.push(w); },
       async remove(w) { rmSync(path.join(work, w), { recursive: true, force: true }); },
     },
     async saveOutput(_id, text) { saved.push(text); return `artifact:${saved.length}`; },
     ...opt,
   };
   options.folders.copy ??= async (from, w) => { copies.push(from); const d = path.join(work, w); mkdirSync(d); cpSync(path.join(work, from, "repo"), path.join(d, "repo"), { recursive: true, verbatimSymlinks: true }); return d; };
+  if (folders) options.folders = folders(work);
   const sandbox = launcherSandbox(options);
   t.after(async () => { for (const b of boxes.values()) if (b.child) try { process.kill(-b.child.pid, "SIGKILL"); } catch { /* gone */ } await new Promise((r) => server.close(r)); rmSync(root, { recursive: true, force: true }); });
-  return { sandbox, installed: () => installedSandbox(options), copies, launcher, saved, made, creates, left: () => readdirSync(work), root, boxes };
+  return { sandbox, installed: () => installedSandbox(options), copies, kept, launcher, saved, made, creates, left: () => readdirSync(work), root, boxes };
 }
 const entry = (code, more = {}) => ({ id: "AT1", module: null, requirementIds: ["FR-1"], command: ["node", "-e", code], cwd: ".", timeoutSec: 60, ...more });
 
@@ -189,11 +192,13 @@ test("decision 12: a launcher that is away for a while loses nothing; a removal 
   const stuck = await world(t, { docker: (a) => (a[0] === "rm" ? { code: 1, stdout: "", timeout: false } : null) });
   assert.deepEqual(await stuck.sandbox(SHA, entry("process.exit(7)")), { kind: "ended", exitCode: 7, timedOut: false, outputRef: null });
   assert.equal(stuck.left().length, 1);
+  assert.deepEqual(stuck.kept, stuck.left(), "it is the sweep's now");
   assert.deepEqual(stuck.saved, [], "a run that may still write is not read");
   // A step that failed half way: the launcher itself cannot say what is left of it, and holds the run.
   const half = await world(t, { docker: (a) => (a[0] === "network" && a[1] === "create" ? { code: 1, stdout: "", timeout: false } : null) });
   assert.deepEqual(await half.sandbox(SHA, entry("1")), { kind: "no_result", reason: "start-failed" });
   assert.equal(half.left().length, 1);
+  assert.deepEqual([half.kept, flaky.kept], [half.left(), []]);
 });
 
 test("decision 12: an end without a known exit code is a result, and never a pass", OPT, async (t) => {
@@ -305,6 +310,29 @@ test("decision 16: the dependencies are installed once, with their scripts, and 
   assert.deepEqual([w.made.length, w.creates.length, new Set(w.copies).size], [1, 3, 1]);
   assert.deepEqual(w.left(), [w.copies[0]], "only the installed folder stays");
   await assert.rejects(i.sandbox("c".repeat(40), entry("1")), (e) => e.code === "bad_input");
+  await i.close();
+  assert.deepEqual(w.left(), []);
+});
+
+test("decision 17: the whole job on real folders: a git commit is installed, copied and tested, and nothing stays", OPT, async (t) => {
+  const r = await registry(t);
+  const src = mkdtempSync(path.join(os.tmpdir(), "tsb-src-"));
+  t.after(() => rmSync(src, { recursive: true, force: true }));
+  r.app({ manifest: { scripts: { postinstall: "node -e \"fs.writeFileSync('root','')\"" } } })(src);
+  const git = (...a) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...a], { cwd: src, encoding: "utf8" }).trim();
+  git("init", "-q"); git("add", "-A"); git("commit", "-q", "-m", "app");
+  const sha = git("rev-parse", "HEAD");
+  let at;
+  const w = await world(t, { registry: r.url, folders: (root) => { at = new FolderRoot({ root, protocols: "file" }); return at.of(async () => ({ url: `file://${src}` })); } });
+  const i = w.installed();
+  const store = rowStore();
+  assert.deepEqual(await runPlan({ ...job, sha }, { store, sandbox: i.sandbox }), { status: "done" });
+  assert.deepEqual(store.rows.map((x) => [x.testId, x.passed, x.exitCode]), [["AT1", true, 0], ["AT2", true, 0]]);
+  assert.equal(w.left().length, 1);
+  let asked = 0;
+  await at.sweep(async () => { asked++; });
+  assert.equal(asked, 0, "the installed folder is in use");
+  assert.equal(w.left().length, 1);
   await i.close();
   assert.deepEqual(w.left(), []);
 });
