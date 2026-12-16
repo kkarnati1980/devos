@@ -2,6 +2,7 @@
 // proof of the build's network against a real iptables, in a network namespace of its own.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -97,11 +98,12 @@ const TOKEN = `ghs_${"a1".repeat(15)}`;
  */
 const LABEL = `devos.scan-start-${process.pid}`;
 const DOCKER = () => program(`[ "$1 $2" = "network inspect" ] && exit 1
+[ "$1 $2" = "image inspect" ] && { shift 2; exec docker image inspect "$1" "$(echo "$2" | sed s/devos.scan/${LABEL}/)" "$3"; }
 for a; do shift; [ "$a" = label=devos.scan ] && a=label=${LABEL}; set -- "$@" "$a"; done
 exec docker "$@"`);
 function host(more = {}) {
   const dir = mkdtempSync(join(root, "host-")), own = join(dir, "own"), tokenFile = join(dir, "token"), config = join(dir, "config.json");
-  mkdirSync(join(dir, "api"));
+  mkdirSync(join(dir, "api"), { mode: 0o750 });
   writeFileSync(tokenFile, `${TOKEN}\n`, { mode: 0o600 });
   writeFileSync(config, JSON.stringify({ socket: join(dir, "api", "socket", "scan.sock"), root: own, github: { owner: "kk", tokenFile }, ...more }));
   return { dir, own, tokenFile, config, socket: join(dir, "api", "socket", "scan.sock") };
@@ -123,15 +125,20 @@ test("AT22: the service starts whole: it clears what an earlier one left, listen
   chmodSync(h.own, 0o755);
   mkdirSync(join(h.dir, "api", "socket", ".sandboxd-bind-old"), { recursive: true });
   writeFileSync(h.socket, "left by a killed service");
-  const context = mkdtempSync(join(root, "left-"));
-  writeFileSync(join(context, "Dockerfile"), `FROM scratch\nLABEL ${LABEL}=old\nCOPY Dockerfile /\n`);
-  const left = execFileSync("docker", ["build", "-q", "-t", `${LABEL}:old`, context], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-  const listed = () => execFileSync("docker", ["images", "-aq", "--no-trunc", "--filter", `label=${LABEL}`], { encoding: "utf8" }).trim();
-  assert.equal(listed(), left);
+  const image = (label, ...tag) => {
+    const context = mkdtempSync(join(root, "left-"));
+    writeFileSync(join(context, "Dockerfile"), `FROM scratch\nLABEL ${LABEL}=${label}\nCOPY Dockerfile /\n`);
+    return execFileSync("docker", ["build", "-q", ...tag, context], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  };
+  // One that a killed service left, and two of an app that uses the same label.
+  const left = image(randomUUID()), theirs = [image("mine"), image(randomUUID(), "-t", `${LABEL}:kept`)];
+  after(() => execFileSync("docker", ["image", "rm", "-f", ...theirs], { stdio: "ignore" }));
+  const listed = () => execFileSync("docker", ["images", "-aq", "--no-trunc", "--filter", `label=${LABEL}`], { encoding: "utf8" }).split("\n").filter(Boolean).sort();
+  assert.deepEqual(listed(), [left, ...theirs].sort());
 
   const { log } = await start(h, { service: { remoteOf: async () => ({ url: p.repo }), clone: { protocols: "file" }, programs: { offline: [program('exec "$@"')] } } });
   assert.deepEqual(log, [{ event: "scan-listening" }]);
-  assert.equal(listed(), "");
+  assert.deepEqual(listed(), [...theirs].sort());
   assert.equal(existsSync(join(h.own, "s6-job-old")), false);
   assert.equal(existsSync(join(h.dir, "api", "socket", ".sandboxd-bind-old")), false);
   assert.deepEqual([h.own, join(h.dir, "api", "socket"), h.socket].map((f) => statSync(f).mode & 0o777), [0o700, 0o755, 0o666]);
@@ -148,7 +155,28 @@ test("AT22: the service starts whole: it clears what an earlier one left, listen
   assert.deepEqual([a.state, a.results?.map((r) => [r.check, r.ok])], ["done", [["F1-1", true]]]);
   assert.deepEqual(await ask("F1-2"), { state: "outage", cause: "build" });
   assert.deepEqual(log.filter((l) => l.event === "scan-build-not-guarded"), [{ event: "scan-build-not-guarded", network: false, limits: false }]);
+  const why = (l) => l.filter((x) => x.event === "scan-job" && x.state === "outage").map((x) => x.why);
+  assert.deepEqual(why(log), ["the guard of the build's network is not proved"]);
   assert.doesNotMatch(JSON.stringify(log), new RegExp(TOKEN));
+});
+
+test("AT22: a build needs both proofs; each alone is an outage, and with both the build starts in the limited group", async () => {
+  const p = project(), cgroups = mkdtempSync(join(root, "cgroups-"));
+  mkdirSync(join(cgroups, SLICE));
+  for (const [f, text] of Object.entries({ "memory.max": "4294967296", "memory.swap.max": "0", "cpu.max": "200000 100000", "pids.max": "2048" })) writeFileSync(join(cgroups, SLICE, f), text);
+  const held = tables([...RULES, ...POOL]);
+  for (const [network, limits] of [[true, false], [false, true], [true, true]]) {
+    const h = host(), calls = join(h.dir, "calls");
+    const docker = program(`echo "$@" >> ${calls}
+case "$1 $2" in "network inspect") echo '${BRIDGE}';; "info --format") case "$3" in *Cgroup*) echo systemd 2;; *) echo /;; esac;; "buildx build") exit 1;; esac`);
+    const { log } = await start(h, { docker, iptables: network ? held : ["/bin/false"], cgroups: limits ? cgroups : root, service: { remoteOf: async () => ({ url: p.repo }), clone: { protocols: "file" } } });
+    const req = { project: "shop", sha: p.sha, since: null, checks: [{ id: "F1-2", module: "FLOOR", how: "auto" }], env: [], approved: [] };
+    while ((await askScans(h.socket, req)).state === "running") await new Promise((r) => setTimeout(r, 50));
+    const built = readFileSync(calls, "utf8").split("\n").filter((l) => l.startsWith("buildx build"));
+    assert.deepEqual(log.filter((l) => l.event === "scan-build-not-guarded"), network && limits ? [] : [{ event: "scan-build-not-guarded", network, limits }]);
+    assert.equal(built.length, network && limits ? 1 : 0);
+    if (built.length > 0) assert.ok(built[0].includes(`--cgroup-parent ${SLICE} `));
+  }
 });
 
 test("AT22: a start that is not whole says why in one word, and nothing listens", async () => {
@@ -172,6 +200,7 @@ test("AT22: a start that is not whole says why in one word, and nothing listens"
   await refused("docker", host(), { docker: "/bin/false" });
   await refused("docker", host(), { docker: program("[ $1 = images ] && exit 1; echo /") });
   await refused("socket", changed((h) => symlinkSync(root, join(h.dir, "api", "socket"))));
+  await refused("socket", changed((h) => chmodSync(join(h.dir, "api"), 0o755)));
   // A folder in memory would take the server's memory.
   const inMemory = mkdtempSync("/dev/shm/s6-start-");
   after(() => execFileSync("rm", ["-rf", inMemory]));

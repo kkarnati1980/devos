@@ -83,16 +83,25 @@ function ownDir(dir: string, mode: number): void {
   chmodSync(dir, mode);
 }
 
-/** Removes the images that a killed service left. Returns how many are still there; it throws when Docker does not answer. */
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+/**
+ * Removes the images that a killed service left. Returns how many are still there; it throws when Docker does not answer.
+ * An app may set the same label on an image of its own: a build for a scan has no name, and its label is the build's id.
+ */
 async function sweepImages(docker: string): Promise<number> {
-  const call = (args: string[]): ReturnType<typeof run> => run(docker, args, { timeoutMs: DOCKER_MS, env: dockerEnv() });
-  const left = async (): Promise<string[]> => {
-    const r = await call(["images", "--all", "--quiet", "--no-trunc", "--filter", "label=devos.scan"]);
-    if (r.code !== 0) throw new Error("docker");
-    return [...new Set(r.out.toString("utf8").split("\n").filter(Boolean))];
+  const call = async (args: string[]): Promise<string> => {
+    const r = await run(docker, args, { timeoutMs: DOCKER_MS, env: dockerEnv() });
+    return r.code === 0 ? r.out.toString("utf8").trim() : Promise.reject(new Error("docker"));
   };
-  for (const id of await left()) await call(["image", "rm", "--force", id]).catch(() => {});
-  return (await left()).length;
+  const ids = new Set((await call(["images", "--all", "--quiet", "--no-trunc", "--filter", "label=devos.scan"])).split("\n").filter(Boolean));
+  let left = 0;
+  for (const id of ids) {
+    try {
+      const { tags, label } = JSON.parse(await call(["image", "inspect", "--format", '{"tags":{{json .RepoTags}},"label":{{json (index .Config.Labels "devos.scan")}}}', id])) as { tags: string[] | null; label: string };
+      if ((tags ?? []).length === 0 && UUID.test(label)) await call(["image", "rm", id]);
+    } catch { left += 1; }
+  }
+  return left;
 }
 
 /** Starts the service and returns its server. Any step that fails is a `StartError`, and nothing listens. */
@@ -139,7 +148,11 @@ export async function startScanService(paths: StartPaths, log: Log, over: StartO
     ...over.service,
   }));
   // Its directory is mounted into the API's container, where the mount decides who reaches it; on the host its parent does.
-  await step("socket", () => ownDir(dirname(c.socket), 0o755));
+  await step("socket", () => {
+    const parent = lstatSync(dirname(dirname(c.socket)));
+    if (!parent.isDirectory() || parent.uid !== process.getuid?.() || (parent.mode & 0o007) !== 0) throw new Error("open to others");
+    ownDir(dirname(c.socket), 0o755);
+  });
   if (sweepBindDirs(c.socket) > 0) log({ event: "scan-bind-sweep-failed" });
   await step("listen", () => listenPrivate(server, c.socket, 0o666));
   // Once listening, an accept error (too many open files, for one) is logged and the service goes on.
