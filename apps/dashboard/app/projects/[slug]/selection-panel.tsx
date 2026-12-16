@@ -14,11 +14,18 @@ const STATE: Record<string, string> = {
   none: "Not chosen yet. DevOS chooses them by itself once the project is set up.",
   pending: "A new choice is being made. You get a notification when it is done.",
   done: "Chosen. The list with the reasons is in your notification and in docs/standards/selection.md in the project's repository.",
-  failed: "The last choice could not be made.",
 };
+const LIST = "The list with the reasons is in docs/standards/selection.md in the project's repository.";
+/** Where the choice stands: after a failed run, also whether an earlier choice still holds. */
+function stateText(v: On): string {
+  if (v.status === null || v.status === "done") return STATE[v.status ?? "none"]!;
+  if (v.status === "pending") return v.paused ? "A new choice is asked for. It starts when you resume the project." : STATE.pending!;
+  const why = v.code && WHY[v.code] ? ` ${WHY[v.code]}` : "";
+  return v.inForce ? `The new choice could not be made, so the earlier one stays in force.${why} ${LIST}` : `DevOS could not choose the rules, so it does not build this project yet.${why}`;
+}
 const WHY: Record<string, string> = {
   selection_budget: "The amount allowed for it was used up. Allow more below to try again.",
-  selection_refused: "The AI model gave no usable answer.",
+  selection_refused: "The AI model gave no usable answer. Press Choose again below to try once more.",
 };
 const problem = (code: string): string =>
   code === "project-not-found" ? "DevOS has no record of this project on the server yet." :
@@ -62,6 +69,12 @@ export function SelectionPanel({ apiOrigin, slug }: { apiOrigin: string; slug: s
   const name = (id: string): string => on?.modules.find((m) => m.id === id)?.name ?? id;
   const left = on?.modules.filter((m) => !list.some((i) => i.module === m.id)) ?? [];
 
+  const typed = module !== "" || reason.trim() !== "";
+  const tooLittle = on !== null && cap.trim() !== "" && Number(cap) <= on.spentUsd;
+  // A run that gave no answer can simply be asked for again, with the amount that is allowed already.
+  const plainRetry = on?.status === "failed" && on.code !== "selection_budget";
+  const nothing = list.length === 0 && !cap.trim() && !plainRetry;
+
   const add = (e: FormEvent) => {
     e.preventDefault();
     if (!module || !reason.trim()) return;
@@ -71,11 +84,11 @@ export function SelectionPanel({ apiOrigin, slug }: { apiOrigin: string; slug: s
   const send = async () => {
     if (!on) return;
     setBusy(true);
-    const r = await api.overrideSelection(on.projectId, { instructions: list, ...(cap.trim() ? { capUsd: Number(cap) } : {}) });
+    const r = await api.overrideSelection(on.projectId, { instructions: list, ...(cap.trim() ? { capUsd: Number(cap) } : list.length === 0 ? { capUsd: on.capUsd } : {}) });
     setBusy(false);
     if (!r.ok) return setNote(`${problem(r.code)} (${r.code})`);
     setList([]); setCap("");
-    setNote("Asked for. DevOS starts within a minute and tells you when it is done.");
+    setNote(on.paused ? "Asked for. DevOS starts when you resume the project." : "Asked for. DevOS starts within a minute and tells you when it is done.");
     await load(() => true);
   };
 
@@ -87,7 +100,7 @@ export function SelectionPanel({ apiOrigin, slug }: { apiOrigin: string; slug: s
       {view && !view.enabled ? <p className="muted" data-testid="selection-off">Choosing build rules is not switched on on the server yet.</p> : null}
       {on ? (
         <>
-          <p data-testid="selection-state">{STATE[on.status ?? "none"]}{on.status === "failed" && on.code && WHY[on.code] ? ` ${WHY[on.code]}` : ""}</p>
+          <p data-testid="selection-state">{stateText(on)}</p>
           <p className="muted small" data-testid="selection-money">Used for choosing so far: {usd(on.spentUsd)} of {usd(on.capUsd)}.</p>
         </>
       ) : null}
@@ -120,11 +133,14 @@ export function SelectionPanel({ apiOrigin, slug }: { apiOrigin: string; slug: s
             </ul>
           ) : null}
           <div className="form">
-            <label>Allow in total, in US dollars (optional, up to {usd(on.capMaxUsd)})
-              <input type="number" inputMode="decimal" min={0.5} max={on.capMaxUsd} step={0.01} value={cap} onChange={(e) => setCap(e.target.value)} data-testid="selection-cap" />
+            <label>Allow in total, in US dollars ({usd(on.capMinUsd)} to {usd(on.capMaxUsd)}; leave empty to keep {usd(on.capUsd)})
+              <input type="number" inputMode="decimal" min={on.capMinUsd} max={on.capMaxUsd} step={0.01} value={cap} onChange={(e) => setCap(e.target.value)} data-testid="selection-cap" />
             </label>
             <p className="muted small">By estimate, a new choice costs $0.10 to $0.30. Every change on the list is made in one go.</p>
-            <button type="button" onClick={() => void send()} disabled={busy || (list.length === 0 && !cap.trim())} data-testid="selection-send">Choose again</button>
+            {on.kept.length > 0 ? <p className="small" data-testid="selection-kept">Also asked for, from last time: your change to {on.kept.map(name).join(", ")}. To change one of these, put it on the list again.</p> : null}
+            {typed ? <p className="small" data-testid="selection-typed">You have typed a change that is not on the list yet. Put it on the list, or clear it.</p> : null}
+            {tooLittle ? <p className="small" data-testid="selection-too-little">That is not more than what is used already ({usd(on.spentUsd)}). Allow more.</p> : null}
+            <button type="button" onClick={() => void send()} disabled={busy || nothing || typed || tooLittle} data-testid="selection-send">Choose again</button>
           </div>
         </details>
       ) : null}

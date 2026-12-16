@@ -132,10 +132,16 @@ test("AT-c24: two requests at the same moment: one is queued", async () => {
 test("AT-c25: the panel's state: nothing before the first run has ended, then its status, the cap in force and what was spent", async () => {
   const p = await project();
   assert.equal(await overrides.state(`missing-${randomBytes(3).toString("hex")}`), null);
-  assert.deepEqual(await overrides.state(p.slug), { projectId: p.id, status: null, code: null, capUsd: 0.5, spentUsd: 0 });
+  assert.deepEqual(await overrides.state(p.slug), { projectId: p.id, paused: false, status: null, code: null, inForce: false, kept: [], capUsd: 0.5, spentUsd: 0 });
   await cost(p, await call(p), "0.47");
   await step(p, { status: "failed", lastError: "selection_budget" });
-  assert.deepEqual(await overrides.state(p.slug), { projectId: p.id, status: "failed", code: "selection_budget", capUsd: 0.5, spentUsd: 0.47 });
+  assert.deepEqual(await overrides.state(p.slug), { projectId: p.id, paused: false, status: "failed", code: "selection_budget", inForce: false, kept: [], capUsd: 0.5, spentUsd: 0.47 });
   await overrides.request(p.id, { instructions: [], capUsd: 1.25 });
-  assert.deepEqual(await overrides.state(p.slug), { projectId: p.id, status: "pending", code: null, capUsd: 1.25, spentUsd: 0.47 });
+  assert.deepEqual(await overrides.state(p.slug), { projectId: p.id, paused: false, status: "pending", code: null, inForce: false, kept: [], capUsd: 1.25, spentUsd: 0.47 });
+  // A new choice that failed: the earlier one is still there, and so is what he asked for.
+  await step(p, { status: "done", externalId: HEAD });
+  await overrides.request(p.id, { instructions: [DROP], capUsd: null });
+  await step(p, { status: "failed", lastError: "selection_refused" });
+  await db.project.update({ where: { id: p.id }, data: { pausedAt: new Date() } });
+  assert.deepEqual(await overrides.state(p.slug), { projectId: p.id, paused: true, status: "failed", code: "selection_refused", inForce: true, kept: ["SM-13"], capUsd: 1.25, spentUsd: 0.47 });
 });

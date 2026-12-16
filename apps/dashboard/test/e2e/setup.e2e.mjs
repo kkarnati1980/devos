@@ -374,7 +374,7 @@ test("AT-c25 (S5-c3-b): the Build rules panel says where the choice stands, and 
   const { page, context, problems } = await open("/projects/xss-probe");
   const at = (id) => page.getByTestId(`selection-${id}`);
   await at("state").waitFor();
-  assert.match(await at("state").innerText(), /^The last choice could not be made\. The amount allowed for it was used up\. Allow more below/);
+  assert.match(await at("state").innerText(), /^DevOS could not choose the rules, so it does not build this project yet\. The amount allowed for it was used up\. Allow more below/);
   assert.match(await at("money").innerText(), /\$0\.47 of \$0\.50/);
   await at("change").click();
   assert.equal(await at("send").isDisabled(), true, "nothing to ask for yet");
@@ -385,7 +385,13 @@ test("AT-c25 (S5-c3-b): the Build rules panel says where the choice stands, and 
     await at("add").click();
   }
   assert.deepEqual((await at("item").allInnerTexts()).map((t) => t.replace(/\s*Take off$/, "")), ["Add (full): Feature flags <img src=x onerror=window.__xss6=1> — KK wants <b>flags</b>", "Leave out: Search — No search here"]);
+  assert.match(await at("kept").innerText(), /your change to Search\./);
+  await at("cap").fill("0.47");
+  assert.deepEqual([await at("too-little").count(), await at("send").isDisabled()], [1, true], "not more than what is used");
   await at("cap").fill("1.25");
+  await at("reason").fill("half a change");
+  assert.deepEqual([await at("typed").count(), await at("send").isDisabled()], [1, true], "a typed change is never dropped");
+  await at("reason").fill("");
   const m = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }));
   assert.ok(m.sw <= m.cw, `scrollWidth ${m.sw} > ${m.cw}`);
   await at("send").click();
@@ -400,6 +406,30 @@ test("AT-c25 (S5-c3-b): the Build rules panel says where the choice stands, and 
   assert.deepEqual(await page.evaluate(() => window.__cspViolations), []);
   assert.deepEqual(problems, []);
   await context.close();
+});
+
+test("AT-c25 (S5-c3-b): after a failed new choice the panel says that the earlier one holds; a retry needs no change; a paused project waits", async () => {
+  const received = api.state.received.length;
+  api.state.selectionAsked = false;
+  api.state.selection = { status: "failed", code: "selection_refused", inForce: true, kept: [] };
+  try {
+    const { page, context } = await open("/projects/xss-probe");
+    await page.getByTestId("selection-state").waitFor();
+    assert.match(await page.getByTestId("selection-state").innerText(), /^The new choice could not be made, so the earlier one stays in force\. The AI model gave no usable answer\. Press Choose again/);
+    await page.getByTestId("selection-change").click();
+    await page.getByTestId("selection-send").click();
+    await page.getByTestId("selection-note").filter({ hasText: "Asked for" }).waitFor();
+    assert.equal(api.state.received.length, received + 1);
+    const { body } = api.state.received.at(-1);
+    assert.deepEqual(typeof body === "string" ? JSON.parse(body) : body, { instructions: [], capUsd: 0.5 });
+    await context.close();
+    api.state.selection = { status: "pending", code: null, inForce: true, paused: true };
+    const other = await open("/projects/xss-probe");
+    await other.page.getByTestId("selection-state").filter({ hasText: "starts when you resume the project" }).waitFor();
+    await other.context.close();
+  } finally {
+    api.state.selection = undefined;
+  }
 });
 
 test("AT8a/AT11 page part (CR-b2c, DEVOS-216): the project page lists every batch question, its answer, and a rejected card's stopped tasks, escaped", async () => {
