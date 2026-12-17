@@ -156,6 +156,13 @@ On a connection error curl prints `%{http_code}` as `000` itself, and the old `|
 - **Tests:** `server-agent.test.mjs` "v1.9.0 (DEVOS-269)": the upsert carries both entries with their exact values and flags (newer and older Coolify schema) and replaces stored ones; a wrong value, a missing entry, a non-runtime entry or a second copy with another value on the read-back starts no deploy; with hidden values, one copy of each deploys and a second copy or a missing entry does not; a malformed constant (`Listed`, `on`, a comma list, an empty list) upserts nothing and starts no deploy. The existing provisioning cases now expect the two keys in the upsert.
 - **Install:** on the allow-list, so it self-updates when this merges; KK runs nothing.
 
+## v1.11.0 (15 Dec 2026, DEVOS-290 M3.1 c2-b-ii-c, runner A): the sandbox launcher is installed from the passing SHA
+
+- **What:** `sandboxd_tick` runs once per tick on a main SHA that is already handled, before the re-check. It starts an install or upgrade of the sandbox launcher, as the transient unit `devos-launcher-install`, when what the launcher is built from changed, and reads the result in a later tick. The requirement, the decisions and the limits are in `docs/modules/M3.1.md` (AT16y and its build record).
+- **State:** `agent/sandboxd.state`, `<epoch> <key> <running|ok|fail (<codes>)>`, for the c4 server check.
+- **Settings (tests only):** `SANDBOXD_RETRY` 3600, `SANDBOXD_TIMEOUT` 3600, `SANDBOXD_KILL_AFTER` 3600.
+- **Tests:** the four "c2-b-ii-c AT16y" cases in `server-agent.test.mjs`.
+
 ## v1.10.0 (5 Dec 2026, DEVOS-258 G2-run end, runner A): the Linear mirror goes off
 - **Why:** v1.9.0 decision (4): the mirror was for the G2 run only (KK's decision 0039). The run is done: the [#211 re-check](https://github.com/kkarnati1980/devos/pull/211#issuecomment-7423784179) on `d466cefd` shows `g2-run` = pass (phase `done`, stage `purged`, `linearActive` 0, `scanHits` 0), and the run's three Linear issues (DEVOS-273–275) were archived by the purge at 20:44Z on 4 Dec.
 - **Change:** the constant `MIRROR_SYNC` is `off`, so the upsert sends `DEVOS_LINEAR_SYNC=off`; the api reads anything but `on` or `listed` with a list as off (M2.6-d). `MIRROR_PROJECTS` keeps `devos-g2-run` and `DEVOS_LINEAR_SYNC_PROJECTS` is still sent with it; it is ignored while the sync is off, and keeping it changes nothing else in the upsert or the read-back. The malformed-constant guard is unchanged (`on` is still refused).
