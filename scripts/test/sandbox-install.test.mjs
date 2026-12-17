@@ -21,6 +21,7 @@ const REAL_SLEEP = spawnSync("sh", ["-c", "command -v sleep"], { encoding: "utf8
 const REAL_FIND = spawnSync("sh", ["-c", "command -v find"], { encoding: "utf8" }).stdout.trim();
 const REAL_REALPATH = spawnSync("sh", ["-c", "command -v realpath"], { encoding: "utf8" }).stdout.trim();
 const REAL_DIRNAME = spawnSync("sh", ["-c", "command -v dirname"], { encoding: "utf8" }).stdout.trim();
+const REAL_STAT = spawnSync("sh", ["-c", "command -v stat"], { encoding: "utf8" }).stdout.trim();
 /** One installer run's limit: well under each test's own (60–120 s), so a hang names its case. */
 const SPAWN_LIMIT_MS = 45_000;
 // The installer runs under the real bash by its path, so a case may give it a PATH without bash (#447 low 3).
@@ -49,6 +50,10 @@ echo "host=$DOCKER_HOST context=$DOCKER_CONTEXT config=$DOCKER_CONFIG others=$(e
 [ "$1" = "$FAIL" ] && exit 1
 # FAIL_RMI: \`rmi\` fails (a daemon outage at cleanup, Codex PR431-r1 (1)).
 [ "$1" = rmi ] && [ -n "$FAIL_RMI" ] && exit 1
+# FAIL_RMI_TAGS: only the \`rmi\` that names the agent tag fails (the release after a halt, Codex PR481-r1 (3)).
+if [ "$1" = rmi ] && [ -n "$FAIL_RMI_TAGS" ]; then case "$*" in *sandbox-agent*) exit 1 ;; esac; fi
+# Like Docker, \`rmi\` of a tag already removed exits 1 (it still removes the others; pre-review of the PR481-r1 fix).
+if [ "$1" = rmi ]; then shift; rc=0; for t in "$@"; do if grep -qxF "$t" "${dir}/rmi.gone" 2>/dev/null; then rc=1; else echo "$t" >> "${dir}/rmi.gone"; fi; done; exit $rc; fi
 # KILL_SUBSHELL (pre-review of the #442 replacement, medium 1): SIGTERM only to the command-substitution subshell that runs
 # \`digest\` (\`digest\`) or \`config\` (\`config\`): the parent of this call's \`timeout\`, never the installer itself.
 if [ "$1" = image ] && [ -n "$KILL_SUBSHELL" ]; then case "$KILL_SUBSHELL:$4" in "digest:{{range"*|"config:{{json"*) kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; sleep 1 ;; esac; fi
@@ -651,11 +656,8 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
     if (!/\bprintf\b/.test(bare)) continue;
     // w3-b2a5 (Codex PR473-r1): a sentinel byte written into a command or process substitution the installer itself reads
     // (never to stderr or stdout) is allowed too.
-    // w3-b2b-1a-i (the installing run's manager reads): a sentinel after the `list-units` read in `$(… && printf x)` and a
-    // status byte in `$(…; printf 'x%d' "$?")`: neither writes to stderr or stdout.
-    const installRun =
-      /="\$\(timeout --kill-after=10 30 systemctl list-units.*&& printf x\)" \|\| return 1$/.test(l) ||
-      /; printf 'x%d' "\$\?"\)" \|\| return 1$/.test(l);
+    // w3-b2b-1 (the installing run): since Codex PR501-r1 its reads, the proof's expected cmdline and the proof drop-in are
+    // all \`bx\`'s (allowed below by exact line); none writes to stderr or stdout.
     // w3-b2b-1a-i-b (AT16w-1a-i-b): the release's `go` line and the reporter coproc's one status line are written only into
     // the release's own pipe, which is empty when written and read by the trap shell (never stderr or stdout).
     const releasePipe = [
@@ -677,8 +679,16 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
       `      else printf 'x1\\n'; fi`,
       // Codex PR498-r1: `go` goes to this shell's own dup of the coproc's write end.
       `        printf 'go\\n' >&"$_sbd_k"`,
-    ].includes(l);
-    assert.ok(releasePipe || installRun || /\$\(ix realpath -e "\$1" 2>\/dev\/null && printf x\)/.test(l) || l === `  printf '%s' "$pick"` || /\$\(timeout --kill-after=10 30 find -H "\$RUNDIR" -mindepth 1 -maxdepth 1 -printf x -quit 2>\/dev\/null\)/.test(l), l);
+      // Codex PR501-r1, design note "No step of the transaction or the halt waits for end-of-file on a pipe a killed child
+      // can hold": \`bx\`'s status line goes only into its coproc's pipe, and its \`go\` into this shell's own dup of it.
+      `      printf '\\ne%d\\n' "$?"`,
+      `        printf 'go\\n' >&"$bk"`,
+      // Codex PR503-r1 (1): the \`r\` (ready) line of the command's own \`sh\` goes only into the coproc's pipe.
+      `      timeout -s KILL -k 1 "$bn" sh -c 'printf "r\\n"; IFS= read -r _sbd_g || exit 1; [ "$_sbd_g" = go ] || exit 1; exec "$@" </dev/null '"$be" sh "$@" 2>/dev/null`,
+      // The proof's expected cmdline, written by \`bx\`'s \`sh\` into its own pipe to \`cmp\`, and the proof drop-in into its own temp file.
+      `  bx 10 sh -c 'printf "%s\\0%s\\0" "$1/node" "$1/app/dist/sandboxd-main.js" | cmp -s - "$2"' sh "$NEWB" "$PROC/$pid/cmdline"`,
+    ].includes(l) || /^  \{ fsx sh -c 'set -C; printf "\[Service\]\\n.*> "\$1"' sh "\$DROPIN_TMP" "\$NEWB" \\$/.test(l);
+    assert.ok(releasePipe || /\$\(ix realpath -e "\$1" 2>\/dev\/null && printf x\)/.test(l) || l === `  printf '%s' "$pick"` || /\$\(timeout --kill-after=10 30 find -H "\$RUNDIR" -mindepth 1 -maxdepth 1 -printf x -quit 2>\/dev\/null\)/.test(l), l);
   }
   // `pick`'s answer is `digest`'s output, and `digest` is only ever called inside a command substitution.
   const calls = src.split("\n").filter((l) => !/^\s*#/.test(l) && /\bdigest ghcr/.test(l));
@@ -803,7 +813,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
-  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}${BX_RAW@a}${bp@a}${br@a}${BXQ@a}${BXK@a}${BXP@a}${BXD@a}${bw@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
   assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; exec \{_sbd_err\}>&\"\$_sbd_err\"; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
@@ -1522,13 +1532,13 @@ test("w3-b2a6 (AT16s, unchanged from main: \"makes no systemctl call\"): the scr
   const refusal = at(/\|\| fail installed$/);
   assert.ok(refusal > at(/fail getfacl-missing$/), "after the getfacl check");
   assert.ok(refusal < at(/^cleanup\(\) \{$/) && refusal < at(/^\s*d \d+ /) && refusal < at(/\$ROOT\/builds/), "before anything is staged");
-  // w3-b2b-1a-i, design note "Staging is the default run; installing is asked for by name": the staging run (no argument)
+  // w3-b2b-1, design note "Staging is the default run; installing is asked for by name": the staging run (no argument)
   // still makes no systemctl or busctl call (AT16s, word for word). By source: every line that names either, or a manager
-  // read, a load, a publish or an enable, is inside one of the installing run's read functions or inside an
-  // `if [ "$MODE" = install ]; then … fi` block, and those functions are called only from such a block. In w3-b2b-1a-i no
-  // line loads, publishes, starts or enables anything at all. The staging cases prove the same by behaviour (no call).
+  // read, a load, a publish or an enable, is inside one of the installing run's functions or inside an
+  // `if [ "$MODE" = install ]; then … fi` block; those functions are called only from such a block or from the halt,
+  // which runs only with HALT=1, set only inside such a block. The staging cases prove the same by behaviour (no call).
   const SD = /\b(systemctl|busctl|SYSTEMCTL|BUSCTL|daemon-reload|disable|enable|is-active|LoadState|GetUnit|list-units|mktemp|install -T|ln -T|ln -sT)\b/;
-  const fns = ["loaded_none", "held_none"];
+  const fns = ["sc", "loaded_none", "held_none", "name_free", "fresh", "down", "ours", "unit_own", "live", "same", "answers", "own", "halt"];
   let inFn = null, inMode = false;
   const callers = [];
   for (const l of src) {
@@ -1540,10 +1550,16 @@ test("w3-b2a6 (AT16s, unchanged from main: \"makes no systemctl call\"): the scr
     if (inFn && (/^\}$/.test(l) || /^[a-z_]+\(\) \{.*\}$/.test(l))) inFn = null;
     if (inMode && /^fi$/.test(l)) inMode = false;
   }
-  assert.deepEqual(callers, [], "the manager reads run only in the installing run");
-  assert.ok(!src.some((l) => /\b(daemon-reload|enable|disable|start|stop|reset-failed|install -T|ln -T|ln -sT|mktemp)\b/.test(l)), "1a-i loads, publishes, starts and enables nothing");
+  // Outside the installing run, only the EXIT trap names one of them: the halt, guarded by HALT.
+  assert.deepEqual(callers, ['  [ "$HALT" != 1 ] || halt']);
+  assert.equal(src.filter((l) => /\bHALT=1\b/.test(l)).length, 1);
+  assert.ok(src.findIndex((l) => /\bHALT=1\b/.test(l)) > src.findIndex((l) => /^if \[ "\$MODE" = install \]; then$/.test(l)));
+  // Pre-review of the 1a-ii rebuild: HALT and INSTALLED are set by one simple command (no trap can run between them).
+  assert.deepEqual(src.filter((l) => /\b(HALT|INSTALLED)=1\b/.test(l)), ["  HALT=1 INSTALLED=1"]);
   // w3-b2b plan, design note "Ask the manager what it loaded; do not predict it": no walk of the unit paths at all.
-  assert.ok(!src.some((l) => /\b(unit_free|hop|readlink|UnitPath)\b|find -L/.test(l)), "no unit-path scan");
+  assert.ok(!src.some((l) => /\b(unit_free|hop|UnitPath)\b|find -L/.test(l)), "no unit-path scan");
+  // `readlink` only ever reads the launcher's `/proc/<pid>/exe` (the start's proof), never a unit path.
+  assert.ok(src.filter((l) => /\breadlink\b/.test(l)).every((l) => l.includes('fsx readlink -- "$PROC/$pid/exe"')), "readlink reads only /proc exe");
 });
 
 test("w3-b2a5 (Codex PR463-r1 (1), PR463-r2 (3), PR463-r3, PR464-r1 (2)): an existing installation fails `installed` and is left exactly as it was", { timeout: 120_000 }, () => {
@@ -1612,26 +1628,108 @@ test("w3-b2a5 (Codex PR473-r1 (low)): a RuntimeDirectory entry named only by lin
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
-// M3.1 w3-b2b-1a-i (AT16w-1a-i-a), design note "Staging is the default run; installing is asked for by name": `--install` on
-// a host with no installation, up to staging. A recording fake systemd under the prefix: it answers only the manager's two
-// reads (every other verb is logged and fails, and 1a-i sends none). Knobs: SD_FAIL (`list-units` exits 1, or `busctl`
-// fails every call), SD_LIST (the `list-units` answer), SD_HELD (a name `GetUnit` answers as held), SD_GETUNIT (below).
+// M3.1 w3-b2b-1 (AT16w-1), design note "Staging is the default run; installing is asked for by name": `--install` on a
+// host with no installation. A stateful fake systemd under the prefix: `daemon-reload` loads the unit file and the
+// install drop-in from the prefix; `start` runs a fake launcher (a real node process on the socket) and writes its
+// `/proc` entry under `$P/proc`; `stop` ends it. Knobs: SD_FAIL (a verb that exits 1), SD_LIST (the `list-units`
+// answer), SD_HELD (a name `GetUnit` answers as held), SD_LIST_HANG and SD_GETUNIT (the
+// read-hang and read-text cases of AT16w-1a-i-a, kept), SD_FOREIGN (an extra drop-in path in `DropInPaths`), SD_EXIT
+// (the launcher exits right after it starts), SD_NOANSWER (the launcher closes without an answer), SD_EXE (the main
+// PID's exe), SD_EXEC (the ExecStartEx answer). Pre-review of the PR503-r2 fix (one knob per clause of AT16w-1a):
+// SD_FRAG and SD_NAMES (FragmentPath and Names), SD_FOREIGN_LATE (a drop-in listed only once the proof drop-in is gone),
+// SD_RESTART (Restart while the proof drop-in is loaded), SD_RESTART_LATE (after it is gone), SD_INV (the invocation every
+// state read after the first one answers), SD_SUB (SubState), SD_CMD (the main PID's first argument), SD_ANSWER (the
+// launcher's bytes), SD_SWAP (the unit file is replaced at the start, which then fails), SD_LIST_LATE (`list-units` once
+// anything was loaded).
 /** Codex PR488-r2 (1): the one `list-units` read the installing run sends, argument for argument (as `$*` logs it). */
 const LIST_ARGV = "list-units --all --plain --no-legend --no-pager --full devos-sandboxd*";
+const LAUNCHER = `
+const net = require("node:net");
+const [sock] = process.argv.slice(2);
+if (process.env.SD_EXIT) process.exit(1);
+// SD_NOSOCK (Codex PR501-r1 (1)): the launcher runs but never makes its socket.
+if (process.env.SD_NOSOCK) { setTimeout(() => process.exit(0), 120000); return; }
+net.createServer((s) => { s.on("data", () => {}); s.on("end", () => { if (process.env.SD_NOANSWER) s.end(); else if (process.env.SD_ANSWER) s.end(Buffer.from(process.env.SD_ANSWER, "latin1")); else s.end('{"ok":false,"error":"bad_request"}\\n'); }); }).listen(sock);
+setTimeout(() => process.exit(0), 120000);
+`;
 function fakeSystemd(p) {
   const dir = path.dirname(p);
   const bin = path.join(dir, "bin");
+  const sd = path.join(dir, "sd");
+  mkdirSync(sd);
+  writeFileSync(path.join(sd, "launcher.cjs"), LAUNCHER);
   writeFileSync(path.join(bin, "systemctl"), `#!/bin/bash
-echo "systemctl $*" >> "${dir}/calls.log"
+P="${p}"; SD="${sd}"; LOG="${dir}/calls.log"
+echo "systemctl $*" >> "$LOG"
+U=/etc/systemd/system/devos-sandboxd.service
+D=/run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf
 for a in "$@"; do [ "$a" = "$SD_FAIL" ] && exit 1; done
 # SD_LIST_HANG (Codex PR488-r1 pre-review, the PR473-r1 cases): the list-units read never answers.
 # Codex PR488-r2 (1): only the exact read the installer must send gets SD_LIST; any other \`list-units\` (a dropped or changed
 # pattern, a missing flag) gets units that are not the launcher's, so it fails \`installed\` even on a clean host.
-case "$1" in list-units) [ -n "$SD_LIST_HANG" ] && exec ${REAL_SLEEP} 120
-  [ "$*" = "${LIST_ARGV}" ] || { printf 'ssh.service loaded active running OpenSSH\ncron.service loaded active running cron\n'; exit 0; }
-  printf '%s' "$SD_LIST"; exit 0 ;; esac
+loaded() { [ -f "$SD/loaded" ] && [ "$(cat "$SD/loaded")" = loaded ]; }
+dropin() { [ -f "$SD/dropin" ]; }
+active() { [ -f "$SD/pid" ] && kill -0 "$(cat "$SD/pid")" 2>/dev/null; }
+case "$1" in
+  list-units) [ -n "$SD_LIST_HANG" ] && exec ${REAL_SLEEP} 120
+    [ "$*" = "${LIST_ARGV}" ] || { printf 'ssh.service loaded active running OpenSSH\ncron.service loaded active running cron\n'; exit 0; }
+    [ -z "$SD_LIST_LATE" ] || [ ! -f "$SD/loaded" ] || { printf '%s\\n' "$SD_LIST_LATE"; exit 0; }
+    printf '%s' "$SD_LIST"; exit 0 ;;
+  daemon-reload)
+    if [ -f "$P$U" ]; then echo loaded > "$SD/loaded"; else echo not-found > "$SD/loaded"; fi
+    if [ -f "$P$D" ]; then grep '^ExecStart=/' "$P$D" | sed 's/^ExecStart=//' > "$SD/dropin"; else rm -f "$SD/dropin"; fi
+    exit 0 ;;
+  is-active) if active; then echo active; exit 0; fi; if loaded; then echo inactive; else echo inactive; fi; exit 3 ;;
+  start)
+    loaded || exit 5
+    dropin || exit 1
+    ${REAL_STAT} -c %a "$P$U" > "$SD/mode"
+    [ -z "$SD_SWAP" ] || { cp "$P$U" "$P$U.x"; mv -f "$P$U.x" "$P$U"; exit 1; }
+    set -- $(cat "$SD/dropin")
+    mkdir -p "$P/run/devos-sandbox"
+    # systemd starts a service with no fd of the caller's: close every inherited fd above 2 first.
+    for f in /proc/$$/fd/*; do n=\${f##*/}; [ "$n" -gt 2 ] 2>/dev/null && eval "exec $n>&-"; done 2>/dev/null
+    node "$SD/launcher.cjs" "$P/run/devos-sandbox/sandbox.sock" </dev/null >/dev/null 2>&1 & pid=$!
+    echo "$pid" > "$SD/pid"
+    mkdir -p "$P/proc/$pid"
+    ln -sfn "\${SD_EXE:-$7}" "$P/proc/$pid/exe"
+    printf '%s\\0%s\\0' "$7" "$8" > "$P/proc/$pid/cmdline"; [ -z "$SD_CMD" ] || printf '%s\\0%s\\0' "$SD_CMD" "$8" > "$P/proc/$pid/cmdline"
+    echo "${"c".repeat(32)}" > "$SD/inv"
+    # The unit's \`flock\` creates the launcher lock file when it is absent (Codex PR484-r3 (2)).
+    mkdir -p "$P/root/.devos"; [ -e "$P/root/.devos/sandboxd.lock" ] || : > "$P/root/.devos/sandboxd.lock"
+    exit 0 ;;
+  # SD_FAILED_HELD: the stopped unit stays in the manager's memory (failed) until \`reset-failed\`.
+  stop) if [ -f "$SD/pid" ]; then kill "$(cat "$SD/pid")" 2>/dev/null; sleep 0.2; rm -f "$SD/pid"; fi; [ -n "$SD_KEEP_RUNDIR" ] || rm -rf "$P/run/devos-sandbox"; [ -z "$SD_FAILED_HELD" ] || : > "$SD/held"; exit 0 ;;
+  enable) mkdir -p "$P/etc/systemd/system/multi-user.target.wants"; ln -s "$U" "$P/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"; exit $? ;;
+  # Like systemd, \`disable\` removes every link of the unit's name in the configuration, under any target (Codex PR481-r1 (1)).
+  disable) rm -f "$P"/etc/systemd/system/*.wants/devos-sandboxd.service; exit 0 ;;
+  # SD_GC: systemd already collected the unit, so the reset answers NoSuchUnit (Codex PR484-r3 (1)).
+  reset-failed) rm -f "$SD/held"; [ -z "$SD_GC" ] || exit 1; exit 0 ;;
+  show)
+    case "$*" in
+      *"-p FragmentPath"*) loaded || { printf 'FragmentPath=\\nDropInPaths=\\nNames=devos-sandboxd.service\\n'; exit 0; }
+        d=""; dropin && d="$D"; [ -n "$SD_FOREIGN" ] && d="\${d:+$d }$SD_FOREIGN"
+        dropin || d="$d$SD_FOREIGN_LATE"
+        printf 'FragmentPath=%s\\nDropInPaths=%s\\nNames=%s\\n' "\${SD_FRAG:-$U}" "$d" "\${SD_NAMES:-devos-sandboxd.service}"; exit 0 ;;
+      *"-p Restart --value"*) if dropin; then echo "\${SD_RESTART:-no}"; else echo "\${SD_RESTART_LATE:-always}"; fi; exit 0 ;;
+      # SD_LOADSTATE (Codex PR503-r2): what the manager answers, and with which status, once the run's own unit file is gone.
+      *"-p LoadState --value"*) if loaded; then echo loaded; exit 0; fi; printf '%b' "\${SD_LOADSTATE-not-found\\\\n}"; exit "\${SD_LOADSTATE_RC:-0}" ;;
+      *"-p ActiveState"*) if active; then printf 'ActiveState=active\\nSubState=%s\\nMainPID=%s\\nInvocationID=%s\\n' "\${SD_SUB:-running}" "$(cat "$SD/pid")" "$(cat "$SD/inv")"; [ -z "$SD_INV" ] || echo "$SD_INV" > "$SD/inv"; else printf 'ActiveState=inactive\\nSubState=dead\\nMainPID=0\\nInvocationID=\\n'; fi; exit 0 ;;
+    esac ;;
+esac
 exit 1
 `);
+  // Codex PR501-r1: STAT_HOLD, the first \`stat\` after the start exits but leaves a child holding its stdout (as a \`stat\`
+  // left in uninterruptible I/O after \`timeout\`'s KILL would); SLEEP_HOLD, the socket wait's \`sleep 1\` never ends.
+  writeFileSync(path.join(bin, "stat"), `#!/bin/bash
+if [ -n "$STAT_HOLD" ] && [ -f "${sd}/pid" ] && [ ! -e "${sd}/stat-held" ]; then : > "${sd}/stat-held"; (exec ${REAL_SLEEP} 200) & exit 0; fi
+exec ${REAL_STAT} "$@"
+`);
+  writeFileSync(path.join(bin, "sleep"), `#!/bin/bash
+if [ -n "$SLEEP_HOLD" ] && [ "$*" = 1 ]; then : > "${sd}/sleep-held"; exec ${REAL_SLEEP} 300; fi
+exec ${REAL_SLEEP} "$@"
+`);
+  for (const f of ["stat", "sleep"]) chmodSync(path.join(bin, f), 0o755);
   writeFileSync(path.join(bin, "busctl"), `#!/bin/bash
 echo "busctl $*" >> "${dir}/calls.log"
 [ "$SD_FAIL" = busctl ] && exit 1
@@ -1644,37 +1742,50 @@ case "$*" in
       other) echo "Call failed: Unit devos-sandboxd.other not loaded." >&2; exit 1 ;;
       exit0) echo "Call failed: Unit $n not loaded." >&2; exit 0 ;;
     esac
-    [ "$n" = "$SD_HELD" ] && { echo "o \\"/org/freedesktop/systemd1/unit/x\\""; exit 0; }; echo "Call failed: Unit $n not loaded." >&2; exit 1 ;;
+    { [ "$n" = "$SD_HELD" ] || { [ "$n" = devos-sandboxd.service ] && [ -f "${dir}/sd/held" ]; }; } && { echo "o \\"/org/freedesktop/systemd1/unit/x\\""; exit 0; }; echo "Call failed: Unit $n not loaded." >&2; exit 1 ;;
+  *ExecStartEx*) if [ -n "$SD_EXEC" ]; then printf '%s\\n' "$SD_EXEC"; else printf '%s\\n' '{"type":"a(sasasttttuii)","data":[["/usr/bin/flock",["/usr/bin/flock","--nonblock","--no-fork","--conflict-exit-code","75","/root/.devos/sandboxd.lock","/root/.devos/sandbox/current/node","/root/.devos/sandbox/current/app/dist/sandboxd-main.js"],[],0,0,0,0,0,0,0]]}'; fi; exit 0 ;;
 esac
 exit 1
 `);
-  chmodSync(path.join(bin, "systemctl"), 0o755);
-  chmodSync(path.join(bin, "busctl"), 0o755);
 }
-/** Runs `--install` with the fake systemd on a host whose systemd unit directories exist (Codex PR484-r2 (1)). */
+/** Runs `--install` with the fake systemd; the fake launcher a good run leaves running is ended when the case ends. */
 function install(env = {}, pre = () => {}) {
-  return setup({ ARGS: ["--install"], ...env }, (p) => { fakeSystemd(p); for (const d of ["etc/systemd/system", "run/systemd/system"]) mkdirSync(path.join(p, d), { recursive: true }); pre(p); });
+  // systemd's own unit directories exist on any host booted with systemd (Codex PR484-r2 (1)).
+  const s = setup({ ARGS: ["--install"], ...env }, (p) => { fakeSystemd(p); for (const d of ["etc/systemd/system", "run/systemd/system"]) mkdirSync(path.join(p, d), { recursive: true }); pre(p); });
+  const pidf = path.join(s.dir, "sd/pid");
+  // Read before the clean-up kill below, so "nothing left running" is the halt's doing, not this helper's.
+  s.wasAlive = alive(s);
+  if (existsSync(pidf)) { try { process.kill(Number(readFileSync(pidf, "utf8")), "SIGKILL"); } catch {} }
+  return s;
 }
 const sdCalls = (s) => s.calls.filter((c) => c.startsWith("systemctl") || c.startsWith("busctl"));
 const unitPath = (s) => path.join(s.prefix, "etc/systemd/system/devos-sandboxd.service");
+const wantsPath = (s) => path.join(s.prefix, "etc/systemd/system/multi-user.target.wants/devos-sandboxd.service");
+const dropinPath = (s) => path.join(s.prefix, "run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf");
 
-test("w3-b2b-1a-i (AT16w-1a-i-a): `--install` on a clean host asks the manager, stages, then stops `install-unfinished` with no systemd change and nothing left", { timeout: 120_000 }, () => {
+test("w3-b2b-1a-ii (AT16w-1a): `--install` on a clean host publishes the unit, proves the start by identity and its read-backs, then halts on purpose and releases the build", { timeout: 120_000 }, () => {
   const s = install();
   assert.equal(s.r.status, 1, s.r.stderr);
   assert.equal(s.r.stdout, "");
-  assert.equal(s.r.stderr, "sandboxd-install-failed install-unfinished\n");
-  assert.deepEqual(readdir(path.join(s.root, "builds")), [], "the build directory is released");
+  assert.equal(s.r.stderr, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\n");
+  assert.deepEqual(readdir(path.join(s.root, "builds")), [], "the build is released");
+  for (const f of [unitPath(s), wantsPath(s), dropinPath(s), path.join(s.root, "current"), path.join(s.prefix, "run/devos-sandbox")]) assert.ok(!existsSync(f) && !lexists(f), f);
+  assert.deepEqual(readdir(path.join(s.prefix, "etc/systemd/system")).filter((n) => n.startsWith("devos-sandboxd.service.")), [], "no temp file left");
+  assert.ok(!existsSync(path.join(s.prefix, "run/systemd/system/devos-sandboxd.service.d")), "the drop-in directory this run made is removed");
   const c = sdCalls(s);
-  // Only the manager's reads, all before anything is staged.
-  assert.ok(c.length === 5, c.join("\n"));
+  // AT16w-1a-i-a: the manager's exact reads come first, all before anything is staged.
   assert.equal(c[0], `systemctl ${LIST_ARGV}`, "the exact list-units read, pattern included");
   for (const [i, t] of ["service", "socket", "timer", "path"].entries()) assert.ok(c[i + 1].startsWith("busctl --system call") && c[i + 1].endsWith(` GetUnit s devos-sandboxd.${t}`), c[i + 1]);
   assert.ok(s.calls.indexOf(c[4]) < s.calls.findIndex((x) => x.startsWith("docker build")), "the reads come before staging");
-  // It staged as the default run does, then released this run's three tags.
-  assert.ok(s.calls.some((x) => x.startsWith("docker build")));
-  assert.ok(s.calls.some((x) => x.startsWith("docker rmi devos-sandboxd-build:") && x.includes("sandbox-agent") && x.includes("sandbox-egress")), "tags released");
-  for (const f of [unitPath(s), path.join(s.root, "current"), path.join(s.prefix, "run/devos-sandbox"), path.join(s.prefix, "run/systemd/system/devos-sandboxd.service.d")]) assert.ok(!existsSync(f) && !lexists(f), f);
-  assert.deepEqual(readdir(path.join(s.prefix, "etc/systemd/system")), [], "nothing published");
+  // The manager is asked before anything is staged; the build tag is released before the publish.
+  assert.ok(c[0].startsWith("systemctl list-units --all"), c[0]);
+  assert.ok(s.calls.indexOf(c[0]) < s.calls.findIndex((x) => x.startsWith("docker build")));
+  const b = s.calls.find((x) => x.startsWith("docker rmi devos-sandboxd-build:"));
+  assert.ok(b && s.calls.indexOf(b) < s.calls.indexOf("systemctl daemon-reload"));
+  for (const v of ["daemon-reload", "start devos-sandboxd.service", "stop devos-sandboxd.service"]) assert.ok(c.includes(`systemctl ${v}`), v);
+  assert.ok(c.some((x) => x.startsWith("busctl") && x.includes("ExecStartEx")), "the ExecStartEx read-back ran");
+  assert.ok(!c.some((x) => /^systemctl (enable|disable)/.test(x)), "1a never enables");
+  assert.ok(!s.wasAlive, "nothing left running");
 });
 
 test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR481-r3 (2)): `--install` refuses an existing RuntimeDirectory, even an empty one, before anything is staged", { timeout: 60_000 }, () => {
@@ -1684,11 +1795,23 @@ test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR481-r3 (2)): `--install` refuses an exi
     assert.equal(s.r.status, 1, label);
     assert.equal(s.r.stderr, "sandboxd-install-failed installed\n", label);
     assert.ok(!s.calls.some((c) => c.startsWith("docker")), `${label}: no Docker call`);
-    assert.ok(existsSync(path.join(s.prefix, "run/devos-sandbox")) || lexists(path.join(s.prefix, "run/devos-sandbox")), `${label}: left as it was`);
+    assert.ok(lexists(path.join(s.prefix, "run/devos-sandbox")) || existsSync(path.join(s.prefix, "run/devos-sandbox")), `${label}: left as it was`);
   }
   // The staging run keeps AT16s-i word for word: an empty RuntimeDirectory is not refused there.
   const st = setup({}, (p) => mkdirSync(path.join(p, "run/devos-sandbox"), { recursive: true }));
   assert.equal(st.r.status, 0, st.r.stderr);
+});
+
+test("w3-b2b-1a-ii (AT16w-1a, Codex PR484-r1 (1)): a RuntimeDirectory left after the stop keeps the halt unproven", { timeout: 60_000 }, () => {
+  // systemd ignores a failed removal of the RuntimeDirectory on stop: the stop and not-found prove nothing about it.
+  // A start that fails before the fake makes the directory leaves none: the halt proves itself.
+  const s = install({ SD_FAIL: "start", SD_KEEP_RUNDIR: "1" });
+  const g = install({ SD_KEEP_RUNDIR: "1" });
+  assert.equal(g.r.status, 1);
+  assert.equal(g.r.stderr, "sandboxd-install-failed install-unfinished\nsandboxd-install-halt-unproven\n");
+  assert.equal(readdir(path.join(g.root, "builds")).length, 1, "the build is kept");
+  assert.ok(!g.calls.some((c) => c.startsWith("docker rmi") && c.includes("sandbox-agent")), "its tags are kept");
+  assert.equal(s.r.stderr, "sandboxd-install-failed start\nsandboxd-install-halted\n", "no directory made, the halt proves itself");
 });
 
 test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR484-r1 (3), PR484-r2 (1)): a linked or missing unit directory, or a linked drop-in directory, is refused before anything is staged", { timeout: 60_000 }, () => {
@@ -1705,6 +1828,7 @@ test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR484-r1 (3), PR484-r2 (1)): a linked or 
     assert.equal(s.r.stderr, "sandboxd-install-failed installed\n", label);
     assert.ok(!s.calls.some((c) => c.startsWith("docker")), `${label}: no Docker call`);
     assert.ok(!existsSync(s.root) || readdir(path.join(s.root)).every((n) => n !== "builds"), `${label}: nothing staged`);
+    assert.ok(!sdCalls(s).some((c) => /^systemctl (daemon-reload|start)/.test(c)), `${label}: nothing loaded`);
   }
 });
 
@@ -1750,6 +1874,51 @@ test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR488-r1): a `GetUnit` read that never an
   refusedBeforeStaging("a GetUnit that never answers", { SD_GETUNIT: "hang" });
 });
 
+test("w3-b2b-1a-ii (AT16w-1a, Codex PR484-r3 (1)): the reset is best effort; the halt is proved by the manager's reads", { timeout: 120_000 }, () => {
+  // systemd collected the stopped unit before the reset (NoSuchUnit): the manager holds nothing, so the halt is proved.
+  const g = install({ SD_GC: "1" });
+  assert.equal(g.r.stderr, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\n");
+  assert.deepEqual(readdir(path.join(g.root, "builds")), []);
+  // A failed unit the reset cleared: proved.
+  const r = install({ SD_FAILED_HELD: "1" });
+  assert.equal(r.r.stderr, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\n");
+  // A failed unit the manager still holds after a failed reset: `held_none` fails, so the halt is not proved.
+  const h = install({ SD_FAILED_HELD: "1", SD_FAIL: "reset-failed" });
+  assert.equal(h.r.stderr, "sandboxd-install-failed install-unfinished\nsandboxd-install-halt-unproven\n");
+  assert.equal(readdir(path.join(h.root, "builds")).length, 1, "the build is kept");
+});
+
+test("w3-b2b-1a-ii (AT16w-1a, Codex PR484-r3 (2)): the launcher lock file the proof start made is removed by the halt; one that was there is kept", { timeout: 120_000 }, () => {
+  const s = install();
+  assert.equal(s.r.stderr, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\n");
+  assert.ok(!existsSync(path.join(s.prefix, "root/.devos/sandboxd.lock")), "made by this run, removed");
+  const k = install({}, (p) => { mkdirSync(path.join(p, "root/.devos"), { recursive: true }); writeFileSync(path.join(p, "root/.devos/sandboxd.lock"), ""); });
+  assert.equal(k.r.stderr, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\n");
+  assert.ok(existsSync(path.join(k.prefix, "root/.devos/sandboxd.lock")), "not made by this run, kept");
+});
+
+test("w3-b2b-1a (AT16w-1a, Codex PR481-r3 (1)): a temp file whose creating step fails after it made the file is still the halt's to remove", { timeout: 60_000 }, () => {
+  // A fake `cat` that fails after the shell's exclusive redirect has made the unit's temp file (as a `mktemp` that stalls
+  // before printing did): the name was recorded before the step, so the halt removes it and proves itself.
+  const s = install({}, (p) => {
+    writeFileSync(path.join(path.dirname(p), "bin/cat"), `#!/bin/sh\ncase "$*" in *sandboxd/devos-sandboxd.service) exit 1 ;; esac\nexec /bin/cat "$@"\n`);
+    chmodSync(path.join(path.dirname(p), "bin/cat"), 0o755);
+  });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed unit\nsandboxd-install-halted\n");
+  assert.deepEqual(readdir(path.join(s.prefix, "etc/systemd/system")).filter((n) => n.startsWith("devos-sandboxd.service")), [], "the temp file is removed");
+  assert.deepEqual(readdir(path.join(s.root, "builds")), []);
+});
+
+test("w3-b2b-1a (AT16w-1a, Codex PR481-r3 (1)): by source, no name is learned from a command's output and every temp file is made exclusively", () => {
+  const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8").split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  assert.ok(!/\bmktemp\b/.test(src), "no mktemp");
+  assert.match(src, /\n  UNIT_TMP="\$UNIT\.\$BUILD\.tmp"\n  \{ fsx sh -c 'set -C; cat -- "\$1" > "\$2"' sh /);
+  assert.match(src, /\n  DROPIN_TMP="\$DROPIN\.\$BUILD\.tmp"\n/);
+  // Codex PR501-r1: the drop-in is written by \`bx\`'s own \`sh\`, still exclusively (\`set -C\`) into the recorded temp name.
+  assert.match(src, /\n  \{ fsx sh -c 'set -C; printf "\[Service\]\\n[^']*" "\$2" "\$2" > "\$1"' sh "\$DROPIN_TMP" "\$NEWB" \\\n/);
+});
+
 test("w3-b2b-1a-i (AT16w-1a-i-a): an argument other than exactly `--install` fails `setup` with nothing made", { timeout: 60_000 }, () => {
   for (const ARGS of [["--Install"], ["--install", "--install"], ["install"], [""]]) {
     const s = setup({ ARGS });
@@ -1763,7 +1932,7 @@ test("w3-b2b-1a-i (AT16w-1a-i-a): an argument other than exactly `--install` fai
 test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR484-r1 (2)): by source, the staging steps after the lock are time-limited in the installing run", () => {
   const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8");
   assert.match(src, /\nix\(\) \{ if \[ "\$MODE" = install \]; then timeout --kill-after=5 30 "\$@"; else "\$@"; fi; \}\n/);
-  const after = [src.slice(src.indexOf("\nreal_is() {"), src.indexOf("\n", src.indexOf("\nreal_is() {") + 1)), src.slice(src.indexOf("flock -n 9"), src.indexOf('if [ "$MODE" = install ]; then\n  fail install-unfinished'))].join("\n").split("\n").filter((l) => !/^\s*#/.test(l));
+  const after = [src.slice(src.indexOf("\nreal_is() {"), src.indexOf("\n", src.indexOf("\nreal_is() {") + 1)), src.slice(src.indexOf("flock -n 9"), src.indexOf('if [ "$MODE" = install ]; then\n  bx 70 "$DOCKER" rmi'))].join("\n").split("\n").filter((l) => !/^\s*#/.test(l));
   assert.ok(after.some((l) => /realpath/.test(l)), "real_is is checked");
   assert.ok(after.some((l) => /\bchmod 0700 "\$STAGE\/node"/.test(l)), "the slice reaches the end of staging");
   // Codex PR486-r2 (3): the staging run's group lookup is main's line word for word (AT16s); it runs only when MODE is not
@@ -1814,38 +1983,39 @@ test("w3-b2b-1a-i (AT16w-1a-i-a, AT16s, Codex PR486-r2 (3)): the group lookup is
   assert.ok(!/timeout/.test(block.split("\n").find((l) => l.includes("getent") && !l.includes("ix ")) ?? ""), "no time limit in the staging run");
 });
 
-test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR488-r3 (1)): `--install` stops `install-unfinished` only after the staging run's checked release; a release that fails is `cleanup`", { timeout: 120_000 }, () => {
-  // FAIL_RMI: the release's `rmi` fails; the installing run reports `cleanup`, as the staging run does, never only the
-  // expected `install-unfinished`.
+test("w3-b2b-1a-i (AT16w-1a-i-a, AT16w-1a, Codex PR488-r3 (1)): `--install` never ends with only its expected reason while this run's tags or build directory remain; a release that fails is reported", { timeout: 120_000 }, () => {
+  // w3-b2b-1a-ii: the installing run ends in the transaction. Before the publish, a failed `rmi` of the build tag fails
+  // `cleanup`, as the staging run's does; after the proved halt a failed release of the build directory prints
+  // `sandboxd-install-release-failed`. So `install-unfinished` with only the halt's line means everything was released.
   for (const [label, env, want, stageWant] of [
     ["a failed rmi", { FAIL_RMI: "1" }, "sandboxd-install-failed cleanup\n"],
-    // Codex PR491-r1 (1): a build-directory removal that fails, or that exits 0 but leaves the directory, is `cleanup` too.
-    // w3-b2b-1a-i-b (AT16w-1a-i-b): in `--install` the EXIT trap's bounded release then fails too (the directory is still
-    // there), so its own line follows; the staging run keeps its AT16s removal and prints only `cleanup`.
-    ["a failed build-directory removal", { FAIL_RM_BUILD: "1" }, "sandboxd-install-failed cleanup\nsandboxd-install-release-failed\n", "sandboxd-install-failed cleanup\n"],
-    ["a removal that leaves the build directory", { KEEP_RM_BUILD: "1" }, "sandboxd-install-failed cleanup\nsandboxd-install-release-failed\n", "sandboxd-install-failed cleanup\n"],
-    ["a good release", {}, "sandboxd-install-failed install-unfinished\n"],
+    // Codex PR491-r1 (1): a build-directory removal that fails, or that exits 0 but leaves the directory, is reported; the
+    // staging run keeps its AT16s removal and prints only `cleanup`.
+    ["a failed build-directory removal", { FAIL_RM_BUILD: "1" }, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\nsandboxd-install-release-failed\n", "sandboxd-install-failed cleanup\n"],
+    ["a removal that leaves the build directory", { KEEP_RM_BUILD: "1" }, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\nsandboxd-install-release-failed\n", "sandboxd-install-failed cleanup\n"],
+    ["a good release", {}, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\n"],
   ]) {
     const st = setup(env);
     const s = install(env);
     assert.equal(s.r.status, 1, label);
     assert.equal(s.r.stderr, want, label);
-    if (want.includes("cleanup")) assert.equal(st.r.stderr, stageWant ?? want, `${label}: the staging run reports cleanup too`);
+    if (want === "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\n") assert.deepEqual(readdir(path.join(s.root, "builds")), [], `${label}: everything released`);
+    if (stageWant || want.includes("cleanup")) assert.equal(st.r.stderr, stageWant ?? want, `${label}: the staging run reports cleanup too`);
   }
-  // By source: `install-unfinished` comes after the staging run's checked `rmi`, removal and absence check.
+  // By source: the build tag's checked `rmi` comes before the first change the transaction makes, `install-unfinished`
+  // after the proved start, and in the installing run the tail's checked removal is `release` (reached again in 1b).
   const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8").split("\n");
   const at = (re) => src.findIndex((l) => re.test(l));
+  const rmiBuild = at(/^  bx 70 "\$DOCKER" rmi "devos-sandboxd-build:\$BUILD" \|\| fail cleanup$/);
+  const firstChange = at(/^  if \[ "\$DDIR_MADE" = 1 \]; then fsx mkdir/);
+  const started = at(/^  answers \|\| fail start-unanswered$/);
   const unfinished = at(/^  fail install-unfinished$/);
-  // Codex PR491-r1 (1): each line must exist (a lookup of -1 never satisfies the order).
-  const rmi = at(/^d 60 rmi .*\|\| fail cleanup$/);
-  const rmDir = at(/^  \{ rm -rf "\$STAGE"; \} 2>\/dev\/null && \[ ! -e "\$STAGE" \] \|\| fail cleanup$/);
-  // w3-b2b-1a-i-b (Codex PR492-r1 (2)): in the installing run the checked removal is the bounded release.
   const rel = at(/^  release \|\| fail cleanup$/);
-  assert.ok(unfinished >= 0 && rmi >= 0 && rmDir >= 0 && rel >= 0, `unfinished=${unfinished} rmi=${rmi} rmDir=${rmDir} rel=${rel}`);
-  assert.ok(unfinished > rmi && unfinished > rmDir && unfinished > rel && rel > rmi);
+  assert.ok(rmiBuild >= 0 && firstChange >= 0 && started >= 0 && unfinished >= 0 && rel >= 0, `rmiBuild=${rmiBuild} firstChange=${firstChange} started=${started} unfinished=${unfinished} rel=${rel}`);
+  assert.ok(rmiBuild < firstChange && started < unfinished);
   // Codex PR488-r3 (low): a full stdout pipe still runs the installing run.
   const f = install({ STDOUT: "full" });
-  assert.equal(f.r.stderr, "sandboxd-install-failed install-unfinished\n");
+  assert.equal(f.r.stderr, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\n");
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1883,8 +2053,9 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16v, Codex PR481-r3 (3), PR486-r1 (1)): a s
   assert.equal(s.r.status, 1);
   assert.equal(s.r.stderr, "sandboxd-install-failed build-launcher\n");
   assert.deepEqual(readdir(path.join(s.root, "builds")), [], "the build directory is removed");
+  // w3-b2b-1a-ii (AT16w-1a): `install-unfinished` now follows the proved start, and the halt's line comes before the release.
   const u = install({ KILL_AT_RM: "1" });
-  assert.equal(u.r.stderr, "sandboxd-install-failed install-unfinished\n");
+  assert.equal(u.r.stderr, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\n");
   assert.deepEqual(readdir(path.join(u.root, "builds")), []);
   // By source: the one removal, with the signals ignored by `env` right before `rm`, bounded by its parent `timeout`.
   const { reporter } = reporterBody();
@@ -1924,10 +2095,11 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16v, Codex PR481-r3 (3), PR486-r1 (1)): a s
 });
 
 test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r1 (2)): a removal that fails prints `sandboxd-install-release-failed` after the run's own line", { timeout: 60_000 }, () => {
-  // After staging, the tail's checked release fails first (`cleanup`, PR488-r3); the EXIT trap does not try it again.
+  // w3-b2b-1a-ii (AT16w-1a): with no staging failure the run ends in the transaction (`install-unfinished`, then the
+  // proved halt), and the EXIT trap's release after the halt is the one that fails and is reported.
   const s = install({ FAIL_RM_BUILD: "1" });
   assert.equal(s.r.status, 1);
-  assert.equal(s.r.stderr, "sandboxd-install-failed cleanup\nsandboxd-install-release-failed\n");
+  assert.equal(s.r.stderr, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\nsandboxd-install-release-failed\n");
   assert.equal(readdir(path.join(s.root, "builds")).length, 1, "what it could not remove is still there, and said so");
   const f = install({ FAIL: "build", FAIL_RM_BUILD: "1" });
   assert.equal(f.r.stderr, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
@@ -1936,7 +2108,7 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r1 (2)): a removal that fails pri
   assert.equal(rf.r.stderr, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
   assert.deepEqual(readdir(path.join(rf.root, "builds")), [], "the directory is gone, yet the failed removal is reported");
   const rt = install({ RM_THEN_FAIL: "1" });
-  assert.equal(rt.r.stderr, "sandboxd-install-failed cleanup\nsandboxd-install-release-failed\n");
+  assert.equal(rt.r.stderr, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\nsandboxd-install-release-failed\n");
   // A removal that exits 0 but leaves the directory is caught by the absence check.
   const k = install({ FAIL: "build", KEEP_RM_BUILD: "1" });
   assert.equal(k.r.stderr, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
@@ -1947,7 +2119,7 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r1 (2)): a removal that fails pri
 
 test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR486-r2 (1), PR492-r2, PR492-r3 (1), (3)): a slow removal is waited for by a bounded builtin read; this shell signals nothing, waits on nothing and touches no path until the reporter's status", { timeout: 60_000 }, () => {
   const w = install({ SLOW_RM: "1" });
-  assert.equal(w.r.stderr, "sandboxd-install-failed install-unfinished\n");
+  assert.equal(w.r.stderr, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\n");
   assert.deepEqual(readdir(path.join(w.root, "builds")), []);
   const { reporter, own } = reporterBody();
   // Codex PR492-r3 (3): no `kill` and no `wait` anywhere in the release; only `timeout`, `rm`'s unreaping parent, signals it.
@@ -2039,8 +2211,11 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR492-r1 (1)): a removal that closes it
   hangCase({ FAIL: "build", CLOSED: "1" }, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
 });
 
-test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR492-r1 (2)): a stalled removal in the installing run's tail is bounded once, fails `cleanup` and is reported", { timeout: 120_000 }, () => {
-  hangCase({}, "sandboxd-install-failed cleanup\nsandboxd-install-release-failed\n");
+// w3-b2b-1a-ii (AT16w-1a): an installing run with no staging failure ends in the transaction, so its stalled removal is the
+// EXIT trap's release after the proved halt; the tail's `release || fail cleanup` is reached again in w3-b2b-1b, which
+// brings back this case's `cleanup` form. The bound (once, about 68 s) and the report are unchanged.
+test("w3-b2b-1a-i-b (AT16w-1a-i-b, AT16w-1a, Codex PR492-r1 (2)): a stalled removal after `install-unfinished` and the proved halt is bounded once and reported", { timeout: 120_000 }, () => {
+  hangCase({}, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\nsandboxd-install-release-failed\n");
 });
 
 test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR495-r2 (1)): a TERM sent to `timeout` while `rm` hangs with TERM ignored is followed by KILL within 1 s; nothing is left running", { timeout: 60_000 }, () => {
@@ -2074,9 +2249,9 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR495-r2 (2)): a failed absence lookup 
   const late = install({ FAIL: "build", FAIL_FIND_LATE: "1" });
   assert.equal(late.r.stderr, "sandboxd-install-failed build-launcher\nsandboxd-install-release-failed\n");
   assert.deepEqual(readdir(path.join(late.root, "builds")), []);
-  // In the tail after staging: the release fails \`cleanup\` and the EXIT trap does not try again.
+  // With no staging failure (w3-b2b-1a-ii): the release after the proved halt fails and is reported once.
   const t = install({ FAIL_FIND: "1" });
-  assert.equal(t.r.stderr, "sandboxd-install-failed cleanup\nsandboxd-install-release-failed\n");
+  assert.equal(t.r.stderr, "sandboxd-install-failed install-unfinished\nsandboxd-install-halted\nsandboxd-install-release-failed\n");
   // Codex PR499-r1: a listing whose pipe stays open after \`timeout\`'s KILL (here a child that escaped into its own session
   // holds it, as a \`find\` left in uninterruptible I/O would) is read with the reporter's 5 s bound, not waited for until
   // end-of-file: the release fails within seconds, not after the 30 s the holder lives.
@@ -2257,3 +2432,378 @@ test("w3-b2b-1a-i-b (AT16w-1a-i-b, Codex PR500-r1 (medium)): a removal whose exe
   if (left > 0) spawnSync(REAL_SLEEP, [String(Math.ceil(left / 1000))]);
   assert.ok(existsSync(stage), "nothing was removed after the run reported");
 });
+test("w3-b2b-1 (AT16w-1, AT16b): a failure after the unit is published halts; only what the run made is removed, and a proved halt releases the build", { timeout: 120_000 }, () => {
+  const cases = [
+    ["unit-foreign", { SD_FOREIGN: "/etc/systemd/system/devos-sandboxd.service.d/zz.conf" }],
+    ["start", { SD_FAIL: "start" }],
+    ["start-exited", { SD_EXIT: "1" }],
+    ["start-unanswered", { SD_NOANSWER: "1" }],
+    ["start-foreign", { SD_EXE: "/usr/bin/node" }],
+    ["exec-start", { SD_EXEC: '{"type":"a(sasasttttuii)","data":[]}' }],
+  ];
+  for (const [reason, env] of cases) {
+    // Codex PR481-r1 (1): an operator's dangling wants link under another target passes the refusal and is never touched.
+    const s = install(env, (p) => {
+      mkdirSync(path.join(p, "etc/systemd/system/graphical.target.wants"), { recursive: true });
+      symlinkSync("/etc/systemd/system/devos-sandboxd.service", path.join(p, "etc/systemd/system/graphical.target.wants/devos-sandboxd.service"));
+    });
+    assert.equal(s.r.status, 1, reason);
+    assert.equal(s.r.stderr, `sandboxd-install-failed ${reason}\nsandboxd-install-halted\n`, reason);
+    assert.equal(readlinkSync(path.join(s.prefix, "etc/systemd/system/graphical.target.wants/devos-sandboxd.service")), "/etc/systemd/system/devos-sandboxd.service", `${reason}: operator link kept`);
+    assert.ok(!sdCalls(s).some((c) => c.startsWith("systemctl disable")), `${reason}: no disable`);
+    for (const f of [unitPath(s), wantsPath(s), dropinPath(s), path.join(s.root, "current")]) assert.ok(!existsSync(f) && !lexists(f), `${reason}: ${f}`);
+    assert.deepEqual(readdir(path.join(s.root, "builds")), [], `${reason}: build released`);
+    assert.ok(s.calls.some((c) => c.startsWith("docker rmi") && c.includes("sandbox-agent")), `${reason}: tags released`);
+    assert.ok(!s.wasAlive, `${reason}: nothing left running`);
+    // Design note "Ask the manager what it loaded; do not predict it": a foreign load is refused before anything starts.
+    if (reason !== "unit-foreign") assert.ok(sdCalls(s).includes("systemctl reset-failed devos-sandboxd.service"), `${reason}: reset after the proved stop`);
+    // Codex PR481-r2 (1): a unit proved ours is sent `stop` even when it reads down (a queued start job is cancelled only so);
+    // one never proved ours (unit-foreign) is never sent one.
+    assert.equal(sdCalls(s).includes("systemctl stop devos-sandboxd.service"), reason !== "unit-foreign", `${reason}: stop`);
+    if (reason === "unit-foreign") assert.ok(!sdCalls(s).includes("systemctl start devos-sandboxd.service") && !sdCalls(s).some((c) => c.startsWith("systemctl reset-failed")), "never started, never reset");
+  }
+});
+
+test("w3-b2b-1 (AT16w-1): a unit file already at the unit's path is never replaced: `ln -T` refuses and the halt leaves it", { timeout: 60_000 }, () => {
+  // The AT16s-i refusal reads the fixed path first; this case swaps a file in after it (a fake `ln` that plants one).
+  const s = install({}, (p) => {
+    writeFileSync(path.join(path.dirname(p), "bin/ln"), `#!/bin/sh\ncase "$*" in "-T -- "*devos-sandboxd.service) printf 'theirs\\n' > "$4" ;; esac\nexec /bin/ln "$@"\n`);
+    chmodSync(path.join(path.dirname(p), "bin/ln"), 0o755);
+  });
+  assert.equal(s.r.status, 1);
+  // The file it did not make is left, so the name still loads after the halt's reload: the halt cannot prove it, says so,
+  // and keeps the build (fail closed).
+  assert.equal(s.r.stderr, "sandboxd-install-failed unit\nsandboxd-install-halt-unproven\n");
+  assert.equal(readFileSync(unitPath(s), "utf8"), "theirs\n");
+  assert.ok(!sdCalls(s).some((c) => /^systemctl (start|stop|enable|disable)/.test(c)));
+  assert.equal(readdir(path.join(s.root, "builds")).length, 1, "the build is kept");
+  assert.ok(!s.calls.some((c) => c.startsWith("docker rmi") && c.includes("sandbox-agent")), "its tags are kept");
+});
+test("w3-b2b-1a-ii (AT16b, AT16w-1a, Codex PR503-r2): the halt is proved only when the manager finds no unit file of the launcher's name any more", { timeout: 120_000 }, () => {
+  // A package's unit in another path, which the run's unit hid: not in the manager's memory (`list-units` and `GetUnit`
+  // answer as on a free host), but it still loads. Only exit 0 with exactly \`not-found\` is proof.
+  for (const [label, env] of [["a unit left in another path", { SD_LOADSTATE: "loaded\\n" }], ["a masked name", { SD_LOADSTATE: "masked\\n" }], ["an empty answer", { SD_LOADSTATE: "" }],
+    ["more than the one word", { SD_LOADSTATE: "not-found\\nloaded\\n" }], ["a failed read", { SD_LOADSTATE_RC: "1" }]]) {
+    const s = install({ SD_FAIL: "start", ...env });
+    assert.equal(s.r.status, 1, label);
+    assert.equal(s.r.stderr, "sandboxd-install-failed start\nsandboxd-install-halt-unproven\n", label);
+    assert.ok(!existsSync(unitPath(s)), `${label}: the run's own unit is still removed`);
+    assert.equal(readdir(path.join(s.root, "builds")).length, 1, `${label}: the build is kept`);
+    assert.ok(!s.calls.some((c) => c.startsWith("docker rmi") && c.includes("sandbox-agent")), `${label}: its tags are kept`);
+  }
+  // The read is the last thing the halt asks the manager, after the reload, and no run asks it before the halt.
+  const s = install({ SD_FAIL: "start" });
+  assert.equal(s.r.stderr, "sandboxd-install-failed start\nsandboxd-install-halted\n");
+  const c = sdCalls(s);
+  assert.equal(c.at(-1), "systemctl show -p LoadState --value devos-sandboxd.service");
+  assert.equal(c.filter((x) => x.includes("LoadState")).length, 1);
+  assert.ok(c.lastIndexOf("systemctl daemon-reload") < c.length - 1);
+});
+/** One failure after the publish per row: its own reason, a proved halt, nothing left running, the build released. */
+function eachHalts(cases) {
+  for (const [label, reason, env] of cases) {
+    const s = install(env);
+    assert.equal(s.r.status, 1, label);
+    assert.equal(s.r.stderr, `sandboxd-install-failed ${reason}\nsandboxd-install-halted\n`, label);
+    assert.ok(!s.wasAlive, `${label}: nothing left running`);
+    assert.deepEqual(readdir(path.join(s.root, "builds")), [], `${label}: build released`);
+  }
+}
+test("w3-b2b-1a-ii (AT16w-1a, pre-review of the PR503-r2 fix): each wrong answer of the manager, and another main program, fails the install with its own reason, and the halt is proved", { timeout: 120_000 }, () => {
+  eachHalts([
+    ["another unit file loaded", "unit-foreign", { SD_FRAG: "/usr/lib/systemd/system/devos-sandboxd.service" }],
+    ["a second name", "unit-foreign", { SD_NAMES: "devos-sandboxd.service other.service" }],
+    ["a drop-in seen only after the proof drop-in is gone", "unit-foreign", { SD_FOREIGN_LATE: "/etc/systemd/system/service.d/zz.conf" }],
+    ["a restart policy during the proof", "restart-policy", { SD_RESTART: "always" }],
+    ["no restart policy after it", "restart-policy", { SD_RESTART_LATE: "no" }],
+    ["a second invocation", "start-exited", { SD_INV: "d".repeat(32) }],
+    ["a unit that is not running", "start-exited", { SD_SUB: "start-post" }],
+    ["another main program", "start-foreign", { SD_CMD: "/usr/bin/node" }],
+  ]);
+});
+test("w3-b2b-1a-ii (AT16b, AT16w-1a, pre-review of the PR503-r2 fix): each wrong form of the launcher's answer fails `start-unanswered`; the unit file's mode is 0644", { timeout: 120_000 }, () => {
+  eachHalts([
+    ["an `ok` that is not a boolean", "start-unanswered", { SD_ANSWER: '{"ok":"no"}\n' }],
+    ["an answer with no line end", "start-unanswered", { SD_ANSWER: '{"ok":false}' }],
+    ["bytes after the answer", "start-unanswered", { SD_ANSWER: '{"ok":false}\n{"ok":false}\n' }],
+    ["an answer that is not UTF-8", "start-unanswered", { SD_ANSWER: '{"ok":false,"error":"\xff"}\n' }],
+    ["a byte-order mark before the answer", "start-unanswered", { SD_ANSWER: '\xef\xbb\xbf{"ok":false}\n' }],
+  ]);
+  assert.equal(readFileSync(path.join(install().dir, "sd/mode"), "utf8"), "644\n", "the unit file's mode");
+});
+
+test("w3-b2b-1a-ii (AT16b, AT16w-1a, pre-review of the PR503-r2 fix): a stop that fails, a unit file replaced by another, and a unit the manager still lists each keep the halt unproven", { timeout: 120_000 }, () => {
+  const kept = (s, reason, label) => {
+    assert.equal(s.r.status, 1, label);
+    assert.equal(s.r.stderr, `sandboxd-install-failed ${reason}\nsandboxd-install-halt-unproven\n`, label);
+    assert.equal(readdir(path.join(s.root, "builds")).length, 1, `${label}: the build is kept`);
+    assert.ok(!s.calls.some((c) => c.startsWith("docker rmi") && c.includes("sandbox-agent")), `${label}: its tags are kept`);
+  };
+  const stop = install({ SD_FAIL: "stop" });
+  kept(stop, "install-unfinished", "a stop that fails");
+  assert.ok(stop.wasAlive, "the launcher still runs");
+  assert.ok(existsSync(path.join(stop.prefix, "root/.devos/sandboxd.lock")), "a running launcher keeps its lock file");
+  const swap = install({ SD_SWAP: "1" });
+  kept(swap, "start", "a replaced unit file");
+  assert.ok(existsSync(unitPath(swap)), "the other file is left");
+  assert.ok(!sdCalls(swap).includes("systemctl stop devos-sandboxd.service"), "no stop for a unit not proved ours");
+  kept(install({ SD_LIST_LATE: "devos-sandboxd@x.service loaded failed failed x" }), "install-unfinished", "a listed unit");
+});
+test("w3-b2b-1 (AT16w-1, Codex PR481-r2 (2, 3)): a failed halt reload keeps the halt unproven; a failed tag release still removes the build directory", { timeout: 120_000 }, () => {
+  // Every daemon-reload fails before it reaches the manager: the unit was never loaded, so the manager's answers
+  // (inactive, not-found) would pass, but without a reload that succeeded they prove nothing.
+  const s = install({ SD_FAIL: "daemon-reload" });
+  assert.equal(s.r.stderr, "sandboxd-install-failed daemon-reload\nsandboxd-install-halt-unproven\n");
+  assert.equal(readdir(path.join(s.root, "builds")).length, 1, "the build is kept");
+  const r = install({ SD_FAIL: "start", FAIL_RMI_TAGS: "1" });
+  assert.equal(r.r.stderr, "sandboxd-install-failed start\nsandboxd-install-halted\nsandboxd-install-release-failed\n");
+  assert.deepEqual(readdir(path.join(r.root, "builds")), [], "the build directory is still removed");
+  // By source (rebuilt on 1a-i-b): after any halt that proved itself (HALTED 1, or 2 after a failed tag release) the build
+  // directory goes through 1a-i-b's bounded `release` (AT16w-1a-i-b), and its line is printed at most once.
+  const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8");
+  assert.match(src, /\n  if \[ "\$MODE" = install \]; then\n(\s*#.*\n)*    if \[ -z "\$RELFAIL" \] && release; then return 0; fi\n    \[ "\$HALTED" = 2 \] \|\| say "sandboxd-install-release-failed"\n    return 0\n  fi\n/);
+});
+
+test("w3-b2b-1 (AT16w-1, AT16v, pre-review of the PR481-r2 fix): a signal that reaches the bounded removal after a proved halt never stops it", { timeout: 120_000 }, () => {
+  // KILL_AT_RM sends SIGTERM up the removal's ancestry, passing over `timeout` (1a-i-b's `release`): the coproc shells and
+  // the trap shell ignore the signals (cleanup's `trap ''` is inherited), so the removal still empties the build directory
+  // and the release is not reported as failed.
+  const s = install({ SD_FAIL: "start", KILL_AT_RM: "1" });
+  assert.equal(s.r.status, 1, s.r.stderr);
+  assert.equal(s.r.stderr, "sandboxd-install-failed start\nsandboxd-install-halted\n");
+  assert.deepEqual(readdir(path.join(s.root, "builds")), [], "the build directory is removed");
+  assert.ok(!sdCalls(s).some((c) => c.startsWith("systemctl disable")));
+});
+
+// The group-lookup half of this case is AT16w-1a-i-a's (Codex PR486-r2 (3)): the staging run keeps main's line word for word
+// and the installing run's lookup is `ix`-limited; both are proved by the AT16w-1a-i-a group and `ix` cases above.
+test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r1 (2)): a `stat` that leaves its output pipe held never holds the halt; it reports and ends", { timeout: 120_000 }, () => {
+  // The launcher closes without an answer, so the run fails `start-unanswered` and the halt's first read is `ours`'s
+  // \`stat\`, which exits but leaves a child holding its stdout for 200 s. A \`$(...)\` read would wait for that child.
+  const t0 = Date.now();
+  const s = install({ SD_NOANSWER: "1", STAT_HOLD: "1", LIMIT_MS: 100_000 });
+  const ms = Date.now() - t0;
+  assert.equal(s.r.status, 1);
+  assert.ok(existsSync(path.join(s.dir, "sd/stat-held")), "the held stat ran");
+  // That `stat` proves nothing, so the unit is not proved ours: no `stop` is sent and the halt is unproven.
+  assert.equal(s.r.stderr, "sandboxd-install-failed start-unanswered\nsandboxd-install-halt-unproven\n");
+  assert.ok(!sdCalls(s).includes("systemctl stop devos-sandboxd.service"), "no stop for a unit not proved ours");
+  assert.ok(ms < 90_000, `took ${ms} ms`);
+});
+
+test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r1 (1)): a socket wait whose `sleep` never ends fails `no-socket` and the halt is proved", { timeout: 120_000 }, () => {
+  const t0 = Date.now();
+  const s = install({ SD_NOSOCK: "1", SLEEP_HOLD: "1" });
+  const ms = Date.now() - t0;
+  assert.equal(s.r.status, 1);
+  assert.ok(existsSync(path.join(s.dir, "sd/sleep-held")), "the held sleep ran");
+  assert.equal(s.r.stderr, "sandboxd-install-failed no-socket\nsandboxd-install-halted\n");
+  assert.ok(!s.wasAlive, "nothing left running");
+  assert.ok(ms < 60_000, `took ${ms} ms`);
+});
+
+test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r1): by source, the transaction and the halt read no external command through `$(...)` and wait on none outside `bx`", () => {
+  const src = scriptSrc();
+  const code = (a, b) => src.slice(src.indexOf(a), src.indexOf(b)).split("\n").filter((l) => !/^\s*#/.test(l));
+  const halt = code("\nhalt() {", "\nHALT=0\n");
+  const helpers = code("\nloaded_none() {", "\nhalt() {");
+  const tx = code('if [ "$MODE" = install ]; then\n  bx 70 "$DOCKER" rmi "devos-sandboxd-build:$BUILD"', '\nd 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io');
+  assert.ok(halt.length > 10 && helpers.length > 30 && tx.length > 40, "slices found");
+  for (const l of [...halt, ...helpers, ...tx]) {
+    assert.ok(!/\$\((?!\()/.test(l.replace(/"\$\{[^}]*\}"/g, "")), `no command substitution: ${l}`);
+    assert.ok(!/\btimeout\b/.test(l), `no direct timeout: ${l}`);
+    assert.ok(!/(^|[;&|{] *)sleep\b/.test(l), `no unbounded sleep: ${l}`);
+  }
+  assert.match(src, /^sc\(\) \{ bx 120 systemctl "\$@"; \}$/m);
+  assert.match(src, /^fsx\(\) \{ bx 30 "\$@"; \}$/m);
+  // bx's coproc holds nothing of the run's lock, and the command waits for `go` inside its running `timeout` (PR503-r1).
+  const bx = src.slice(src.indexOf("\nbx() {"), src.indexOf("\n}\n", src.indexOf("\nbx() {")));
+  assert.ok(bx.indexOf("exec 8>&- 9>&-") > 0 && bx.indexOf("exec 8>&- 9>&-") < bx.indexOf("timeout -s KILL -k 1") && bx.indexOf("timeout -s KILL -k 1") < bx.indexOf('[ "$_sbd_g" = go ] || exit 1') && bx.indexOf('[ "$_sbd_g" = go ] || exit 1') < bx.indexOf('exec "$@"'), "closes the lock, starts the timer, then waits for go");
+  assert.match(bx, /read -r -d '' -t "\$bt" -u "\$bq" bo/);
+  // Design note "A bx child inherits no fd above 2" (CI on #501 `2159d40b`, pre-review low): the coproc closes every fd
+  // above 2 from its own /proc/self/fd listing, before it waits for `go`.
+  assert.match(bx, /for _sbd_f in \/proc\/self\/fd\/\*; do\n\s+_sbd_f="\$\{_sbd_f##\*\/\}"\n\s+case "\$_sbd_f" in 0 \| 1 \| 2\) _sbd_k="\$_sbd_k\$_sbd_f" ;; "" \| \*\[!0-9\]\*\) ;; \*\) _sbd_c="\$_sbd_c \$_sbd_f>&-" ;; esac\n\s+done\n\s+\[ "\$_sbd_k" = 012 \] \|\| exit 0\n\s+eval "exec 8>&- 9>&-\$_sbd_c"\n/);
+  assert.ok(bx.indexOf('eval "exec 8>&- 9>&-$_sbd_c"') < bx.indexOf('[ "$_sbd_g" = go ] || exit 1'), "closes every fd above 2, then waits for go");
+  // The only wait in bx is on its own coproc, after the status line is proved (never after a 255).
+  assert.ok(bx.indexOf("*) return 255 ;; esac") < bx.indexOf('wait "$bp"') && (bx.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n").match(/\bwait\b/g) || []).length === 1, "reaps its coproc only after a proved result");
+});
+
+// Codex PR501-r2 (1) and PR503-r1, design notes "A coproc starts its command only on a `go` sent while the reader still
+// waits" and "The command's timer runs before `go`, and an unreadable listing starts nothing": `bx`, taken from the
+// installer's own source, run as it is and with three faults before the command is ready: the coproc stalls before it
+// starts `timeout`, the exec of `timeout` itself stalls, and the fd listing does not expand. Each time `bx` returns 255
+// inside its 10 s bound for `r` and sends no `go`, so the command (a `touch` of a marker) never starts, however late the
+// stalled part goes on.
+test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r2 (1), PR503-r1): a `bx` coproc that stalls or cannot list its fds before it is ready never starts its command", { timeout: 110_000 }, () => {
+  const src = scriptSrc();
+  const i = src.indexOf("\nbx() {");
+  const fn = src.slice(i + 1, src.indexOf("\n}\n", i) + 2);
+  const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-bx-stall-")));
+  try {
+    writeFileSync(path.join(dir, "bx.sh"), fn);
+    const REAL_TIMEOUT = spawnSync("sh", ["-c", "command -v timeout"], { encoding: "utf8" }).stdout.trim();
+    mkdirSync(path.join(dir, "slow"));
+    writeFileSync(path.join(dir, "slow/timeout"), `#!/bin/sh\n${REAL_SLEEP} 12\nexec ${REAL_TIMEOUT} "$@"\n`);
+    chmodSync(path.join(dir, "slow/timeout"), 0o755);
+    const faults = {
+      plain: ["", 0],
+      stalled: [`eval() { ${REAL_SLEEP} 12; builtin eval "$@"; }\n`, 16],
+      exec: [`PATH="${dir}/slow:$PATH"\n`, 16],
+      listing: ["set -f\n", 1],
+    };
+    for (const [name, [fault, wait]] of Object.entries(faults)) {
+      const m = path.join(dir, name);
+      const t0 = Date.now();
+      const r = spawnSync("bash", ["-c", `${fault}. "$1"\nbx 5 touch -- "$2"\nrc=$?\nprintf 'rc=%s\\n' "$rc"\n${REAL_SLEEP} ${wait}\n[ -e "$2" ] && printf 'made\\n'\nexit 0`, "sh", path.join(dir, "bx.sh"), m], { encoding: "utf8", timeout: 50_000 });
+      assert.equal(r.status, 0, name);
+      assert.equal(r.stdout, name === "plain" ? "rc=0\nmade\n" : "rc=255\n", name);
+      assert.ok(Date.now() - t0 < 40_000, `${name} took ${Date.now() - t0} ms`);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// Codex PR503-r1 (1): a command whose own start stalls after `go` is ended by the timer that already runs, inside the read.
+test("w3-b2b-1a-ii (AT16w-1a, Codex PR503-r1 (1)): what stalls after `go` is killed by a timer that already ran", { timeout: 60_000 }, () => {
+  const src = scriptSrc();
+  const i = src.indexOf("\nbx() {");
+  const fn = src.slice(i + 1, src.indexOf("\n}\n", i) + 2);
+  const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devos-bx-late-")));
+  try {
+    writeFileSync(path.join(dir, "bx.sh"), fn);
+    const m = path.join(dir, "made");
+    // `go` is held 2 s by this shell, so a 3 s bound that started before `r` ends a command that needs 2 s more.
+    const r = spawnSync("bash", ["-c", `printf() { if [ "$1" = 'go\\n' ]; then ${REAL_SLEEP} 2; fi; builtin printf "$@"; }\n. "$1"\nbx 3 sh -c '${REAL_SLEEP} 2; : > "$1"' sh "$2"\nbuiltin printf 'rc=%s\\n' "$?"\n${REAL_SLEEP} 3\n[ -e "$2" ] && builtin printf 'made\\n'\nexit 0`, "sh", path.join(dir, "bx.sh"), m], { encoding: "utf8", timeout: 50_000 });
+    // What `timeout` returns after its own KILL depends on the host (137 from GNU coreutils, 124 on GitHub's ubuntu-latest,
+    // #503 `75e5bef0`), so the exact status expected is the one this host's `timeout` gives for the same kill.
+    const ref = spawnSync("timeout", ["-s", "KILL", "-k", "1", "1", "sh", "-c", `exec ${REAL_SLEEP} 5`], { encoding: "utf8", timeout: 20_000 });
+    const killed = ref.status ?? (ref.signal === "SIGKILL" ? 137 : null);
+    assert.ok(killed === 124 || killed === 137, `this host's timeout reports a kill as ${ref.status}/${ref.signal}`);
+    assert.equal(r.stdout, `rc=${killed}\n`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r2): by source, `bx` sends `go` only after its coproc's `r`, and no Docker call of the installing run's transaction or trap bypasses `bx`", () => {
+  const src = scriptSrc();
+  const bx = src.slice(src.indexOf("\nbx() {"), src.indexOf("\n}\n", src.indexOf("\nbx() {")));
+  const own = bx.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+  const r = own.findIndex((l) => l.startsWith(`timeout -s KILL -k 1 "$bn" sh -c 'printf "r\\n"; IFS= read -r _sbd_g || exit 1; [ "$_sbd_g" = go ] || exit 1; exec "$@" </dev/null '"$be" sh "$@" 2>/dev/null`));
+  assert.ok(r > 0 && own[r - 1] === 'eval "exec 8>&- 9>&-$_sbd_c"' && own[r - 2] === '[ "$_sbd_k" = 012 ] || exit 0' && own[r + 1] === `printf '\\ne%d\\n' "$?"`, "after its fds are proved and closed the coproc starts the timer, whose sh prints r, waits for go and execs the command");
+  const ready = own.indexOf('if IFS= read -r -t 10 -u "$bq" br && [ "$br" = r ]; then');
+  // Codex PR501-r3 (1): the in-flight record is set right before `go`, so a trap that interrupts the result's read finds it.
+  assert.ok(ready > r && own[ready + 1] === 'BXQ="$bq" BXK="$bk" BXP="$bp" BXD=$((SECONDS + bt + 1))' && own[ready + 2] === `printf 'go\\n' >&"$bk"`, "go only after r was read within 10 s, right after the record");
+  assert.equal(own.filter((l) => l.includes("printf 'go")).length, 1, "one go");
+  // Codex PR501-r2 (2): the transaction starts with the build tag's `rmi` through `bx`, and in the installing run neither
+  // the transaction nor the EXIT trap runs Docker through the foreground `d` helper.
+  assert.match(src, /\nif \[ "\$MODE" = install \]; then\n  bx 70 "\$DOCKER" rmi "devos-sandboxd-build:\$BUILD" \|\| fail cleanup\n/);
+  const start = src.indexOf('if [ "$MODE" = install ]; then\n  bx 70 "$DOCKER" rmi');
+  const tx = src.slice(start, src.indexOf("\nfi\n", start)).split("\n").filter((l) => !/^\s*#/.test(l));
+  assert.ok(tx.length > 40);
+  for (const l of tx) assert.ok(!/(^|[\s;&|{(!])d [0-9]/.test(l), `no foreground d: ${l}`);
+  const trap = src.slice(src.indexOf("\ncleanup() {"), src.indexOf("\n}\n", src.indexOf("\ncleanup() {"))).split("\n").filter((l) => !/^\s*#/.test(l));
+  const ds = trap.filter((l) => /(^|[\s;&|{(!])d [0-9]/.test(l));
+  assert.ok(ds.length >= 2);
+  for (const l of ds) assert.match(l, /if \[ "\$MODE" = install \]; then bx 70 "\$DOCKER" [^;]*; else d 60 /, l);
+});
+
+// Codex PR501-r3 (1), design note "The halt starts only after the last started command is proved ended": a fake `mkdir`
+// for the drop-in directory sends TERM to the installer (its grandparent: `timeout`'s parent is bx's coproc) after `go`,
+// then takes 5 s before it makes the directory. The halt must wait for that `mkdir` and then remove the directory (proved
+// `halted`, nothing made afterwards); it may never report `halted` while the `mkdir` can still make it.
+test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r3 (1)): a TERM during a slow `mkdir` after `go` never halts before that `mkdir` has ended", { timeout: 120_000 }, () => {
+  const s = install({}, (p) => {
+    writeFileSync(path.join(path.dirname(p), "bin/mkdir"), `#!/bin/sh\ncase "$*" in "-- "*/devos-sandboxd.service.d) c=$(cut -d' ' -f4 /proc/$PPID/stat); i=$(cut -d' ' -f4 /proc/$c/stat); : > "${path.dirname(p)}/mkdir-slow"; kill -TERM "$i"; sleep 5 ;; esac\nexec /bin/mkdir "$@"\n`, { mode: 0o755 });
+  });
+  assert.equal(s.r.status, 1);
+  assert.ok(existsSync(path.join(s.dir, "mkdir-slow")), "the slow mkdir ran");
+  assert.equal(s.r.stderr, "sandboxd-install-failed interrupted\nsandboxd-install-halted\n");
+  // Past the fake's 5 s: nothing the interrupted step started can still make the directory.
+  spawnSync("sleep", ["6"]);
+  assert.ok(!existsSync(path.join(s.prefix, "run/systemd/system/devos-sandboxd.service.d")), "the drop-in directory is gone");
+  assert.ok(!sdCalls(s).includes("systemctl start devos-sandboxd.service"), "nothing started");
+});
+
+// Codex PR501-r3 (2), design note "No fixed path the run or its proof start touches may be a link": a dangling link at
+// the launcher lock path is refused (`installed`) before anything is staged, and its target is never made.
+test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r3 (2)): a link at the launcher lock path, dangling or not, is refused before anything is staged", { timeout: 60_000 }, () => {
+  for (const dangling of [true, false]) {
+    let target = "";
+    const s = install({}, (p) => {
+      mkdirSync(path.join(p, "root/.devos"), { recursive: true });
+      target = path.join(path.dirname(p), "lock-target");
+      if (!dangling) writeFileSync(target, "");
+      symlinkSync(target, path.join(p, "root/.devos/sandboxd.lock"));
+    });
+    const label = dangling ? "dangling" : "to a file";
+    assert.equal(s.r.status, 1, label);
+    assert.equal(s.r.stderr, "sandboxd-install-failed installed\n", label);
+    assert.ok(!s.calls.some((c) => c.startsWith("docker")), `${label}: no Docker call`);
+    assert.equal(existsSync(target), !dangling, `${label}: the target is never made`);
+    assert.equal(readlinkSync(path.join(s.prefix, "root/.devos/sandboxd.lock")), target, `${label}: the link is left as it was`);
+  }
+  // By source: the refusal predicate (also the halt's proof) names the launcher lock path.
+  const src = scriptSrc();
+  const fresh = src.slice(src.indexOf("\nfresh() {"), src.indexOf("\n}\n", src.indexOf("\nfresh() {")));
+  assert.match(fresh, /\[ ! -L "\$LOCKF" \]/);
+});
+
+test("w3-b2b-1a-ii (AT16w-1a, pre-review of the PR481-r2 fix, low): by source, no unproved unit is reset", () => {
+  const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
+  const resets = src.filter((l) => /reset-failed/.test(l));
+  assert.equal(resets.length, 1);
+  assert.match(resets[0], /^  if \[ "\$OWNED" = 1 \] && down; then sc reset-failed devos-sandboxd\.service; fi$/);
+  assert.ok(!src.some((l) => /^stopped\(\)/.test(l)), "no dead stop helper");
+});
+
+test("w3-b2b-1 (AT16w-1, Codex PR481-r1 (2)): a temp unit file this run made and could not remove keeps the halt unproven", { timeout: 60_000 }, () => {
+  // A fake \`rm\` that cannot remove the unit's temp name (\`devos-sandboxd.service.<build>.tmp\`), after the publish and again
+  // in the halt.
+  const s = install({}, (p) => {
+    writeFileSync(path.join(path.dirname(p), "bin/rm"), `#!/bin/sh\ncase "$*" in *devos-sandboxd.service.i-*.tmp) exit 1 ;; esac\nexec /bin/rm "$@"\n`);
+    chmodSync(path.join(path.dirname(p), "bin/rm"), 0o755);
+  });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed unit\nsandboxd-install-halt-unproven\n");
+  const left = readdir(path.join(s.prefix, "etc/systemd/system")).filter((n) => /^devos-sandboxd\.service\.i-[0-9]{14}-[0-9a-f]{8}\.tmp$/.test(n));
+  assert.equal(left.length, 1, "the temp file is still there");
+  assert.ok(!existsSync(unitPath(s)) && !lexists(unitPath(s)), "the published unit is removed by its inode");
+  assert.equal(readdir(path.join(s.root, "builds")).length, 1, "the build is kept");
+  assert.ok(!s.calls.some((c) => c.startsWith("docker rmi") && c.includes("sandbox-agent")), "its tags are kept");
+});
+
+test("w3-b2b-1 (AT16w-1, Codex PR481-r1 (3)): a failed release after a proved halt prints `sandboxd-install-release-failed`", { timeout: 60_000 }, () => {
+  const s = install({ SD_FAIL: "start", FAIL_RMI_TAGS: "1" });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed start\nsandboxd-install-halted\nsandboxd-install-release-failed\n");
+  assert.ok(s.calls.some((c) => c.startsWith("docker rmi") && c.includes("sandbox-agent")), "the release was tried");
+});
+
+test("w3-b2b-1 (AT16w-1, pre-review of the PR481-r1 fix): a build directory that cannot be removed after a proved halt prints `sandboxd-install-release-failed`", { timeout: 60_000 }, () => {
+  const s = install({ SD_FAIL: "start" }, (p) => {
+    writeFileSync(path.join(path.dirname(p), "bin/rm"), `#!/bin/sh\ncase "$*" in "-rf -- "*/builds/i-*) exit 1 ;; esac\nexec /bin/rm "$@"\n`);
+    chmodSync(path.join(path.dirname(p), "bin/rm"), 0o755);
+  });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, "sandboxd-install-failed start\nsandboxd-install-halted\nsandboxd-install-release-failed\n");
+  assert.equal(readdir(path.join(s.root, "builds")).length, 1);
+});
+
+test("w3-b2b-1 (AT16w-1, Codex PR481-r1 (4)): by source, every filesystem command of the installing run and its halt is time-limited", () => {
+  const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8");
+  const halt = src.slice(src.indexOf("\nhalt() {"), src.indexOf("\n}\n", src.indexOf("\nhalt() {")));
+  const start = src.indexOf('if [ "$MODE" = install ]; then\n  bx 70 "$DOCKER" rmi');
+  const run = src.slice(start, src.indexOf("\nfi\n", start));
+  const helpers = ["ours", "own"].map((f) => { const i = src.indexOf(`\n${f}() {`); return src.slice(i, src.indexOf("\n}\n", i)); });
+  assert.ok(halt.length > 100 && run.length > 1000 && helpers.every((h) => h.length > 20));
+  const CMD = /(^|[\s{(;&|!])(mkdir|mktemp|install|stat|ln|mv|rm|rmdir|chmod|tee|readlink|realpath|cp|touch)\s/;
+  for (const l of [halt, run, ...helpers].join("\n").split("\n").filter((x) => !/^\s*#/.test(x))) {
+    const bare = l.replace(/\bfsx (mkdir|mktemp|install|stat|ln|mv|rm|rmdir|chmod|tee|readlink)\s/g, "").replace('[ "$MODE" = install ]', "");
+    assert.ok(!CMD.test(bare), l);
+  }
+  // Codex PR501-r1: \`fsx\` is \`bx\`, whose command runs under \`timeout -s KILL -k 1\` and is read with a bound.
+  assert.match(src, /\nfsx\(\) \{ bx 30 "\$@"; \}\n/);
+  assert.match(src, /timeout -s KILL -k 1 "\$bn" sh -c 'printf "r\\n"; IFS= read -r _sbd_g \|\| exit 1; \[ "\$_sbd_g" = go \] \|\| exit 1; exec "\$@" <\/dev\/null '"\$be" sh "\$@" 2>\/dev\/null/);
+  assert.match(src, /if \[ "\$1" = -e \]; then be='2>&1 >\/dev\/null'; shift; fi/, "the -e form captures only the command's stderr");
+  assert.ok(!/\bsc disable\b/.test(src), "the halt sends no disable");
+});
+
+function alive(s) { const f = path.join(s.dir, "sd/pid"); if (!existsSync(f)) return false; try { process.kill(Number(readFileSync(f, "utf8")), 0); return true; } catch { return false; } }
