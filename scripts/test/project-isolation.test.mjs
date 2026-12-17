@@ -33,10 +33,15 @@ if (a[0] === "network" && a[1] === "inspect") {
   if (fmt.includes("IPv4Address")) out(Object.values(n.containers || {}).map((c) => c.ip + "/24").join(" "));
 }
 if (a[0] === "inspect" && fmt.includes("ExposedPorts") && sc.failInspectPorts === last) process.exit(1);
+if (a[0] === "inspect" && fmt.includes("ExposedPorts") && sc.stallFrom !== undefined) {
+  const n = fs.readFileSync(process.env.FAKE_LOG, "utf8").split("\n").filter((l) => l.includes("ExposedPorts")).length - 1;
+  if (n >= sc.stallFrom) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 8000);
+}
 if (a[0] === "inspect" && fmt.includes("ExposedPorts")) { const c = Object.values(sc.networks).flatMap((n) => Object.entries(n.containers || {})).find(([id]) => id === last); if (!c) process.exit(1); out((c[1].ports || []).join(" ")); }
 if (a[0] === "inspect") { const c = Object.values(sc.networks).flatMap((n) => Object.entries(n.containers || {})).find(([id]) => id === last); if (!c) process.exit(1); out(c[1].limits); }
 if (a[0] === "ps") out(sc.labelImage || "");
 if (a[0] === "image" && a[1] === "inspect") process.exit(sc.imageMissing ? 1 : 0);
+if (a[0] === "image" && a[1] === "rm") process.exit(sc.rmFails ? 1 : 0);
 if (a[0] === "image") process.exit(0);
 if (a[0] === "build") {
   const ctx = a[a.length - 1];
@@ -55,6 +60,7 @@ if (a[0] === "build") {
     w("#6 0.900 egress " + (b.egress || "status-200"));
     process.exit(0);
   }
+  if (kind === "ctl-dockerfile" && b.deleteOutside) fs.rmSync(ctx + "/../outside/dockerfile");
   if (kind.startsWith("ctl-")) { if (b.ctlFails) process.exit(1); w("#5 0.2 " + (kind === "ctl-dockerfile" ? "LEAKED-DOCKERFILE" : "LEAKED-FILE")); process.exit(0); }
   if (b.symInfra && kind.startsWith("sym-")) { w("ERROR: Cannot connect to the Docker daemon"); process.exit(1); }
   if (b.symExit && kind.startsWith("sym-")) process.exit(b.symExit);
@@ -90,7 +96,7 @@ const base = () => ({
   },
 });
 
-function run(name, scenario, { rules = "", noDocker = false, noTailscale = false, env = {} } = {}) {
+function run(name, scenario, { rules = "", noDocker = false, noTailscale = false, env = {}, breakTools = [] } = {}) {
   const dir = path.join(tmp, name);
   const bin = path.join(dir, "bin");
   fs.mkdirSync(path.join(dir, "devos/isolation"), { recursive: true });
@@ -107,6 +113,7 @@ function run(name, scenario, { rules = "", noDocker = false, noTailscale = false
     const real = t === "printf" ? "/usr/bin/printf" : fs.existsSync(`/bin/${t}`) ? `/bin/${t}` : found; // not a shell wrapper or builtin
     fs.symlinkSync(real, path.join(bin, t));
   }
+  for (const t of breakTools) { fs.rmSync(path.join(bin, t)); fs.writeFileSync(path.join(bin, t), "#!/bin/sh\nexit 1\n", { mode: 0o755 }); }
   const r = spawnSync("/bin/bash", [CHECK], { encoding: "utf8", timeout: 60_000, env: { ...env, PATH: bin, DEVOS_DIR: path.join(dir, "devos"), FAKE_SCENARIO: path.join(dir, "scenario.json"), FAKE_LOG: path.join(dir, "log") } });
   const calls = fs.readFileSync(path.join(dir, "log"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
   return { code: r.status, out: (r.stdout + r.stderr).trim(), calls };
@@ -362,6 +369,31 @@ test("AT12b: a failed inspection of a probe network or container fails; the buil
   assert.ok(r.out.includes("AT12b dddddddddddd on devos-p-devos-probe-s4-live: cannot read its exposed ports"), r.out);
   const tight = run("b-budget", base(), { env: { ISO_BUDGET_SECONDS: "4" } });
   assert.equal(tight.code, 1, tight.out);
-  assert.ok(tight.out.includes("AT12b: out of time before the probe build"), tight.out);
+  assert.ok(tight.out.includes("AT12b: out of time"), tight.out);
   assert.equal(builds(tight).length, 0);
+});
+
+test("AT12b (S4 decisions 14-16): a failed fixture write, a deleted outside file, a stalled inspection and a failed image removal each fail", () => {
+  // r3 finding 1: the outside files are written once and read back (a broken read-back makes every write fail); a failed write is a failure line, not "contained".
+  const w = run("b-cat", base(), { breakTools: ["grep"] });
+  assert.equal(w.code, 1, w.out);
+  assert.ok(w.out.includes("AT12b: could not write"), w.out);
+  // r3 finding 1: a dangling symlink (outside file gone before the symlink build) fails, never reads as refused.
+  const sc = base();
+  sc.build = { deleteOutside: true };
+  const g = run("b-gone", sc);
+  assert.equal(g.code, 1, g.out);
+  assert.ok(g.out.includes("AT12b: the dockerfile symlink fixture points at nothing"), g.out);
+  // r3 finding 2: stalled inspections end the check by the budget with its own summary.
+  const t0 = Date.now();
+  const st = run("b-stall", { ...base(), stallFrom: 3 }, { env: { ISO_BUDGET_SECONDS: "10" } });
+  assert.equal(st.code, 1, st.out);
+  assert.ok(st.out.includes("AT12b: out of time"), st.out);
+  assert.ok(st.out.includes("fail: "), st.out);
+  assert.ok(Date.now() - t0 < 25_000);
+  assert.equal(builds(st).length, 0);
+  // r3 finding 3: a probe image that cannot be removed fails the check.
+  const rm = run("b-rm", { ...base(), rmFails: true });
+  assert.equal(rm.code, 1, rm.out);
+  assert.ok(rm.out.includes("AT12b: the throwaway image was not removed"), rm.out);
 });
