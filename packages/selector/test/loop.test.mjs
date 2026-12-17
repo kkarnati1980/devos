@@ -125,6 +125,9 @@ test("AT-b3: an answer out of shape or out of turn is refused and leaves the loo
   const ids = (id) => ev((r) => { r[0].requirements = [id]; });
   for (const e of [null, {}, ev((r) => r.pop()), ev((r) => r.push(r[0])), ev((r) => { r[0].module = "SM-C1"; }), ids("FR-9")]) refuses(() => evaluated(l0, e, 1));
   for (const f of [(r) => { r[0].requirements = []; }, (r) => { delete r[0].requirements; }, (r) => { r[0].requirements = "FR-1"; }, (r) => { r[0].requirements = ["FR-1", "FR-1"]; }, (r) => { r[0].reason = "\u200B\n"; }, (r) => { delete r[5].reason; }, (r) => { r[0].level = "max"; }, (r) => { r[0] = null; }]) refuses(() => evaluated(l0, ev(f), 1));
+  // The ids of a row that leaves its module out, or that KK's instruction replaces, are checked too.
+  for (const bad of [["FR-9"], undefined]) refuses(() => evaluated(l0, ev((r) => { const x = r.find((y) => y.module === "SM-05"); assert.equal(x.level, null); x.requirements = bad; }), 1));
+  for (const kk of [{ module: "SM-01", do: "drop", reason: "x" }, { module: "SM-01", do: "add", level: "lite", reason: "x" }]) refuses(() => evaluated(startLoop(input({ kk: [kk] })), ids("FR-9"), 1));
   refuses(() => responded(l0, [], 1));
   refuses(() => charge(l0, 0));
   for (const usd of [-1, 0.5, NaN, undefined, "1"]) refuses(() => evaluated(l0, evaluation(), usd));
