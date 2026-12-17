@@ -2499,8 +2499,18 @@ test("w3-b2b-1a-ii (AT16b, AT16w-1a, Codex PR503-r2): the halt is proved only wh
   assert.equal(c.filter((x) => x.includes("LoadState")).length, 1);
   assert.ok(c.lastIndexOf("systemctl daemon-reload") < c.length - 1);
 });
-test("w3-b2b-1a-ii (AT16w-1a, pre-review of the PR503-r2 fix): each read of the transaction fails the install with its own reason, and the halt is proved", { timeout: 180_000 }, () => {
-  for (const [label, reason, env] of [
+/** One failure after the publish per row: its own reason, a proved halt, nothing left running, the build released. */
+function eachHalts(cases) {
+  for (const [label, reason, env] of cases) {
+    const s = install(env);
+    assert.equal(s.r.status, 1, label);
+    assert.equal(s.r.stderr, `sandboxd-install-failed ${reason}\nsandboxd-install-halted\n`, label);
+    assert.ok(!s.wasAlive, `${label}: nothing left running`);
+    assert.deepEqual(readdir(path.join(s.root, "builds")), [], `${label}: build released`);
+  }
+}
+test("w3-b2b-1a-ii (AT16w-1a, pre-review of the PR503-r2 fix): each wrong answer of the manager, and another main program, fails the install with its own reason, and the halt is proved", { timeout: 120_000 }, () => {
+  eachHalts([
     ["another unit file loaded", "unit-foreign", { SD_FRAG: "/usr/lib/systemd/system/devos-sandboxd.service" }],
     ["a second name", "unit-foreign", { SD_NAMES: "devos-sandboxd.service other.service" }],
     ["a drop-in seen only after the proof drop-in is gone", "unit-foreign", { SD_FOREIGN_LATE: "/etc/systemd/system/service.d/zz.conf" }],
@@ -2509,17 +2519,16 @@ test("w3-b2b-1a-ii (AT16w-1a, pre-review of the PR503-r2 fix): each read of the 
     ["a second invocation", "start-exited", { SD_INV: "d".repeat(32) }],
     ["a unit that is not running", "start-exited", { SD_SUB: "start-post" }],
     ["another main program", "start-foreign", { SD_CMD: "/usr/bin/node" }],
+  ]);
+});
+test("w3-b2b-1a-ii (AT16b, AT16w-1a, pre-review of the PR503-r2 fix): each wrong form of the launcher's answer fails `start-unanswered`; the unit file's mode is 0644", { timeout: 120_000 }, () => {
+  eachHalts([
     ["an `ok` that is not a boolean", "start-unanswered", { SD_ANSWER: '{"ok":"no"}\n' }],
     ["an answer with no line end", "start-unanswered", { SD_ANSWER: '{"ok":false}' }],
     ["bytes after the answer", "start-unanswered", { SD_ANSWER: '{"ok":false}\n{"ok":false}\n' }],
     ["an answer that is not UTF-8", "start-unanswered", { SD_ANSWER: '{"ok":false,"error":"\xff"}\n' }],
-  ]) {
-    const s = install(env);
-    assert.equal(s.r.status, 1, label);
-    assert.equal(s.r.stderr, `sandboxd-install-failed ${reason}\nsandboxd-install-halted\n`, label);
-    assert.ok(!s.wasAlive, `${label}: nothing left running`);
-    assert.deepEqual(readdir(path.join(s.root, "builds")), [], `${label}: build released`);
-  }
+    ["a byte-order mark before the answer", "start-unanswered", { SD_ANSWER: '\xef\xbb\xbf{"ok":false}\n' }],
+  ]);
   assert.equal(readFileSync(path.join(install().dir, "sd/mode"), "utf8"), "644\n", "the unit file's mode");
 });
 
