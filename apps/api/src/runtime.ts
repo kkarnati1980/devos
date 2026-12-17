@@ -32,7 +32,7 @@ import { buildProvisionSweep, PrismaProvisioningRows, type ProvisionModule, type
 import type { ProvisionSweepJob } from "./provision-sweep.js";
 import { PrismaProvisionReader, type ProvisionServices } from "./provision-routes.js";
 import type { TeardownServices } from "./teardown-routes.js";
-import { buildTeardownServices, buildTeardownSweep, type TeardownRuntimeModule, type TeardownSweepCards } from "./teardown-runtime.js";
+import { buildTeardownServices, buildTeardownSweep, type ProjectRunCancel, type TeardownRuntimeModule, type TeardownSweepCards } from "./teardown-runtime.js";
 import type { TeardownSweepJob } from "./teardown-sweep.js";
 import { buildLinearLinks, type LinearLinksModule, type LinearLinksService } from "./linear-links.js";
 import { buildLinearSync, buildLinearTeardown, linearKeyReader, sharedLinearClient, type LinearSyncJob, type LinearSyncModule, type LinearTeardownModule } from "./linear-sync-runtime.js";
@@ -146,6 +146,8 @@ export async function buildRuntime(
     loadProvision?: () => Promise<{ mod: ProvisionModule; apply: ProvisionWiring["apply"]; isolationHook: (o: { store: PrismaIsolationStore }) => ProvisionWiring["afterStack"] }>;
     /** DEVOS-244: @devos/teardown, imported at runtime like @devos/provision. Absent or failing → the archive/restore routes answer 503. */
     loadTeardown?: () => Promise<TeardownRuntimeModule>;
+    /** M3.1 AT15: M1.5's PrismaRunStore over this database, imported at runtime. Absent or failing → the archive/restore routes answer 503. */
+    loadRunCancel?: (db: DbClient) => Promise<ProjectRunCancel>;
     /** DEVOS-163: @devos/linear-sync for the scheduled sync, imported at runtime. Absent or failing → the sync is off. */
     loadLinearSync?: () => Promise<LinearSyncModule>;
   },
@@ -288,7 +290,8 @@ export async function buildRuntime(
   const linearTeardown = typeof lt === "function" ? lt : null;
   // DEVOS-244 (M2.5-b1): archive/restore for KK, on the same provider modules and vault as the sweep.
   const td = opts.loadTeardown ? await opts.loadTeardown().catch(() => null) : null;
-  const tw = buildTeardownServices({ mod: loaded?.mod ?? null, td, db, databaseUrl, vault, policy: engine as unknown as Parameters<typeof buildTeardownServices>[0]["policy"], env, timeoutMs: t, linear: linearTeardown });
+  const runs = opts.loadRunCancel ? await opts.loadRunCancel(db).catch(() => null) : null;
+  const tw = buildTeardownServices({ runs, mod: loaded?.mod ?? null, td, db, databaseUrl, vault, policy: engine as unknown as Parameters<typeof buildTeardownServices>[0]["policy"], env, timeoutMs: t, linear: linearTeardown });
   if ("off" in tw) log({ level: "warn", msg: "teardown-routes-off", code: tw.off });
   const teardown: TeardownServices = "off" in tw ? { reader: null, actions: null } : { ...tw, log };
   // DEVOS-245 (M2.5-b2): purge cards and purges under their grants, on the same modules, vault and approvals core.
