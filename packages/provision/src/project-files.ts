@@ -1,0 +1,83 @@
+// S5-c2-c1 (docs/modules/S5.md, rule 23): puts the files DevOS writes for a project (its approved requirements and its build
+// standard) on the project repo's `main`, in one commit on top of what is there. Never a force-push.
+import { CoreRepo } from "./core-repo.js";
+import type { GitHubClient } from "./github.js";
+import { ProviderError } from "./http.js";
+import { PROJECT_FILE, REPO_LIMITS, blobSha, type RepoFile } from "./repo-content.js";
+import { StepError, type StepSpec } from "./runner.js";
+
+const TRIES = 3;
+
+/** Why `main` was not changed, as a fixed code. */
+export class ProjectFilesError extends Error {
+  constructor(readonly code: "bad_files" | "no_main" | "main_moved") { super(`project-files-${code}`); this.name = "ProjectFilesError"; }
+}
+
+/**
+ * Gives a commit of `main` that holds exactly these texts: a new one, or the present head when it holds them already, so a
+ * repeat after a lost reply changes nothing. `stillMine` is asked right before the ref moves and rejects when the caller lost
+ * its right to write. When `main` moves in between, GitHub refuses the fast-forward and it starts again from the new head.
+ */
+export async function commitProjectFiles(repo: CoreRepo, texts: Readonly<Record<string, string>>, message: string, stillMine: () => Promise<void>): Promise<{ commit: string; changed: boolean }> {
+  const files: RepoFile[] = Object.entries(texts).map(([path, text]) => {
+    const content = Buffer.from(text, "utf8");
+    if (!PROJECT_FILE.test(path) || content.length === 0 || content.length > REPO_LIMITS.maxFileBytes || content.toString("utf8") !== text) throw new ProjectFilesError("bad_files");
+    return { path, mode: "100644", content, sha: blobSha(content) };
+  });
+  if (files.length === 0 || !/^[^\r\n]{1,200}$/.test(message)) throw new ProjectFilesError("bad_files");
+  let blobs = false;
+  for (let i = 0; i < TRIES; i++) {
+    const head = await repo.mainHead();
+    // A project gets its files only once it has been provisioned; nothing is bootstrapped here.
+    if (head === null || head === "empty") throw new ProjectFilesError("no_main");
+    const base = await repo.treeId(head);
+    if (!blobs) for (const f of files) await repo.createBlob(f);
+    blobs = true;
+    const tree = await repo.createTreeOn(base, files);
+    if (tree === base) return { commit: head, changed: false };
+    const commit = await repo.createCommit(message, tree, [head]);
+    await stillMine();
+    try {
+      await repo.fastForwardMain(commit);
+      return { commit, changed: true };
+    } catch (e) {
+      // A 422 is also GitHub's answer to a rule on the branch: only a head that did move is tried again.
+      if (!(e instanceof ProviderError && e.code === "http" && e.status === 422) || (await repo.mainHead()) === head) throw e;
+    }
+  }
+  throw new ProjectFilesError("main_moved");
+}
+
+/** What the step commits: the text KK approved (null: that version has none), and the standard's files by path. */
+export interface ProjectTexts { requirements: string | null; standards: Readonly<Record<string, string>> }
+export const PROJECT_FILES_STEP = "github/project_files";
+
+/**
+ * S5-c2-c2-b: the last step on the repo. It runs in the provisioning sweep, so after KK's approval, under the project's lock,
+ * journalled, and before the project is `building`: no build starts without its requirements in the repo. External id: a
+ * commit that holds the files. The journal row is what stops a second commit, so a later change on `main` is left alone.
+ */
+export function projectFilesStep(gh: GitHubClient, p: { id: string; slug: string }, owner: string, texts: () => Promise<ProjectTexts>, assertLock: () => Promise<void>): StepSpec {
+  const repoName = `devos-${p.slug}`;
+  const repo = new CoreRepo(gh.http, owner, repoName);
+  const name = `${owner}/${repoName}@main:docs`;
+  return {
+    key: PROJECT_FILES_STEP, provider: "github", kind: "project_files", name, action: "provision.github.project_files", inventory: false,
+    // Nothing to look up: `create` finds the files that are there already and then commits nothing.
+    lookup: async () => null,
+    create: async () => {
+      let t: ProjectTexts;
+      // A failed read is not the project's fault: the next run reads again. A final error would park the project.
+      try { t = await texts(); } catch (e) { throw new StepError(PROJECT_FILES_STEP, "provider_error", true, true, "the approved text could not be read", e); }
+      if (t.requirements === null) throw new StepError(PROJECT_FILES_STEP, "no_stored_text", false, true, "the approved requirements version has no stored text");
+      try {
+        const { commit } = await commitProjectFiles(repo, { ...t.standards, "docs/requirements.md": t.requirements }, "DevOS: approved requirements and build standard", assertLock);
+        return { externalId: commit, name, owned: true };
+      } catch (e) {
+        // Someone else is writing to `main` at this moment: the next run tries again.
+        if (e instanceof ProjectFilesError && e.code === "main_moved") throw new StepError(PROJECT_FILES_STEP, "create_unconfirmed", true, true, "main kept moving; the next run tries again");
+        throw e;
+      }
+    },
+  };
+}

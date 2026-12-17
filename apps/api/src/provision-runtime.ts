@@ -31,6 +31,16 @@ export interface ProvisionModule {
   appSecretSteps(cf: unknown, store: Store, secrets: ProjectSecrets, p: P): Step[];
   /** M2.4-d3a: the `backup_schedule/nightly` inventory record (decision 9). */
   backupScheduleStep(store: Store, p: { id: string; slug: string }): Step;
+  /** S5-c2-c2-b: the approved requirements and the standard's files on the repo's `main`. */
+  projectFilesStep(gh: unknown, p: { id: string; slug: string }, owner: string, texts: () => Promise<{ requirements: string | null; standards: Readonly<Record<string, string>> }>, assertLock: () => Promise<void>): Step;
+}
+
+/** S5-c2-c2-b: what DevOS writes into a project's repo. */
+export interface ProjectFiles {
+  /** The text KK approved for this project; null when it has no approved version, or that version has no stored text. */
+  approvedText(projectId: string): Promise<string | null>;
+  /** The build standard's files by path (`readStandardFiles`). */
+  standards: Readonly<Record<string, string>>;
 }
 
 export interface ProjectSecrets {
@@ -156,6 +166,8 @@ export interface ProvisionWiring {
   vault: ProvisionVault | null;
   policy: ProvisionPolicy;
   rows: ProvisioningRows;
+  /** Null only for the AT13 probe: its project has no requirements, so its list leaves the step out (S5 rule 23). */
+  projectFiles: ProjectFiles | null;
   raiseCard(card: ReturnType<typeof nameConflictCard>): Promise<unknown>;
   log(e: { level: "info" | "warn"; msg: string; projectId?: string; code?: string; step?: string }): void;
   env: NodeJS.ProcessEnv;
@@ -192,6 +204,7 @@ export function buildProvisioner(w: ProvisionWiring): Provisioner | { off: strin
   };
   const appOpts = { owner: cfg.owner, serverUuid: cfg.serverUuid, tailnetIp: cfg.tailnetIp, range, hooks: { afterStack: w.afterStack } };
   // The S3 core is generated once per run (a temp dir, removed after reading), so a template change needs a deploy.
+  const pf = w.projectFiles;
   const steps = (p: ProvisioningProject): Step[] => {
     const files = mod.coreTemplateFiles(w.apply, { devosSha: cfg.devosSha });
     return [
@@ -204,6 +217,8 @@ export function buildProvisioner(w: ProvisionWiring): Provisioner | { off: strin
       ...mod.applicationSteps(cf, gh, store, p, appOpts),
       ...mod.appSecretSteps(cf, store, secrets, p),
       mod.backupScheduleStep(store, p),
+      // Last, so no project is `building` before what KK approved is in its repo (S5 rule 23).
+      ...(pf ? [mod.projectFilesStep(gh, p, cfg.owner, async () => ({ requirements: await pf.approvedText(p.id), standards: pf.standards }), () => store.assertLockHeld(p.id))] : []),
     ];
   };
   return {
@@ -256,6 +271,13 @@ export class PrismaProvisioningRows implements ProvisioningRows {
     return !p || p.archivedAt !== null || ["archived", "purged"].includes(String(p.stage));
   }
 
+  /** S5-c2-c2-b: the stored text of the one approved version (a trigger allows no second); a draft is never read. */
+  async approvedText(projectId: string): Promise<string | null> {
+    const t = this.timeoutMs;
+    const d: { content: string | null } | null = await this.db.$transaction((tx: any) => tx.requirementsDoc.findFirst({ where: { projectId, status: "approved" }, select: { content: true } }), { timeout: t, maxWait: t });
+    return d?.content ?? null;
+  }
+
   async markBuilding(projectId: string): Promise<void> {
     const t = this.timeoutMs;
     // M2.4-d3a: the budget record. The move and its audit row commit together, and only the one move from
@@ -263,6 +285,11 @@ export class PrismaProvisioningRows implements ProvisioningRows {
     await this.db.$transaction(async (tx: any) => {
       const moved = await tx.project.updateMany({ where: { id: projectId, stage: "provisioning", pausedAt: null, archivedAt: null }, data: { stage: "building" } });
       if (moved.count !== 1) return;
+      // S5-c2-c2-b: the commit that holds the approved text, from the step's journal row; written once, never replaced.
+      const files: { status: unknown; externalId: string | null } | null = await tx.provisionStep.findUnique({ where: { projectId_key: { projectId, key: "github/project_files" } }, select: { status: true, externalId: true } });
+      if (files && String(files.status) === "done" && files.externalId) {
+        await tx.requirementsDoc.updateMany({ where: { projectId, status: "approved", commitSha: null }, data: { commitSha: files.externalId } });
+      }
       const p: { capUsd: unknown } | null = await tx.project.findUnique({ where: { id: projectId }, select: { capUsd: true } });
       const cap = Number(p?.capUsd ?? Number.NaN);
       await tx.auditEvent.create({
