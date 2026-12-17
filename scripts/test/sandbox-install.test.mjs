@@ -2923,8 +2923,11 @@ test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r3 (2)): a link at the launcher lock p
 test("w3-b2b-1a-ii (AT16w-1a, pre-review of the PR481-r2 fix, low): by source, no unproved unit is reset", () => {
   const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8").split("\n").filter((l) => !/^\s*#/.test(l));
   const resets = src.filter((l) => /reset-failed/.test(l));
-  assert.equal(resets.length, 1);
+  // The halt's, and (w3-b2b-2) the upgrade's: its unit was proved ours by `prior`, and only once it reads down.
+  assert.equal(resets.length, 2);
   assert.match(resets[0], /^  if \[ "\$OWNED" = 1 \] && down; then sc reset-failed devos-sandboxd\.service; fi$/);
+  const up = src.indexOf("    sc reset-failed devos-sandboxd.service || true");
+  assert.deepEqual(src.slice(up - 3, up), ['  if [ "$OLD" = 1 ]; then', "    sc stop devos-sandboxd.service || true", "    down || fail stop"]);
   assert.ok(!src.some((l) => /^stopped\(\)/.test(l)), "no dead stop helper");
 });
 
@@ -3085,6 +3088,12 @@ test("w3-b2b-2 (AT16w-2): once the previous unit is removed, a unit not yet prov
   const s = upgrade({ SD_FOREIGN_NEW: "/etc/systemd/system/service.d/zz.conf" }, noteOld);
   haltedUpgrade(s, "unit-foreign");
   assert.equal(sdCalls(s).filter((c) => c === "systemctl stop devos-sandboxd.service").length, 1, "only the previous install was stopped");
+});
+
+test("w3-b2b-1 (AT16w-1): `current` is read back: an `ln` that reports success and makes no link fails `current` and halts", { timeout: 60_000 }, () => {
+  const s = install({}, (p) => writeFileSync(path.join(path.dirname(p), "bin/ln"), `#!/bin/sh\ncase "$*" in "-sT -- builds/"*) exit 0 ;; esac\nexec /bin/ln "$@"\n`, { mode: 0o755 }));
+  assert.equal(s.r.stderr, HALTED_AFTER("current"));
+  nothingLeft(s, "no link made");
 });
 
 test("w3-b2b-1 (AT16w-1): the install lock is free before the success line is written", { timeout: 60_000 }, () => {
