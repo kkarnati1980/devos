@@ -934,7 +934,15 @@ cleanup() {
   if [ -n "$EXTRACT" ]; then if [ "$MODE" = install ]; then bx 70 "$DOCKER" rm -f "$EXTRACT" || true; else d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || true; fi; fi
   # Nothing ever runs from this install's tags in c2-b-ii-a-1b-i-s, so they are always released.
   # Pre-review of c2-b-ii-a-1b-i-s (low 2): the launcher's build image is this run's own tag too, released with the others.
-  if [ -n "$BUILD" ]; then
+  if [ -n "$BUILD" ] && [ "$BUILD_GONE" = 2 ]; then
+    # Design note "The release is judged from the transaction's first step on" (b), (c): a signal cut the build tag's `rmi`,
+    # so whether that tag is gone is unknown. The other two go by one `rmi`, judged by its status; the build tag by its own,
+    # which also fails for a name already gone, so a read that lists the tag judges it: only exit 0 with no output is gone.
+    bx 70 "$DOCKER" rmi "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" || HALTED=2
+    bx 70 "$DOCKER" rmi "devos-sandboxd-build:$BUILD" || true
+    { bx 30 "$DOCKER" image ls -q --filter "reference=devos-sandboxd-build:$BUILD" && [ -z "$BX_RAW" ]; } || HALTED=2
+    [ "$HALTED" != 2 ] || say "sandboxd-install-release-failed"
+  elif [ -n "$BUILD" ]; then
     # Codex PR481-r1 (3): after a proved halt the release is checked. A failed `rmi` (a daemon timeout or outage) prints
     # the fixed line `sandboxd-install-release-failed`, so a halt never looks complete while this run's tags remain.
     # Pre-review of the PR481-r1 fix (medium): the installing run already released the build tag, and `docker rmi` exits 1
@@ -1114,8 +1122,12 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
 # step, the build tag's `rmi`, runs through `bx` like every other step, so a Docker client stuck after its KILL holds
 # neither the install lock (fd 9) nor anything else of the run's. The build tag goes first
 # (nothing runs from it); the agent and egress tags stay with the install, since its catalogue pins their digests.
+# Design note "The release is judged from the transaction's first step on" (pre-review of the PR506-r1 fixes, M3.1):
+# BUILD_GONE is 2 while that `rmi` runs and 1 once it is proved, so a signal in between finds a transaction that has begun
+# and the EXIT trap reports a release it cannot finish. A plain failure is not that: it puts 0 back and prints only `cleanup`.
 if [ "$MODE" = install ]; then
-  bx 70 "$DOCKER" rmi "devos-sandboxd-build:$BUILD" || fail cleanup
+  BUILD_GONE=2
+  bx 70 "$DOCKER" rmi "devos-sandboxd-build:$BUILD" || { BUILD_GONE=0; fail cleanup; }
   BUILD_GONE=1
   NEWB="/root/.devos/sandbox/builds/$BUILD"
   # AT16w-2: the previous install is proved again right before anything of it is touched (the builds took minutes); until

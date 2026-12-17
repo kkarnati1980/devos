@@ -69,6 +69,20 @@ echo "host=$DOCKER_HOST context=$DOCKER_CONTEXT config=$DOCKER_CONFIG others=$(e
 [ "$1" = rmi ] && [ -n "$FAIL_RMI" ] && exit 1
 # FAIL_RMI_TAGS: only the \`rmi\` that names the agent tag fails (the release after a halt, Codex PR481-r1 (3)).
 if [ "$1" = rmi ] && [ -n "$FAIL_RMI_TAGS" ]; then case "$*" in *sandbox-agent*) exit 1 ;; esac; fi
+# TERM_AT_RMI: the first \`rmi\` of the build tag alone sends TERM to the installer, then does what the value says (\`keep\`:
+# fails and removes nothing; \`gone\`: removes the tag). FAIL_RMI_BUILD: every later \`rmi\` of the build tag alone fails.
+if [ "$1" = rmi ] && [ "$#" = 2 ]; then case "$2" in devos-sandboxd-build:*)
+  if [ -n "$TERM_AT_RMI" ] && [ ! -e "${dir}/rmi-cut" ]; then
+    : > "${dir}/rmi-cut"; c=$(cut -d' ' -f4 /proc/$PPID/stat); i=$(cut -d' ' -f4 /proc/$c/stat); kill -TERM "$i"; sleep 1
+    [ "$TERM_AT_RMI" = keep ] && exit 1
+  elif [ -n "$FAIL_RMI_BUILD" ]; then exit 1; fi ;;
+esac; fi
+# \`image ls -q --filter reference=<tag>\`: one id for a tag that was built and not removed, else nothing, exit 0. FAIL_LS fails it.
+if [ "$1 $2 $3 $4" = "image ls -q --filter" ]; then
+  [ -n "$FAIL_LS" ] && exit 1
+  t="\${5#reference=}"; grep -q "^docker build .* -t $t " "${log}" && ! grep -qxF "$t" "${dir}/rmi.gone" 2>/dev/null && echo 0123456789ab
+  exit 0
+fi
 # Like Docker, \`rmi\` of a tag already removed exits 1 (it still removes the others; pre-review of the PR481-r1 fix).
 if [ "$1" = rmi ]; then shift; rc=0; for t in "$@"; do if grep -qxF "$t" "${dir}/rmi.gone" 2>/dev/null; then rc=1; else echo "$t" >> "${dir}/rmi.gone"; fi; done; exit $rc; fi
 # KILL_SUBSHELL (pre-review of the #442 replacement, medium 1): SIGTERM only to the command-substitution subshell that runs
@@ -2085,7 +2099,7 @@ test("w3-b2b-1a-i (AT16w-1a-i-a): an argument other than exactly `--install` fai
 test("w3-b2b-1a-i (AT16w-1a-i-a, Codex PR484-r1 (2)): by source, the staging steps after the lock are time-limited in the installing run", () => {
   const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8");
   assert.match(src, /\nix\(\) \{ if \[ "\$MODE" = install \]; then timeout --kill-after=5 30 "\$@"; else "\$@"; fi; \}\n/);
-  const after = [src.slice(src.indexOf("\nreal_is() {"), src.indexOf("\n", src.indexOf("\nreal_is() {") + 1)), src.slice(src.indexOf("flock -n 9"), src.indexOf('if [ "$MODE" = install ]; then\n  bx 70 "$DOCKER" rmi'))].join("\n").split("\n").filter((l) => !/^\s*#/.test(l));
+  const after = [src.slice(src.indexOf("\nreal_is() {"), src.indexOf("\n", src.indexOf("\nreal_is() {") + 1)), src.slice(src.indexOf("flock -n 9"), src.indexOf('if [ "$MODE" = install ]; then\n  BUILD_GONE=2\n  bx 70 "$DOCKER" rmi'))].join("\n").split("\n").filter((l) => !/^\s*#/.test(l));
   assert.ok(after.some((l) => /realpath/.test(l)), "real_is is checked");
   assert.ok(after.some((l) => /\bchmod 0700 "\$STAGE\/node"/.test(l)), "the slice reaches the end of staging");
   // Codex PR486-r2 (3): the staging run's group lookup is main's line word for word (AT16s); it runs only when MODE is not
@@ -2160,7 +2174,7 @@ test("w3-b2b-1a-i (AT16w-1a-i-a, AT16w-1a, Codex PR488-r3 (1)): `--install` neve
   // the staging run's alone).
   const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8").split("\n");
   const at = (re) => src.findIndex((l) => re.test(l));
-  const rmiBuild = at(/^  bx 70 "\$DOCKER" rmi "devos-sandboxd-build:\$BUILD" \|\| fail cleanup$/);
+  const rmiBuild = at(/^  bx 70 "\$DOCKER" rmi "devos-sandboxd-build:\$BUILD" \|\| \{ BUILD_GONE=0; fail cleanup; \}$/);
   const firstChange = at(/^  if \[ "\$DDIR_MADE" = 1 \]; then fsx mkdir/);
   const started = at(/^  answers \|\| fail start-unanswered$/);
   const unfinished = at(/^  sc enable --no-reload devos-sandboxd\.service \|\| fail enable$/);
@@ -2764,7 +2778,7 @@ test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r1): by source, the transaction and th
   const halt = code("\nhalt() {", "\nHALT=0\n");
   const helpers = code("\nloaded_none() {", "\nhalt() {");
   // The transaction ends where the install stands (w3-b2b-1b): after that line only the lock's release and `printf` remain.
-  const tx = code('if [ "$MODE" = install ]; then\n  bx 70 "$DOCKER" rmi "devos-sandboxd-build:$BUILD"', '\n  HALT=0 BUILD="" STAGE=""\n');
+  const tx = code('if [ "$MODE" = install ]; then\n  BUILD_GONE=2\n  bx 70 "$DOCKER" rmi "devos-sandboxd-build:$BUILD"', '\n  HALT=0 BUILD="" STAGE=""\n');
   assert.ok(halt.length > 10 && helpers.length > 30 && tx.length > 40, "slices found");
   for (const l of [...halt, ...helpers, ...tx]) {
     assert.ok(!/\$\((?!\()/.test(l.replace(/"\$\{[^}]*\}"/g, "")), `no command substitution: ${l}`);
@@ -2852,8 +2866,8 @@ test("w3-b2b-1a-ii (AT16w-1a, Codex PR501-r2): by source, `bx` sends `go` only a
   assert.equal(own.filter((l) => l.includes("printf 'go")).length, 1, "one go");
   // Codex PR501-r2 (2): the transaction starts with the build tag's `rmi` through `bx`, and in the installing run neither
   // the transaction nor the EXIT trap runs Docker through the foreground `d` helper.
-  assert.match(src, /\nif \[ "\$MODE" = install \]; then\n  bx 70 "\$DOCKER" rmi "devos-sandboxd-build:\$BUILD" \|\| fail cleanup\n/);
-  const start = src.indexOf('if [ "$MODE" = install ]; then\n  bx 70 "$DOCKER" rmi');
+  assert.match(src, /\nif \[ "\$MODE" = install \]; then\n  BUILD_GONE=2\n  bx 70 "\$DOCKER" rmi "devos-sandboxd-build:\$BUILD" \|\| \{ BUILD_GONE=0; fail cleanup; \}\n  BUILD_GONE=1\n/);
+  const start = src.indexOf('if [ "$MODE" = install ]; then\n  BUILD_GONE=2\n  bx 70 "$DOCKER" rmi');
   const tx = src.slice(start, src.indexOf("\nfi\n", start)).split("\n").filter((l) => !/^\s*#/.test(l));
   assert.ok(tx.length > 40);
   for (const l of tx) assert.ok(!/(^|[\s;&|{(!])d [0-9]/.test(l), `no foreground d: ${l}`);
@@ -2935,6 +2949,27 @@ test("w3-b2b-1 (AT16w-1, Codex PR481-r1 (3)): a failed release after a proved ha
   assert.ok(s.calls.some((c) => c.startsWith("docker rmi") && c.includes("sandbox-agent")), "the release was tried");
 });
 
+// Design note "The release is judged from the transaction's first step on": TERM while the transaction's first step runs.
+const CUT_TEXT = "sandboxd-install-failed interrupted\n";
+for (const [label, env, reported] of [
+  ["everything released, the build tag by the cut `rmi`", { TERM_AT_RMI: "gone" }, false],
+  ["everything released, the build tag by the trap", { TERM_AT_RMI: "keep" }, false],
+  ["the agent and egress tags left", { TERM_AT_RMI: "gone", FAIL_RMI_TAGS: "1" }, true],
+  ["the build tag alone left", { TERM_AT_RMI: "keep", FAIL_RMI_BUILD: "1" }, true],
+  ["both releases failed: one line", { TERM_AT_RMI: "keep", FAIL_RMI_BUILD: "1", FAIL_RMI_TAGS: "1" }, true],
+  ["a listing that fails proves nothing", { TERM_AT_RMI: "gone", FAIL_LS: "1" }, true],
+]) test(`w3-b2b-2 (AT16w-1a, pre-review of the PR506-r1 fixes): TERM during the build tag's \`rmi\`, ${label}`, { timeout: 60_000 }, () => {
+  const s = install(env);
+  assert.ok(existsSync(path.join(s.dir, "rmi-cut")), "the signal was sent during that rmi");
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stderr, CUT_TEXT + (reported ? "sandboxd-install-release-failed\n" : ""));
+  assert.deepEqual(readdir(path.join(s.root, "builds")), [], "the build directory is removed");
+  assert.deepEqual(sdCalls(s).filter((c) => /^systemctl (start|stop|enable|daemon-reload)/.test(c)), [], "nothing was started or stopped");
+  const gone = existsSync(path.join(s.dir, "rmi.gone")) ? readFileSync(path.join(s.dir, "rmi.gone"), "utf8").trim().split("\n").map((t) => t.split(":")[0]).sort() : [];
+  const all = ["devos-sandboxd-build", "ghcr.io/devos/sandbox-agent", "ghcr.io/devos/sandbox-egress"];
+  assert.deepEqual(gone, all.filter((t) => !(t.startsWith("devos") ? env.FAIL_RMI_BUILD : env.FAIL_RMI_TAGS)));
+});
+
 test("w3-b2b-1 (AT16w-1, pre-review of the PR481-r1 fix): a build directory that cannot be removed after a proved halt prints `sandboxd-install-release-failed`", { timeout: 60_000 }, () => {
   const s = install({ SD_FAIL: "start" }, (p) => {
     writeFileSync(path.join(path.dirname(p), "bin/rm"), `#!/bin/sh\ncase "$*" in "-rf -- "*/builds/i-*) exit 1 ;; esac\nexec /bin/rm "$@"\n`);
@@ -2948,7 +2983,7 @@ test("w3-b2b-1 (AT16w-1, pre-review of the PR481-r1 fix): a build directory that
 test("w3-b2b-1 (AT16w-1, Codex PR481-r1 (4)): by source, every filesystem command of the installing run and its halt is time-limited", () => {
   const src = readFileSync(path.join(REPO, "scripts/server/install-sandboxd.sh"), "utf8");
   const halt = src.slice(src.indexOf("\nhalt() {"), src.indexOf("\n}\n", src.indexOf("\nhalt() {")));
-  const start = src.indexOf('if [ "$MODE" = install ]; then\n  bx 70 "$DOCKER" rmi');
+  const start = src.indexOf('if [ "$MODE" = install ]; then\n  BUILD_GONE=2\n  bx 70 "$DOCKER" rmi');
   const run = src.slice(start, src.indexOf("\nfi\n", start));
   const helpers = ["ours", "own"].map((f) => { const i = src.indexOf(`\n${f}() {`); return src.slice(i, src.indexOf("\n}\n", i)); });
   assert.ok(halt.length > 100 && run.length > 1000 && helpers.every((h) => h.length > 20));
