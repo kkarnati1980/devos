@@ -513,13 +513,17 @@ prior_reads() {
 # runs. The manager lists no unit by the launcher's pattern but the launcher itself (none, when it is stopped and not
 # loaded), and no unit requires, wants, binds, triggers or upholds it, or starts it on failure, but the target its own link names.
 alone() {
-  local line
+  local line seen=" " n=0
   bx 30 systemctl list-units --all --plain --no-legend --no-pager --full 'devos-sandboxd*' || return 1
   case "$BX_OUT" in "") ;; *$'\n'*) return 1 ;; "devos-sandboxd.service "*) ;; *) return 1 ;; esac
   bx 30 systemctl show -p RequiredBy -p RequisiteOf -p WantedBy -p BoundBy -p ConsistsOf -p TriggeredBy -p UpheldBy -p OnFailureOf devos-sandboxd.service || return 1
   while IFS= read -r line; do
     case "$line" in "RequiredBy=" | "RequisiteOf=" | "WantedBy=" | "WantedBy=multi-user.target" | "BoundBy=" | "ConsistsOf=" | "TriggeredBy=" | "UpheldBy=" | "OnFailureOf=") ;; *) return 1 ;; esac
+    case "$seen" in *" ${line%%=*} "*) return 1 ;; esac
+    seen="$seen${line%%=*} " n=$((n + 1))
   done <<<"$BX_OUT"
+  # Each of the eight exactly once: an answer that leaves one out proves nothing about it (Codex PR506-r2, low).
+  [ "$n" = 8 ]
 }
 unit_own() {
   local out line f="" dp="" nm="" nf=0 nd=0 nn=0
