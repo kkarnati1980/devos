@@ -1538,7 +1538,7 @@ test("w3-b2a6 (AT16s, unchanged from main: \"makes no systemctl call\"): the scr
   // `if [ "$MODE" = install ]; then … fi` block; those functions are called only from such a block or from the halt,
   // which runs only with HALT=1, set only inside such a block. The staging cases prove the same by behaviour (no call).
   const SD = /\b(systemctl|busctl|SYSTEMCTL|BUSCTL|daemon-reload|disable|enable|is-active|LoadState|GetUnit|list-units|mktemp|install -T|ln -T|ln -sT)\b/;
-  const fns = ["sc", "loaded_none", "held_none", "fresh", "down", "ours", "unit_own", "live", "same", "answers", "own", "halt"];
+  const fns = ["sc", "loaded_none", "held_none", "name_free", "fresh", "down", "ours", "unit_own", "live", "same", "answers", "own", "halt"];
   let inFn = null, inMode = false;
   const callers = [];
   for (const l of src) {
