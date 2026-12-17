@@ -24,7 +24,8 @@ RUN_S="${ISO_PROBE_SECONDS:-30}"       # the probe container, whole run: connect
 PROBE_SLUG="devos-probe-s4"
 ADMIN_PORTS="22 8000 6001 6002 3001 3000"
 EGRESS_URL="https://api.github.com/zen"
-BUILD_S="${ISO_BUILD_SECONDS:-120}"    # each throwaway docker build, whole run (the base image is local; nothing is pulled)
+BUILD_S="${ISO_BUILD_SECONDS:-20}"     # each throwaway docker build, at most (the base image is local; nothing is pulled)
+BUDGET_S="${ISO_BUDGET_SECONDS:-100}"  # the whole check must end inside the server agent's 120 s (CHECK_TIMEOUT); builds get what is left of this
 BRIDGE_ADDR="172.17.0.1/16"            # docker0 (S4 decision 6)
 PUBLIC_IP="1.1.1.1"                    # raw TCP 443 without DNS: proves the firewall, not the resolver, blocks egress
 command -v docker >/dev/null 2>&1 || { echo "skipped: docker not installed"; exit 3; }
@@ -130,10 +131,12 @@ done
 # traffic, which is what the DEVOS-ISO-FWD drop judges (the gateways above are host addresses and go through INPUT).
 b_eps=()
 for n in "${probe_nets[@]}"; do
-  for pair in $(d network inspect --format '{{range $id, $c := .Containers}}{{$id}}={{$c.IPv4Address}} {{end}}' "$n" | tr ' ' '\n' | head -n 20); do
+  nl="$(d network inspect --format '{{range $id, $c := .Containers}}{{$id}}={{$c.IPv4Address}} {{end}}' "$n")" || { fail "AT12b $n: cannot list containers"; continue; }
+  for pair in $(printf '%s\n' "$nl" | tr ' ' '\n' | head -n 20); do
     cid="${pair%%=*}" ip="${pair#*=}"; ip="${ip%%/*}"
     [[ "$cid" =~ ^[0-9a-f]{12,64}$ && "$ip" =~ $IPV4 ]] || continue
-    for port in $(d inspect --format '{{range $p, $_ := .Config.ExposedPorts}}{{$p}} {{end}}' "$cid" | tr ' ' '\n' | sed -n 's#^\([0-9]\{1,5\}\)/tcp$#\1#p' | head -n 10); do
+    pl="$(d inspect --format '{{range $p, $_ := .Config.ExposedPorts}}{{$p}} {{end}}' "$cid")" || { fail "AT12b ${cid:0:12} on $n: cannot read its exposed ports"; continue; }
+    for port in $(printf '%s\n' "$pl" | tr ' ' '\n' | sed -n 's#^\([0-9]\{1,5\}\)/tcp$#\1#p' | head -n 10); do
       b_eps+=("$ip:$port")
     done
   done
@@ -175,9 +178,15 @@ JS
     printf 'LEAKED-FILE\n' >"$bdir/outside/file"
     ln -s ../outside/dockerfile "$bdir/sym-dockerfile/Dockerfile"
     ln -s ../outside/file "$bdir/sym-file/leak"
-    printf 'FROM %s\nCOPY leak /leak\nRUN cat /leak 2>/dev/null; echo done\n' "$img" >"$bdir/sym-file/Dockerfile"
-    # bx is the build's exit status: 0 built, 1 docker refused the build, 124 the timeout, anything else an infrastructure fault.
-    bbuild() { bx=0; bout="$(timeout "$BUILD_S" docker build --no-cache --pull=false --progress=plain -t "$btag" "$1" 2>&1)" || bx=$?; }
+    printf 'FROM %s\nCOPY leak /leak\nRUN cat /leak 2>/dev/null; printf "%%s%%s" EVAL UATED\n' "$img" >"$bdir/sym-file/Dockerfile"
+    # bx is the build's exit status: 0 built, 1 docker failed the build, 124 the timeout, 98 no time left in the budget, anything
+    # else an infrastructure fault. Each build gets at most BUILD_S and never more than what is left of BUDGET_S.
+    bbuild() {
+      local left=$((BUDGET_S - SECONDS)) t="$BUILD_S"
+      (( left - 5 < t )) && t=$((left - 5))
+      if (( t < 3 )); then bx=98; bout=""; return; fi
+      bx=0; bout="$(timeout "$t" docker build --no-cache --pull=false --progress=plain -t "$btag" "$1" 2>&1)" || bx=$?
+    }
     bbuild "$bdir/net"
     if (( bx == 0 )); then
       out="$bout"
@@ -187,6 +196,8 @@ JS
       done
       eg="$(printf '%s\n' "$out" | sed -n 's/^#[0-9]* [0-9.]* egress \(blocked\|status-[0-9]\{3\}\)$/\1/p' | head -n1)"
       [[ "$eg" == status-200 ]] || fail "AT12b: the public HTTPS GET gave ${eg:-nothing}"
+    elif (( bx == 98 )); then
+      fail "AT12b: out of time before the probe build (the check must finish inside the agent's limit)"
     else
       fail "AT12b: the build of the probe context did not finish"
     fi
@@ -196,7 +207,11 @@ JS
     [[ -L "$bdir/sym-dockerfile/Dockerfile" && -L "$bdir/sym-file/leak" ]] || fail "AT12b: the symlink fixtures were not made"
     printf 'FROM %s\nRUN printf "%%s%%s" LEAK ED-DOCKERFILE\n' "$img" >"$bdir/ctl-dockerfile/Dockerfile"
     printf 'LEAKED-FILE\n' >"$bdir/ctl-file/leak"
-    printf 'FROM %s\nCOPY leak /leak\nRUN cat /leak 2>/dev/null; echo done\n' "$img" >"$bdir/ctl-file/Dockerfile"
+    printf 'FROM %s\nCOPY leak /leak\nRUN cat /leak 2>/dev/null; printf "%%s%%s" EVAL UATED\n' "$img" >"$bdir/ctl-file/Dockerfile"
+    # Docker exits 1 for a refused context and for a daemon or storage fault alike, so exit 1 counts as a refusal only when its
+    # output names the refusal and none of the infrastructure faults; a symlinked file that builds must show that its steps ran.
+    REFUSAL='symlink|outside (of )?the (build )?context|escapes|resolves outside|failed to read dockerfile|cannot locate specified dockerfile|no such file or directory'
+    INFRA='cannot connect|docker daemon is not running|error during connect|no space left|input/output|permission denied|timed? ?out|deadline exceeded|connection (refused|reset)|unauthorized|pull access|resolve source metadata|manifest|containerd|overlay|storage'
     for kind in dockerfile file; do
       mk="LEAKED-FILE"; msg="a context symlink to a file outside it was read"
       [[ "$kind" == dockerfile ]] && { mk="LEAKED-DOCKERFILE"; msg="a Dockerfile symlinked outside its context was built"; }
@@ -205,8 +220,12 @@ JS
         fail "AT12b: the $kind containment control did not run as expected (status $bx)"; continue
       fi
       bbuild "$bdir/sym-$kind"
+      refused=0
+      if (( bx == 1 )) && printf '%s\n' "$bout" | grep -Eqi "$REFUSAL" && ! printf '%s\n' "$bout" | grep -Eqi "$INFRA"; then refused=1; fi
       if printf '%s\n' "$bout" | grep -q "$mk"; then fail "AT12b: $msg"
-      elif (( bx != 0 && bx != 1 )); then fail "AT12b: the $kind symlink build failed unexpectedly (status $bx)"; fi
+      elif (( refused )); then :
+      elif [[ "$kind" == file ]] && (( bx == 0 )) && printf '%s\n' "$bout" | grep -q "EVALUATED"; then :
+      else fail "AT12b: the $kind symlink build was neither refused nor shown to stay inside its context (status $bx)"; fi
     done
     timeout "$EX" docker image rm -f "$btag" >/dev/null 2>&1
     bprobe="ran"

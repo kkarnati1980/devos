@@ -32,6 +32,7 @@ if (a[0] === "network" && a[1] === "inspect") {
   if (fmt.includes("Gateway")) out(n.gateway || "");
   if (fmt.includes("IPv4Address")) out(Object.values(n.containers || {}).map((c) => c.ip + "/24").join(" "));
 }
+if (a[0] === "inspect" && fmt.includes("ExposedPorts") && sc.failInspectPorts === last) process.exit(1);
 if (a[0] === "inspect" && fmt.includes("ExposedPorts")) { const c = Object.values(sc.networks).flatMap((n) => Object.entries(n.containers || {})).find(([id]) => id === last); if (!c) process.exit(1); out((c[1].ports || []).join(" ")); }
 if (a[0] === "inspect") { const c = Object.values(sc.networks).flatMap((n) => Object.entries(n.containers || {})).find(([id]) => id === last); if (!c) process.exit(1); out(c[1].limits); }
 if (a[0] === "ps") out(sc.labelImage || "");
@@ -55,11 +56,12 @@ if (a[0] === "build") {
     process.exit(0);
   }
   if (kind.startsWith("ctl-")) { if (b.ctlFails) process.exit(1); w("#5 0.2 " + (kind === "ctl-dockerfile" ? "LEAKED-DOCKERFILE" : "LEAKED-FILE")); process.exit(0); }
+  if (b.symInfra && kind.startsWith("sym-")) { w("ERROR: Cannot connect to the Docker daemon"); process.exit(1); }
   if (b.symExit && kind.startsWith("sym-")) process.exit(b.symExit);
   if (kind === "sym-dockerfile" && !fs.lstatSync(df).isSymbolicLink()) process.exit(9);
   if (kind === "sym-file" && !fs.lstatSync(ctx + "/leak").isSymbolicLink()) process.exit(9);
-  if (kind === "sym-dockerfile") { if (b.dockerfileSymlinkBuilds) { w("#5 0.2 LEAKED-DOCKERFILE"); process.exit(0); } process.exit(1); }
-  if (kind === "sym-file") { if (b.fileSymlinkRead) w("#5 0.2 LEAKED-FILE"); w("#5 0.3 done"); process.exit(0); }
+  if (kind === "sym-dockerfile") { if (b.dockerfileSymlinkBuilds) { w("#5 0.2 LEAKED-DOCKERFILE"); process.exit(0); } w("#4 0.1 ERROR: failed to read dockerfile: symlink resolves outside the build context"); process.exit(1); }
+  if (kind === "sym-file") { if (b.fileSymlinkRead) w("#5 0.2 LEAKED-FILE"); if (!b.fileNoEval) w("#5 0.3 EVALUATED"); process.exit(0); }
   process.exit(1);
 }
 if (a[0] === "run") {
@@ -88,7 +90,7 @@ const base = () => ({
   },
 });
 
-function run(name, scenario, { rules = "", noDocker = false, noTailscale = false } = {}) {
+function run(name, scenario, { rules = "", noDocker = false, noTailscale = false, env = {} } = {}) {
   const dir = path.join(tmp, name);
   const bin = path.join(dir, "bin");
   fs.mkdirSync(path.join(dir, "devos/isolation"), { recursive: true });
@@ -105,7 +107,7 @@ function run(name, scenario, { rules = "", noDocker = false, noTailscale = false
     const real = t === "printf" ? "/usr/bin/printf" : fs.existsSync(`/bin/${t}`) ? `/bin/${t}` : found; // not a shell wrapper or builtin
     fs.symlinkSync(real, path.join(bin, t));
   }
-  const r = spawnSync("/bin/bash", [CHECK], { encoding: "utf8", timeout: 60_000, env: { PATH: bin, DEVOS_DIR: path.join(dir, "devos"), FAKE_SCENARIO: path.join(dir, "scenario.json"), FAKE_LOG: path.join(dir, "log") } });
+  const r = spawnSync("/bin/bash", [CHECK], { encoding: "utf8", timeout: 60_000, env: { ...env, PATH: bin, DEVOS_DIR: path.join(dir, "devos"), FAKE_SCENARIO: path.join(dir, "scenario.json"), FAKE_LOG: path.join(dir, "log") } });
   const calls = fs.readFileSync(path.join(dir, "log"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
   return { code: r.status, out: (r.stdout + r.stderr).trim(), calls };
 }
@@ -337,6 +339,29 @@ test("AT12b: a Docker or fixture fault is never read as contained (control fails
   sx.build = { symExit: 9 };
   const r2 = run("b-exit9", sx);
   assert.equal(r2.code, 1, r2.out);
-  assert.ok(r2.out.includes("AT12b: the dockerfile symlink build failed unexpectedly (status 9)"), r2.out);
-  assert.ok(r2.out.includes("AT12b: the file symlink build failed unexpectedly (status 9)"), r2.out);
+  assert.ok(r2.out.includes("AT12b: the dockerfile symlink build was neither refused nor shown to stay inside its context (status 9)"), r2.out);
+  assert.ok(r2.out.includes("AT12b: the file symlink build was neither refused nor shown to stay inside its context (status 9)"), r2.out);
+  // Docker also exits 1 for a daemon fault: that is not a refusal (Codex PR507-r2).
+  const si = base();
+  si.build = { symInfra: true };
+  const r3 = run("b-infra1", si);
+  assert.equal(r3.code, 1, r3.out);
+  assert.ok(r3.out.includes("AT12b: the dockerfile symlink build was neither refused nor shown to stay inside its context (status 1)"), r3.out);
+  assert.ok(r3.out.includes("AT12b: the file symlink build was neither refused nor shown to stay inside its context (status 1)"), r3.out);
+  // A symlinked file that builds without showing its steps ran is not proof either.
+  const ne = base();
+  ne.build = { fileNoEval: true };
+  assert.ok(run("b-noeval", ne).out.includes("AT12b: the file symlink build was neither refused"));
+});
+
+test("AT12b: a failed inspection of a probe network or container fails; the builds stop when the budget is spent (Codex PR507-r2)", () => {
+  const sc = base();
+  sc.networks["devos-p-devos-probe-s4-live"].containers.dddddddddddd.noPorts = true;
+  const r = run("b-inspfail", { ...sc, failInspectPorts: "dddddddddddd" });
+  assert.equal(r.code, 1, r.out);
+  assert.ok(r.out.includes("AT12b dddddddddddd on devos-p-devos-probe-s4-live: cannot read its exposed ports"), r.out);
+  const tight = run("b-budget", base(), { env: { ISO_BUDGET_SECONDS: "4" } });
+  assert.equal(tight.code, 1, tight.out);
+  assert.ok(tight.out.includes("AT12b: out of time before the probe build"), tight.out);
+  assert.equal(builds(tight).length, 0);
 });
