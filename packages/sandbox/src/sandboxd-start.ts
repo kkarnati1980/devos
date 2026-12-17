@@ -1,14 +1,15 @@
 // M3.1-c1/c2-b: the host launcher's start-up (`devos-sandboxd`), run by `sandboxd-main.ts` with the host's paths. It is a
 // function of its paths only so that c2-b-ii's real entry-point start (sandbox-host.test.mjs) runs exactly this code
 // against a temporary directory and a fake `docker`; the service never takes a path from its environment.
-import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { chmodSync, chownSync, lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Launcher, restartSweep, type LauncherLog } from "./launcher.js";
 import { dockerCli, fileKeys, listenPrivate, sweepBindDirs, sweepKeyDirs, SWEEP_LISTING_OUTPUT } from "./host.js";
 import { KEY_RUN_ROOT } from "./plan.js";
 
 /** The paths the start-up uses. `docker` is the CLI the driver runs (the host's is `docker`, found on the driver's fixed PATH). */
-export interface SandboxdPaths { catalogue: string; socket: string; keyRoot: string; docker: string }
+export interface SandboxdPaths { catalogue: string; socket: string; workerSocket: string; keyRoot: string; docker: string }
 /**
  * c2-b-ii-a-1b-i-v, design note "A start is proved to run the files it installs, and boot runs only the last proved build"
  * (M3.1, PR434-r3): an installed entry point's real path, `/root/.devos/sandbox/builds/<build>/app/dist/sandboxd-main.js`.
@@ -16,7 +17,8 @@ export interface SandboxdPaths { catalogue: string; socket: string; keyRoot: str
 export const BUILD_MAIN = /^\/root\/\.devos\/sandbox\/builds\/(i-[0-9]{14}-[0-9a-f]{8})\/app\/dist\/sandboxd-main\.js$/;
 /**
  * The host's paths for the entry point at `mainUrl` (sandboxd-main's own `import.meta.url`). Decision 1 (Codex PR376-r1):
- * the one worker-facing socket, mounted into the worker only. The catalogue is the one in the entry point's own build
+ * the launcher's fixed socket. `workerSocket` is the one the worker's container reaches (c2-b-ii-b, design note "The worker
+ * mounts a directory of its own": its directory is mounted into the worker and the API only, and holds no key). The catalogue is the one in the entry point's own build
  * directory, so each started launcher reads the catalogue its installer checked with that build's package, never another
  * build's (a `current` link that moves while it runs changes nothing). An entry point anywhere else has no catalogue: the
  * path is empty, which no read finds, so the start still runs every cleanup and then fails `catalogue`.
@@ -34,6 +36,7 @@ export function hostPaths(mainUrl: string, realpath: (p: string) => string = rea
   return Object.freeze({
     catalogue: build === undefined ? "" : `/root/.devos/sandbox/builds/${build}/catalogue.json`,
     socket: "/run/devos-sandbox/sandbox.sock",
+    workerSocket: "/var/lib/devos-sandbox/worker/sandbox.sock",
     keyRoot: KEY_RUN_ROOT,
     docker: "docker",
   });
@@ -85,12 +88,51 @@ const log = (e: LauncherLog): void => { try { process.stdout.write(`${JSON.strin
  * made under the 2750 parent inherits. A key root that is not a real directory of this uid fails the start (`keys`).
  */
 export function ensureKeyRoot(keyRoot: string): boolean {
+  return ensureDir(keyRoot, 0o711);
+}
+/** Makes `dir` if it is missing (never its parent), proves it a real directory of this uid, and sets its mode exactly. */
+function ensureDir(dir: string, mode: number): boolean {
   try {
-    try { mkdirSync(keyRoot, { mode: 0o700 }); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") return false; }
-    const st = lstatSync(keyRoot);
+    try { mkdirSync(dir, { mode: 0o700 }); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") return false; }
+    const st = lstatSync(dir);
     if (!st.isDirectory() || st.uid !== process.getuid?.()) return false;
-    chmodSync(keyRoot, 0o711);
-    return (lstatSync(keyRoot).mode & 0o7777) === 0o711;
+    chmodSync(dir, mode);
+    return (lstatSync(dir).mode & 0o7777) === mode;
+  } catch { return false; }
+}
+/**
+ * c2-b-ii-b (AT16z), design note "The worker mounts a directory of its own" (M3.1): the directory mounted into the worker's
+ * container is on disk and is never removed, so the mount follows every launcher start, stop and reboot (a mount holds the
+ * directory itself, and systemd makes `/run/devos-sandbox` anew at every start). Its parent is 0700, so on the host only
+ * root reaches the socket; chmod also clears the mask of an inherited ACL. The directory itself is 0755 and the socket
+ * 0666, because inside the container the mount is the access control and no host group id has to reach the worker. The
+ * parent is set first. A directory Docker made before the first start (0755, root) is taken over in place, never replaced.
+ */
+export function ensureWorkerDir(workerSocket: string): boolean {
+  const dir = dirname(workerSocket);
+  return ensureDir(dirname(dir), 0o700) && ensureDir(dir, 0o755);
+}
+/** The user of every sandbox (plan.ts `--user`) and of the DevOS containers, which write the checkouts. */
+const SANDBOX_UID = 1000;
+/**
+ * c2-b-ii-d (AT16za), design note "The launcher makes the worktree root" (M3.1): the catalogue's `worktreeRoot`, which the
+ * API's container mounts. It belongs to the sandbox's user and is 0700, so on the host only root and that user read a
+ * project's code. One that Docker made before the first start (0755, root's) is taken over in place, because a mount holds
+ * the directory itself. A link, a file or another account's directory in its place is refused, and what it holds is never
+ * touched here. Only a test runs this as another user than root; then the directory stays that user's.
+ */
+export function ensureWorktreeRoot(root: string): boolean {
+  try {
+    const me = process.getuid?.();
+    const owner = me === 0 ? SANDBOX_UID : me;
+    if (owner === undefined) return false;
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    const st = lstatSync(root);
+    if (!st.isDirectory() || (st.uid !== me && st.uid !== owner)) return false;
+    if (me === 0) chownSync(root, owner, owner);
+    chmodSync(root, 0o700);
+    const now = lstatSync(root);
+    return now.isDirectory() && now.uid === owner && (now.mode & 0o7777) === 0o700;
   } catch { return false; }
 }
 /** Runs the start-up: every cleanup, then the judged start, then the catalogue, then listen (see the notes above). */
@@ -102,15 +144,21 @@ export async function startSandboxd(paths: SandboxdPaths): Promise<void> {
   // the start fails `keys`.
   const keyRootOk = ensureKeyRoot(paths.keyRoot);
   const keysFailed = keyRootOk ? sweepKeyDirs(paths.keyRoot) : 1;
+  // c2-b-ii-b: the worker's directory is proved before anything in it is swept, as the key root is.
+  const workerDirOk = ensureWorkerDir(paths.workerSocket);
   const bindFailed = sweepBindDirs(paths.socket);
+  const workerBindFailed = workerDirOk ? sweepBindDirs(paths.workerSocket) : 0;
   for (const e of held) log(e);
   line({ event: "sandboxd-startup-sweep", removed: swept === null ? null : swept.removed.length, failed: swept === null ? null : swept.failed });
-  if (bindFailed > 0) line({ event: "sandboxd-bind-sweep-failed", count: bindFailed });
+  if (bindFailed + workerBindFailed > 0) line({ event: "sandboxd-bind-sweep-failed", count: bindFailed + workerBindFailed });
   if (swept === null || swept.failed > 0) {
     await failStart("sweep");
   }
   if (keysFailed > 0 || !keyRootOk) {
     await failStart("keys");
+  }
+  if (!workerDirOk) {
+    await failStart("worker-dir");
   }
   let catalogue: unknown = null;
   try {
@@ -132,6 +180,20 @@ export async function startSandboxd(paths: SandboxdPaths): Promise<void> {
   } catch {
     await failStart("catalogue");
   }
+  // c2-b-ii-d: a launcher that serves has a folder its callers can write to. The Launcher has checked the catalogue.
+  if (!ensureWorktreeRoot((catalogue as { worktreeRoot: string }).worktreeRoot)) {
+    await failStart("worktree-root");
+  }
+  // c2-b-ii-b: the worker's socket is published first, so the launcher's own socket, the one the installer and the server
+  // check (c4) prove, is only there once the worker's is. Each server has its own connection cap, so a worker that fills
+  // its places never keeps the host's checks out; runs are capped by the one launcher behind both.
+  const workerServer = launcher.server();
+  try {
+    await listenPrivate(workerServer, paths.workerSocket, 0o666);
+  } catch {
+    await failStart("listen");
+  }
+  workerServer.on("error", () => { line({ event: "sandboxd-server-error" }); });
   const server = launcher.server();
   listenPrivate(server, paths.socket).then(() => {
     // Pre-review c1-b (low): once listening, a server error (an accept error such as EMFILE under a connection flood) is
@@ -140,6 +202,7 @@ export async function startSandboxd(paths: SandboxdPaths): Promise<void> {
     // AT9 (decision 8): the sweep runs once now and every 10 minutes while the launcher serves.
     launcher.startSweeps();
   }, () => {
+    workerServer.close();
     void failStart("listen");
   });
 }
