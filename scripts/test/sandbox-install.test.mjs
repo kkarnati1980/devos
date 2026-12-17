@@ -1756,8 +1756,9 @@ case "$1" in
     mkdir -p "$P/root/.devos"; [ -e "$P/root/.devos/sandboxd.lock" ] || : > "$P/root/.devos/sandboxd.lock"
     exit 0 ;;
   # SD_FAILED_HELD: the stopped unit stays in the manager's memory (failed) until \`reset-failed\`.
-  # SD_STOP_FAILS: that many \`stop\` calls fail and stop nothing (w3-b2b-2).
-  stop) if [ -n "$SD_STOP_FAILS" ]; then n=$(cat "$SD/stops" 2>/dev/null || echo 0); if [ "$n" -lt "$SD_STOP_FAILS" ]; then echo $((n + 1)) > "$SD/stops"; exit 1; fi; fi
+  # SD_STOP_FAILS: that many \`stop\` calls fail and stop nothing (w3-b2b-2). SD_STOP_ONCE: every \`stop\` after the first does.
+  stop) if [ -n "$SD_STOP_ONCE" ]; then [ ! -e "$SD/stopped-once" ] || exit 1; : > "$SD/stopped-once"; fi
+    if [ -n "$SD_STOP_FAILS" ]; then n=$(cat "$SD/stops" 2>/dev/null || echo 0); if [ "$n" -lt "$SD_STOP_FAILS" ]; then echo $((n + 1)) > "$SD/stops"; exit 1; fi; fi
     if [ -f "$SD/pid" ]; then kill "$(cat "$SD/pid")" 2>/dev/null; sleep 0.2; rm -f "$SD/pid"; fi; [ -n "$SD_KEEP_RUNDIR" ] || rm -rf "$P/run/devos-sandbox"; [ -z "$SD_FAILED_HELD" ] || : > "$SD/held"; exit 0 ;;
   # SD_ENABLE: nothing (exits 0 and makes no link), other (the link names another unit), late (makes it, then fails).
   enable) [ "$SD_ENABLE" = nothing ] && exit 0; [ "$SD_ENABLE" = other ] && U=/etc/systemd/system/other.service; mkdir -p "$P/etc/systemd/system/multi-user.target.wants"; ln -s "$U" "$P/etc/systemd/system/multi-user.target.wants/devos-sandboxd.service"; [ "$SD_ENABLE" = late ] && exit 1; exit 0 ;;
@@ -3160,6 +3161,20 @@ test("w3-b2b-2 (AT16w-2, AT16b): a stop that fails is never taken as done: the h
   assert.equal(never.r.stderr, "sandboxd-install-failed stop\nsandboxd-install-halt-unproven\n");
   assert.ok(never.wasAlive && !sdCalls(never).some((c) => c.startsWith("systemctl start")));
   assert.equal(currentOf(never), oldOf(never));
+});
+
+test("w3-b2b-2 (AT16w-2): a halt whose own stop fails after the switch still puts `current` back, and is unproven", { timeout: 60_000 }, () => {
+  // The previous install's `stop` works; the switch is made and then reported failed, and every later `stop` fails.
+  const s = upgrade({ SD_STOP_ONCE: "1" }, (p) => { noteOld(p); const d = path.dirname(p); writeFileSync(path.join(d, "bin/mv"), `#!/bin/sh\n/bin/mv "$@" || exit $?\ncase "$*" in *current.i-*) readlink "${p}/root/.devos/sandbox/current" >> "${d}/switches"; [ -e "${d}/cut" ] || { : > "${d}/cut"; exit 1; } ;; esac\n`, { mode: 0o755 }); });
+  assert.equal(s.r.status, 1);
+  assert.equal(s.r.stdout, "");
+  assert.equal(s.r.stderr, "sandboxd-install-failed current\nsandboxd-install-halt-unproven\n");
+  const switches = readFileSync(path.join(s.dir, "switches"), "utf8").trim().split("\n");
+  assert.equal(switches.length, 2, "switched to the new build, then back");
+  assert.notEqual(switches[0], oldOf(s));
+  assert.equal(currentOf(s), oldOf(s));
+  assert.equal(buildsOf(s).length, 2, "the build that may still run is kept");
+  assert.ok(s.wasAlive, "the new launcher still runs, which is why the halt is unproven");
 });
 
 test("w3-b2b-2 (AT16w-2, AT16b): a host that does not read free after the stop, a signal during the removal, and a default ACL found after the stop each halt", { timeout: 120_000 }, () => {
