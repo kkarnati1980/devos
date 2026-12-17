@@ -389,7 +389,7 @@ test("DEVOS-21 part 5: a 422 keeps the validation field names only; other errors
 });
 
 test("DEVOS-21 part 8: a journal-only step must use a listed kind; a listed one journals with no resource row", async () => {
-  assert.deepEqual(JOURNAL_ONLY_KINDS.map(([p, k]) => `${p}/${k}`), ["github/core_commit", "github/deploy_compose", "vault/app_secret"]);
+  assert.deepEqual(JOURNAL_ONLY_KINDS.map(([p, k]) => `${p}/${k}`), ["github/core_commit", "github/deploy_compose", "github/project_files", "vault/app_secret"]);
   assert.equal(isJournalOnlyKind("github", "repo"), false);
   assert.equal(isJournalOnlyKind("vault", "app_secret"), true);
   let calls = 0;

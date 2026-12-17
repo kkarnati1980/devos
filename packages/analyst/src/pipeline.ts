@@ -51,6 +51,11 @@ export interface SaveAnalysisInput {
   milestones: { ordinal: number; name: string; gateName: string }[];
   repoPath: string;
   /**
+   * S5-c2-c2: the document's text for the spec version the store gives it. The store keeps it with the new doc, in the same
+   * transaction, so the text KK approves is the text that is later committed to the project's repo.
+   */
+  content?: (specVersion: number) => string;
+  /**
    * ADR-0012 CR-a2: in continuous-run mode, this version's pre-flight list. The store writes it to the new doc and
    * sets `project.preflight_state` to `pending` in the same transaction (rule 4: a new version re-opens the
    * pre-flight). Absent or null outside the mode: nothing changes.
@@ -155,7 +160,7 @@ export interface SubmitResult {
   docId: string;
   docVersion: number;
   approvalId: string | null;
-  /** docs/requirements.md content (inert); M2.2-d2 commits it to the app repo. */
+  /** docs/requirements.md content (inert), as stored with the version; S5-c2-c2 commits it after KK's approval. */
   markdown: string;
   /** docs/decisions/analyst-questions.md content: technical questions for the Architect. */
   architectLog: string;
@@ -311,6 +316,10 @@ export class RequirementsPipeline {
       ? buildPreflight(analysis, this.ports.secretNames ? await this.ports.secretNames(projectId) : [], { maxCostUsd: project.capUsd ?? 0 })
       : null;
 
+    const at = this.now();
+    let markdown = "";
+    const content = (specVersion: number): string =>
+      (markdown = renderRequirementsMd(analysis, { projectName: project.name, specVersion, specSha256: ingested.sha256, date: isoDate(at) }));
     const ordinals = new Map(analysis.milestones.map((m) => [m.name, m.ordinal]));
     const saved = await this.ports.store.saveAnalysis({
       projectId,
@@ -330,16 +339,10 @@ export class RequirementsPipeline {
       })),
       milestones: analysis.milestones.map((m) => ({ ordinal: m.ordinal, name: m.name, gateName: `G${m.ordinal}` })),
       repoPath: REPO_PATH,
+      content,
       ...(preflight ? { preflight } : {}),
     });
 
-    const at = this.now();
-    const markdown = renderRequirementsMd(analysis, {
-      projectName: project.name,
-      specVersion: saved.specVersion,
-      specSha256: ingested.sha256,
-      date: isoDate(at),
-    });
     const meta = { projectId, specVersion: saved.specVersion };
     const plan = planQuestions(analysis, meta);
     const architectLog = renderArchitectLog(plan, { ...meta, generatedAt: isoDate(at) });

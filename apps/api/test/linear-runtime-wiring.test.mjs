@@ -65,13 +65,13 @@ const provisionModule = () => ({
   githubScanner: () => ({ name: "github", scan: async () => [] }), coolifyScanner: () => ({ name: "coolify", scan: async () => [] }),
 });
 
-async function runtime(env, L, T, extra = {}) {
+async function runtime(env, L, T, { standards = null, ...extra } = {}) {
   const db = { $transaction: async (fn) => fn({ $queryRaw: async () => [] }) };
   return buildRuntime({ ...ENV, DEVOS_VAULT_KEY: randomBytes(32).toString("base64"), ...env }, {
     outboundTimeoutMs: 500,
     kkSessions: new KkSessionRegistry(),
     loadDb: async () => db,
-    loadProvision: async () => ({ mod: provisionModule(), apply: async () => ({}), isolationHook: () => async () => {} }),
+    loadProvision: async () => ({ mod: provisionModule(), apply: async () => ({}), isolationHook: () => async () => {}, standards }),
     loadTeardown: async () => T.mod,
     loadRunCancel: async () => ({ cancelProjectRuns: async () => 0 }),
     loadLinearSync: async () => L.mod,
@@ -169,4 +169,13 @@ test("M3.1 AT15 wiring: Archive gets M1.5's cancel as cancelRuns; without the ru
     const off = await runtime({}, L, T, { loadRunCancel });
     assert.equal(off.teardown.actions, null, "Archive never runs without the cancel");
   }
+});
+
+test("S5 rule 23: without the build standard's files only the provisioning sweep is off; with them it is on", async () => {
+  const L = fakeLinearSync(); const T = fakeTeardown();
+  const none = await runtime({}, L, T);
+  assert.equal(none.provisionSweep, null);
+  assert.ok(none.teardown.actions && none.teardownSweep, "archive, restore and purge go on");
+  const rt = await runtime({}, L, T, { standards: { "docs/standards/index.md": "x\n" } });
+  assert.ok(rt.provisionSweep);
 });

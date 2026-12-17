@@ -72,6 +72,7 @@ def codes: [
   "provision-coolify-server-not-set","provision-coolify-token-not-set","provision-coolify-url-not-set",
   "provision-devos-sha-unknown","provision-failed","provision-github-owner-not-set","provision-github-token-not-set",
   "provision-load-failed","provision-not-loaded","provision-port-range-invalid","provision-project-archived",
+  "provision-standard-files-missing",
   "provision-tailnet-ip-not-set","provision-tailnet-ip-not-tailnet","provision-vault-not-configured",
   "purge-already-approved","purge-due","purge-running","purge-stopped","purge-waits-for-daily-run","require_approval",
   "same-source-owed","scan-error","scan_incomplete","skipped","stage-archived","stage-building","stage-intake",
