@@ -817,3 +817,49 @@ test("Codex PR418-r1: a wall clock corrected back after the answer timer re-arms
     assert.deepEqual(await requestReview(svcV.path, REQ, { timeoutMs: 300, deadlineAt: realNow() + 600_000 }), { status: "error", reason: "timeout", usage: USAGE });
   } finally { Socket.prototype.write = realWrite; Date.now = realNow; await svcV.close(); }
 });
+
+test("M3.4-c2-a-v6-2-i, Codex PR423-r2 (2): beforeSend is the last await before the write, after the connect", async () => {
+  // Design note "Every guard is evaluated after the last await before its act": the ownership check runs after the
+  // asynchronous connect, so a takeover during the connect is seen; a false, a throw or a rejection sends nothing.
+  let conns = 0;
+  const svc = await fake(reply({ ok: true, usage: USAGE, verdict: PASS }));
+  try {
+    const seenAtHook = [];
+    const no = await requestReview(svc.path, REQ, { timeoutMs: 5000, deadlineAt: Date.now() + 60_000, beforeSend: async () => { seenAtHook.push(svc.seen.length); return false; } });
+    assert.deepEqual(no, { status: "error", reason: "not_sent" });
+    assert.deepEqual(seenAtHook, [0]);
+    assert.equal(svc.seen.length, 0);
+    for (const hook of [async () => { throw new Error("read failed"); }, () => { throw new Error("sync"); }, async () => "yes", async () => 1]) {
+      assert.deepEqual(await requestReview(svc.path, REQ, { timeoutMs: 5000, beforeSend: hook }), { status: "error", reason: "not_sent" });
+    }
+    assert.equal(svc.seen.length, 0);
+    // The deadline is judged again after the hook resolves: a wall clock past it while the hook is pending sends nothing.
+    const realNow = Date.now;
+    const at = realNow() + 60_000;
+    let late;
+    try {
+      late = await requestReview(svc.path, REQ, { timeoutMs: 5000, deadlineAt: at, beforeSend: async () => { conns++; Date.now = () => at; return true; } });
+    } finally { Date.now = realNow; }
+    assert.deepEqual(late, { status: "error", reason: "not_sent" });
+    assert.equal(conns, 1);
+    assert.equal(svc.seen.length, 0);
+    // A hook that answers true sends exactly the request (the hook never travels on the wire).
+    let called = 0;
+    const ok = await requestReview(svc.path, REQ, { timeoutMs: 5000, deadlineAt: Date.now() + 60_000, beforeSend: async () => { called++; return true; } });
+    assert.deepEqual(ok, { status: "verdict", usage: USAGE, verdict: PASS });
+    assert.equal(called, 1);
+    assert.equal(svc.seen.length, 1);
+    assert.deepEqual(Object.keys(JSON.parse(svc.seen[0])).sort(), ["base", "contract", "deadlineAt", "head", "kind", "projectSlug"]);
+  } finally { await svc.close(); }
+  // The hook runs only after the connect: a connect that is refused (no service on the path) never asks it.
+  let asked = 0;
+  const goneDir = mkdtempSync(join(tmpdir(), "review-none-"));
+  try {
+    assert.deepEqual(await requestReview(join(goneDir, "s.sock"), REQ, { timeoutMs: 5000, beforeSend: async () => { asked++; return true; } }), { status: "error", reason: "refused" });
+  } finally { rmSync(goneDir, { recursive: true, force: true }); }
+  assert.equal(asked, 0);
+  // A beforeSend that is not a function is bad input, refused before anything is sent.
+  for (const bad of [true, "f", null, undefined, {}]) {
+    assert.throws(() => requestReview("/tmp/none.sock", REQ, { timeoutMs: 1000, beforeSend: bad }), (e) => e instanceof ReviewError && e.code === "bad_input", String(bad));
+  }
+});
