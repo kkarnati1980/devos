@@ -1703,7 +1703,8 @@ case "$1" in
         d=""; dropin && d="$D"; [ -n "$SD_FOREIGN" ] && d="\${d:+$d }$SD_FOREIGN"
         printf 'FragmentPath=%s\\nDropInPaths=%s\\nNames=devos-sandboxd.service\\n' "$U" "$d"; exit 0 ;;
       *"-p Restart --value"*) if dropin; then echo no; else echo always; fi; exit 0 ;;
-      *"-p LoadState --value"*) if loaded; then echo loaded; else echo not-found; fi; exit 0 ;;
+      # SD_LOADSTATE (Codex PR503-r2): what the manager answers, and with which status, once the run's own unit file is gone.
+      *"-p LoadState --value"*) if loaded; then echo loaded; exit 0; fi; printf '%b' "\${SD_LOADSTATE-not-found\\\\n}"; exit "\${SD_LOADSTATE_RC:-0}" ;;
       *"-p ActiveState"*) if active; then printf 'ActiveState=active\\nSubState=running\\nMainPID=%s\\nInvocationID=%s\\n' "$(cat "$SD/pid")" "$(cat "$SD/inv")"; else printf 'ActiveState=inactive\\nSubState=dead\\nMainPID=0\\nInvocationID=\\n'; fi; exit 0 ;;
     esac ;;
 esac
@@ -2468,6 +2469,26 @@ test("w3-b2b-1 (AT16w-1): a unit file already at the unit's path is never replac
   assert.ok(!sdCalls(s).some((c) => /^systemctl (start|stop|enable|disable)/.test(c)));
   assert.equal(readdir(path.join(s.root, "builds")).length, 1, "the build is kept");
   assert.ok(!s.calls.some((c) => c.startsWith("docker rmi") && c.includes("sandbox-agent")), "its tags are kept");
+});
+test("w3-b2b-1a-ii (AT16b, AT16w-1a, Codex PR503-r2): the halt is proved only when the manager finds no unit file of the launcher's name any more", { timeout: 120_000 }, () => {
+  // A package's unit in another path, which the run's unit hid: not in the manager's memory (`list-units` and `GetUnit`
+  // answer as on a free host), but it still loads. Only exit 0 with exactly \`not-found\` is proof.
+  for (const [label, env] of [["a unit left in another path", { SD_LOADSTATE: "loaded\\n" }], ["a masked name", { SD_LOADSTATE: "masked\\n" }], ["an empty answer", { SD_LOADSTATE: "" }],
+    ["more than the one word", { SD_LOADSTATE: "not-found\\nloaded\\n" }], ["a failed read", { SD_LOADSTATE_RC: "1" }]]) {
+    const s = install({ SD_FAIL: "start", ...env });
+    assert.equal(s.r.status, 1, label);
+    assert.equal(s.r.stderr, "sandboxd-install-failed start\nsandboxd-install-halt-unproven\n", label);
+    assert.ok(!existsSync(unitPath(s)), `${label}: the run's own unit is still removed`);
+    assert.equal(readdir(path.join(s.root, "builds")).length, 1, `${label}: the build is kept`);
+    assert.ok(!s.calls.some((c) => c.startsWith("docker rmi") && c.includes("sandbox-agent")), `${label}: its tags are kept`);
+  }
+  // The read is the last thing the halt asks the manager, after the reload, and no run asks it before the halt.
+  const s = install({ SD_FAIL: "start" });
+  assert.equal(s.r.stderr, "sandboxd-install-failed start\nsandboxd-install-halted\n");
+  const c = sdCalls(s);
+  assert.equal(c.at(-1), "systemctl show -p LoadState --value devos-sandboxd.service");
+  assert.equal(c.filter((x) => x.includes("LoadState")).length, 1);
+  assert.ok(c.lastIndexOf("systemctl daemon-reload") < c.length - 1);
 });
 test("w3-b2b-1 (AT16w-1, Codex PR481-r2 (2, 3)): a failed halt reload keeps the halt unproven; a failed tag release still removes the build directory", { timeout: 120_000 }, () => {
   // Every daemon-reload fails before it reaches the manager: the unit was never loaded, so the manager's answers
