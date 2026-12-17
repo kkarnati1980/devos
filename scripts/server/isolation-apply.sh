@@ -252,7 +252,7 @@ ct_flush() {  # the sources in $ISO/conntrack.pending -> deleted from conntrack;
     echo "conntrack not installed: connections opened before the change are kept until they close ($(paste -sd' ' "$f"))"; return 1
   fi
   while IFS= read -r src; do
-    [[ "$src" =~ ^10\.(20[89]|21[01])\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.0/(24|14)$ ]] || continue
+    [[ "$src" =~ ^10\.(20[89]|21[01])\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.0/(24|14)$ || "$src" == "$BUILD_NET" ]] || continue
     # Pre-review: no call may run past the agent's 60 s, so the last one starts by 49 s and gets what is left.
     if (( SECONDS - T0 >= 49 )); then left+="$src"$'\n'; continue; fi
     # conntrack exits 1 when no entry matched ("0 flow entries have been deleted"); that is a success here.
@@ -273,6 +273,12 @@ ct_queue() {  # $1 = previous block, $2 = new block, $3 = 1 when the live chains
   # block is) cuts the whole pool: flows opened while the block was missing would survive it through the
   # ESTABLISHED return.
   [[ "${3:-0}" == 1 ]] && new="$POOL"
+  # Codex PR505-r1 (S4-b2e): the build bridge's RELATED,ESTABLISHED return lets a connection a build opened
+  # before this block (or while it was missing) outlive it, so the first block that holds the bridge, and a
+  # drift repair, also cut the bridge's own sources (reply direction is not cut: only -s entries match).
+  if [[ "$2" == *"-s $BUILD_NET "* ]] && { [[ "$1" != *"-s $BUILD_NET "* ]] || [[ "${3:-0}" == 1 ]]; }; then
+    new+="${new:+$'\n'}$BUILD_NET"
+  fi
   [[ -n "$new" ]] || return 0
   { [[ -s "$ISO/conntrack.pending" ]] && cat "$ISO/conntrack.pending"; echo "$new"; } | sort -u > "$ISO/conntrack.pending.tmp" \
     && mv -f "$ISO/conntrack.pending.tmp" "$ISO/conntrack.pending"

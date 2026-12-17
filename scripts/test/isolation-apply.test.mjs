@@ -681,10 +681,10 @@ const pending = (h) => path.join(h, "devos/isolation/conntrack.pending");
 test("S4-b2d: the first apply cuts the pool's old connections once; an unchanged run cuts nothing", () => {
   const h = host(STATE);
   assert.equal(run(h).code, 0);
-  assert.deepEqual(ctLog(h), ["-D -s 10.208.0.0/14"]);
+  assert.deepEqual(ctLog(h), ["-D -s 10.208.0.0/14", "-D -s 172.17.0.0/16"]);
   assert.equal(fs.existsSync(pending(h)), false);
   assert.equal(run(h).code, 0);
-  assert.equal(ctLog(h).length, 1, "no clean-up on an unchanged run");
+  assert.equal(ctLog(h).length, 2, "no clean-up on an unchanged run");
 });
 
 test("S4-b2d: only stacks that lost a right are cut (egress revoked, tailnet removed, stack gone); a grant cuts nothing", () => {
@@ -764,7 +764,7 @@ test("S4-b2d: a pending list entry that is not a pool source is never passed to 
   assert.equal(run(h).code, 0);
   fs.writeFileSync(pending(h), "0.0.0.0/0\n-F\n10.209.1.0/24\n");
   assert.equal(run(h).code, 0);
-  assert.deepEqual(ctLog(h).slice(1), ["-D -s 10.209.1.0/24"]);
+  assert.deepEqual(ctLog(h).slice(2), ["-D -s 10.209.1.0/24"]);
 });
 
 test("S4-b2d: no change starts after the run deadline; nothing changes and the next tick retries", () => {
@@ -818,7 +818,7 @@ test("S4-b2d (pre-review): a drift repair (same block re-installed) cuts the who
   fs.writeFileSync(path.join(h, "nf/DEVOS-ISO-FWD"), ""); // hand flush
   const n0 = ctLog(h).length;
   assert.equal(run(h).code, 0);
-  assert.deepEqual(ctLog(h).slice(n0), ["-D -s 10.208.0.0/14"]);
+  assert.deepEqual(ctLog(h).slice(n0), ["-D -s 10.208.0.0/14", "-D -s 172.17.0.0/16"]);
 });
 
 test("S4-b2d (pre-review): the block kept after an already-failing probe is cut too", () => {
@@ -827,7 +827,7 @@ test("S4-b2d (pre-review): the block kept after an already-failing probe is cut 
   const r = run(h);
   assert.equal(r.code, 1, r.out);
   assert.match(r.out, /block kept/);
-  assert.deepEqual(ctLog(h), ["-D -s 10.208.0.0/14"]);
+  assert.deepEqual(ctLog(h), ["-D -s 10.208.0.0/14", "-D -s 172.17.0.0/16"]);
 });
 
 test("S4-b2d (pre-review): without the conntrack tool the run says so, exits 1 and keeps the cut pending", () => {
@@ -847,7 +847,7 @@ test("S4-b2d (pre-review): without the conntrack tool the run says so, exits 1 a
   assert.equal(r.code, 1, r.out);
   assert.equal(reason(r), "conntrack-missing", "DEVOS-128 reason code (v1.5.1 split)");
   assert.match(r.out, /conntrack not installed/);
-  assert.equal(fs.readFileSync(pending(h), "utf8").trim(), "10.208.0.0/14");
+  assert.equal(fs.readFileSync(pending(h), "utf8").trim(), "10.208.0.0/14\n172.17.0.0/16");
   assert.match(nf(h, "DEVOS-ISO-FWD"), /DEVOS-ISO-FWD/, "the block itself does not need conntrack");
   // DEVOS-128 v1.5.1: the next (unchanged) tick names the same cause, not an incomplete cut.
   const r2 = run(h, [], { PATH: `${nob}:${core}` });
@@ -907,7 +907,7 @@ test("S4-b2d (pre-review r2): drift plus a state change in one tick still cuts t
   setState(h, { stacks: [...STATE.stacks, { slug: "gamma", env: "live", idx: 9, egress: false, tailnet: [] }] });
   const n0 = ctLog(h).length;
   assert.equal(run(h).code, 0);
-  assert.deepEqual(ctLog(h).slice(n0), ["-D -s 10.208.0.0/14"]);
+  assert.deepEqual(ctLog(h).slice(n0), ["-D -s 10.208.0.0/14", "-D -s 172.17.0.0/16"]);
 });
 
 test("S4-b2d (pre-review r2): a pending entry with an octet above 255 is dropped, not retried forever", () => {
@@ -915,7 +915,7 @@ test("S4-b2d (pre-review r2): a pending entry with an octet above 255 is dropped
   assert.equal(run(h).code, 0);
   fs.writeFileSync(pending(h), "10.208.999.0/24\n");
   assert.equal(run(h).code, 0);
-  assert.equal(ctLog(h).length, 1, "only the first apply's pool cut");
+  assert.equal(ctLog(h).length, 2, "only the first apply's pool and build-bridge cuts");
 });
 
 // --- S4-b2c: the IPv6 defence-in-depth drop ---------------------------------------------------------------
@@ -1144,4 +1144,17 @@ test("S4-b2e: the pool rules and the first-apply cut still hold with the build r
   assert.equal(q("10.209.1.5", "93.184.216.34"), "RETURN", "declared egress");
   assert.equal(q("10.208.0.5", "93.184.216.34"), "DROP", "no egress declared");
   assert.equal(q("198.51.100.4", "10.0.0.1"), "RETURN", "other sources are not ours to judge");
+});
+
+test("Codex PR505-r1 (S4-b2e): the first block that holds the build bridge cuts its old connections; a block that already holds it does not", () => {
+  const h = host(STATE);
+  assert.equal(run(h).code, 0);
+  assert.ok(ctLog(h).includes("-D -s 172.17.0.0/16"), "connections a build opened before the block are cut");
+  const n0 = ctLog(h).length;
+  assert.equal(run(h).code, 0);
+  assert.equal(ctLog(h).length, n0, "an unchanged run cuts nothing");
+  // A stack change that shrinks only a /24 leaves the bridge alone.
+  setState(h, { stacks: [...STATE.stacks, { slug: "gamma", env: "live", idx: 9, egress: false, tailnet: [] }] });
+  assert.equal(run(h).code, 0);
+  assert.ok(!ctLog(h).slice(n0).includes("-D -s 172.17.0.0/16"), "a grant does not cut the bridge");
 });
