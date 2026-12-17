@@ -1635,7 +1635,12 @@ test("w3-b2a5 (Codex PR473-r1 (low)): a RuntimeDirectory entry named only by lin
 // answer), SD_HELD (a name `GetUnit` answers as held), SD_LIST_HANG and SD_GETUNIT (the
 // read-hang and read-text cases of AT16w-1a-i-a, kept), SD_FOREIGN (an extra drop-in path in `DropInPaths`), SD_EXIT
 // (the launcher exits right after it starts), SD_NOANSWER (the launcher closes without an answer), SD_EXE (the main
-// PID's exe), SD_EXEC (the ExecStartEx answer).
+// PID's exe), SD_EXEC (the ExecStartEx answer). Pre-review of the PR503-r2 fix (one knob per clause of AT16w-1a):
+// SD_FRAG and SD_NAMES (FragmentPath and Names), SD_FOREIGN_LATE (a drop-in listed only once the proof drop-in is gone),
+// SD_RESTART (Restart while the proof drop-in is loaded), SD_RESTART_LATE (after it is gone), SD_INV (the invocation every
+// state read after the first one answers), SD_SUB (SubState), SD_CMD (the main PID's first argument), SD_ANSWER (the
+// launcher's bytes), SD_SWAP (the unit file is replaced at the start, which then fails), SD_LIST_LATE (`list-units` once
+// anything was loaded).
 /** Codex PR488-r2 (1): the one `list-units` read the installing run sends, argument for argument (as `$*` logs it). */
 const LIST_ARGV = "list-units --all --plain --no-legend --no-pager --full devos-sandboxd*";
 const LAUNCHER = `
@@ -1644,7 +1649,7 @@ const [sock] = process.argv.slice(2);
 if (process.env.SD_EXIT) process.exit(1);
 // SD_NOSOCK (Codex PR501-r1 (1)): the launcher runs but never makes its socket.
 if (process.env.SD_NOSOCK) { setTimeout(() => process.exit(0), 120000); return; }
-net.createServer((s) => { s.on("data", () => {}); s.on("end", () => { if (process.env.SD_NOANSWER) s.end(); else s.end('{"ok":false,"error":"bad_request"}\\n'); }); }).listen(sock);
+net.createServer((s) => { s.on("data", () => {}); s.on("end", () => { if (process.env.SD_NOANSWER) s.end(); else if (process.env.SD_ANSWER) s.end(Buffer.from(process.env.SD_ANSWER, "latin1")); else s.end('{"ok":false,"error":"bad_request"}\\n'); }); }).listen(sock);
 setTimeout(() => process.exit(0), 120000);
 `;
 function fakeSystemd(p) {
@@ -1668,6 +1673,7 @@ active() { [ -f "$SD/pid" ] && kill -0 "$(cat "$SD/pid")" 2>/dev/null; }
 case "$1" in
   list-units) [ -n "$SD_LIST_HANG" ] && exec ${REAL_SLEEP} 120
     [ "$*" = "${LIST_ARGV}" ] || { printf 'ssh.service loaded active running OpenSSH\ncron.service loaded active running cron\n'; exit 0; }
+    [ -z "$SD_LIST_LATE" ] || [ ! -f "$SD/loaded" ] || { printf '%s\\n' "$SD_LIST_LATE"; exit 0; }
     printf '%s' "$SD_LIST"; exit 0 ;;
   daemon-reload)
     if [ -f "$P$U" ]; then echo loaded > "$SD/loaded"; else echo not-found > "$SD/loaded"; fi
@@ -1677,6 +1683,8 @@ case "$1" in
   start)
     loaded || exit 5
     dropin || exit 1
+    ${REAL_STAT} -c %a "$P$U" > "$SD/mode"
+    [ -z "$SD_SWAP" ] || { cp "$P$U" "$P$U.x"; mv -f "$P$U.x" "$P$U"; exit 1; }
     set -- $(cat "$SD/dropin")
     mkdir -p "$P/run/devos-sandbox"
     # systemd starts a service with no fd of the caller's: close every inherited fd above 2 first.
@@ -1685,7 +1693,7 @@ case "$1" in
     echo "$pid" > "$SD/pid"
     mkdir -p "$P/proc/$pid"
     ln -sfn "\${SD_EXE:-$7}" "$P/proc/$pid/exe"
-    printf '%s\\0%s\\0' "$7" "$8" > "$P/proc/$pid/cmdline"
+    printf '%s\\0%s\\0' "$7" "$8" > "$P/proc/$pid/cmdline"; [ -z "$SD_CMD" ] || printf '%s\\0%s\\0' "$SD_CMD" "$8" > "$P/proc/$pid/cmdline"
     echo "${"c".repeat(32)}" > "$SD/inv"
     # The unit's \`flock\` creates the launcher lock file when it is absent (Codex PR484-r3 (2)).
     mkdir -p "$P/root/.devos"; [ -e "$P/root/.devos/sandboxd.lock" ] || : > "$P/root/.devos/sandboxd.lock"
@@ -1701,11 +1709,12 @@ case "$1" in
     case "$*" in
       *"-p FragmentPath"*) loaded || { printf 'FragmentPath=\\nDropInPaths=\\nNames=devos-sandboxd.service\\n'; exit 0; }
         d=""; dropin && d="$D"; [ -n "$SD_FOREIGN" ] && d="\${d:+$d }$SD_FOREIGN"
-        printf 'FragmentPath=%s\\nDropInPaths=%s\\nNames=devos-sandboxd.service\\n' "$U" "$d"; exit 0 ;;
-      *"-p Restart --value"*) if dropin; then echo no; else echo always; fi; exit 0 ;;
+        dropin || d="$d$SD_FOREIGN_LATE"
+        printf 'FragmentPath=%s\\nDropInPaths=%s\\nNames=%s\\n' "\${SD_FRAG:-$U}" "$d" "\${SD_NAMES:-devos-sandboxd.service}"; exit 0 ;;
+      *"-p Restart --value"*) if dropin; then echo "\${SD_RESTART:-no}"; else echo "\${SD_RESTART_LATE:-always}"; fi; exit 0 ;;
       # SD_LOADSTATE (Codex PR503-r2): what the manager answers, and with which status, once the run's own unit file is gone.
       *"-p LoadState --value"*) if loaded; then echo loaded; exit 0; fi; printf '%b' "\${SD_LOADSTATE-not-found\\\\n}"; exit "\${SD_LOADSTATE_RC:-0}" ;;
-      *"-p ActiveState"*) if active; then printf 'ActiveState=active\\nSubState=running\\nMainPID=%s\\nInvocationID=%s\\n' "$(cat "$SD/pid")" "$(cat "$SD/inv")"; else printf 'ActiveState=inactive\\nSubState=dead\\nMainPID=0\\nInvocationID=\\n'; fi; exit 0 ;;
+      *"-p ActiveState"*) if active; then printf 'ActiveState=active\\nSubState=%s\\nMainPID=%s\\nInvocationID=%s\\n' "\${SD_SUB:-running}" "$(cat "$SD/pid")" "$(cat "$SD/inv")"; [ -z "$SD_INV" ] || echo "$SD_INV" > "$SD/inv"; else printf 'ActiveState=inactive\\nSubState=dead\\nMainPID=0\\nInvocationID=\\n'; fi; exit 0 ;;
     esac ;;
 esac
 exit 1
@@ -2489,6 +2498,47 @@ test("w3-b2b-1a-ii (AT16b, AT16w-1a, Codex PR503-r2): the halt is proved only wh
   assert.equal(c.at(-1), "systemctl show -p LoadState --value devos-sandboxd.service");
   assert.equal(c.filter((x) => x.includes("LoadState")).length, 1);
   assert.ok(c.lastIndexOf("systemctl daemon-reload") < c.length - 1);
+});
+test("w3-b2b-1a-ii (AT16w-1a, pre-review of the PR503-r2 fix): each read of the transaction fails the install with its own reason, and the halt is proved", { timeout: 180_000 }, () => {
+  for (const [label, reason, env] of [
+    ["another unit file loaded", "unit-foreign", { SD_FRAG: "/usr/lib/systemd/system/devos-sandboxd.service" }],
+    ["a second name", "unit-foreign", { SD_NAMES: "devos-sandboxd.service other.service" }],
+    ["a drop-in seen only after the proof drop-in is gone", "unit-foreign", { SD_FOREIGN_LATE: "/etc/systemd/system/service.d/zz.conf" }],
+    ["a restart policy during the proof", "restart-policy", { SD_RESTART: "always" }],
+    ["no restart policy after it", "restart-policy", { SD_RESTART_LATE: "no" }],
+    ["a second invocation", "start-exited", { SD_INV: "d".repeat(32) }],
+    ["a unit that is not running", "start-exited", { SD_SUB: "start-post" }],
+    ["another main program", "start-foreign", { SD_CMD: "/usr/bin/node" }],
+    ["an `ok` that is not a boolean", "start-unanswered", { SD_ANSWER: '{"ok":"no"}\n' }],
+    ["an answer with no line end", "start-unanswered", { SD_ANSWER: '{"ok":false}' }],
+    ["bytes after the answer", "start-unanswered", { SD_ANSWER: '{"ok":false}\n{"ok":false}\n' }],
+    ["an answer that is not UTF-8", "start-unanswered", { SD_ANSWER: '{"ok":false,"error":"\xff"}\n' }],
+  ]) {
+    const s = install(env);
+    assert.equal(s.r.status, 1, label);
+    assert.equal(s.r.stderr, `sandboxd-install-failed ${reason}\nsandboxd-install-halted\n`, label);
+    assert.ok(!s.wasAlive, `${label}: nothing left running`);
+    assert.deepEqual(readdir(path.join(s.root, "builds")), [], `${label}: build released`);
+  }
+  assert.equal(readFileSync(path.join(install().dir, "sd/mode"), "utf8"), "644\n", "the unit file's mode");
+});
+
+test("w3-b2b-1a-ii (AT16b, AT16w-1a, pre-review of the PR503-r2 fix): a stop that fails, a unit file replaced by another, and a unit the manager still lists each keep the halt unproven", { timeout: 120_000 }, () => {
+  const kept = (s, reason, label) => {
+    assert.equal(s.r.status, 1, label);
+    assert.equal(s.r.stderr, `sandboxd-install-failed ${reason}\nsandboxd-install-halt-unproven\n`, label);
+    assert.equal(readdir(path.join(s.root, "builds")).length, 1, `${label}: the build is kept`);
+    assert.ok(!s.calls.some((c) => c.startsWith("docker rmi") && c.includes("sandbox-agent")), `${label}: its tags are kept`);
+  };
+  const stop = install({ SD_FAIL: "stop" });
+  kept(stop, "install-unfinished", "a stop that fails");
+  assert.ok(stop.wasAlive, "the launcher still runs");
+  assert.ok(existsSync(path.join(stop.prefix, "root/.devos/sandboxd.lock")), "a running launcher keeps its lock file");
+  const swap = install({ SD_SWAP: "1" });
+  kept(swap, "start", "a replaced unit file");
+  assert.ok(existsSync(unitPath(swap)), "the other file is left");
+  assert.ok(!sdCalls(swap).includes("systemctl stop devos-sandboxd.service"), "no stop for a unit not proved ours");
+  kept(install({ SD_LIST_LATE: "devos-sandboxd@x.service loaded failed failed x" }), "install-unfinished", "a listed unit");
 });
 test("w3-b2b-1 (AT16w-1, Codex PR481-r2 (2, 3)): a failed halt reload keeps the halt unproven; a failed tag release still removes the build directory", { timeout: 120_000 }, () => {
   // Every daemon-reload fails before it reaches the manager: the unit was never loaded, so the manager's answers
