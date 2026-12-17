@@ -1733,8 +1733,8 @@ case "$1" in
   reset-failed) rm -f "$SD/held"; [ -z "$SD_GC" ] || exit 1; exit 0 ;;
   show)
     case "$*" in
-      # SD_REQ, SD_UPHELD (w3-b2b-2): another unit that requires, or upholds, the launcher.
-      *"-p RequiredBy"*) printf 'RequiredBy=%s\\nRequisiteOf=\\nWantedBy=multi-user.target\\nBoundBy=\\nConsistsOf=\\nTriggeredBy=\\nUpheldBy=%s\\nOnFailureOf=\\n' "$SD_REQ" "$SD_UPHELD"; exit 0 ;;
+      # SD_DEP (w3-b2b-2): \`<Property>=<unit>\`, another unit that depends on the launcher. Like systemd, only what was asked is answered.
+      *"-p RequiredBy"*) for a in "$@"; do case "$a" in show | -p | devos-*) ;; "\${SD_DEP%%=*}") echo "$SD_DEP" ;; WantedBy) echo WantedBy=multi-user.target ;; *) echo "$a=" ;; esac; done; exit 0 ;;
       *"-p FragmentPath"*) loaded || { printf 'FragmentPath=\\nDropInPaths=\\nNames=devos-sandboxd.service\\n'; exit 0; }
         d=""; dropin && d="$D"; [ -n "$SD_FOREIGN" ] && d="\${d:+$d }$SD_FOREIGN"
         dropin || d="$d$SD_FOREIGN_LATE"
@@ -3117,8 +3117,9 @@ test("w3-b2b-2 (AT16w-2): `--install` after a halted or cut upgrade upgrades aga
     ["a runtime drop-in", {}, (p) => { const d = path.join(p, "run/systemd/system/devos-sandboxd.service.d"); mkdirSync(d, { recursive: true }); writeFileSync(path.join(d, "50-devos-install.conf"), ""); }],
     ["a socket unit of the launcher's name", { SD_HELD: "devos-sandboxd.socket" }, () => {}],
     ["another unit the launcher's pattern lists", { SD_LIST: "devos-sandboxd-check.timer loaded active waiting x\n" }, () => {}],
-    ["a unit that requires the launcher", { SD_REQ: "other.service" }, () => {}],
-    ["a unit that upholds the launcher", { SD_UPHELD: "other.service" }, () => {}],
+    ["a timer unit of the launcher's name", { SD_HELD: "devos-sandboxd.timer" }, () => {}],
+    ["a path unit of the launcher's name", { SD_HELD: "devos-sandboxd.path" }, () => {}],
+    ...["RequiredBy", "RequisiteOf", "WantedBy", "BoundBy", "ConsistsOf", "TriggeredBy", "UpheldBy", "OnFailureOf"].map((k) => [`another unit in ${k}`, { SD_DEP: `${k}=other.service` }, () => {}]),
     ["no unit, but a socket is there", {}, (p) => { rmSync(sys(p, "devos-sandboxd.service")); rmSync(sys(p, "multi-user.target.wants/devos-sandboxd.service")); }],
 ]) test(`w3-b2b-2 (AT16w-2): not an install this installer made (${label}): refused before anything is staged, and left as it was`, { timeout: 60_000 }, () => {
     const s = upgrade(env, between);
