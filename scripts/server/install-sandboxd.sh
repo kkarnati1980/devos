@@ -456,6 +456,14 @@ fresh() {
     && [ -d "${UNIT%/*}" ] && [ ! -L "${UNIT%/*}" ] && [ -d "${DROPIN%/*/*}" ] && [ ! -L "${DROPIN%/*/*}" ] && [ ! -L "${DROPIN%/*}" ] \
     && [ ! -L "$LOCKF" ] && loaded_none && held_none service socket timer path
 }
+# AT16b (design note "The halt asks whether the name can still load", Codex PR503-r2): whether no unit file of the launcher's
+# name is left in any of the manager's own paths. `held_none` says only that none is in memory: a unit in another path (a
+# package's, which the run's unit in /etc hid) is not held once ours is gone, and would still start. Only the halt reads
+# this: the question makes the manager load the name, which the refusal before staging must not do (AT16w-1a-i-a).
+name_free() {
+  bx 30 systemctl show -p LoadState --value devos-sandboxd.service || return 1
+  [ "$BX_RAW" = $'not-found\n' ]
+}
 gone() { [ -z "$1" ] || { [ ! -e "$1" ] && [ ! -L "$1" ]; }; }
 # w3-b2b-2 (AT16w-2): with no previous install (PREV empty) `current` is absent; with one it still names that build.
 cur_kept() { if [ -n "$PREV" ]; then points "$CUR" "$PREV"; else gone "$CUR"; fi; }
@@ -586,7 +594,8 @@ drop_own() {
 # The halt (design note "The halt proves the refusal's state again, by reads, not by command results"):
 # it stops only a unit proved ours and removes only what this run made; a command's exit status decides only whether to
 # try a step, never whether the halt is proved. It is `halted` only when, after a reload that succeeded, the unit reads
-# down, the installing run's refusal (`fresh`) passes again and every path the run recorded as made is gone; otherwise
+# down, the installing run's refusal (`fresh`) passes again, every path the run recorded as made is gone and no unit file
+# of the launcher's name is left for the manager to load (`name_free`); otherwise
 # `halt-unproven`, and the build and its tags are kept (a unit may still name them).
 halt() {
   trap '' INT TERM HUP
@@ -609,9 +618,12 @@ halt() {
   # unit reads down, so a launcher still holding it never loses it.
   if [ "$LOCKF_MADE" = 1 ] && down && [ -f "$LOCKF" ] && [ ! -L "$LOCKF" ]; then fsx rm -f -- "$LOCKF"; fi
   # Codex PR481-r2 (2): without a reload that succeeded, the manager's answers may predate the removals.
+  # Codex PR503-r2, AT16b: `name_free` is read last, after `fresh`'s reads of what the manager holds, because it makes the
+  # manager look the name up again.
   if sc daemon-reload && down && fresh && gone "$UNIT_TMP" && gone "$DROPIN_TMP" && gone "$CUR_TMP" \
      && { [ "$DDIR_MADE" != 1 ] || gone "${DROPIN%/*}"; } && { [ "$LOCKF_MADE" != 1 ] || gone "$LOCKF"; } \
-     && { [ "$WDIR_MADE" != 1 ] || gone "${WANTS%/*}"; } && [ -z "$BXQ" ]; then
+     && { [ "$WDIR_MADE" != 1 ] || gone "${WANTS%/*}"; } \
+     && name_free && [ -z "$BXQ" ]; then
     INSTALLED=0
     HALTED=1
     say "sandboxd-install-halted"
