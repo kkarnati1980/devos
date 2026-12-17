@@ -10,7 +10,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 25  # DEVOS-139 G3: about 12 min on 14 Dec, and the installer suite (M3.1) still grows; the limit only stops a hung job
+    timeout-minutes: 15  # DEVOS-139 G3: p95 under 4 min on 12 Nov; the ceiling only stops a hung job
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0

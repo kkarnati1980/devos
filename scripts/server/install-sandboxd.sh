@@ -570,10 +570,10 @@ own() {
   [ "$BX_RAW" = "$NEWB/node"$'\n' ] || return 1
   bx 10 sh -c 'printf "%s\0%s\0" "$1/node" "$1/app/dist/sandboxd-main.js" | cmp -s - "$2"' sh "$NEWB" "$PROC/$pid/cmdline"
 }
-# The steps that take down a unit of the run's: the halt's, and (w3-b2b-2) the upgrade's for the previous install, whose unit
-# `prior` proved ours. No step's status is judged here; the caller proves the result by reads (`down`, `fresh`). They are
-# two functions, so the upgrade proves the unit down before its file goes: the file is what proves the unit ours, so a halt
-# after a failed stop can still send its own (pre-review of w3-b2b-2, medium 1).
+# The steps that take down a unit of the run's: both are the halt's, and `drop_own` is also (w3-b2b-2) the upgrade's for the
+# previous install, whose unit `prior` proved ours. No step's status is judged here; the caller proves the result by reads
+# (`down`, `fresh`). They are two functions, because the upgrade sends its own `stop` and proves the unit down before its file
+# goes: the file is what proves the unit ours, so a halt after a failed stop can still send its own (pre-review of w3-b2b-2, medium 1).
 stop_own() {
   # Codex PR481-r2 (1), design note "The halt stops its own unit even when it reads down": a unit proved ours is always
   # sent `stop` (a queued start job is cancelled only so); a unit not proved ours is never sent one.
@@ -988,7 +988,15 @@ cleanup() {
   if [ -n "$EXTRACT" ]; then if [ "$MODE" = install ]; then bx 70 "$DOCKER" rm -f "$EXTRACT" || true; else d 60 rm -f "$EXTRACT" >/dev/null 2>&1 || true; fi; fi
   # Nothing ever runs from this install's tags in c2-b-ii-a-1b-i-s, so they are always released.
   # Pre-review of c2-b-ii-a-1b-i-s (low 2): the launcher's build image is this run's own tag too, released with the others.
-  if [ -n "$BUILD" ]; then
+  if [ -n "$BUILD" ] && [ "$BUILD_GONE" = 2 ]; then
+    # Design note "The release is judged from the transaction's first step on" (b), (c): a signal cut the build tag's `rmi`,
+    # so whether that tag is gone is unknown. The other two go by one `rmi`, judged by its status; the build tag by its own,
+    # which also fails for a name already gone, so a read that lists the tag judges it: only exit 0 with no output is gone.
+    bx 70 "$DOCKER" rmi "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" || HALTED=2
+    bx 70 "$DOCKER" rmi "devos-sandboxd-build:$BUILD" || true
+    { bx 30 "$DOCKER" image ls -q --filter "reference=devos-sandboxd-build:$BUILD" && [ -z "$BX_RAW" ]; } || HALTED=2
+    [ "$HALTED" != 2 ] || say "sandboxd-install-release-failed"
+  elif [ -n "$BUILD" ]; then
     # Codex PR481-r1 (3): after a proved halt the release is checked. A failed `rmi` (a daemon timeout or outage) prints
     # the fixed line `sandboxd-install-release-failed`, so a halt never looks complete while this run's tags remain.
     # Pre-review of the PR481-r1 fix (medium): the installing run already released the build tag, and `docker rmi` exits 1
@@ -999,7 +1007,9 @@ cleanup() {
     # stuck after its KILL never keeps the install lock (fd 9) past this run.
     if [ "$MODE" = install ]; then bx 70 "$DOCKER" rmi "$@"; else d 60 rmi "$@" >/dev/null 2>&1; fi
     if [ "$?" = 0 ]; then :
-    elif [ "$HALTED" = 1 ]; then say "sandboxd-install-release-failed"; HALTED=2; fi
+    # Codex PR506-r1 (3): the same line when the transaction had begun (the build tag is gone) but had nothing to halt yet: a
+    # previous install that no longer reads as ours, or a signal, right before the stop.
+    elif [ "$HALTED" = 1 ] || [ "$BUILD_GONE" = 1 ]; then say "sandboxd-install-release-failed"; HALTED=2; fi
   fi
   # The staging directory (it holds the empty Docker client configuration) goes last, after the Docker calls above.
   # Design note "No line the installer prints can block" (pre-review low): the group's fd 2 also takes the shell's own
@@ -1166,8 +1176,12 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
 # step, the build tag's `rmi`, runs through `bx` like every other step, so a Docker client stuck after its KILL holds
 # neither the install lock (fd 9) nor anything else of the run's. The build tag goes first
 # (nothing runs from it); the agent and egress tags stay with the install, since its catalogue pins their digests.
+# Design note "The release is judged from the transaction's first step on" (pre-review of the PR506-r1 fixes, M3.1):
+# BUILD_GONE is 2 while that `rmi` runs and 1 once it is proved, so a signal in between finds a transaction that has begun
+# and the EXIT trap reports a release it cannot finish. A plain failure is not that: it puts 0 back and prints only `cleanup`.
 if [ "$MODE" = install ]; then
-  bx 70 "$DOCKER" rmi "devos-sandboxd-build:$BUILD" || fail cleanup
+  BUILD_GONE=2
+  bx 70 "$DOCKER" rmi "devos-sandboxd-build:$BUILD" || { BUILD_GONE=0; fail cleanup; }
   BUILD_GONE=1
   NEWB="/root/.devos/sandbox/builds/$BUILD"
   # AT16w-2: the previous install is proved again right before anything of it is touched (the builds took minutes); until
@@ -1185,12 +1199,17 @@ if [ "$MODE" = install ]; then
   # AT16w-2: after this block the host reads as one with no installation but for `current`, so every step below is a first
   # install's. systemd drops a stopped unit from memory in its own time, so the proof is read again for up to 10 s.
   if [ "$OLD" = 1 ]; then
-    stop_own || true
+    # Design note "The upgrade's first step past the point of no return is the stop itself" (pre-review of PR506-r1's fixes):
+    # `prior` has just proved the unit ours, its file last, so nothing is read between that proof and the `stop`: a read
+    # here could fail, or be cut by a signal, and the halt would take down a launcher nothing had stopped.
+    sc stop devos-sandboxd.service || true
     down || fail stop
+    sc reset-failed devos-sandboxd.service || true
     drop_own || true
     sc daemon-reload || fail daemon-reload
     until_s=$((SECONDS + 10))
-    until fresh; do
+    # Codex PR506-r1 (2): a free host counts only when its reads ended in time, so the deadline is judged after every read.
+    until fresh && [ "$SECONDS" -lt "$until_s" ]; do
       [ "$SECONDS" -lt "$until_s" ] || fail stop
       bx 2 sleep 1 || fail stop
     done
