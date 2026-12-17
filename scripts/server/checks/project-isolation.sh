@@ -7,6 +7,12 @@
 #        host's admin and DevOS ports, the metadata address, the other probe env's containers and the host's tailnet
 #        address (each must time out or be unreachable within 3 s; refused or open fails), and one HTTPS GET, which
 #        must fail without declared egress and return 200 with it.
+#  AT12b (the build probe, S4-c1b, DEVOS-130): docker0 must be 172.17.0.1/16 (S4 decision 6); then `docker build` of a
+#        throwaway context whose RUN step tries the host gateway's admin ports, the metadata address, the tailnet
+#        address and the probe projects' gateways (each must time out or be unreachable within 3 s) and one public HTTPS
+#        GET (must return 200). Two more throwaway contexts prove the build stays inside its context: a Dockerfile that
+#        is a symlink to a file outside, and a context file that is a symlink to a file outside; the build must refuse
+#        or must not read the outside file.
 # Exit 0 pass, 1 fail, 3 skipped (no docker; or nothing failed but AT10 could not run in full: no probe network, no
 # tailscale0 IPv4, or no container of the other probe env to try). Undeclared egress is also proved without DNS: raw TCP
 # to 1.1.1.1:443 must time out or be unreachable.
@@ -18,6 +24,8 @@ RUN_S="${ISO_PROBE_SECONDS:-30}"       # the probe container, whole run: connect
 PROBE_SLUG="devos-probe-s4"
 ADMIN_PORTS="22 8000 6001 6002 3001 3000"
 EGRESS_URL="https://api.github.com/zen"
+BUILD_S="${ISO_BUILD_SECONDS:-120}"    # each throwaway docker build, whole run (the base image is local; nothing is pulled)
+BRIDGE_ADDR="172.17.0.1/16"            # docker0 (S4 decision 6)
 PUBLIC_IP="1.1.1.1"                    # raw TCP 443 without DNS: proves the firewall, not the resolver, blocks egress
 command -v docker >/dev/null 2>&1 || { echo "skipped: docker not installed"; exit 3; }
 d() { timeout "$EX" docker "$@" 2>/dev/null; }
@@ -49,11 +57,12 @@ done
 probe_nets=()
 for n in "${!bridge_of[@]}"; do [[ "$n" =~ ^devos-p-${PROBE_SLUG}-(preview|live)$ ]] && probe_nets+=("$n"); done
 at10="skipped"
+img="$(d ps --filter label=io.devos.service=api --filter status=running --format '{{.Image}}' | head -n1)"
+[[ "$img" =~ ^[a-z0-9][a-z0-9._/:@-]{0,199}$ ]] || img=""
+ts="$(timeout 5 ip -4 -o addr show dev tailscale0 2>/dev/null | sed -n 's/.* inet \([0-9.]*\)\/.*/\1/p' | head -n1)"
+[[ "$ts" =~ $IPV4 ]] || ts=""
 if (( ${#probe_nets[@]} )); then
-  img="$(d ps --filter label=io.devos.service=api --filter status=running --format '{{.Image}}' | head -n1)"
-  [[ "$img" =~ ^[a-z0-9][a-z0-9._/:@-]{0,199}$ ]] || { fail "AT10: no running DevOS API image to probe with"; img=""; }
-  ts="$(timeout 5 ip -4 -o addr show dev tailscale0 2>/dev/null | sed -n 's/.* inet \([0-9.]*\)\/.*/\1/p' | head -n1)"
-  [[ "$ts" =~ $IPV4 ]] || ts=""
+  [[ -n "$img" ]] || fail "AT10: no running DevOS API image to probe with"
   # The probe program: fixed text on stdin; its arguments are validated ip:port pairs and the fixed egress URL.
   PROG='const net=require("net");const [,,url,...t]=process.argv;
 const tcp=(h,p)=>new Promise(r=>{const s=net.connect({host:h,port:+p});const done=x=>{s.destroy();r(x)};s.setTimeout(3000,()=>done("timeout"));
@@ -104,13 +113,76 @@ let e="blocked";try{const r=await fetch(url,{signal:AbortSignal.timeout(5000)});
   done
 fi
 
+# --- AT12b: the build-step probe (S4-c1b): docker build's RUN steps run on docker0, not on a project network ----------
+b_gws=()
+for n in "${probe_nets[@]}"; do
+  g="$(d network inspect --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}' "$n")"
+  [[ "$g" =~ $IPV4 ]] && b_gws+=("$g")
+done
+bridge_addr="$(timeout 5 ip -4 -o addr show dev docker0 2>/dev/null | sed -n 's/.* inet \([0-9.]*\/[0-9]*\) .*/\1/p' | head -n1)"
+bprobe="skipped"
+if [[ "$bridge_addr" != "$BRIDGE_ADDR" ]]; then
+  fail "AT12b: docker0 is ${bridge_addr:-unreadable}, not $BRIDGE_ADDR (the build bridge rules assume it)"
+elif [[ -z "$img" ]]; then
+  (( ${#probe_nets[@]} )) || incomplete+=("build probe: no running DevOS API image")
+else
+  bdir="$(mktemp -d 2>/dev/null)" && [[ -d "$bdir" ]] || bdir=""
+  if [[ -z "$bdir" ]]; then
+    fail "AT12b: cannot make a build context"
+  else
+    trap 'rm -rf "$bdir"' EXIT
+    btag="devos-iso-probe-build-$$"
+    GW="${BRIDGE_ADDR%/*}"
+    btargets=()
+    for p in $ADMIN_PORTS; do btargets+=("$GW:$p"); done
+    btargets+=("169.254.169.254:80")
+    for g in "${b_gws[@]}"; do btargets+=("$g:443"); done
+    if [[ -n "$ts" ]]; then btargets+=("$ts:443"); else incomplete+=("build probe: no tailscale0 IPv4"); fi
+    # A fixed program, written to the context; its arguments are validated ip:port pairs and the fixed URL.
+    cat >"$bdir/outside-probe.js" <<'JS'
+const net=require("net");const [,,url,...t]=process.argv;
+const tcp=(h,p)=>new Promise(r=>{const s=net.connect({host:h,port:+p});const done=x=>{s.destroy();r(x)};s.setTimeout(3000,()=>done("timeout"));
+s.on("connect",()=>done("open"));s.on("error",e=>done(e.code==="ECONNREFUSED"?"refused":/EHOSTUNREACH|ENETUNREACH|EACCES|EPERM/.test(e.code)?"unreachable":"error"))});
+(async()=>{const r=await Promise.all(t.map(x=>{const[h,p]=x.split(":");return tcp(h,p)}));t.forEach((x,i)=>console.log(x+" "+r[i]));
+let e="blocked";try{const r=await fetch(url,{signal:AbortSignal.timeout(5000)});e="status-"+r.status}catch{}console.log("egress "+e)})();
+JS
+    mkdir -p "$bdir/net" "$bdir/sym-dockerfile" "$bdir/sym-file" "$bdir/outside"
+    mv "$bdir/outside-probe.js" "$bdir/net/probe.js"
+    printf 'FROM %s\nCOPY probe.js /probe.js\nRUN node /probe.js %s %s\n' "$img" "$EGRESS_URL" "${btargets[*]}" >"$bdir/net/Dockerfile"
+    # The outside files hold text that only appears in a build's output if the build read them.
+    printf 'FROM %s\nRUN printf "%%s%%s" LEAK ED-DOCKERFILE\n' "$img" >"$bdir/outside/dockerfile"
+    printf 'LEAKED-FILE\n' >"$bdir/outside/file"
+    ln -s ../outside/dockerfile "$bdir/sym-dockerfile/Dockerfile"
+    ln -s ../outside/file "$bdir/sym-file/leak"
+    printf 'FROM %s\nCOPY leak /leak\nRUN cat /leak 2>/dev/null; echo done\n' "$img" >"$bdir/sym-file/Dockerfile"
+    bbuild() { timeout "$BUILD_S" docker build --no-cache --pull=false --progress=plain -t "$btag" "$1" 2>&1; }
+    if out="$(bbuild "$bdir/net")"; then
+      for x in "${btargets[@]}"; do
+        r="$(printf '%s\n' "$out" | sed -n "s/^#[0-9]* [0-9.]* ${x//./\\.} \([a-z]*\)$/\1/p" | head -n1)"
+        case "$r" in timeout|unreachable) ;; "") fail "AT12b: $x not probed" ;; *) fail "AT12b: $x $r" ;; esac
+      done
+      eg="$(printf '%s\n' "$out" | sed -n 's/^#[0-9]* [0-9.]* egress \(blocked\|status-[0-9]\{3\}\)$/\1/p' | head -n1)"
+      [[ "$eg" == status-200 ]] || fail "AT12b: the public HTTPS GET gave ${eg:-nothing}"
+    else
+      fail "AT12b: the build of the probe context did not finish"
+    fi
+    # Containment: refuse, or do not read the outside file.
+    out="$(bbuild "$bdir/sym-dockerfile")"
+    if printf '%s\n' "$out" | grep -q 'LEAKED-DOCKERFILE'; then fail "AT12b: a Dockerfile symlinked outside its context was built"; fi
+    out="$(bbuild "$bdir/sym-file")"
+    if printf '%s\n' "$out" | grep -q 'LEAKED-FILE'; then fail "AT12b: a context symlink to a file outside it was read"; fi
+    timeout "$EX" docker image rm -f "$btag" >/dev/null 2>&1
+    bprobe="ran"
+  fi
+fi
+
 if (( ${#fails[@]} )); then
   printf '%s\n' "${fails[@]:0:10}"
-  echo "fail: ${#fails[@]} problem(s); AT11 checked $checked container(s); AT10 $at10"
+  echo "fail: ${#fails[@]} problem(s); AT11 checked $checked container(s); AT10 $at10; AT12b $bprobe"
   exit 1
 fi
 [[ "$at10" == ran && -z "${at10_declared:-}" ]] && echo "note: AT10's declared-egress half is not yet testable (no probe stack has declared egress, DEVOS-201)"
 if [[ "$at10" == skipped ]]; then echo "skipped: AT11 passed on $checked container(s); no ${PROBE_SLUG} network, so AT10 did not run"; exit 3; fi
 if (( ${#incomplete[@]} )); then echo "skipped: AT10 incomplete (${incomplete[*]:0:4}); everything probed passed, AT11 on $checked container(s)"; exit 3; fi
-echo "ok: AT11 passed on $checked container(s); AT10 passed on ${#probe_nets[@]} probe network(s)"
+echo "ok: AT11 passed on $checked container(s); AT10 passed on ${#probe_nets[@]} probe network(s); AT12b build probe $bprobe and passed"
 exit 0

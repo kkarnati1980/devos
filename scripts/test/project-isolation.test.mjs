@@ -35,6 +35,30 @@ if (a[0] === "network" && a[1] === "inspect") {
 if (a[0] === "inspect" && fmt.includes("ExposedPorts")) { const c = Object.values(sc.networks).flatMap((n) => Object.entries(n.containers || {})).find(([id]) => id === last); if (!c) process.exit(1); out((c[1].ports || []).join(" ")); }
 if (a[0] === "inspect") { const c = Object.values(sc.networks).flatMap((n) => Object.entries(n.containers || {})).find(([id]) => id === last); if (!c) process.exit(1); out(c[1].limits); }
 if (a[0] === "ps") out(sc.image || "");
+if (a[0] === "image") process.exit(0);
+if (a[0] === "build") {
+  const ctx = a[a.length - 1];
+  const b = sc.build || {};
+  fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ build: { ctx: ctx.split("/").pop(), flags: a.slice(1, -1) } }) + "\n");
+  const df = ctx + "/Dockerfile";
+  const kind = ctx.split("/").pop();
+  const w = (l) => process.stderr.write(l + "\n");
+  if (kind === "net") {
+    if (b.fails) process.exit(1);
+    const run = fs.readFileSync(df, "utf8").split("\n").find((l) => l.startsWith("RUN node /probe.js "));
+    const [url, ...targets] = run.slice("RUN node /probe.js ".length).split(" ");
+    fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ probe: { url, targets, from: fs.readFileSync(df, "utf8").split("\n")[0] } }) + "\n");
+    w("#1 [internal] load build definition");
+    targets.filter((t) => !(b.drop || []).includes(t)).forEach((t) => w("#6 0.412 " + t + " " + ((b.outcomes || {})[t] || "timeout")));
+    w("#6 0.900 egress " + (b.egress || "status-200"));
+    process.exit(0);
+  }
+  if (kind === "sym-dockerfile" && !fs.lstatSync(df).isSymbolicLink()) process.exit(9);
+  if (kind === "sym-file" && !fs.lstatSync(ctx + "/leak").isSymbolicLink()) process.exit(9);
+  if (kind === "sym-dockerfile") { if (b.dockerfileSymlinkBuilds) { w("#5 0.2 LEAKED-DOCKERFILE"); process.exit(0); } process.exit(1); }
+  if (kind === "sym-file") { if (b.fileSymlinkRead) w("#5 0.2 LEAKED-FILE"); w("#5 0.3 done"); process.exit(0); }
+  process.exit(1);
+}
 if (a[0] === "run") {
   if (sc.runFails) process.exit(125);
   const drop = sc.drop || [];
@@ -70,9 +94,11 @@ function run(name, scenario, { rules = "", noDocker = false, noTailscale = false
   fs.writeFileSync(path.join(dir, "scenario.json"), JSON.stringify(scenario));
   fs.writeFileSync(path.join(dir, "log"), "");
   if (!noDocker) fs.writeFileSync(path.join(bin, "docker"), FAKE, { mode: 0o755 });
-  fs.writeFileSync(path.join(bin, "ip"), noTailscale ? "#!/usr/bin/env bash\nexit 1\n" : "#!/usr/bin/env bash\necho '5: tailscale0    inet 100.101.102.103/32 scope global tailscale0'\n", { mode: 0o755 });
-  for (const t of ["timeout", "bash", "node", "sed", "head", "tr", "grep"]) {
-    const real = spawnSync("bash", ["-c", `command -v ${t}`], { encoding: "utf8" }).stdout.trim();
+  const d0 = scenario.docker0 === undefined ? "172.17.0.1/16" : scenario.docker0;
+  fs.writeFileSync(path.join(bin, "ip"), `#!/usr/bin/env bash\ncase "$*" in\n  *tailscale0*) ${noTailscale ? "exit 1" : "echo '5: tailscale0    inet 100.101.102.103/32 scope global tailscale0'"} ;;\n  *docker0*) ${d0 ? `echo '3: docker0    inet ${d0} brd 172.17.255.255 scope global docker0'` : "exit 1"} ;;\nesac\n`, { mode: 0o755 });
+  for (const t of ["timeout", "bash", "node", "sed", "head", "tr", "grep", "mktemp", "mkdir", "mv", "ln", "cat", "printf", "rm", "cp"]) {
+    const found = spawnSync("bash", ["-c", `command -v ${t}`], { encoding: "utf8" }).stdout.trim();
+    const real = t === "printf" ? "/usr/bin/printf" : fs.existsSync(`/bin/${t}`) ? `/bin/${t}` : found; // not a shell wrapper or builtin
     fs.symlinkSync(real, path.join(bin, t));
   }
   const r = spawnSync("/bin/bash", [CHECK], { encoding: "utf8", timeout: 60_000, env: { PATH: bin, DEVOS_DIR: path.join(dir, "devos"), FAKE_SCENARIO: path.join(dir, "scenario.json"), FAKE_LOG: path.join(dir, "log") } });
@@ -84,7 +110,7 @@ test("pass: AT11 on every devos-p container (not docker0); AT10 from each probe 
   const r = run("pass", base());
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /^note: AT10's declared-egress half is not yet testable/m);
-  assert.match(r.out, /^ok: AT11 passed on 4 container\(s\); AT10 passed on 2 probe network\(s\)$/m);
+  assert.match(r.out, /^ok: AT11 passed on 4 container\(s\); AT10 passed on 2 probe network\(s\); AT12b build probe ran and passed$/m);
   const inspected = r.calls.filter((c) => Array.isArray(c) && c[0] === "inspect").map((c) => c.at(-1)).sort();
   assert.deepEqual([...new Set(inspected)], ["bbbbbbbbbbbb", "cccccccccccc", "dddddddddddd", "ffffffffffff"], "docker0's container is not a project container");
   for (const c of r.calls.filter((c) => Array.isArray(c) && c[0] === "inspect")) assert.ok(c.includes("--format"), "never a bare inspect");
@@ -199,4 +225,63 @@ test("Codex PR180-r1: a probe env whose containers expose no TCP port leaves AT1
   const r = run("noports", sc);
   assert.equal(r.code, 3, r.out);
   assert.match(r.out, /devos-p-devos-probe-s4-preview: no exposed TCP port in the other probe env to try/);
+});
+
+// --- S4-c1b (DEVOS-130): the build-step probe (AT12b) ---------------------------------------------------------------
+const builds = (r) => r.calls.filter((c) => c.build).map((c) => c.build);
+
+test("AT12b pass: three throwaway builds from the local API image, no pull, no cache; every target of S4 decision 2 and the metadata and tailnet addresses are probed", () => {
+  const r = run("b-pass", base());
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(builds(r).map((b) => b.ctx), ["net", "sym-dockerfile", "sym-file"]);
+  for (const b of builds(r)) for (const f of ["--no-cache", "--pull=false"]) assert.ok(b.flags.includes(f), f);
+  const pr = r.calls.find((c) => c.probe).probe;
+  assert.equal(pr.from, "FROM ghcr.io/kkarnati1980/devos-api:abc123");
+  assert.equal(pr.url, "https://api.github.com/zen");
+  assert.deepEqual(pr.targets, ["172.17.0.1:22", "172.17.0.1:8000", "172.17.0.1:6001", "172.17.0.1:6002", "172.17.0.1:3001", "172.17.0.1:3000", "169.254.169.254:80", "10.208.7.1:443", "10.208.8.1:443", "100.101.102.103:443"]);
+  assert.ok(r.calls.some((c) => Array.isArray(c) && c[0] === "image" && c[1] === "rm"), "the throwaway image is removed");
+});
+
+test("AT12b fail: a target that connects or is refused, a public GET that is not 200, a target missing from the log", () => {
+  const sc = base();
+  sc.build = { outcomes: { "172.17.0.1:8000": "open", "169.254.169.254:80": "refused", "100.101.102.103:443": "unreachable" }, egress: "blocked", drop: ["172.17.0.1:22"] };
+  const r = run("b-fail", sc);
+  assert.equal(r.code, 1);
+  const l = r.out.split("\n");
+  assert.ok(l.includes("AT12b: 172.17.0.1:8000 open"), r.out);
+  assert.ok(l.includes("AT12b: 169.254.169.254:80 refused"), r.out);
+  assert.ok(l.includes("AT12b: 172.17.0.1:22 not probed"), r.out);
+  assert.ok(l.includes("AT12b: the public HTTPS GET gave blocked"), r.out);
+  assert.ok(!r.out.includes("100.101.102.103:443 unreachable"), "unreachable counts as blocked");
+});
+
+test("AT12b fail: docker0 other than 172.17.0.1/16, or unreadable, fails before any build (S4 decision 6)", () => {
+  for (const [name, d0, shown] of [["b-bip", "192.168.100.1/24", "192.168.100.1/24"], ["b-nobip", "", "unreadable"]]) {
+    const sc = base();
+    sc.docker0 = d0;
+    const r = run(name, sc);
+    assert.equal(r.code, 1, r.out);
+    assert.ok(r.out.includes(`AT12b: docker0 is ${shown}, not 172.17.0.1/16`), r.out);
+    assert.equal(builds(r).length, 0);
+  }
+});
+
+test("AT12b fail: the probe build does not finish; a symlinked Dockerfile that builds, or a context symlink that is read, fails", () => {
+  const sc = base();
+  sc.build = { fails: true, dockerfileSymlinkBuilds: true, fileSymlinkRead: true };
+  const r = run("b-contain", sc);
+  assert.equal(r.code, 1);
+  assert.ok(r.out.includes("AT12b: the build of the probe context did not finish"), r.out);
+  assert.ok(r.out.includes("AT12b: a Dockerfile symlinked outside its context was built"), r.out);
+  assert.ok(r.out.includes("AT12b: a context symlink to a file outside it was read"), r.out);
+});
+
+test("AT12b: no API image and no probe network leaves the build probe incomplete (exit 3), not a pass", () => {
+  const sc = base();
+  sc.image = "";
+  delete sc.networks["devos-p-devos-probe-s4-preview"];
+  delete sc.networks["devos-p-devos-probe-s4-live"];
+  const r = run("b-noimg", sc);
+  assert.equal(r.code, 3, r.out);
+  assert.equal(builds(r).length, 0);
 });
