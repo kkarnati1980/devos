@@ -570,10 +570,10 @@ own() {
   [ "$BX_RAW" = "$NEWB/node"$'\n' ] || return 1
   bx 10 sh -c 'printf "%s\0%s\0" "$1/node" "$1/app/dist/sandboxd-main.js" | cmp -s - "$2"' sh "$NEWB" "$PROC/$pid/cmdline"
 }
-# The steps that take down a unit of the run's: the halt's, and (w3-b2b-2) the upgrade's for the previous install, whose unit
-# `prior` proved ours. No step's status is judged here; the caller proves the result by reads (`down`, `fresh`). They are
-# two functions, so the upgrade proves the unit down before its file goes: the file is what proves the unit ours, so a halt
-# after a failed stop can still send its own (pre-review of w3-b2b-2, medium 1).
+# The steps that take down a unit of the run's: both are the halt's, and `drop_own` is also (w3-b2b-2) the upgrade's for the
+# previous install, whose unit `prior` proved ours. No step's status is judged here; the caller proves the result by reads
+# (`down`, `fresh`). They are two functions, because the upgrade sends its own `stop` and proves the unit down before its file
+# goes: the file is what proves the unit ours, so a halt after a failed stop can still send its own (pre-review of w3-b2b-2, medium 1).
 stop_own() {
   # Codex PR481-r2 (1), design note "The halt stops its own unit even when it reads down": a unit proved ours is always
   # sent `stop` (a queued start job is cancelled only so); a unit not proved ours is never sent one.
@@ -1143,8 +1143,12 @@ if [ "$MODE" = install ]; then
   # AT16w-2: after this block the host reads as one with no installation but for `current`, so every step below is a first
   # install's. systemd drops a stopped unit from memory in its own time, so the proof is read again for up to 10 s.
   if [ "$OLD" = 1 ]; then
-    stop_own || true
+    # Design note "The upgrade's first step past the point of no return is the stop itself" (pre-review of PR506-r1's fixes):
+    # `prior` has just proved the unit ours, its file last, so nothing is read between that proof and the `stop`: a read
+    # here could fail, or be cut by a signal, and the halt would take down a launcher nothing had stopped.
+    sc stop devos-sandboxd.service || true
     down || fail stop
+    sc reset-failed devos-sandboxd.service || true
     drop_own || true
     sc daemon-reload || fail daemon-reload
     until_s=$((SECONDS + 10))

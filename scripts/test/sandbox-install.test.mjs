@@ -1754,6 +1754,8 @@ case "$1" in
       *"-p FragmentPath"*) loaded || { printf 'FragmentPath=\\nDropInPaths=\\nNames=devos-sandboxd.service\\n'; exit 0; }
         d=""; dropin && d="$D"; [ -n "$SD_FOREIGN" ] && d="\${d:+$d }$SD_FOREIGN"
         dropin || d="$d$SD_FOREIGN_LATE"
+        # SD_FOREIGN_NEW: a drop-in listed only while the proof drop-in is there, so only for the unit this run publishes.
+        dropin && [ -n "$SD_FOREIGN_NEW" ] && d="$d $SD_FOREIGN_NEW"
         printf 'FragmentPath=%s\\nDropInPaths=%s\\nNames=%s\\n' "\${SD_FRAG:-$U}" "$d" "\${SD_NAMES:-devos-sandboxd.service}"; exit 0 ;;
       *"-p Restart --value"*) if dropin; then echo "\${SD_RESTART:-no}"; else echo "\${SD_RESTART_LATE:-always}"; fi; exit 0 ;;
       # SD_LOADSTATE (Codex PR503-r2): what the manager answers, and with which status, once the run's own unit file is gone.
@@ -3061,6 +3063,35 @@ test("w3-b2b-2 (AT16w-2): a failure before the stop leaves the previous install 
   assert.equal(tags.r.stderr, "sandboxd-install-failed installed\nsandboxd-install-release-failed\n");
   assert.deepEqual(buildsOf(tags), [oldOf(tags)], "its build directory is still removed");
   assert.ok(tags.wasAlive, "the previous launcher still runs");
+});
+
+// Each read of the unit file's inode is logged; the `n`th sends TERM to the installer, or fails.
+const UNIT_STAT = (p, n = 0, act = "exit 1") => { const d = path.dirname(p); writeFileSync(path.join(d, "bin/stat"), `#!/bin/sh\ncase "$*" in "-c %i -- ${p}/etc/systemd/system/devos-sandboxd.service") echo "stat unit" >> "${d}/calls.log"; if [ "$(grep -c '^stat unit$' "${d}/calls.log")" = ${n} ]; then ${act}; fi ;; esac\nexec ${REAL_STAT} "$@"\n`, { mode: 0o755 }); };
+test("w3-b2b-2 (AT16w-2, pre-review of the PR506-r1 fixes): nothing is read between the proof that the unit is ours and its `stop`, so no failure or signal before the `stop` takes the previous install down", { timeout: 120_000 }, () => {
+  const s = upgrade({}, (p) => { noteOld(p); UNIT_STAT(p); });
+  assert.equal(s.r.status, 0, s.r.stderr);
+  const stop = s.calls.indexOf("systemctl stop devos-sandboxd.service");
+  // Two reads for each of the two proofs; the last call of the second proof is the last one before the `stop`.
+  assert.equal(s.calls.slice(0, stop).filter((c) => c === "stat unit").length, 4);
+  assert.equal(s.calls[stop - 1], "stat unit");
+  for (const [act, reason] of [["exit 1", "installed"], [`${TERM_UP}; sleep 1`, "interrupted"]]) {
+    const cut = upgrade({}, (p) => { noteOld(p); UNIT_STAT(p, 4, act); });
+    assert.equal(cut.r.stderr, `sandboxd-install-failed ${reason}\n`);
+    untouched(cut, reason);
+  }
+});
+
+test("w3-b2b-2 (AT16w-2): once the previous unit is removed, a unit not yet proved this run's is never sent `stop`", { timeout: 60_000 }, () => {
+  const s = upgrade({ SD_FOREIGN_NEW: "/etc/systemd/system/service.d/zz.conf" }, noteOld);
+  haltedUpgrade(s, "unit-foreign");
+  assert.equal(sdCalls(s).filter((c) => c === "systemctl stop devos-sandboxd.service").length, 1, "only the previous install was stopped");
+});
+
+test("w3-b2b-1 (AT16w-1): the install lock is free before the success line is written", { timeout: 60_000 }, () => {
+  const s = install({}, (p) => writeFileSync(path.join(path.dirname(p), "bin/printf"), `#!/bin/sh\ncase "$*" in *sandboxd-install-ok*) if flock -n "${p}/root/.devos/sandboxd-install.lock" true; then echo free; else echo held; fi > "${path.dirname(p)}/lock-state" ;; esac\nexec /usr/bin/printf "$@"\n`, { mode: 0o755 }));
+  assert.equal(s.r.status, 0, s.r.stderr);
+  assert.ok(s.r.stdout.startsWith("sandboxd-install-ok "));
+  assert.equal(readFileSync(path.join(s.dir, "lock-state"), "utf8"), "free\n");
 });
 
 for (const [env, reason, between] of [
