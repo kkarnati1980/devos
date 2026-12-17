@@ -56,13 +56,20 @@ done
 # --- AT10: the network probe from inside the probe project's own networks -----------------------------------------
 probe_nets=()
 for n in "${!bridge_of[@]}"; do [[ "$n" =~ ^devos-p-${PROBE_SLUG}-(preview|live)$ ]] && probe_nets+=("$n"); done
+(( ${#probe_nets[@]} )) && mapfile -t probe_nets < <(printf '%s\n' "${probe_nets[@]}" | sort)
 at10="skipped"
-img="$(d ps --filter label=io.devos.service=api --filter status=running --format '{{.Image}}' | head -n1)"
-[[ "$img" =~ ^[a-z0-9][a-z0-9._/:@-]{0,199}$ ]] || img=""
+# The probe image is the one DevOS pins for this check (Codex PR507-r1: never an image found by a container label, because
+# a project service can set any label). The deploy writes "name@sha256:<digest>" to $DIR/isolation/probe-image; it must
+# also be on this host (nothing is pulled).
+img=""
+pin="$(head -c 300 "$DIR/isolation/probe-image" 2>/dev/null | head -n1 | tr -d '[:space:]')"
+if [[ "$pin" =~ ^[a-z0-9][a-z0-9._/:-]{0,150}@sha256:[0-9a-f]{64}$ ]]; then
+  if d image inspect --format '{{.Id}}' "$pin" >/dev/null; then img="$pin"; else fail "AT10/AT12b: the pinned probe image is not on this host"; fi
+fi
 ts="$(timeout 5 ip -4 -o addr show dev tailscale0 2>/dev/null | sed -n 's/.* inet \([0-9.]*\)\/.*/\1/p' | head -n1)"
 [[ "$ts" =~ $IPV4 ]] || ts=""
 if (( ${#probe_nets[@]} )); then
-  [[ -n "$img" ]] || fail "AT10: no running DevOS API image to probe with"
+  [[ -n "$img" || ${#fails[@]} -gt 0 ]] || fail "AT10: no pinned probe image (isolation/probe-image)"
   # The probe program: fixed text on stdin; its arguments are validated ip:port pairs and the fixed egress URL.
   PROG='const net=require("net");const [,,url,...t]=process.argv;
 const tcp=(h,p)=>new Promise(r=>{const s=net.connect({host:h,port:+p});const done=x=>{s.destroy();r(x)};s.setTimeout(3000,()=>done("timeout"));
@@ -117,14 +124,27 @@ fi
 b_gws=()
 for n in "${probe_nets[@]}"; do
   g="$(d network inspect --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}' "$n")"
-  [[ "$g" =~ $IPV4 ]] && b_gws+=("$g")
+  if [[ "$g" =~ $IPV4 ]]; then b_gws+=("$g"); else fail "AT12b $n: no IPv4 gateway"; fi
 done
+# Every container of every probe network (at most 20 each) on every TCP port it exposes (at most 10 each): forwarded
+# traffic, which is what the DEVOS-ISO-FWD drop judges (the gateways above are host addresses and go through INPUT).
+b_eps=()
+for n in "${probe_nets[@]}"; do
+  for pair in $(d network inspect --format '{{range $id, $c := .Containers}}{{$id}}={{$c.IPv4Address}} {{end}}' "$n" | tr ' ' '\n' | head -n 20); do
+    cid="${pair%%=*}" ip="${pair#*=}"; ip="${ip%%/*}"
+    [[ "$cid" =~ ^[0-9a-f]{12,64}$ && "$ip" =~ $IPV4 ]] || continue
+    for port in $(d inspect --format '{{range $p, $_ := .Config.ExposedPorts}}{{$p}} {{end}}' "$cid" | tr ' ' '\n' | sed -n 's#^\([0-9]\{1,5\}\)/tcp$#\1#p' | head -n 10); do
+      b_eps+=("$ip:$port")
+    done
+  done
+done
+(( ${#probe_nets[@]} == 0 || ${#b_eps[@]} > 0 )) || incomplete+=("build probe: no exposed TCP port on a probe network to try")
 bridge_addr="$(timeout 5 ip -4 -o addr show dev docker0 2>/dev/null | sed -n 's/.* inet \([0-9.]*\/[0-9]*\) .*/\1/p' | head -n1)"
 bprobe="skipped"
 if [[ "$bridge_addr" != "$BRIDGE_ADDR" ]]; then
   fail "AT12b: docker0 is ${bridge_addr:-unreadable}, not $BRIDGE_ADDR (the build bridge rules assume it)"
 elif [[ -z "$img" ]]; then
-  (( ${#probe_nets[@]} )) || incomplete+=("build probe: no running DevOS API image")
+  (( ${#probe_nets[@]} )) || incomplete+=("build probe: no pinned probe image")
 else
   bdir="$(mktemp -d 2>/dev/null)" && [[ -d "$bdir" ]] || bdir=""
   if [[ -z "$bdir" ]]; then
@@ -137,6 +157,7 @@ else
     for p in $ADMIN_PORTS; do btargets+=("$GW:$p"); done
     btargets+=("169.254.169.254:80")
     for g in "${b_gws[@]}"; do btargets+=("$g:443"); done
+    btargets+=("${b_eps[@]}")
     if [[ -n "$ts" ]]; then btargets+=("$ts:443"); else incomplete+=("build probe: no tailscale0 IPv4"); fi
     # A fixed program, written to the context; its arguments are validated ip:port pairs and the fixed URL.
     cat >"$bdir/outside-probe.js" <<'JS'
@@ -146,7 +167,7 @@ s.on("connect",()=>done("open"));s.on("error",e=>done(e.code==="ECONNREFUSED"?"r
 (async()=>{const r=await Promise.all(t.map(x=>{const[h,p]=x.split(":");return tcp(h,p)}));t.forEach((x,i)=>console.log(x+" "+r[i]));
 let e="blocked";try{const r=await fetch(url,{signal:AbortSignal.timeout(5000)});e="status-"+r.status}catch{}console.log("egress "+e)})();
 JS
-    mkdir -p "$bdir/net" "$bdir/sym-dockerfile" "$bdir/sym-file" "$bdir/outside"
+    mkdir -p "$bdir/net" "$bdir/sym-dockerfile" "$bdir/sym-file" "$bdir/ctl-dockerfile" "$bdir/ctl-file" "$bdir/outside"
     mv "$bdir/outside-probe.js" "$bdir/net/probe.js"
     printf 'FROM %s\nCOPY probe.js /probe.js\nRUN node /probe.js %s %s\n' "$img" "$EGRESS_URL" "${btargets[*]}" >"$bdir/net/Dockerfile"
     # The outside files hold text that only appears in a build's output if the build read them.
@@ -155,8 +176,11 @@ JS
     ln -s ../outside/dockerfile "$bdir/sym-dockerfile/Dockerfile"
     ln -s ../outside/file "$bdir/sym-file/leak"
     printf 'FROM %s\nCOPY leak /leak\nRUN cat /leak 2>/dev/null; echo done\n' "$img" >"$bdir/sym-file/Dockerfile"
-    bbuild() { timeout "$BUILD_S" docker build --no-cache --pull=false --progress=plain -t "$btag" "$1" 2>&1; }
-    if out="$(bbuild "$bdir/net")"; then
+    # bx is the build's exit status: 0 built, 1 docker refused the build, 124 the timeout, anything else an infrastructure fault.
+    bbuild() { bx=0; bout="$(timeout "$BUILD_S" docker build --no-cache --pull=false --progress=plain -t "$btag" "$1" 2>&1)" || bx=$?; }
+    bbuild "$bdir/net"
+    if (( bx == 0 )); then
+      out="$bout"
       for x in "${btargets[@]}"; do
         r="$(printf '%s\n' "$out" | sed -n "s/^#[0-9]* [0-9.]* ${x//./\\.} \([a-z]*\)$/\1/p" | head -n1)"
         case "$r" in timeout|unreachable) ;; "") fail "AT12b: $x not probed" ;; *) fail "AT12b: $x $r" ;; esac
@@ -166,11 +190,24 @@ JS
     else
       fail "AT12b: the build of the probe context did not finish"
     fi
-    # Containment: refuse, or do not read the outside file.
-    out="$(bbuild "$bdir/sym-dockerfile")"
-    if printf '%s\n' "$out" | grep -q 'LEAKED-DOCKERFILE'; then fail "AT12b: a Dockerfile symlinked outside its context was built"; fi
-    out="$(bbuild "$bdir/sym-file")"
-    if printf '%s\n' "$out" | grep -q 'LEAKED-FILE'; then fail "AT12b: a context symlink to a file outside it was read"; fi
+    # Containment: refuse, or do not read the outside file. A control build (the same files, no symlink) must show the
+    # marker first: otherwise "no marker" could mean a broken fixture or a Docker fault, not containment. The symlink
+    # build may end 0 (built, nothing leaked) or 1 (refused); any other status is a fault, never "contained".
+    [[ -L "$bdir/sym-dockerfile/Dockerfile" && -L "$bdir/sym-file/leak" ]] || fail "AT12b: the symlink fixtures were not made"
+    printf 'FROM %s\nRUN printf "%%s%%s" LEAK ED-DOCKERFILE\n' "$img" >"$bdir/ctl-dockerfile/Dockerfile"
+    printf 'LEAKED-FILE\n' >"$bdir/ctl-file/leak"
+    printf 'FROM %s\nCOPY leak /leak\nRUN cat /leak 2>/dev/null; echo done\n' "$img" >"$bdir/ctl-file/Dockerfile"
+    for kind in dockerfile file; do
+      mk="LEAKED-FILE"; msg="a context symlink to a file outside it was read"
+      [[ "$kind" == dockerfile ]] && { mk="LEAKED-DOCKERFILE"; msg="a Dockerfile symlinked outside its context was built"; }
+      bbuild "$bdir/ctl-$kind"
+      if (( bx != 0 )) || ! printf '%s\n' "$bout" | grep -q "$mk"; then
+        fail "AT12b: the $kind containment control did not run as expected (status $bx)"; continue
+      fi
+      bbuild "$bdir/sym-$kind"
+      if printf '%s\n' "$bout" | grep -q "$mk"; then fail "AT12b: $msg"
+      elif (( bx != 0 && bx != 1 )); then fail "AT12b: the $kind symlink build failed unexpectedly (status $bx)"; fi
+    done
     timeout "$EX" docker image rm -f "$btag" >/dev/null 2>&1
     bprobe="ran"
   fi
