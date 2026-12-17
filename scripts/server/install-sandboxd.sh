@@ -945,7 +945,9 @@ cleanup() {
     # stuck after its KILL never keeps the install lock (fd 9) past this run.
     if [ "$MODE" = install ]; then bx 70 "$DOCKER" rmi "$@"; else d 60 rmi "$@" >/dev/null 2>&1; fi
     if [ "$?" = 0 ]; then :
-    elif [ "$HALTED" = 1 ]; then say "sandboxd-install-release-failed"; HALTED=2; fi
+    # Codex PR506-r1 (3): the same line when the transaction had begun (the build tag is gone) but had nothing to halt yet: a
+    # previous install that no longer reads as ours, or a signal, right before the stop.
+    elif [ "$HALTED" = 1 ] || [ "$BUILD_GONE" = 1 ]; then say "sandboxd-install-release-failed"; HALTED=2; fi
   fi
   # The staging directory (it holds the empty Docker client configuration) goes last, after the Docker calls above.
   # Design note "No line the installer prints can block" (pre-review low): the group's fd 2 also takes the shell's own
@@ -1134,7 +1136,8 @@ if [ "$MODE" = install ]; then
     drop_own || true
     sc daemon-reload || fail daemon-reload
     until_s=$((SECONDS + 10))
-    until fresh; do
+    # Codex PR506-r1 (2): a free host counts only when its reads ended in time, so the deadline is judged after every read.
+    until fresh && [ "$SECONDS" -lt "$until_s" ]; do
       [ "$SECONDS" -lt "$until_s" ] || fail stop
       bx 2 sleep 1 || fail stop
     done

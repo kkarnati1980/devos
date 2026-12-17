@@ -1694,6 +1694,8 @@ dropin() { [ -f "$SD/dropin" ]; }
 active() { [ -f "$SD/pid" ] && kill -0 "$(cat "$SD/pid")" 2>/dev/null; }
 case "$1" in
   list-units) [ -n "$SD_LIST_HANG" ] && exec ${REAL_SLEEP} 120
+    # SD_LIST_SLOW (Codex PR506-r1 (2)): the first such read after a \`stop\` takes that many seconds.
+    if [ -n "$SD_LIST_SLOW" ] && [ ! -e "$SD/slow" ] && grep -q '^systemctl stop' "$LOG"; then : > "$SD/slow"; ${REAL_SLEEP} "$SD_LIST_SLOW"; fi
     [ "$*" = "${LIST_ARGV}" ] || { printf 'ssh.service loaded active running OpenSSH\ncron.service loaded active running cron\n'; exit 0; }
     [ -z "$SD_LIST_LATE" ] || [ ! -f "$SD/loaded" ] || { printf '%s\\n' "$SD_LIST_LATE"; exit 0; }
     if loaded; then echo 'devos-sandboxd.service loaded active running DevOS sandbox launcher (devos-sandboxd)'; fi
@@ -3015,9 +3017,15 @@ test("w3-b2b-2 (AT16w-2): a failure before the stop leaves the previous install 
   assert.equal(b.r.stderr, "sandboxd-install-failed build-role\n");
   untouched(b, "a failed build");
   // The install changed while the builds ran (a drop-in appeared): it is proved again right before the stop.
-  const late = upgrade({}, (p) => { noteOld(p); writeFileSync(path.join(path.dirname(p), "bin/getfacl"), `#!/bin/sh\nmkdir -p "${p}/run/systemd/system/devos-sandboxd.service.d"; : > "${p}/run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf"\n`, { mode: 0o755 }); });
+  const appeared = (p) => { noteOld(p); writeFileSync(path.join(path.dirname(p), "bin/getfacl"), `#!/bin/sh\nmkdir -p "${p}/run/systemd/system/devos-sandboxd.service.d"; : > "${p}/run/systemd/system/devos-sandboxd.service.d/50-devos-install.conf"\n`, { mode: 0o755 }); };
+  const late = upgrade({}, appeared);
   assert.equal(late.r.stderr, "sandboxd-install-failed installed\n");
   untouched(late, "a drop-in that appeared");
+  // Codex PR506-r1 (3): the build tag is gone by then, so tags that cannot be removed are reported, once.
+  const tags = upgrade({ FAIL_RMI_TAGS: "1" }, appeared);
+  assert.equal(tags.r.stderr, "sandboxd-install-failed installed\nsandboxd-install-release-failed\n");
+  assert.deepEqual(buildsOf(tags), [oldOf(tags)], "its build directory is still removed");
+  assert.ok(tags.wasAlive, "the previous launcher still runs");
 });
 
 for (const [env, reason, between] of [
@@ -3068,6 +3076,11 @@ test("w3-b2b-2 (AT16w-2, AT16b): a host that does not read free after the stop, 
   assert.equal(currentOf(dir), oldOf(dir));
   assert.equal(buildsOf(dir).length, 2);
   assert.ok(!sdCalls(dir).some((c) => c.startsWith("systemctl start")), "nothing started");
+  // Codex PR506-r1 (2): the first read after the stop finds the host free, but only after the 10 s are over.
+  const slow = upgrade({ SD_LIST_SLOW: "11" }, noteOld);
+  haltedUpgrade(slow, "stop");
+  assert.ok(existsSync(path.join(slow.dir, "sd/slow")), "the slow read ran");
+  assert.ok(!sdCalls(slow).some((c) => c.startsWith("systemctl start")), "nothing started after a late read");
   // TERM while the previous wants link is removed: the halt finishes the removal.
   const sig = upgrade({}, (p) => { noteOld(p); const rm = path.join(path.dirname(p), "bin/rm"); writeFileSync(rm, readFileSync(rm, "utf8").replace("#!/bin/sh\n", `#!/bin/sh\ncase "$*" in *multi-user.target.wants*) [ -e "${path.dirname(p)}/sent" ] || { : > "${path.dirname(p)}/sent"; ${TERM_UP}; } ;; esac\n`), { mode: 0o755 }); });
   assert.ok(existsSync(path.join(sig.dir, "sent")));
