@@ -128,6 +128,8 @@ export function evaluated(loop: Loop, answer: Evaluation, usd: number): Loop {
   const rows = new Map(list.map((r) => [r.module, r] as const));
   for (const r of list) if (r.level !== null && r.level !== "lite" && r.level !== "full") return bad("an evaluation row's level is not lite, full or null");
   if (rows.size !== list.length || rows.size !== SELECTABLE.length || SELECTABLE.some((m) => !rows.has(m))) return bad("the evaluation does not have one row for each selectable module");
+  // AT-b3: every row's ids are the project's, also in a row that code replaces or that leaves its module out.
+  for (const r of list) ids(loop, r.requirements, 0, `${r.module}'s requirements`);
   const selected: SelectedRow[] = [];
   const unselected: UnselectedRow[] = [];
   for (const module of [...SELECTABLE, ...OPT_IN]) {
