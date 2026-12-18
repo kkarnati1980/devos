@@ -147,6 +147,10 @@ test("AT-b3: an answer out of shape or out of turn is refused and leaves the loo
   const short = challenged(evaluated(startLoop(input({ cap: 100_000 })), evaluation(), 50_000), [object("SM-15")], 50_000);
   assert.equal(next(short).do, "done");
   refuses(() => responded(short, [decline(object("SM-15"), "It cannot arise.")], 1));
+  const tight = evaluated(startLoop(input({ cap: 60_000 })), evaluation(), 50_000);
+  assert.equal(next(tight).do, "done");
+  refuses(() => challenged(tight, [object("SM-15")], 1));
+  for (const ended of [poor, short, tight]) refuses(() => charge(ended, 1));
   const l2 = challenged(l1, [object("SM-15"), object("SM-16")], 1);
   const good = [accept(object("SM-15")), accept(object("SM-16"))];
   for (const a of [null, [], good.slice(1), [good[0], good[0]], [...good, accept(object("SM-17"))], [good[0], { ...good[1], accept: "yes" }], [good[0], { ...good[1], reason: "" }], [good[0], { ...good[1], accept: false, cannotArise: 7 }], [good[0], { ...good[1], accept: false, cannotArise: {} }]]) refuses(() => responded(l2, a, 1));

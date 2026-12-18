@@ -112,6 +112,8 @@ export function next(state: Loop): Next {
 
 /** Money spent on a call whose answer was refused (never 0, so retries always end): the caller may then ask `next` again. */
 export function charge(loop: Loop, usd: number): Loop {
+  const now = next(loop).do;
+  if (now === "done" || now === "no_selection") return bad("the loop has ended: no call is waiting to be charged");
   return spend(loop, money(usd, "a refused call's cost", 1));
 }
 function spend(loop: Loop, usd: number): Loop {
