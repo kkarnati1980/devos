@@ -52,7 +52,7 @@ test("AT-b1: each accepted verdict is applied; a declined add stays out only whe
   assert.deepEqual(out.disputes.find((d) => d.module === "SM-01").requirements, ["FR-2"]);
   n = 0;
   const dropped = run({}, { codex: once([object("SM-01", "drop")]) });
-  assert.deepEqual(dropped.selection.unselected.find((r) => r.module === "SM-01"), { module: "SM-01", by: "spec", reason: "Agreed." });
+  assert.deepEqual(dropped.selection.unselected.find((r) => r.module === "SM-01"), { module: "SM-01", by: "spec", reason: "Codex on SM-01." });
   for (const why of [undefined, " "]) {
     n = 0;
     const tie = run({}, { codex: once([object("SM-15")]), answer: (o) => decline(o, why) });

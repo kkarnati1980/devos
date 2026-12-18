@@ -204,7 +204,7 @@ function settle(loop: Loop, answers: Map<string, Answer> | null): Loop {
       s.selected.push({ module: o.module, level: "lite", by: "spec", requirements: o.requirement_ids, reason: o.reason });
     } else if (o.verdict === "drop") {
       s.selected.splice(i, 1);
-      s.unselected.push({ module: o.module, by: "spec", reason: a?.reason ?? o.reason });
+      s.unselected.push({ module: o.module, by: "spec", reason: o.reason });
     } else {
       // Rule 14: a level change carries its own justification. The row takes the objection's reason, and a raise puts
       // the requirement ids that justify it first, so the row never keeps the reason or ids of its old level alone.
