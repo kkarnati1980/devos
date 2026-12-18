@@ -16,7 +16,7 @@ export interface Objection { module: string; verdict: "agree" | "add" | "drop" |
 /** Claude's answer to one objection. An `add` is declined only by `cannotArise`: why the risk cannot arise in this app. */
 export interface Answer { module: string; accept: boolean; reason: string; cannotArise?: string }
 /** What was disputed and what became of it: the final-call summary's rows. */
-export interface Dispute { round: number; module: string; verdict: Objection["verdict"]; codex: string; claude: string | null; outcome: "accepted" | "declined" | "tie_break" | "unanswered" }
+export interface Dispute { round: number; module: string; verdict: Objection["verdict"]; codex: string; requirements: string[]; claude: string | null; outcome: "accepted" | "declined" | "tie_break" | "unanswered" }
 /** The most one call of each kind can cost, in micro-dollars (from the caller's price map and token caps). */
 export interface CallCosts { evaluate: number; challenge: number; respond: number }
 
@@ -59,6 +59,8 @@ const ids = (loop: Loop, v: unknown, min: number, what: string): string[] => {
   const l = Array.isArray(v) ? Array.from(v as unknown[]) : bad(`${what} is not a list`);
   return l.length >= min && l.length <= LIMITS.requirements && new Set(l).size === l.length && l.every((x) => typeof x === "string" && loop.requirementIds.includes(x)) ? (l as string[]) : bad(`${what} is not ${min}–${LIMITS.requirements} distinct requirement ids of the project`);
 };
+/** M3.4 decision 4 (`packages/review/src/challenge.ts`): the verdicts that need at least one requirement id. */
+const NEEDS_REQUIREMENT: readonly string[] = ["add", "raise_level"];
 const OPT_IN_REASON = "Opt-in: only when KK asks for it.";
 
 /** KK's instructions in force: those the previous selection holds, replaced module by module by the new ones. */
@@ -112,13 +114,19 @@ export function next(state: Loop): Next {
 
 /** Money spent on a call whose answer was refused (never 0, so retries always end): the caller may then ask `next` again. */
 export function charge(loop: Loop, usd: number): Loop {
+  const now = next(loop).do;
+  if (now === "done" || now === "no_selection") return bad("the loop has ended: no call is waiting to be charged");
   return spend(loop, money(usd, "a refused call's cost", 1));
 }
 function spend(loop: Loop, usd: number): Loop {
   return { ...loop, spent: loop.spent + money(usd, "the call's cost", 0) };
 }
 
-const at = (loop: Loop, phase: State["phase"]): void => { if (loop.phase !== phase) bad(`the loop is at ${loop.phase}, not at ${phase}`); };
+// Rules 12 and 15: an answer is in turn only for the call `next` asks for now; once the budget has stopped a step, its answer is out of turn.
+const at = (loop: Loop, phase: "evaluate" | "challenge" | "respond"): void => {
+  if (loop.phase !== phase) bad(`the loop is at ${loop.phase}, not at ${phase}`);
+  if (next(loop).do !== phase) bad(`the budget has ended the ${phase} step`);
+};
 const isFixed = (loop: Loop, module: string): boolean => loop.fixed.kk.some((k) => k.module === module) || loop.fixed.auto.some((r) => r.module === module) || OPT_IN.includes(module);
 
 /** Claude's evaluation came back. KK's rows and the kept auto rows are put in by code, whatever the evaluation says of them. */
@@ -129,7 +137,9 @@ export function evaluated(loop: Loop, answer: Evaluation, usd: number): Loop {
   for (const r of list) if (r.level !== null && r.level !== "lite" && r.level !== "full") return bad("an evaluation row's level is not lite, full or null");
   if (rows.size !== list.length || rows.size !== SELECTABLE.length || SELECTABLE.some((m) => !rows.has(m))) return bad("the evaluation does not have one row for each selectable module");
   // AT-b3: every row's ids are the project's, also in a row that code replaces or that leaves its module out.
-  for (const r of list) ids(loop, r.requirements, 0, `${r.module}'s requirements`);
+  // Rule 12: every row's reason is one valid line too, also in a row that code replaces.
+  // Shape before state (S5 design note, PR509-r3): a row's minimum of ids follows its own level, never what code does with the row.
+  for (const r of list) { ids(loop, r.requirements, r.level === null ? 0 : 1, `${r.module}'s requirements`); line(r.reason, `${r.module}'s reason`); }
   const selected: SelectedRow[] = [];
   const unselected: UnselectedRow[] = [];
   for (const module of [...SELECTABLE, ...OPT_IN]) {
@@ -152,12 +162,16 @@ export function challenged(loop: Loop, items: readonly Objection[], usd: number)
   const s = loop.selection as Selection;
   const list = records(items, "the challenge") as unknown as Objection[];
   if (new Set(list.map((i) => i.module)).size !== list.length || list.some((i) => ![...SELECTABLE, ...OPT_IN].includes(i.module))) return bad("the challenge does not name modules of the catalogue, each once");
-  const open = list.filter((i) => {
+  // Rules 12 and 18: every item is checked, also one that agrees or that names a module the models may not move.
+  const checked = list.map((i) => {
     if (!["agree", "add", "drop", "raise_level", "lower_level"].includes(i.verdict)) return bad("the challenge has an unknown verdict");
+    return { ...i, reason: line(i.reason, "an objection's reason"), requirement_ids: ids(loop, i.requirement_ids, NEEDS_REQUIREMENT.includes(i.verdict) ? 1 : 0, "an objection's requirement ids") };
+  });
+  const open = checked.filter((i) => {
     if (i.verdict === "agree" || isFixed(loop, i.module)) return false;
     const level = s.selected.find((r) => r.module === i.module)?.level;
     return i.verdict === "add" ? level === undefined : i.verdict === "drop" ? level !== undefined : level === (i.verdict === "raise_level" ? "lite" : "full");
-  }).map((i) => ({ ...i, reason: line(i.reason, "an objection's reason"), requirement_ids: ids(loop, i.requirement_ids, i.verdict === "add" ? 1 : 0, "an objection's requirement ids") }));
+  });
   const l = { ...spend(loop, usd), challenges: loop.challenges + 1, open };
   return open.length ? { ...l, phase: "respond" } : { ...l, phase: "done", ended: "agreed" };
 }
@@ -167,7 +181,10 @@ export function responded(loop: Loop, answers: readonly Answer[], usd: number): 
   at(loop, "respond");
   const by = new Map((records(answers, "the response") as unknown as Answer[]).map((a): [string, Answer] => [a.module, { ...a }]));
   if (by.size !== answers.length || by.size !== loop.open.length || loop.open.some((o) => !by.has(o.module))) return bad("the response does not answer each objection once");
-  for (const a of by.values()) { if (typeof a.accept !== "boolean") return bad("an answer neither accepts nor declines"); a.reason = line(a.reason, "an answer's reason"); a.cannotArise = typeof a.cannotArise === "string" ? oneLine(a.cannotArise) : ""; }
+  for (const a of by.values()) { if (typeof a.accept !== "boolean") return bad("an answer neither accepts nor declines"); a.reason = line(a.reason, "an answer's reason");
+    // An absent `cannotArise` (undefined or null) names nothing; one of the wrong type is out of shape, not absent.
+    if (a.cannotArise !== undefined && a.cannotArise !== null && typeof a.cannotArise !== "string") return bad("an answer's cannotArise is not text");
+    a.cannotArise = typeof a.cannotArise === "string" ? oneLine(a.cannotArise) : ""; }
   return settle(spend(loop, usd), by);
 }
 
@@ -179,7 +196,7 @@ function settle(loop: Loop, answers: Map<string, Answer> | null): Loop {
     const a = answers?.get(o.module);
     const named = !!a?.cannotArise;
     const outcome: Dispute["outcome"] = a?.accept ? "accepted" : o.verdict === "add" && !named ? "tie_break" : a ? "declined" : "unanswered";
-    disputes.push({ round: loop.challenges, module: o.module, verdict: o.verdict, codex: o.reason, claude: a ? (named && !a.accept ? (a.cannotArise as string) : a.reason) : null, outcome });
+    disputes.push({ round: loop.challenges, module: o.module, verdict: o.verdict, codex: o.reason, requirements: [...o.requirement_ids], claude: a ? (named && !a.accept ? (a.cannotArise as string) : a.reason) : null, outcome });
     if (outcome !== "accepted" && outcome !== "tie_break") continue;
     const i = s.selected.findIndex((r) => r.module === o.module);
     if (o.verdict === "add") {
@@ -187,8 +204,14 @@ function settle(loop: Loop, answers: Map<string, Answer> | null): Loop {
       s.selected.push({ module: o.module, level: "lite", by: "spec", requirements: o.requirement_ids, reason: o.reason });
     } else if (o.verdict === "drop") {
       s.selected.splice(i, 1);
-      s.unselected.push({ module: o.module, by: "spec", reason: a?.reason ?? o.reason });
-    } else (s.selected[i] as SelectedRow).level = o.verdict === "raise_level" ? "full" : "lite";
+      s.unselected.push({ module: o.module, by: "spec", reason: o.reason });
+    } else {
+      // Rule 14: a level change carries its own justification. The row takes the objection's reason, and a raise puts
+      // the requirement ids that justify it first, so the row never keeps the reason or ids of its old level alone.
+      const r = s.selected[i] as SelectedRow;
+      const requirements = o.verdict === "raise_level" ? [...new Set([...o.requirement_ids, ...r.requirements])].slice(0, LIMITS.requirements) : r.requirements;
+      s.selected[i] = { ...r, level: o.verdict === "raise_level" ? "full" : "lite", requirements, reason: o.reason };
+    }
   }
   const ended = answers === null ? "budget" : loop.challenges >= MAX_CHALLENGES ? "rounds" : null;
   return { ...loop, selection: checkSelection(s), open: [], disputes, ended, phase: ended ? "done" : "challenge" };
@@ -196,5 +219,6 @@ function settle(loop: Loop, answers: Map<string, Answer> | null): Loop {
 
 /** Rule 17: a milestone start re-runs the loop only when the requirements file changed. */
 export function needsReselection(current: unknown, requirements: string): boolean {
+  if (typeof requirements !== "string" || !/^[0-9a-f]{64}$/.test(requirements)) return bad("the requirements hash is not a lower-case sha256");
   return checkSelection(current).requirements !== requirements;
 }
