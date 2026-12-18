@@ -156,9 +156,9 @@ function checkCommit(base: unknown, head: unknown, contract: unknown, kind: unkn
  * The verdict must parse for exactly the requested head (`parseVerdict`). Never retries; every failure is an `error`.
  * Bad input throws `ReviewError("bad_input")` before anything is sent.
  */
-export function requestReview(socketPath: string, raw: unknown, opts: { timeoutMs?: number; maxReplyBytes?: number; deadlineAt?: number } = {}): Promise<ReviewCallResult> {
+export function requestReview(socketPath: string, raw: unknown, opts: { timeoutMs?: number; maxReplyBytes?: number; deadlineAt?: number; beforeSend?: () => Promise<boolean> } = {}): Promise<ReviewCallResult> {
   let o: Map<string, unknown>;
-  try { o = readFields(opts, [], "opts", ["timeoutMs", "maxReplyBytes", "deadlineAt"]); } catch (e) {
+  try { o = readFields(opts, [], "opts", ["timeoutMs", "maxReplyBytes", "deadlineAt", "beforeSend"]); } catch (e) {
     if (e instanceof ReviewError) throw e;
     throw new ReviewError("bad_input", "reading opts threw");
   }
@@ -180,6 +180,14 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
   if (o.has("deadlineAt") && req.deadlineAt !== undefined) throw new ReviewError("bad_input", "deadlineAt is given in opts or in the request, not both");
   if (o.has("deadlineAt")) req.deadlineAt = checkDeadline(o.get("deadlineAt"));
   const deadlineAt = req.deadlineAt ?? Number.POSITIVE_INFINITY;
+  // M3.4-c2-a-v6-2-i, design note "Every guard is evaluated after the last await before its act" (Codex PR423-r2 (2)): an
+  // optional ownership check, awaited after the connect, as the last await before the write. The caller's own check before
+  // the call is stale by the time an asynchronous connect completes; this one is not. Its answer is judged with both
+  // deadlines again after it resolves, and nothing but synchronous code runs between them and the write. A hook that
+  // answers anything but `true`, or throws, sends nothing (`not_sent`).
+  const rawHook: unknown = o.has("beforeSend") ? o.get("beforeSend") : undefined;
+  if (o.has("beforeSend") && typeof rawHook !== "function") throw new ReviewError("bad_input", "beforeSend must be a function");
+  const beforeSend = rawHook as (() => Promise<boolean>) | undefined;
   const timeoutMs = rawTimeout;
   const maxReply = rawMax;
   return new Promise((resolve) => {
@@ -235,8 +243,8 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
     let timer = setTimeout(() => finish({ status: "error", reason: "timeout" }), timeoutMs);
     // Codex PR397-r2 (medium): the deadline is also checked before the request is sent, so a connect delivered after the
     // deadline (the event loop held both callbacks) never starts a paid review.
-    sock.on("connect", () => {
-      connected = true;
+    const send = (): void => {
+      if (settled) return;
       if (elapsedNow() >= timeoutMs || !(Date.now() < deadlineAt)) return finish({ status: "error", reason: "not_sent" });
       sent = true;
       clearTimeout(timer);
@@ -258,6 +266,14 @@ export function requestReview(socketPath: string, raw: unknown, opts: { timeoutM
         drain();
       }, timeoutMs);
       sock.write(line);
+    };
+    sock.on("connect", () => {
+      connected = true;
+      if (!beforeSend) return send();
+      if (elapsedNow() >= timeoutMs || !(Date.now() < deadlineAt)) return finish({ status: "error", reason: "not_sent" });
+      let pending: Promise<boolean>;
+      try { pending = Promise.resolve(beforeSend()); } catch { return finish({ status: "error", reason: "not_sent" }); }
+      pending.then((ok) => (ok === true ? send() : finish({ status: "error", reason: "not_sent" })), () => finish({ status: "error", reason: "not_sent" }));
     });
     sock.on("error", (e: NodeJS.ErrnoException) => {
       const refused = e.code === "ECONNREFUSED" || e.code === "ENOENT" || e.code === "EACCES";
