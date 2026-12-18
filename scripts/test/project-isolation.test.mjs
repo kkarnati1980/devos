@@ -62,6 +62,7 @@ if (a[0] === "build") {
   }
   if (kind === "ctl-dockerfile" && b.deleteOutside) fs.rmSync(ctx + "/../outside/dockerfile");
   if (kind.startsWith("ctl-")) { if (b.ctlFails) process.exit(1); w("#5 0.2 " + (kind === "ctl-dockerfile" ? "LEAKED-DOCKERFILE" : "LEAKED-FILE")); process.exit(0); }
+  if (b.symMissingDf && kind === "sym-file") { w("ERROR: failed to read dockerfile: open Dockerfile: no such file or directory"); process.exit(1); }
   if (b.symOpenFiles && kind.startsWith("sym-")) { w("ERROR: failed to read dockerfile: unexpected EOF"); process.exit(1); }
   if (b.symInfra && kind.startsWith("sym-")) { w("ERROR: Cannot connect to the Docker daemon"); process.exit(1); }
   if (b.symExit && kind.startsWith("sym-")) process.exit(b.symExit);
@@ -380,6 +381,19 @@ test("AT12b: a Docker or fixture fault is never read as contained (control fails
   const r3b = run("b-openfiles", so);
   assert.equal(r3b.code, 1, r3b.out);
   assert.ok(r3b.out.includes("AT12b: the dockerfile symlink build was neither refused nor shown to stay inside its context (status 1)"), r3b.out);
+  // PR510-r2: a docker exit of 98 is a fault, not the out-of-time sentinel; a missing Dockerfile is no refusal for the file build.
+  const s98 = base();
+  s98.build = { symExit: 98 };
+  const r98 = run("b-exit98", s98);
+  assert.equal(r98.code, 1, r98.out);
+  assert.ok(r98.out.includes("the dockerfile symlink build was neither refused nor shown to stay inside its context (status 97)"), r98.out);
+  assert.ok(r98.out.includes("the file symlink build was neither refused nor shown to stay inside its context (status 97)"), r98.out);
+  assert.ok(!r98.out.includes("out of time"), r98.out);
+  const smd = base();
+  smd.build = { symMissingDf: true };
+  const rmd = run("b-missingdf", smd);
+  assert.equal(rmd.code, 1, rmd.out);
+  assert.ok(rmd.out.includes("AT12b: the file symlink build was neither refused nor shown to stay inside its context (status 1)"), rmd.out);
   // A symlinked file that builds without showing its steps ran is not proof either.
   const ne = base();
   ne.build = { fileNoEval: true };

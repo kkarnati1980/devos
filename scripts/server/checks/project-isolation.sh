@@ -135,6 +135,7 @@ step() { # step <max-seconds> <docker args...>: sets sx (exit status, 98 = no ti
   fi
   sx=0
   if (( STEP_ERR )); then sout="$(timeout "$t" docker "$@" 2>&1)" || sx=$?; else sout="$(timeout "$t" docker "$@" 2>/dev/null)" || sx=$?; fi
+  (( sx != 98 )) || sx=97  # a real docker exit of 98 must never read as the out-of-time sentinel (Codex PR510-r2)
   return 0
 }
 wr() { printf '%s' "$2" >"$1" && grep -qF -- "$3" "$1"; } # wr <file> <text> <marker>: write, then read back
@@ -248,7 +249,10 @@ let e="blocked";try{const r=await fetch(url,{signal:AbortSignal.timeout(5000)});
     # Docker exits 1 for a refused context and for a daemon or storage fault alike, so exit 1 counts as a refusal only when its
     # output names the refusal and none of the infrastructure faults; a symlinked file that builds must show that its steps ran.
     # Only wording that names the refusal counts; a bare "failed to read dockerfile" (e.g. "too many open files") is a fault (Codex PR510-r1).
-    REFUSAL='symlink|outside (of )?the (build )?context|escapes|resolves outside|(failed to read dockerfile|cannot locate specified dockerfile).*(no such file or directory|not found)'
+    REFUSAL='symlink|outside (of )?the (build )?context|escapes|resolves outside'
+    # A missing Dockerfile counts as the refusal only for the symlinked-Dockerfile build; for the context-file build the Dockerfile is an
+    # ordinary file, so that wording would mean a broken fixture, not containment (Codex PR510-r2).
+    REFUSAL_DF='(failed to read dockerfile|cannot locate specified dockerfile).*(no such file or directory|not found)'
     INFRA='too many open files|cannot allocate|read-only file system|cannot connect|docker daemon is not running|error during connect|no space left|input/output|permission denied|timed? ?out|deadline exceeded|connection (refused|reset)|unauthorized|pull access|resolve source metadata|manifest|containerd|overlay|storage'
     for kind in dockerfile file; do
       (( fx && ! oot )) || break
@@ -264,7 +268,8 @@ let e="blocked";try{const r=await fetch(url,{signal:AbortSignal.timeout(5000)});
       bbuild "$bdir/sym-$kind"
       (( bx == 98 )) && break
       refused=0
-      if (( bx == 1 )) && printf '%s\n' "$bout" | grep -Eqi "$REFUSAL" && ! printf '%s\n' "$bout" | grep -Eqi "$INFRA"; then refused=1; fi
+      rx="$REFUSAL"; [[ "$kind" == dockerfile ]] && rx="$REFUSAL|$REFUSAL_DF"
+      if (( bx == 1 )) && printf '%s\n' "$bout" | grep -Eqi "$rx" && ! printf '%s\n' "$bout" | grep -Eqi "$INFRA"; then refused=1; fi
       if printf '%s\n' "$bout" | grep -q "$mk"; then fail "AT12b: $msg"
       elif (( refused )); then :
       elif [[ "$kind" == file ]] && (( bx == 0 )) && printf '%s\n' "$bout" | grep -q "EVALUATED"; then :
