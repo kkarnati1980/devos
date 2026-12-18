@@ -1,9 +1,8 @@
 // S5-c1 (docs/modules/S5.md, rules 12, 15, 18 and 20): runs the loop over one port, the model call. It makes the calls the
 // loop asks for, reads the answers, pays for each, and gives the finished file. No IO of its own.
 import { createHash } from "node:crypto";
-import { MAX_REQUIREMENTS, ReviewError, parseChallenge, readJsonText } from "@devos/review";
 import { SelectorError } from "./errors.js";
-import { challenged, charge, evaluated, next, responded, startLoop, type Answer, type CallCosts, type Dispute, type Evaluation, type KkInstruction, type Loop, type LoopInput } from "./loop.js";
+import { challenged, charge, evaluated, next, responded, startLoop, type Answer, type CallCosts, type Dispute, type Evaluation, type KkInstruction, type Loop, type LoopInput, type Objection } from "./loop.js";
 import { challengePrompt, checkTexts, evaluatePrompt, respondPrompt, type PromptInput } from "./prompts.js";
 import { OPT_IN, renderSelection, type Selection } from "./selection.js";
 
@@ -32,6 +31,23 @@ export interface SelectInput {
   cap: number;
   costs: CallCosts;
 }
+/**
+ * M3.4's readers (rule 20), passed in by the caller: S5-c2 passes `@devos/review`'s own `readJsonText`, `parseChallenge`,
+ * `MAX_REQUIREMENTS` and its `bad_challenge` test (`reviewReader` in the contract). Design note *A port, not an import*
+ * (#513 round 3): the selector never imports `@devos/review` at compile time, so a clean checkout type-checks it without
+ * any package's build output. The driver's tests pass the real functions, so any drift between the two packages fails them.
+ */
+export interface ReviewReader {
+  /** M3.4's `readJsonText`: refuses a member named twice and anything over its bounds, before `JSON.parse`. */
+  readJsonText(text: string, bounds: { length: number; depth: number; containers: number; separators: number }): unknown;
+  /** M3.4's `parseChallenge`. */
+  parseChallenge(raw: unknown, head: string, requirements: readonly string[]): { items: readonly Objection[] };
+  /** M3.4's `MAX_REQUIREMENTS`. */
+  maxRequirements: number;
+  /** True only for M3.4's refusal of a challenge (`ReviewError`, code `bad_challenge`), whose message is a fixed text. */
+  isRefusal(e: unknown): boolean;
+}
+
 export type SelectResult =
   | { status: "selected"; selection: Selection; file: string; disputes: Dispute[]; ended: "agreed" | "rounds" | "budget"; challenges: number; spent: number }
   | { status: "no_selection"; reason: "budget" | "refused"; spent: number };
@@ -42,26 +58,37 @@ export const MAX_ATTEMPTS = 3;
 const BOUNDS = { length: 200_000, depth: 4, containers: 100, separators: 1_000 };
 
 /** Why an answer was refused. Both packages' messages are fixed texts that never quote the input, so they go back to the model. */
-const refusal = (e: unknown): string | null => (e instanceof SelectorError || (e instanceof ReviewError && e.code === "bad_challenge") ? e.message : null);
+function refusal(e: unknown, review: ReviewReader): string | null {
+  if (e instanceof SelectorError) return e.message;
+  return review.isRefusal(e) === true && e instanceof Error && typeof e.message === "string" ? e.message : null;
+}
+
+/** Fails closed when the port is not all there: an answer must never go unread. */
+function checkReader(review: ReviewReader): void {
+  const ok = typeof review === "object" && review !== null && typeof review.readJsonText === "function" && typeof review.parseChallenge === "function"
+    && typeof review.isRefusal === "function" && Number.isSafeInteger(review.maxRequirements) && review.maxRequirements > 0;
+  if (!ok) throw new SelectorError("bad_input", "the review reader is not M3.4's readers");
+}
 
 /** The answer as JSON, also when the model put it in one code fence. */
-function json(text: unknown): Record<string, unknown> {
+function json(text: unknown, review: ReviewReader): Record<string, unknown> {
   const no = (m: string): never => { throw new SelectorError("bad_input", m); };
   if (typeof text !== "string" || text.length > BOUNDS.length) return no("the answer is not text or is too long");
   const t = text.trim();
   const fence = /^```(?:json)?[ \t]*\r?\n/i.exec(t)?.[0];
   const body = fence && t.endsWith("```") ? t.slice(fence.length, -3) : t;
   let v: unknown;
-  try { v = readJsonText(body, BOUNDS); } catch { return no("the answer is not one JSON object that names each member once"); }
+  try { v = review.readJsonText(body, BOUNDS); } catch { return no("the answer is not one JSON object that names each member once"); }
   return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : no("the answer is not one JSON object");
 }
 
-export async function select(input: SelectInput, ask: AskModel): Promise<SelectResult> {
+export async function select(input: SelectInput, ask: AskModel, review: ReviewReader): Promise<SelectResult> {
+  checkReader(review);
   checkTexts(input.requirements, input.index);
   // The file records the version, so the text the models judged by must be that version's.
   if (/^Catalogue v(\S+)/m.exec(input.index)?.[1] !== input.catalogue) throw new SelectorError("bad_input", "the catalogue index is not of the catalogue's version");
   if (!/^[0-9a-f]{40}$/.test(input.head)) throw new SelectorError("bad_input", "the head is not a 40-hex sha");
-  if (!Array.isArray(input.requirementIds) || input.requirementIds.length > MAX_REQUIREMENTS) throw new SelectorError("bad_input", `the requirement ids are not a list of at most ${MAX_REQUIREMENTS}`);
+  if (!Array.isArray(input.requirementIds) || input.requirementIds.length > review.maxRequirements) throw new SelectorError("bad_input", `the requirement ids are not a list of at most ${review.maxRequirements}`);
   let loop: Loop = startLoop({
     catalogue: input.catalogue, requirements: createHash("sha256").update(input.requirements, "utf8").digest("hex"), requirementIds: input.requirementIds,
     previous: input.previous, mode: input.mode, kk: input.kk, cap: input.cap, costs: input.costs,
@@ -82,13 +109,13 @@ export async function select(input: SelectInput, ask: AskModel): Promise<SelectR
     // The cost as it was told, also above the cap; only a number the loop could not count is brought down (1e11 is USD 100,000).
     const usd = !Number.isSafeInteger(a.usd) || (a.usd as number) < 0 ? worst : Math.min(a.usd as number, 1e11);
     try {
-      if (n.do === "evaluate") loop = evaluated(loop, json(a.text) as unknown as Evaluation, usd);
-      else if (n.do === "challenge") loop = challenged(loop, parseChallenge(json(a.text), input.head, loop.requirementIds).items, usd);
-      else loop = responded(loop, json(a.text).answers as Answer[], usd);
+      if (n.do === "evaluate") loop = evaluated(loop, json(a.text, review) as unknown as Evaluation, usd);
+      else if (n.do === "challenge") loop = challenged(loop, review.parseChallenge(json(a.text, review), input.head, loop.requirementIds).items, usd);
+      else loop = responded(loop, json(a.text, review).answers as Answer[], usd);
       attempt = 1;
       refused = null;
     } catch (e) {
-      refused = refusal(e);
+      refused = refusal(e, review);
       if (refused === null) throw e;
       loop = charge(loop, usd || worst);
       attempt++;

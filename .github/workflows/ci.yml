@@ -26,8 +26,6 @@ jobs:
         run: pnpm check:rules
       - name: Build standard check
         run: pnpm check:standard
-      - name: Build the packages others type-check against
-        run: pnpm --filter @devos/review run build
       - name: Typecheck
         run: pnpm typecheck
       - name: Lint
