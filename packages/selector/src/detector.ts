@@ -10,8 +10,9 @@ export interface Hit { module: string; signal: string; file: string; sha: string
 export interface Signals { module: string; signals: { description: string; paths: RegExp[]; code: RegExp[] }[] }
 
 export const BOUNDS = Object.freeze({ files: 20_000, chars: 5_000_000, window: 2_000, overlap: 200, patterns: 50, pattern: 300 });
-// Rule 7: text that names packages without using them. The manifest beside a lockfile names the direct ones.
-const NO_CODE = /(^|\/)(pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|go\.sum|(yarn|poetry|uv|pdm|bun|Cargo|Gemfile|composer|Pipfile)\.lock|bun\.lockb)$|\.md$/i;
+// Rule 7: text that names packages without using them (lockfiles, and Markdown under each of its usual extensions).
+// The manifest beside a lockfile names the direct ones.
+const NO_CODE = /(^|\/)(pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|go\.sum|(yarn|poetry|uv|pdm|bun|Cargo|Gemfile|composer|Pipfile)\.lock|bun\.lockb)$|\.(md|markdown|mdown|mkdn?|mdwn|mdtxt|mdtext)$/i;
 
 /** Rule 6: the code signals of the parsed catalogue (`build-standard.yaml`). Every selectable module must be there. */
 export function readSignals(catalogue: unknown): Signals[] {
@@ -36,8 +37,11 @@ export function readSignals(catalogue: unknown): Signals[] {
       if (typeof s?.description !== "string" || s.description === "") return bad(`${id} has a signal with no description`);
       return { description: s.description, paths: compile(s.paths, id), code: compile(s.code, id) };
     });
-    // S1: SM-10's signal comes from the spec. Any other module without a pattern would never be found.
-    if (id !== "SM-10" && read.every((s) => s.paths.length + s.code.length === 0)) return bad(`${id} has no pattern`);
+    // S1 and rule 6: SM-10's signal comes from the spec, so it has no pattern and is never auto-added; any other
+    // module without a pattern would never be found. A catalogue that breaks either is refused, never half-used.
+    const patterns = read.some((s) => s.paths.length + s.code.length > 0);
+    if (id === "SM-10" && patterns) return bad("SM-10 comes from the spec: it has no code pattern");
+    if (id !== "SM-10" && !patterns) return bad(`${id} has no pattern`);
     out.set(id, { module: id, signals: read });
   }
   return SELECTABLE.map((id) => out.get(id) ?? bad(`the catalogue has no module ${id}`));

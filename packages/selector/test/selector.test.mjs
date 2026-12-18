@@ -131,7 +131,7 @@ test("AT-a6: hostile or odd changes neither hide a signal nor stop the detector 
   assert.match(renderSelection(autoAdd(none, [has17(change(["app/[id](x)/p.ts", "multer"]))]).selection), /\| `app\/\[id\]\(x\)\/p\.ts` \|/);
   assert.equal(safeFile(`${"d/".repeat(200)}x.ts`).length, 200);
   // Docs and lockfiles name packages without using them; the manifest beside the lockfile still counts.
-  assert.equal(has17(change(["docs/a.md", "multer"], ["pnpm-lock.yaml", "multer@2"], ["uv.lock", "multer"], ["a/bun.lockb", "multer"], ["npm-shrinkwrap.json", "multer"])), undefined);
+  assert.equal(has17(change(["docs/a.md", "multer"], ["docs/uploads.markdown", "import multer from 'multer'"], ["b.mdown", "multer"], ["c.MKD", "multer"], ["d.mkdn", "multer"], ["e.mdwn", "multer"], ["f.mdtxt", "multer"], ["g.mdtext", "multer"], ["pnpm-lock.yaml", "multer@2"], ["uv.lock", "multer"], ["a/bun.lockb", "multer"], ["npm-shrinkwrap.json", "multer"])), undefined);
   assert.ok(has17(change(["package.json", '"multer": "2.5.0"'])));
   assert.ok(has17(change(["src/upload.lock", "require('multer')"])), "only the known lockfile names are skipped");
   // Too much to read is an error the caller must treat as a failed check, never "no signal".
@@ -151,5 +151,7 @@ test("AT-a6: hostile or odd changes neither hide a signal nor stop the detector 
   refuses(() => readSignals(cut((m) => { m.find((x) => x.id === "SM-17").signals[0].code = ["("]; })), "bad_catalogue");
   refuses(() => readSignals(cut((m) => { for (const s of m.find((x) => x.id === "SM-17").signals) s.code = []; })), "bad_catalogue");
   refuses(() => readSignals(cut((m) => m.push(m.find((x) => x.id === "SM-17")))), "bad_catalogue");
+  // Rule 6 (PR511-r2): SM-10 is chosen from the spec only; a catalogue that gives it a pattern is refused.
+  refuses(() => readSignals(cut((m) => { m.find((x) => x.id === "SM-10").signals[0].code = ["feature flag"]; })), "bad_catalogue");
   refuses(() => readSignals(null), "bad_catalogue");
 });
