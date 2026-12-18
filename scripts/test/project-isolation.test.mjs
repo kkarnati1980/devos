@@ -62,6 +62,7 @@ if (a[0] === "build") {
   }
   if (kind === "ctl-dockerfile" && b.deleteOutside) fs.rmSync(ctx + "/../outside/dockerfile");
   if (kind.startsWith("ctl-")) { if (b.ctlFails) process.exit(1); w("#5 0.2 " + (kind === "ctl-dockerfile" ? "LEAKED-DOCKERFILE" : "LEAKED-FILE")); process.exit(0); }
+  if (b.symOpenFiles && kind.startsWith("sym-")) { w("ERROR: failed to read dockerfile: unexpected EOF"); process.exit(1); }
   if (b.symInfra && kind.startsWith("sym-")) { w("ERROR: Cannot connect to the Docker daemon"); process.exit(1); }
   if (b.symExit && kind.startsWith("sym-")) process.exit(b.symExit);
   if (kind === "sym-dockerfile" && !fs.lstatSync(df).isSymbolicLink()) process.exit(9);
@@ -107,7 +108,7 @@ function run(name, scenario, { rules = "", noDocker = false, noTailscale = false
   fs.writeFileSync(path.join(dir, "log"), "");
   if (!noDocker) fs.writeFileSync(path.join(bin, "docker"), FAKE, { mode: 0o755 });
   const d0 = scenario.docker0 === undefined ? "172.17.0.1/16" : scenario.docker0;
-  fs.writeFileSync(path.join(bin, "ip"), `#!/usr/bin/env bash\ncase "$*" in\n  *tailscale0*) ${noTailscale ? "exit 1" : "echo '5: tailscale0    inet 100.101.102.103/32 scope global tailscale0'"} ;;\n  *docker0*) ${d0 ? `echo '3: docker0    inet ${d0} brd 172.17.255.255 scope global docker0'` : "exit 1"} ;;\nesac\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "ip"), `#!/usr/bin/env bash\ncase "$*" in\n  *tailscale0*) ${noTailscale ? "exit 1" : "echo '5: tailscale0    inet 100.101.102.103/32 scope global tailscale0'"} ;;\n  *docker0*) ${d0 ? `echo '3: docker0    inet ${d0} brd 172.17.255.255 scope global docker0'${scenario.docker0Two ? "; echo '3: docker0    inet 10.9.9.1/24 scope global secondary docker0'" : ""}${scenario.docker0FailsAfter ? "; exit 1" : ""}` : "exit 1"} ;;\nesac\n`, { mode: 0o755 });
   for (const t of ["timeout", "bash", "node", "sed", "head", "tr", "grep", "mktemp", "mkdir", "mv", "ln", "cat", "printf", "rm", "cp", "sort"]) {
     const found = spawnSync("bash", ["-c", `command -v ${t}`], { encoding: "utf8" }).stdout.trim();
     const real = t === "printf" ? "/usr/bin/printf" : fs.existsSync(`/bin/${t}`) ? `/bin/${t}` : found; // not a shell wrapper or builtin
@@ -286,6 +287,17 @@ test("AT12b fail: docker0 other than 172.17.0.1/16, or unreadable, fails before 
   }
 });
 
+test("AT12b fail: docker0 lookup that exits non-zero after printing, or prints a second address, fails before any build (Codex PR510-r1)", () => {
+  for (const [name, key] of [["b-d0fail", "docker0FailsAfter"], ["b-d0two", "docker0Two"]]) {
+    const sc = base();
+    sc[key] = true;
+    const r = run(name, sc);
+    assert.equal(r.code, 1, r.out);
+    assert.ok(r.out.includes("AT12b: docker0 is unreadable, not 172.17.0.1/16"), r.out);
+    assert.equal(builds(r).length, 0);
+  }
+});
+
 test("AT12b fail: the probe build does not finish; a symlinked Dockerfile that builds, or a context symlink that is read, fails", () => {
   const sc = base();
   sc.build = { fails: true, dockerfileSymlinkBuilds: true, fileSymlinkRead: true };
@@ -362,6 +374,12 @@ test("AT12b: a Docker or fixture fault is never read as contained (control fails
   assert.equal(r3.code, 1, r3.out);
   assert.ok(r3.out.includes("AT12b: the dockerfile symlink build was neither refused nor shown to stay inside its context (status 1)"), r3.out);
   assert.ok(r3.out.includes("AT12b: the file symlink build was neither refused nor shown to stay inside its context (status 1)"), r3.out);
+  // "failed to read dockerfile" with a fault reason is not a refusal (Codex PR510-r1).
+  const so = base();
+  so.build = { symOpenFiles: true };
+  const r3b = run("b-openfiles", so);
+  assert.equal(r3b.code, 1, r3b.out);
+  assert.ok(r3b.out.includes("AT12b: the dockerfile symlink build was neither refused nor shown to stay inside its context (status 1)"), r3b.out);
   // A symlinked file that builds without showing its steps ran is not proof either.
   const ne = base();
   ne.build = { fileNoEval: true };

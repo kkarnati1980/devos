@@ -168,7 +168,11 @@ for n in "${probe_nets[@]}"; do
   done
 done
 (( ${#probe_nets[@]} == 0 || ${#b_eps[@]} > 0 || oot )) || incomplete+=("build probe: no exposed TCP port on a probe network to try")
-bridge_addr="$(timeout 5 ip -4 -o addr show dev docker0 2>/dev/null | sed -n 's/.* inet \([0-9.]*\/[0-9]*\) .*/\1/p' | head -n1)"
+# docker0 must be readable with a clean exit and carry exactly one IPv4 address (S4 decision 5; Codex PR510-r1).
+bridge_out="$(timeout 5 ip -4 -o addr show dev docker0 2>/dev/null)"; bridge_rc=$?
+bridge_all="$(printf '%s\n' "$bridge_out" | sed -n 's/.* inet \([0-9.]*\/[0-9]*\) .*/\1/p')"
+bridge_addr=""
+(( bridge_rc == 0 )) && [[ -n "$bridge_all" && "$bridge_all" != *$'\n'* ]] && bridge_addr="$bridge_all"
 bprobe="skipped"
 if [[ "$bridge_addr" != "$BRIDGE_ADDR" ]]; then
   fail "AT12b: docker0 is ${bridge_addr:-unreadable}, not $BRIDGE_ADDR (the build bridge rules assume it)"
@@ -243,8 +247,9 @@ let e="blocked";try{const r=await fetch(url,{signal:AbortSignal.timeout(5000)});
     # symlink build may end 0 (built, nothing leaked) or 1 (refused); any other status is a fault, never "contained".
     # Docker exits 1 for a refused context and for a daemon or storage fault alike, so exit 1 counts as a refusal only when its
     # output names the refusal and none of the infrastructure faults; a symlinked file that builds must show that its steps ran.
-    REFUSAL='symlink|outside (of )?the (build )?context|escapes|resolves outside|failed to read dockerfile|cannot locate specified dockerfile|no such file or directory'
-    INFRA='cannot connect|docker daemon is not running|error during connect|no space left|input/output|permission denied|timed? ?out|deadline exceeded|connection (refused|reset)|unauthorized|pull access|resolve source metadata|manifest|containerd|overlay|storage'
+    # Only wording that names the refusal counts; a bare "failed to read dockerfile" (e.g. "too many open files") is a fault (Codex PR510-r1).
+    REFUSAL='symlink|outside (of )?the (build )?context|escapes|resolves outside|(failed to read dockerfile|cannot locate specified dockerfile).*(no such file or directory|not found)'
+    INFRA='too many open files|cannot allocate|read-only file system|cannot connect|docker daemon is not running|error during connect|no space left|input/output|permission denied|timed? ?out|deadline exceeded|connection (refused|reset)|unauthorized|pull access|resolve source metadata|manifest|containerd|overlay|storage'
     for kind in dockerfile file; do
       (( fx && ! oot )) || break
       mk="LEAKED-FILE"; msg="a context symlink to a file outside it was read"; ctl="$bdir/ctl-file/leak"; src="$bdir/outside/file"; link="$bdir/sym-file/leak"
