@@ -246,7 +246,12 @@ else
     # the tag of each build that finished is kept in btags and removed at the end.
     btags=(); nb=0
     bbuild() {
-      built=1; nb=$((nb + 1)); STEP_ERR=1; step "$BUILD_S" build --no-cache --pull=false --progress=plain -t "$btag-$nb" "$1"; STEP_ERR=0
+      built=1; nb=$((nb + 1))
+      # No docker build flag means "never pull" (--pull=false only skips a re-pull of a base that is present), so the pinned base is
+      # checked again right before each build; a prune in the seconds after this check is the accepted window (S4 decision 22).
+      step "$EX" image inspect --format '{{.Id}}' "$img"
+      if (( sx != 0 )); then fail "AT12b: the pinned probe image is gone before build $nb (not building: it could be pulled)"; bx=$sx; bout=""; return 0; fi
+      STEP_ERR=1; step "$BUILD_S" build --no-cache --pull=false --progress=plain -t "$btag-$nb" "$1"; STEP_ERR=0
       bx=$sx; bout="$sout"; (( bx == 0 )) && btags+=("$btag-$nb"); return 0
     }
     # The fixtures. The outside files hold text that only appears in a build's output if the build read them; each is

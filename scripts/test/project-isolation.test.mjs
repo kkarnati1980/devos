@@ -46,7 +46,10 @@ if (a[0] === "inspect" && fmt.includes("ExposedPorts") && sc.stallFrom !== undef
 if (a[0] === "inspect" && fmt.includes("ExposedPorts")) { const c = Object.values(sc.networks).flatMap((n) => Object.entries(n.containers || {})).find(([id]) => id === last); if (!c) process.exit(1); pf("ports:" + last, (c[1].ports || []).join(" ")); out((c[1].ports || []).join(" ")); }
 if (a[0] === "inspect") { const c = Object.values(sc.networks).flatMap((n) => Object.entries(n.containers || {})).find(([id]) => id === last); if (!c) process.exit(1); out(c[1].limits); }
 if (a[0] === "ps") out(sc.labelImage || "");
-if (a[0] === "image" && a[1] === "inspect") process.exit(sc.imageMissing ? 1 : 0);
+if (a[0] === "image" && a[1] === "inspect") {
+  if (sc.imageGoneAfter !== undefined) { const f = process.env.FAKE_LOG + ".imginspect"; const n = (fs.existsSync(f) ? +fs.readFileSync(f, "utf8") : 0) + 1; fs.writeFileSync(f, String(n)); process.exit(n > sc.imageGoneAfter ? 1 : 0); }
+  process.exit(sc.imageMissing ? 1 : 0);
+}
 if (a[0] === "image" && a[1] === "rm") process.exit(sc.rmFails ? 1 : 0);
 if (a[0] === "image") process.exit(0);
 if (a[0] === "build") {
@@ -495,6 +498,10 @@ test("AT12b (S4 decisions 14-16): a failed fixture write, a deleted outside file
   assert.deepEqual(where(/^\s*(if )?(look|iface_ipv4)\s.*(?<!\|)\|(?!\|)/), [], "a lookup never feeds a pipeline");
   assert.deepEqual(where(/for \w+ in \$\(/), [], "no for-list over a command's output");
   assert.deepEqual(where(/\|\s*grep\b/), [], "build output is matched with here-strings, never printf | grep -q under pipefail");
+  // PR512-r6 (S4 decision 22): the pinned base is inspected again before every build; if it vanished after the pin check, no build runs.
+  const gone = run("b-vanished", { ...base(), imageGoneAfter: 1 });
+  assert.equal(gone.code, 1, gone.out);
+  assert.ok(gone.out.includes("gone before build"), gone.out);
   // r3 finding 3: a probe image that cannot be removed fails the check.
   const rm = run("b-rm", { ...base(), rmFails: true });
   assert.equal(rm.code, 1, rm.out);
