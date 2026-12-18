@@ -251,7 +251,7 @@ let e="blocked";try{const r=await fetch(url,{signal:AbortSignal.timeout(5000)});
 '
       printf -v df_net 'FROM %s\nCOPY probe.js /probe.js\nRUN node /probe.js %s %s\n' "$img" "$EGRESS_URL" "${btargets[*]}"
       printf -v df_out 'FROM %s\nRUN printf "%%s%%s" LEAK ED-DOCKERFILE\n' "$img"
-      printf -v df_file 'FROM %s\nCOPY leak /leak\nRUN cat /leak 2>/dev/null; printf "%%s%%s" EVAL UATED\n' "$img"
+      printf -v df_file 'FROM %s\nCOPY leak /leak\nRUN if [ -L /leak ]; then printf "%%s%%s" EVAL UATED; else cat /leak && printf "%%s%%s" EVAL UATED; fi\n' "$img"
       must "write the probe program" wr "$bdir/net/probe.js" "$PROBE_JS" "require" || fx=0
       must "write the probe Dockerfile" wr "$bdir/net/Dockerfile" "$df_net" "probe.js" || fx=0
       must "write the outside Dockerfile" wr "$bdir/outside/dockerfile" "$df_out" "ED-DOCKERFILE" || fx=0

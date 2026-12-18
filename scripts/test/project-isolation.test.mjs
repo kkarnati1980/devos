@@ -73,7 +73,7 @@ if (a[0] === "build") {
   if (kind === "sym-dockerfile" && !fs.lstatSync(df).isSymbolicLink()) process.exit(9);
   if (kind === "sym-file" && !fs.lstatSync(ctx + "/leak").isSymbolicLink()) process.exit(9);
   if (kind === "sym-dockerfile") { if (b.dockerfileSymlinkBuilds) { w("#5 0.2 LEAKED-DOCKERFILE"); process.exit(0); } w("#4 0.1 ERROR: failed to read dockerfile: symlink resolves outside the build context"); process.exit(1); }
-  if (kind === "sym-file") { if (b.fileSymlinkRead) w("#5 0.2 LEAKED-FILE"); if (!b.fileNoEval) w("#5 0.3 EVALUATED"); process.exit(0); }
+  if (kind === "sym-file") { if (b.fileSymlinkRead) w("#5 0.2 LEAKED-FILE"); if (!b.fileNoEval && fs.readFileSync(df, "utf8").includes("RUN if [ -L /leak ]; then")) w("#5 0.3 EVALUATED"); process.exit(0); }
   process.exit(1);
 }
 if (a[0] === "run") {
