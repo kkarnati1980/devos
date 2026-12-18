@@ -219,5 +219,6 @@ function settle(loop: Loop, answers: Map<string, Answer> | null): Loop {
 
 /** Rule 17: a milestone start re-runs the loop only when the requirements file changed. */
 export function needsReselection(current: unknown, requirements: string): boolean {
+  if (typeof requirements !== "string" || !/^[0-9a-f]{64}$/.test(requirements)) return bad("the requirements hash is not a lower-case sha256");
   return checkSelection(current).requirements !== requirements;
 }

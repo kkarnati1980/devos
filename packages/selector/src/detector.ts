@@ -12,7 +12,7 @@ export interface Signals { module: string; signals: { description: string; paths
 export const BOUNDS = Object.freeze({ files: 20_000, chars: 5_000_000, window: 2_000, overlap: 200, patterns: 50, pattern: 300 });
 // Rule 7: text that names packages without using them (lockfiles, and Markdown under each of its usual extensions).
 // The manifest beside a lockfile names the direct ones.
-const NO_CODE = /(^|\/)(pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|go\.sum|(yarn|poetry|uv|pdm|bun|Cargo|Gemfile|composer|Pipfile)\.lock|bun\.lockb)$|\.(md|markdown|mdown|mkdn?|mdwn|mdtxt|mdtext)$/i;
+const NO_CODE = /(^|\/)(pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|packages\.lock\.json|go\.sum|(yarn|poetry|uv|pdm|bun|deno|Cargo|Gemfile|composer|Pipfile|Podfile|pubspec|mix|flake)\.lock|bun\.lockb)$|\.(md|markdown|mdown|mkdn?|mdwn|mdtxt|mdtext)$/i;
 
 /** Rule 6: the code signals of the parsed catalogue (`build-standard.yaml`). Every selectable module must be there. */
 export function readSignals(catalogue: unknown): Signals[] {

@@ -98,6 +98,8 @@ test("AT-b2: an override keeps auto-added modules unless KK drops them; a milest
   assert.equal(row(run({ previous, mode: "milestone" }), "SM-17"), undefined);
   assert.equal(needsReselection(previous, REQ), false);
   assert.equal(needsReselection(previous, "c".repeat(64)), true);
+  // AT-b2: true only for another requirements hash; something that is no hash is refused, never read as "changed".
+  for (const h of [undefined, "", "C".repeat(64), "c".repeat(63)]) refuses(() => needsReselection(previous, h));
 });
 
 test("AT7 (core half): a call that could pass the cap is never asked for, and the loop still ends with a decided selection", () => {
