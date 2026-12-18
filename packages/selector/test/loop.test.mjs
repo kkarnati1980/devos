@@ -130,6 +130,8 @@ test("AT-b3: an answer out of shape or out of turn is refused and leaves the loo
   for (const kk of [{ module: "SM-01", do: "drop", reason: "x" }, { module: "SM-01", do: "add", level: "lite", reason: "x" }]) refuses(() => evaluated(startLoop(input({ kk: [kk] })), ids("FR-9"), 1));
   // Rule 12: a row's reason is checked also where KK's instruction or a kept auto row replaces the row.
   for (const kk of [{ module: "SM-01", do: "drop", reason: "x" }, { module: "SM-01", do: "add", level: "lite", reason: "x" }]) for (const f of [(x) => { delete x.reason; }, (x) => { x.reason = 7; }]) refuses(() => evaluated(startLoop(input({ kk: [kk] })), ev((r) => f(r.find((y) => y.module === "SM-01"))), 1));
+  // PR509-r3 (shape before state): a lite or full row with no requirement is refused also where KK's instruction or a kept auto row replaces it.
+  for (const kk of [{ module: "SM-01", do: "drop", reason: "x" }, { module: "SM-01", do: "add", level: "lite", reason: "x" }]) refuses(() => evaluated(startLoop(input({ kk: [kk] })), ev((r) => { r.find((y) => y.module === "SM-01").requirements = []; }), 1));
   refuses(() => responded(l0, [], 1));
   refuses(() => charge(l0, 0));
   for (const usd of [-1, 0.5, NaN, undefined, "1"]) refuses(() => evaluated(l0, evaluation(), usd));
@@ -137,6 +139,8 @@ test("AT-b3: an answer out of shape or out of turn is refused and leaves the loo
   const l1 = evaluated(l0, evaluation(), 1);
   refuses(() => evaluated(l1, evaluation(), 1));
   for (const c of [null, [object("SM-15"), object("SM-15")], [object("SM-15", "remove")], [{ ...object("SM-15"), requirement_ids: ["FR-9"] }], [{ ...object("SM-15"), reason: " " }], [null], [{ ...object("SM-15"), requirement_ids: undefined }], [{ ...object("SM-15"), requirement_ids: [] }], [object("SM-19")]]) refuses(() => challenged(l1, c, 1));
+  // PR509-r3: raise_level needs a requirement id like add (M3.4 decision 4), also on a module the models may not move.
+  for (const m of ["SM-01", OPT_IN[0]]) refuses(() => challenged(l1, [{ ...object(m, "raise_level"), requirement_ids: [] }], 1));
   // Rules 12 and 18: an item that agrees, or names a module the models may not move, is checked too.
   for (const c of [[{ ...object("SM-15", "agree"), reason: "\u200B" }], [{ ...object("SM-15", "agree"), requirement_ids: ["FR-9"] }], [{ ...object(OPT_IN[0], "drop"), reason: 7 }]]) refuses(() => challenged(l1, c, 1));
   refuses(() => challenged(evaluated(startLoop(input({ kk: [{ module: "SM-01", do: "drop", reason: "x" }] })), evaluation(), 1), [{ ...object("SM-01", "add"), reason: " " }], 1));

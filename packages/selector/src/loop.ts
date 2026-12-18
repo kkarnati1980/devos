@@ -59,6 +59,8 @@ const ids = (loop: Loop, v: unknown, min: number, what: string): string[] => {
   const l = Array.isArray(v) ? Array.from(v as unknown[]) : bad(`${what} is not a list`);
   return l.length >= min && l.length <= LIMITS.requirements && new Set(l).size === l.length && l.every((x) => typeof x === "string" && loop.requirementIds.includes(x)) ? (l as string[]) : bad(`${what} is not ${min}–${LIMITS.requirements} distinct requirement ids of the project`);
 };
+/** M3.4 decision 4 (`packages/review/src/challenge.ts`): the verdicts that need at least one requirement id. */
+const NEEDS_REQUIREMENT: readonly string[] = ["add", "raise_level"];
 const OPT_IN_REASON = "Opt-in: only when KK asks for it.";
 
 /** KK's instructions in force: those the previous selection holds, replaced module by module by the new ones. */
@@ -136,7 +138,8 @@ export function evaluated(loop: Loop, answer: Evaluation, usd: number): Loop {
   if (rows.size !== list.length || rows.size !== SELECTABLE.length || SELECTABLE.some((m) => !rows.has(m))) return bad("the evaluation does not have one row for each selectable module");
   // AT-b3: every row's ids are the project's, also in a row that code replaces or that leaves its module out.
   // Rule 12: every row's reason is one valid line too, also in a row that code replaces.
-  for (const r of list) { ids(loop, r.requirements, 0, `${r.module}'s requirements`); line(r.reason, `${r.module}'s reason`); }
+  // Shape before state (S5 design note, PR509-r3): a row's minimum of ids follows its own level, never what code does with the row.
+  for (const r of list) { ids(loop, r.requirements, r.level === null ? 0 : 1, `${r.module}'s requirements`); line(r.reason, `${r.module}'s reason`); }
   const selected: SelectedRow[] = [];
   const unselected: UnselectedRow[] = [];
   for (const module of [...SELECTABLE, ...OPT_IN]) {
@@ -162,7 +165,7 @@ export function challenged(loop: Loop, items: readonly Objection[], usd: number)
   // Rules 12 and 18: every item is checked, also one that agrees or that names a module the models may not move.
   const checked = list.map((i) => {
     if (!["agree", "add", "drop", "raise_level", "lower_level"].includes(i.verdict)) return bad("the challenge has an unknown verdict");
-    return { ...i, reason: line(i.reason, "an objection's reason"), requirement_ids: ids(loop, i.requirement_ids, i.verdict === "add" ? 1 : 0, "an objection's requirement ids") };
+    return { ...i, reason: line(i.reason, "an objection's reason"), requirement_ids: ids(loop, i.requirement_ids, NEEDS_REQUIREMENT.includes(i.verdict) ? 1 : 0, "an objection's requirement ids") };
   });
   const open = checked.filter((i) => {
     if (i.verdict === "agree" || isFixed(loop, i.module)) return false;
