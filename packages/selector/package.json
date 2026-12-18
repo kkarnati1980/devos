@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "DevOS standard selector core (S5-a): the selection.md format and the mid-build signal detector. No IO, no model call.",
+  "description": "DevOS standard selector core (S5-a, S5-b): the selection.md format, the mid-build signal detector and the challenge loop. No IO, no model call.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
