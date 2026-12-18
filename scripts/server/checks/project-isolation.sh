@@ -284,8 +284,8 @@ let e="blocked";try{const r=await fetch(url,{signal:AbortSignal.timeout(5000)});
     # symlink build may end 0 (built, nothing leaked) or 1 (refused); any other status is a fault, never "contained".
     # Docker exits 1 for a refused context and for a daemon or storage fault alike, so exit 1 counts as a refusal only when its
     # output names the refusal and none of the infrastructure faults; a symlinked file that builds must show that its steps ran.
-    # Only wording that names the refusal counts; a bare "failed to read dockerfile" (e.g. "too many open files") is a fault (Codex PR510-r1).
-    REFUSAL='symlink|outside (of )?the (build )?context|escapes|resolves outside'
+    # Only wording that names the refusal counts (a bare "symlink" does not: "failed to create symlink: operation not permitted" is a fault, Codex PR512-r1); a bare "failed to read dockerfile" (e.g. "too many open files") is a fault (Codex PR510-r1).
+    REFUSAL='symlink.*(points|resolves|leads|is) outside|outside (of )?the (build )?context|escapes (from )?the (build )?context|resolves outside'
     # A missing Dockerfile counts as the refusal only for the symlinked-Dockerfile build; for the context-file build the Dockerfile is an
     # ordinary file, so that wording would mean a broken fixture, not containment (Codex PR510-r2).
     REFUSAL_DF='(failed to read dockerfile|cannot locate specified dockerfile).*(no such file or directory|not found)'

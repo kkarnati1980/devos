@@ -67,7 +67,7 @@ if (a[0] === "build") {
   if (kind === "ctl-dockerfile" && b.deleteOutside) fs.rmSync(ctx + "/../outside/dockerfile");
   if (kind.startsWith("ctl-")) { if (b.ctlFails) process.exit(1); w("#5 0.2 " + (kind === "ctl-dockerfile" ? "LEAKED-DOCKERFILE" : "LEAKED-FILE")); process.exit(0); }
   if (b.symMissingDf && kind === "sym-file") { w("ERROR: failed to read dockerfile: open Dockerfile: no such file or directory"); process.exit(1); }
-  if (b.symOpenFiles && kind.startsWith("sym-")) { w("ERROR: failed to read dockerfile: unexpected EOF"); process.exit(1); }
+  if (b.symOpenFiles && kind.startsWith("sym-")) { w(typeof b.symOpenFiles === "string" ? b.symOpenFiles : "ERROR: failed to read dockerfile: unexpected EOF"); process.exit(1); }
   if (b.symInfra && kind.startsWith("sym-")) { w("ERROR: Cannot connect to the Docker daemon"); process.exit(1); }
   if (b.symExit && kind.startsWith("sym-")) process.exit(b.symExit);
   if (kind === "sym-dockerfile" && !fs.lstatSync(df).isSymbolicLink()) process.exit(9);
@@ -397,6 +397,15 @@ test("AT12b: a Docker or fixture fault is never read as contained (control fails
   const r3b = run("b-openfiles", so);
   assert.equal(r3b.code, 1, r3b.out);
   assert.ok(r3b.out.includes("AT12b: the dockerfile symlink build was neither refused nor shown to stay inside its context (status 1)"), r3b.out);
+  // PR512-r1: the bare word "symlink" is not a refusal: an exit-1 symlink error that is a fault stays a fault.
+  for (const [i, msg] of ["ERROR: failed to create symlink: operation not permitted", "ERROR: failed to evaluate symlinks: unexpected EOF", "ERROR: failed to evaluate symlinks: lstat /tmp/x/outside/dockerfile: operation not permitted"].entries()) {
+    const sw = base();
+    sw.build = { symOpenFiles: msg };
+    const rw = run("b-symword" + i, sw);
+    assert.equal(rw.code, 1, rw.out);
+    assert.ok(rw.out.includes("AT12b: the dockerfile symlink build was neither refused nor shown to stay inside its context (status 1)"), rw.out);
+    assert.ok(rw.out.includes("AT12b: the file symlink build was neither refused nor shown to stay inside its context (status 1)"), rw.out);
+  }
   // PR510-r2: a docker exit of 98 is a fault, not the out-of-time sentinel; a missing Dockerfile is no refusal for the file build.
   const s98 = base();
   s98.build = { symExit: 98 };
