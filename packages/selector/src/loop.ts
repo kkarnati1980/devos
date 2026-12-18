@@ -118,7 +118,11 @@ function spend(loop: Loop, usd: number): Loop {
   return { ...loop, spent: loop.spent + money(usd, "the call's cost", 0) };
 }
 
-const at = (loop: Loop, phase: State["phase"]): void => { if (loop.phase !== phase) bad(`the loop is at ${loop.phase}, not at ${phase}`); };
+// Rules 12 and 15: an answer is in turn only for the call `next` asks for now; once the budget has stopped a step, its answer is out of turn.
+const at = (loop: Loop, phase: "evaluate" | "challenge" | "respond"): void => {
+  if (loop.phase !== phase) bad(`the loop is at ${loop.phase}, not at ${phase}`);
+  if (next(loop).do !== phase) bad(`the budget has ended the ${phase} step`);
+};
 const isFixed = (loop: Loop, module: string): boolean => loop.fixed.kk.some((k) => k.module === module) || loop.fixed.auto.some((r) => r.module === module) || OPT_IN.includes(module);
 
 /** Claude's evaluation came back. KK's rows and the kept auto rows are put in by code, whatever the evaluation says of them. */
@@ -153,12 +157,16 @@ export function challenged(loop: Loop, items: readonly Objection[], usd: number)
   const s = loop.selection as Selection;
   const list = records(items, "the challenge") as unknown as Objection[];
   if (new Set(list.map((i) => i.module)).size !== list.length || list.some((i) => ![...SELECTABLE, ...OPT_IN].includes(i.module))) return bad("the challenge does not name modules of the catalogue, each once");
-  const open = list.filter((i) => {
+  // Rules 12 and 18: every item is checked, also one that agrees or that names a module the models may not move.
+  const checked = list.map((i) => {
     if (!["agree", "add", "drop", "raise_level", "lower_level"].includes(i.verdict)) return bad("the challenge has an unknown verdict");
+    return { ...i, reason: line(i.reason, "an objection's reason"), requirement_ids: ids(loop, i.requirement_ids, i.verdict === "add" ? 1 : 0, "an objection's requirement ids") };
+  });
+  const open = checked.filter((i) => {
     if (i.verdict === "agree" || isFixed(loop, i.module)) return false;
     const level = s.selected.find((r) => r.module === i.module)?.level;
     return i.verdict === "add" ? level === undefined : i.verdict === "drop" ? level !== undefined : level === (i.verdict === "raise_level" ? "lite" : "full");
-  }).map((i) => ({ ...i, reason: line(i.reason, "an objection's reason"), requirement_ids: ids(loop, i.requirement_ids, i.verdict === "add" ? 1 : 0, "an objection's requirement ids") }));
+  });
   const l = { ...spend(loop, usd), challenges: loop.challenges + 1, open };
   return open.length ? { ...l, phase: "respond" } : { ...l, phase: "done", ended: "agreed" };
 }

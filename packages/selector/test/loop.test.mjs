@@ -137,6 +137,16 @@ test("AT-b3: an answer out of shape or out of turn is refused and leaves the loo
   const l1 = evaluated(l0, evaluation(), 1);
   refuses(() => evaluated(l1, evaluation(), 1));
   for (const c of [null, [object("SM-15"), object("SM-15")], [object("SM-15", "remove")], [{ ...object("SM-15"), requirement_ids: ["FR-9"] }], [{ ...object("SM-15"), reason: " " }], [null], [{ ...object("SM-15"), requirement_ids: undefined }], [{ ...object("SM-15"), requirement_ids: [] }], [object("SM-19")]]) refuses(() => challenged(l1, c, 1));
+  // Rules 12 and 18: an item that agrees, or names a module the models may not move, is checked too.
+  for (const c of [[{ ...object("SM-15", "agree"), reason: "\u200B" }], [{ ...object("SM-15", "agree"), requirement_ids: ["FR-9"] }], [{ ...object(OPT_IN[0], "drop"), reason: 7 }]]) refuses(() => challenged(l1, c, 1));
+  refuses(() => challenged(evaluated(startLoop(input({ kk: [{ module: "SM-01", do: "drop", reason: "x" }] })), evaluation(), 1), [{ ...object("SM-01", "add"), reason: " " }], 1));
+  // Rules 12 and 15: once the budget has stopped a step, its answer is out of turn.
+  const poor = startLoop(input({ cap: 40_000 }));
+  assert.equal(next(poor).do, "no_selection");
+  refuses(() => evaluated(poor, evaluation(), 1));
+  const short = challenged(evaluated(startLoop(input({ cap: 100_000 })), evaluation(), 50_000), [object("SM-15")], 50_000);
+  assert.equal(next(short).do, "done");
+  refuses(() => responded(short, [decline(object("SM-15"), "It cannot arise.")], 1));
   const l2 = challenged(l1, [object("SM-15"), object("SM-16")], 1);
   const good = [accept(object("SM-15")), accept(object("SM-16"))];
   for (const a of [null, [], good.slice(1), [good[0], good[0]], [...good, accept(object("SM-17"))], [good[0], { ...good[1], accept: "yes" }], [good[0], { ...good[1], reason: "" }], [good[0], { ...good[1], accept: false, cannotArise: 7 }], [good[0], { ...good[1], accept: false, cannotArise: {} }]]) refuses(() => responded(l2, a, 1));
