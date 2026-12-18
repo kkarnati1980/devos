@@ -129,7 +129,8 @@ export function evaluated(loop: Loop, answer: Evaluation, usd: number): Loop {
   for (const r of list) if (r.level !== null && r.level !== "lite" && r.level !== "full") return bad("an evaluation row's level is not lite, full or null");
   if (rows.size !== list.length || rows.size !== SELECTABLE.length || SELECTABLE.some((m) => !rows.has(m))) return bad("the evaluation does not have one row for each selectable module");
   // AT-b3: every row's ids are the project's, also in a row that code replaces or that leaves its module out.
-  for (const r of list) ids(loop, r.requirements, 0, `${r.module}'s requirements`);
+  // Rule 12: every row's reason is one valid line too, also in a row that code replaces.
+  for (const r of list) { ids(loop, r.requirements, 0, `${r.module}'s requirements`); line(r.reason, `${r.module}'s reason`); }
   const selected: SelectedRow[] = [];
   const unselected: UnselectedRow[] = [];
   for (const module of [...SELECTABLE, ...OPT_IN]) {
@@ -167,7 +168,10 @@ export function responded(loop: Loop, answers: readonly Answer[], usd: number): 
   at(loop, "respond");
   const by = new Map((records(answers, "the response") as unknown as Answer[]).map((a): [string, Answer] => [a.module, { ...a }]));
   if (by.size !== answers.length || by.size !== loop.open.length || loop.open.some((o) => !by.has(o.module))) return bad("the response does not answer each objection once");
-  for (const a of by.values()) { if (typeof a.accept !== "boolean") return bad("an answer neither accepts nor declines"); a.reason = line(a.reason, "an answer's reason"); a.cannotArise = typeof a.cannotArise === "string" ? oneLine(a.cannotArise) : ""; }
+  for (const a of by.values()) { if (typeof a.accept !== "boolean") return bad("an answer neither accepts nor declines"); a.reason = line(a.reason, "an answer's reason");
+    // An absent `cannotArise` (undefined or null) names nothing; one of the wrong type is out of shape, not absent.
+    if (a.cannotArise !== undefined && a.cannotArise !== null && typeof a.cannotArise !== "string") return bad("an answer's cannotArise is not text");
+    a.cannotArise = typeof a.cannotArise === "string" ? oneLine(a.cannotArise) : ""; }
   return settle(spend(loop, usd), by);
 }
 

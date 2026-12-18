@@ -128,6 +128,8 @@ test("AT-b3: an answer out of shape or out of turn is refused and leaves the loo
   // The ids of a row that leaves its module out, or that KK's instruction replaces, are checked too.
   for (const bad of [["FR-9"], undefined]) refuses(() => evaluated(l0, ev((r) => { const x = r.find((y) => y.module === "SM-05"); assert.equal(x.level, null); x.requirements = bad; }), 1));
   for (const kk of [{ module: "SM-01", do: "drop", reason: "x" }, { module: "SM-01", do: "add", level: "lite", reason: "x" }]) refuses(() => evaluated(startLoop(input({ kk: [kk] })), ids("FR-9"), 1));
+  // Rule 12: a row's reason is checked also where KK's instruction or a kept auto row replaces the row.
+  for (const kk of [{ module: "SM-01", do: "drop", reason: "x" }, { module: "SM-01", do: "add", level: "lite", reason: "x" }]) for (const f of [(x) => { delete x.reason; }, (x) => { x.reason = 7; }]) refuses(() => evaluated(startLoop(input({ kk: [kk] })), ev((r) => f(r.find((y) => y.module === "SM-01"))), 1));
   refuses(() => responded(l0, [], 1));
   refuses(() => charge(l0, 0));
   for (const usd of [-1, 0.5, NaN, undefined, "1"]) refuses(() => evaluated(l0, evaluation(), usd));
@@ -137,7 +139,9 @@ test("AT-b3: an answer out of shape or out of turn is refused and leaves the loo
   for (const c of [null, [object("SM-15"), object("SM-15")], [object("SM-15", "remove")], [{ ...object("SM-15"), requirement_ids: ["FR-9"] }], [{ ...object("SM-15"), reason: " " }], [null], [{ ...object("SM-15"), requirement_ids: undefined }], [{ ...object("SM-15"), requirement_ids: [] }], [object("SM-19")]]) refuses(() => challenged(l1, c, 1));
   const l2 = challenged(l1, [object("SM-15"), object("SM-16")], 1);
   const good = [accept(object("SM-15")), accept(object("SM-16"))];
-  for (const a of [null, [], good.slice(1), [good[0], good[0]], [...good, accept(object("SM-17"))], [good[0], { ...good[1], accept: "yes" }], [good[0], { ...good[1], reason: "" }]]) refuses(() => responded(l2, a, 1));
+  for (const a of [null, [], good.slice(1), [good[0], good[0]], [...good, accept(object("SM-17"))], [good[0], { ...good[1], accept: "yes" }], [good[0], { ...good[1], reason: "" }], [good[0], { ...good[1], accept: false, cannotArise: 7 }], [good[0], { ...good[1], accept: false, cannotArise: {} }]]) refuses(() => responded(l2, a, 1));
+  // An absent cannotArise, as undefined or null, is not out of shape.
+  for (const c of [undefined, null]) assert.equal(next(responded(l2, [good[0], { ...good[1], accept: false, cannotArise: c }], 1)).do, "challenge");
   assert.equal(next(responded(l2, good, 1)).do, "challenge");
   assert.deepEqual([next(l0).do, next(l1).do, next(l2).do], ["evaluate", "challenge", "respond"]);
   for (const over of [{ cap: 0.5 }, { cap: -1 }, { costs: { evaluate: 0, challenge: 1, respond: 1 } }, { mode: "override" }, { mode: "other" }, { previous: run().selection }, { kk: [{ module: "F1", do: "drop", reason: "x" }] }, { kk: [{ module: "SM-01", do: "raise", reason: "x" }] }, { kk: Array(2).fill({ module: "SM-01", do: "drop", reason: "x" }) }]) refuses(() => startLoop(input(over)));
