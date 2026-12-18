@@ -113,6 +113,7 @@ test("AT-c4: no answer ends the run with the model call's own error; bad input i
   await refuses(select(input({ index: "" }), m.ask, reader));
   await refuses(select(input({ catalogue: "1.0.1" }), m.ask, reader));
   await refuses(select(input({ head: "main" }), m.ask, reader));
+  await refuses(select(input({ head: ["c".repeat(40)] }), m.ask, reader));
   await refuses(select(input({ requirementIds: Array.from({ length: 10_001 }, (_, i) => `FR-${i}`) }), m.ask, reader));
   // #513 round 3: the M3.4 readers are a port; one that is not all there is refused before any call, never skipped.
   for (const bad of [undefined, null, {}, { ...reader, readJsonText: undefined }, { ...reader, parseChallenge: 1 }, { ...reader, isRefusal: undefined }, { ...reader, maxRequirements: 0 }, { ...reader, maxRequirements: 1.5 }]) {

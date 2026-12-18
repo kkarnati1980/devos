@@ -87,7 +87,7 @@ export async function select(input: SelectInput, ask: AskModel, review: ReviewRe
   checkTexts(input.requirements, input.index);
   // The file records the version, so the text the models judged by must be that version's.
   if (/^Catalogue v(\S+)/m.exec(input.index)?.[1] !== input.catalogue) throw new SelectorError("bad_input", "the catalogue index is not of the catalogue's version");
-  if (!/^[0-9a-f]{40}$/.test(input.head)) throw new SelectorError("bad_input", "the head is not a 40-hex sha");
+  if (typeof input.head !== "string" || !/^[0-9a-f]{40}$/.test(input.head)) throw new SelectorError("bad_input", "the head is not a 40-hex sha");
   if (!Array.isArray(input.requirementIds) || input.requirementIds.length > review.maxRequirements) throw new SelectorError("bad_input", `the requirement ids are not a list of at most ${review.maxRequirements}`);
   let loop: Loop = startLoop({
     catalogue: input.catalogue, requirements: createHash("sha256").update(input.requirements, "utf8").digest("hex"), requirementIds: input.requirementIds,
