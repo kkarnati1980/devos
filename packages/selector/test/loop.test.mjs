@@ -46,14 +46,18 @@ test("AT-b1: each accepted verdict is applied; a declined add stays out only whe
   const out = run({}, { codex: once(all) });
   assert.deepEqual(row(out, "SM-15"), { module: "SM-15", level: "lite", by: "spec", requirements: ["FR-2"], reason: "Codex on SM-15." });
   assert.deepEqual([row(out, "SM-01").level, row(out, "SM-02").level], ["full", "lite"]);
+  // PR511-r1: a level change carries its own reason, and a raise the requirement ids that justify it, also in the dispute.
+  assert.deepEqual(row(out, "SM-01"), { module: "SM-01", level: "full", by: "spec", requirements: ["FR-2", "FR-1"], reason: "Codex on SM-01." });
+  assert.deepEqual(row(out, "SM-02"), { module: "SM-02", level: "lite", by: "spec", requirements: ["FR-1"], reason: "Codex on SM-02." });
+  assert.deepEqual(out.disputes.find((d) => d.module === "SM-01").requirements, ["FR-2"]);
   n = 0;
   const dropped = run({}, { codex: once([object("SM-01", "drop")]) });
-  assert.deepEqual(dropped.selection.unselected.find((r) => r.module === "SM-01"), { module: "SM-01", by: "spec", reason: "Agreed." });
+  assert.deepEqual(dropped.selection.unselected.find((r) => r.module === "SM-01"), { module: "SM-01", by: "spec", reason: "Codex on SM-01." });
   for (const why of [undefined, " "]) {
     n = 0;
     const tie = run({}, { codex: once([object("SM-15")]), answer: (o) => decline(o, why) });
     assert.equal(row(tie, "SM-15").level, "lite");
-    assert.deepEqual(tie.disputes, [{ round: 1, module: "SM-15", verdict: "add", codex: "Codex on SM-15.", claude: "No.", outcome: "tie_break" }]);
+    assert.deepEqual(tie.disputes, [{ round: 1, module: "SM-15", verdict: "add", codex: "Codex on SM-15.", requirements: ["FR-2"], claude: "No.", outcome: "tie_break" }]);
   }
   n = 0;
   const named = run({}, { codex: once([object("SM-15"), object("SM-01", "drop")]), answer: (o) => decline(o, "The app fetches nothing.") });
@@ -64,12 +68,14 @@ test("AT-b1: each accepted verdict is applied; a declined add stays out only whe
 });
 
 test("AT6 (core half): KK's add and drop re-run the selection and stand in the result, whatever either model says, and in every later run", () => {
-  const first = run();
-  const kk = [{ module: "SM-10", do: "add", level: "full", reason: "KK wants flags." }, { module: "SM-02", do: "drop", reason: "KK: not here." }, { module: "SM-C3", do: "add", level: "lite", reason: "KK wants a public URL." }];
-  const fight = { codex: () => [object("SM-10", "drop"), object("SM-02", "add"), object("SM-C3", "drop"), object("SM-C1", "add")] };
+  const claude = evaluation({ "SM-01": "lite", "SM-02": "full", "SM-13": "lite" });
+  const first = run({}, { claude });
+  assert.equal(row(first, "SM-13").level, "lite", "SM-13 is in before KK drops it");
+  const kk = [{ module: "SM-10", do: "add", level: "full", reason: "KK wants flags." }, { module: "SM-13", do: "drop", reason: "KK: not here." }, { module: "SM-C3", do: "add", level: "lite", reason: "KK wants a public URL." }];
+  const fight = { claude, codex: () => [object("SM-10", "drop"), object("SM-13", "add"), object("SM-C3", "drop"), object("SM-C1", "add")] };
   const stands = (out) => {
     assert.deepEqual([row(out, "SM-10").by, row(out, "SM-10").level, row(out, "SM-C3").by], ["kk", "full", "kk"]);
-    assert.equal(out.selection.unselected.find((r) => r.module === "SM-02").by, "kk");
+    assert.equal(out.selection.unselected.find((r) => r.module === "SM-13").by, "kk");
     assert.equal(row(out, "SM-C1"), undefined);
     assert.equal(out.challenges, 1, "an objection to what KK fixed is no objection");
   };
@@ -77,7 +83,7 @@ test("AT6 (core half): KK's add and drop re-run the selection and stand in the r
   stands(over);
   stands(run({ previous: over.selection, mode: "milestone" }, fight));
   // A newer word of KK's replaces his older one.
-  assert.equal(row(run({ previous: over.selection, mode: "override", kk: [{ module: "SM-10", do: "drop", reason: "KK: no." }] }), "SM-10"), undefined);
+  assert.equal(row(run({ previous: over.selection, mode: "override", kk: [{ module: "SM-10", do: "drop", reason: "KK: no." }] }, { claude }), "SM-10"), undefined);
 });
 
 test("AT-b2: an override keeps auto-added modules unless KK drops them; a milestone start may leave them out", () => {
@@ -92,6 +98,8 @@ test("AT-b2: an override keeps auto-added modules unless KK drops them; a milest
   assert.equal(row(run({ previous, mode: "milestone" }), "SM-17"), undefined);
   assert.equal(needsReselection(previous, REQ), false);
   assert.equal(needsReselection(previous, "c".repeat(64)), true);
+  // AT-b2: true only for another requirements hash; something that is no hash is refused, never read as "changed".
+  for (const h of [undefined, "", "C".repeat(64), "c".repeat(63)]) refuses(() => needsReselection(previous, h));
 });
 
 test("AT7 (core half): a call that could pass the cap is never asked for, and the loop still ends with a decided selection", () => {
@@ -128,6 +136,10 @@ test("AT-b3: an answer out of shape or out of turn is refused and leaves the loo
   // The ids of a row that leaves its module out, or that KK's instruction replaces, are checked too.
   for (const bad of [["FR-9"], undefined]) refuses(() => evaluated(l0, ev((r) => { const x = r.find((y) => y.module === "SM-05"); assert.equal(x.level, null); x.requirements = bad; }), 1));
   for (const kk of [{ module: "SM-01", do: "drop", reason: "x" }, { module: "SM-01", do: "add", level: "lite", reason: "x" }]) refuses(() => evaluated(startLoop(input({ kk: [kk] })), ids("FR-9"), 1));
+  // Rule 12: a row's reason is checked also where KK's instruction or a kept auto row replaces the row.
+  for (const kk of [{ module: "SM-01", do: "drop", reason: "x" }, { module: "SM-01", do: "add", level: "lite", reason: "x" }]) for (const f of [(x) => { delete x.reason; }, (x) => { x.reason = 7; }]) refuses(() => evaluated(startLoop(input({ kk: [kk] })), ev((r) => f(r.find((y) => y.module === "SM-01"))), 1));
+  // PR509-r3 (shape before state): a lite or full row with no requirement is refused also where KK's instruction or a kept auto row replaces it.
+  for (const kk of [{ module: "SM-01", do: "drop", reason: "x" }, { module: "SM-01", do: "add", level: "lite", reason: "x" }]) refuses(() => evaluated(startLoop(input({ kk: [kk] })), ev((r) => { r.find((y) => y.module === "SM-01").requirements = []; }), 1));
   refuses(() => responded(l0, [], 1));
   refuses(() => charge(l0, 0));
   for (const usd of [-1, 0.5, NaN, undefined, "1"]) refuses(() => evaluated(l0, evaluation(), usd));
@@ -135,9 +147,27 @@ test("AT-b3: an answer out of shape or out of turn is refused and leaves the loo
   const l1 = evaluated(l0, evaluation(), 1);
   refuses(() => evaluated(l1, evaluation(), 1));
   for (const c of [null, [object("SM-15"), object("SM-15")], [object("SM-15", "remove")], [{ ...object("SM-15"), requirement_ids: ["FR-9"] }], [{ ...object("SM-15"), reason: " " }], [null], [{ ...object("SM-15"), requirement_ids: undefined }], [{ ...object("SM-15"), requirement_ids: [] }], [object("SM-19")]]) refuses(() => challenged(l1, c, 1));
+  // PR509-r3: raise_level needs a requirement id like add (M3.4 decision 4), also on a module the models may not move.
+  for (const m of ["SM-01", OPT_IN[0]]) refuses(() => challenged(l1, [{ ...object(m, "raise_level"), requirement_ids: [] }], 1));
+  // Rules 12 and 18: an item that agrees, or names a module the models may not move, is checked too.
+  for (const c of [[{ ...object("SM-15", "agree"), reason: "\u200B" }], [{ ...object("SM-15", "agree"), requirement_ids: ["FR-9"] }], [{ ...object(OPT_IN[0], "drop"), reason: 7 }]]) refuses(() => challenged(l1, c, 1));
+  refuses(() => challenged(evaluated(startLoop(input({ kk: [{ module: "SM-01", do: "drop", reason: "x" }] })), evaluation(), 1), [{ ...object("SM-01", "add"), reason: " " }], 1));
+  // Rules 12 and 15: once the budget has stopped a step, its answer is out of turn.
+  const poor = startLoop(input({ cap: 40_000 }));
+  assert.equal(next(poor).do, "no_selection");
+  refuses(() => evaluated(poor, evaluation(), 1));
+  const short = challenged(evaluated(startLoop(input({ cap: 100_000 })), evaluation(), 50_000), [object("SM-15")], 50_000);
+  assert.equal(next(short).do, "done");
+  refuses(() => responded(short, [decline(object("SM-15"), "It cannot arise.")], 1));
+  const tight = evaluated(startLoop(input({ cap: 60_000 })), evaluation(), 50_000);
+  assert.equal(next(tight).do, "done");
+  refuses(() => challenged(tight, [object("SM-15")], 1));
+  for (const ended of [poor, short, tight]) refuses(() => charge(ended, 1));
   const l2 = challenged(l1, [object("SM-15"), object("SM-16")], 1);
   const good = [accept(object("SM-15")), accept(object("SM-16"))];
-  for (const a of [null, [], good.slice(1), [good[0], good[0]], [...good, accept(object("SM-17"))], [good[0], { ...good[1], accept: "yes" }], [good[0], { ...good[1], reason: "" }]]) refuses(() => responded(l2, a, 1));
+  for (const a of [null, [], good.slice(1), [good[0], good[0]], [...good, accept(object("SM-17"))], [good[0], { ...good[1], accept: "yes" }], [good[0], { ...good[1], reason: "" }], [good[0], { ...good[1], accept: false, cannotArise: 7 }], [good[0], { ...good[1], accept: false, cannotArise: {} }]]) refuses(() => responded(l2, a, 1));
+  // An absent cannotArise, as undefined or null, is not out of shape.
+  for (const c of [undefined, null]) assert.equal(next(responded(l2, [good[0], { ...good[1], accept: false, cannotArise: c }], 1)).do, "challenge");
   assert.equal(next(responded(l2, good, 1)).do, "challenge");
   assert.deepEqual([next(l0).do, next(l1).do, next(l2).do], ["evaluate", "challenge", "respond"]);
   for (const over of [{ cap: 0.5 }, { cap: -1 }, { costs: { evaluate: 0, challenge: 1, respond: 1 } }, { mode: "override" }, { mode: "other" }, { previous: run().selection }, { kk: [{ module: "F1", do: "drop", reason: "x" }] }, { kk: [{ module: "SM-01", do: "raise", reason: "x" }] }, { kk: Array(2).fill({ module: "SM-01", do: "drop", reason: "x" }) }]) refuses(() => startLoop(input(over)));
