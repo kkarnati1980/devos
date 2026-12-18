@@ -97,7 +97,10 @@ export function safeFile(path: string): string {
   return p === "" ? "?" : p;
 }
 
-const esc = (t: string): string => t.replace(/[\\|]/g, "\\$&");
+// Rule 1 and ADR-0011 §2 (escaped output): every ASCII punctuation mark in free text is backslash-escaped, so no
+// model's or KK's text is ever active Markdown or HTML in the file (a comment, an image, a link, an entity, emphasis).
+// CommonMark shows each escaped mark as itself, and `cells` reads every escape back, so the text survives unchanged.
+const esc = (t: string): string => t.replace(/[!-/:-@[-`{-~]/g, "\\$&");
 const row = (...cells: string[]): string => `| ${cells.join(" | ")} |`;
 const LEVEL = { lite: "Lite", full: "Full" } as const;
 const HEAD = "# Standard selection";

@@ -16,7 +16,7 @@ export interface Objection { module: string; verdict: "agree" | "add" | "drop" |
 /** Claude's answer to one objection. An `add` is declined only by `cannotArise`: why the risk cannot arise in this app. */
 export interface Answer { module: string; accept: boolean; reason: string; cannotArise?: string }
 /** What was disputed and what became of it: the final-call summary's rows. */
-export interface Dispute { round: number; module: string; verdict: Objection["verdict"]; codex: string; claude: string | null; outcome: "accepted" | "declined" | "tie_break" | "unanswered" }
+export interface Dispute { round: number; module: string; verdict: Objection["verdict"]; codex: string; requirements: string[]; claude: string | null; outcome: "accepted" | "declined" | "tie_break" | "unanswered" }
 /** The most one call of each kind can cost, in micro-dollars (from the caller's price map and token caps). */
 export interface CallCosts { evaluate: number; challenge: number; respond: number }
 
@@ -196,7 +196,7 @@ function settle(loop: Loop, answers: Map<string, Answer> | null): Loop {
     const a = answers?.get(o.module);
     const named = !!a?.cannotArise;
     const outcome: Dispute["outcome"] = a?.accept ? "accepted" : o.verdict === "add" && !named ? "tie_break" : a ? "declined" : "unanswered";
-    disputes.push({ round: loop.challenges, module: o.module, verdict: o.verdict, codex: o.reason, claude: a ? (named && !a.accept ? (a.cannotArise as string) : a.reason) : null, outcome });
+    disputes.push({ round: loop.challenges, module: o.module, verdict: o.verdict, codex: o.reason, requirements: [...o.requirement_ids], claude: a ? (named && !a.accept ? (a.cannotArise as string) : a.reason) : null, outcome });
     if (outcome !== "accepted" && outcome !== "tie_break") continue;
     const i = s.selected.findIndex((r) => r.module === o.module);
     if (o.verdict === "add") {
@@ -205,7 +205,13 @@ function settle(loop: Loop, answers: Map<string, Answer> | null): Loop {
     } else if (o.verdict === "drop") {
       s.selected.splice(i, 1);
       s.unselected.push({ module: o.module, by: "spec", reason: a?.reason ?? o.reason });
-    } else (s.selected[i] as SelectedRow).level = o.verdict === "raise_level" ? "full" : "lite";
+    } else {
+      // Rule 14: a level change carries its own justification. The row takes the objection's reason, and a raise puts
+      // the requirement ids that justify it first, so the row never keeps the reason or ids of its old level alone.
+      const r = s.selected[i] as SelectedRow;
+      const requirements = o.verdict === "raise_level" ? [...new Set([...o.requirement_ids, ...r.requirements])].slice(0, LIMITS.requirements) : r.requirements;
+      s.selected[i] = { ...r, level: o.verdict === "raise_level" ? "full" : "lite", requirements, reason: o.reason };
+    }
   }
   const ended = answers === null ? "budget" : loop.challenges >= MAX_CHALLENGES ? "rounds" : null;
   return { ...loop, selection: checkSelection(s), open: [], disputes, ended, phase: ended ? "done" : "challenge" };

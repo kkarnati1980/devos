@@ -46,6 +46,10 @@ test("AT-b1: each accepted verdict is applied; a declined add stays out only whe
   const out = run({}, { codex: once(all) });
   assert.deepEqual(row(out, "SM-15"), { module: "SM-15", level: "lite", by: "spec", requirements: ["FR-2"], reason: "Codex on SM-15." });
   assert.deepEqual([row(out, "SM-01").level, row(out, "SM-02").level], ["full", "lite"]);
+  // PR511-r1: a level change carries its own reason, and a raise the requirement ids that justify it, also in the dispute.
+  assert.deepEqual(row(out, "SM-01"), { module: "SM-01", level: "full", by: "spec", requirements: ["FR-2", "FR-1"], reason: "Codex on SM-01." });
+  assert.deepEqual(row(out, "SM-02"), { module: "SM-02", level: "lite", by: "spec", requirements: ["FR-1"], reason: "Codex on SM-02." });
+  assert.deepEqual(out.disputes.find((d) => d.module === "SM-01").requirements, ["FR-2"]);
   n = 0;
   const dropped = run({}, { codex: once([object("SM-01", "drop")]) });
   assert.deepEqual(dropped.selection.unselected.find((r) => r.module === "SM-01"), { module: "SM-01", by: "spec", reason: "Agreed." });
@@ -53,7 +57,7 @@ test("AT-b1: each accepted verdict is applied; a declined add stays out only whe
     n = 0;
     const tie = run({}, { codex: once([object("SM-15")]), answer: (o) => decline(o, why) });
     assert.equal(row(tie, "SM-15").level, "lite");
-    assert.deepEqual(tie.disputes, [{ round: 1, module: "SM-15", verdict: "add", codex: "Codex on SM-15.", claude: "No.", outcome: "tie_break" }]);
+    assert.deepEqual(tie.disputes, [{ round: 1, module: "SM-15", verdict: "add", codex: "Codex on SM-15.", requirements: ["FR-2"], claude: "No.", outcome: "tie_break" }]);
   }
   n = 0;
   const named = run({}, { codex: once([object("SM-15"), object("SM-01", "drop")]), answer: (o) => decline(o, "The app fetches nothing.") });
@@ -64,12 +68,14 @@ test("AT-b1: each accepted verdict is applied; a declined add stays out only whe
 });
 
 test("AT6 (core half): KK's add and drop re-run the selection and stand in the result, whatever either model says, and in every later run", () => {
-  const first = run();
-  const kk = [{ module: "SM-10", do: "add", level: "full", reason: "KK wants flags." }, { module: "SM-02", do: "drop", reason: "KK: not here." }, { module: "SM-C3", do: "add", level: "lite", reason: "KK wants a public URL." }];
-  const fight = { codex: () => [object("SM-10", "drop"), object("SM-02", "add"), object("SM-C3", "drop"), object("SM-C1", "add")] };
+  const claude = evaluation({ "SM-01": "lite", "SM-02": "full", "SM-13": "lite" });
+  const first = run({}, { claude });
+  assert.equal(row(first, "SM-13").level, "lite", "SM-13 is in before KK drops it");
+  const kk = [{ module: "SM-10", do: "add", level: "full", reason: "KK wants flags." }, { module: "SM-13", do: "drop", reason: "KK: not here." }, { module: "SM-C3", do: "add", level: "lite", reason: "KK wants a public URL." }];
+  const fight = { claude, codex: () => [object("SM-10", "drop"), object("SM-13", "add"), object("SM-C3", "drop"), object("SM-C1", "add")] };
   const stands = (out) => {
     assert.deepEqual([row(out, "SM-10").by, row(out, "SM-10").level, row(out, "SM-C3").by], ["kk", "full", "kk"]);
-    assert.equal(out.selection.unselected.find((r) => r.module === "SM-02").by, "kk");
+    assert.equal(out.selection.unselected.find((r) => r.module === "SM-13").by, "kk");
     assert.equal(row(out, "SM-C1"), undefined);
     assert.equal(out.challenges, 1, "an objection to what KK fixed is no objection");
   };
@@ -77,7 +83,7 @@ test("AT6 (core half): KK's add and drop re-run the selection and stand in the r
   stands(over);
   stands(run({ previous: over.selection, mode: "milestone" }, fight));
   // A newer word of KK's replaces his older one.
-  assert.equal(row(run({ previous: over.selection, mode: "override", kk: [{ module: "SM-10", do: "drop", reason: "KK: no." }] }), "SM-10"), undefined);
+  assert.equal(row(run({ previous: over.selection, mode: "override", kk: [{ module: "SM-10", do: "drop", reason: "KK: no." }] }, { claude }), "SM-10"), undefined);
 });
 
 test("AT-b2: an override keeps auto-added modules unless KK drops them; a milestone start may leave them out", () => {
