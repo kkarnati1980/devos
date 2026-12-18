@@ -23,10 +23,14 @@ fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify(a) + "\n");
 const out = (s) => { process.stdout.write(s + "\n"); process.exit(0); };
 const fmt = a[a.indexOf("--format") + 1] || "";
 const last = a[a.length - 1];
+// S4 decision 20: a lookup that prints a valid answer and then exits non-zero (key "gw:<net>", "list:<net>", "ports:<id>").
+const pf = (k, s) => { if ((sc.partialFail || []).includes(k)) { process.stdout.write(s + "\n"); process.exit(1); } };
 if (a[0] === "network" && a[1] === "ls") out(Object.keys(sc.networks).join("\n"));
 if (a[0] === "network" && a[1] === "inspect") {
   const n = sc.networks[last]; if (!n) process.exit(1);
   if (fmt.includes("bridge.name")) out(n.bridge || "");
+  if (fmt.includes("$id") && fmt.includes("IPv4Address")) pf("list:" + last, Object.entries(n.containers || {}).map(([id, c]) => id + "=" + c.ip + "/24").join(" "));
+  if (fmt.includes("Gateway")) pf("gw:" + last, n.gateway || "");
   if (fmt.includes("$id") && fmt.includes("IPv4Address")) out(Object.entries(n.containers || {}).map(([id, c]) => id + "=" + c.ip + "/24").join(" "));
   if (fmt.includes("$id")) out(Object.keys(n.containers || {}).join(" "));
   if (fmt.includes("Gateway")) out(n.gateway || "");
@@ -37,7 +41,7 @@ if (a[0] === "inspect" && fmt.includes("ExposedPorts") && sc.stallFrom !== undef
   const n = fs.readFileSync(process.env.FAKE_LOG, "utf8").split("\n").filter((l) => l.includes("ExposedPorts")).length - 1;
   if (n >= sc.stallFrom) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 8000);
 }
-if (a[0] === "inspect" && fmt.includes("ExposedPorts")) { const c = Object.values(sc.networks).flatMap((n) => Object.entries(n.containers || {})).find(([id]) => id === last); if (!c) process.exit(1); out((c[1].ports || []).join(" ")); }
+if (a[0] === "inspect" && fmt.includes("ExposedPorts")) { const c = Object.values(sc.networks).flatMap((n) => Object.entries(n.containers || {})).find(([id]) => id === last); if (!c) process.exit(1); pf("ports:" + last, (c[1].ports || []).join(" ")); out((c[1].ports || []).join(" ")); }
 if (a[0] === "inspect") { const c = Object.values(sc.networks).flatMap((n) => Object.entries(n.containers || {})).find(([id]) => id === last); if (!c) process.exit(1); out(c[1].limits); }
 if (a[0] === "ps") out(sc.labelImage || "");
 if (a[0] === "image" && a[1] === "inspect") process.exit(sc.imageMissing ? 1 : 0);
@@ -109,7 +113,7 @@ function run(name, scenario, { rules = "", noDocker = false, noTailscale = false
   fs.writeFileSync(path.join(dir, "log"), "");
   if (!noDocker) fs.writeFileSync(path.join(bin, "docker"), FAKE, { mode: 0o755 });
   const d0 = scenario.docker0 === undefined ? "172.17.0.1/16" : scenario.docker0;
-  fs.writeFileSync(path.join(bin, "ip"), `#!/usr/bin/env bash\ncase "$*" in\n  *tailscale0*) ${noTailscale ? "exit 1" : "echo '5: tailscale0    inet 100.101.102.103/32 scope global tailscale0'"} ;;\n  *docker0*) ${d0 ? `echo '3: docker0    inet ${d0} brd 172.17.255.255 scope global docker0'${scenario.docker0Two ? "; echo '3: docker0    inet 10.9.9.1/24 scope global secondary docker0'" : ""}${scenario.docker0FailsAfter ? "; exit 1" : ""}` : "exit 1"} ;;\nesac\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "ip"), `#!/usr/bin/env bash\ncase "$*" in\n  *tailscale0*) ${noTailscale ? "exit 1" : `echo '5: tailscale0    inet 100.101.102.103/32 scope global tailscale0'${scenario.tailscaleTwo ? "; echo '5: tailscale0    inet 100.64.9.9/32 scope global tailscale0'" : ""}${scenario.tailscaleFailsAfter ? "; exit 1" : ""}`} ;;\n  *docker0*) ${d0 ? `echo '3: docker0    inet ${d0} brd 172.17.255.255 scope global docker0'${scenario.docker0Two ? "; echo '3: docker0    inet 10.9.9.1/24 scope global secondary docker0'" : ""}${scenario.docker0FailsAfter ? "; exit 1" : ""}` : "exit 1"} ;;\nesac\n`, { mode: 0o755 });
   for (const t of ["timeout", "bash", "node", "sed", "head", "tr", "grep", "mktemp", "mkdir", "mv", "ln", "cat", "printf", "rm", "cp", "sort"]) {
     const found = spawnSync("bash", ["-c", `command -v ${t}`], { encoding: "utf8" }).stdout.trim();
     const real = t === "printf" ? "/usr/bin/printf" : fs.existsSync(`/bin/${t}`) ? `/bin/${t}` : found; // not a shell wrapper or builtin
@@ -223,6 +227,18 @@ test("no tailscale0 IPv4 makes AT10 incomplete (exit 3), not a pass", () => {
   const r = run("nots", base(), { noTailscale: true });
   assert.equal(r.code, 3, r.out);
   assert.match(r.out, /no tailscale0 IPv4/);
+  // Codex PR510-r3 / S4 decision 20: a lookup that prints a valid address and then exits non-zero, or prints two, is refused:
+  // the address is never a target (AT10 or AT12b), and the probe is incomplete, never a pass.
+  for (const key of ["tailscaleFailsAfter", "tailscaleTwo"]) {
+    const sc = base();
+    sc[key] = true;
+    const t = run("nots-" + key, sc);
+    assert.equal(t.code, 3, t.out);
+    assert.match(t.out, /no tailscale0 IPv4/);
+    const targets = [...t.calls.filter((c) => c.run).flatMap((c) => c.run.targets), ...t.calls.filter((c) => c.probe).flatMap((c) => c.probe.targets)];
+    assert.ok(targets.length > 0, t.out);
+    assert.ok(!targets.some((x) => x.startsWith("100.")), "a failed tailnet lookup gives no target");
+  }
 });
 
 test("AT11: no-new-privileges:false fails; the bare and :true forms pass", () => {
@@ -406,6 +422,16 @@ test("AT12b: a failed inspection of a probe network or container fails; the buil
   const r = run("b-inspfail", { ...sc, failInspectPorts: "dddddddddddd" });
   assert.equal(r.code, 1, r.out);
   assert.ok(r.out.includes("AT12b dddddddddddd on devos-p-devos-probe-s4-live: cannot read its exposed ports"), r.out);
+  // S4 decision 20: a gateway, container listing or port lookup that prints a valid answer and then exits non-zero is a
+  // failure line in AT10 and AT12b alike, never an address or a shorter target list.
+  const pfail = run("b-partial", { ...base(), partialFail: ["gw:devos-p-devos-probe-s4-live", "ports:dddddddddddd"] });
+  assert.equal(pfail.code, 1, pfail.out);
+  for (const l of ["AT10 devos-p-devos-probe-s4-live: no IPv4 gateway", "AT12b devos-p-devos-probe-s4-live: no IPv4 gateway",
+    "AT10 dddddddddddd on devos-p-devos-probe-s4-live: cannot read its exposed ports",
+    "AT12b dddddddddddd on devos-p-devos-probe-s4-live: cannot read its exposed ports"]) assert.ok(pfail.out.split("\n").includes(l), l + "\n" + pfail.out);
+  const pf2 = run("b-partial-list", { ...base(), partialFail: ["list:devos-p-devos-probe-s4-live"] });
+  assert.equal(pf2.code, 1, pf2.out);
+  for (const l of ["AT10 devos-p-devos-probe-s4-live: cannot list containers", "AT12b devos-p-devos-probe-s4-live: cannot list containers"]) assert.ok(pf2.out.split("\n").includes(l), l + "\n" + pf2.out);
   const tight = run("b-budget", base(), { env: { ISO_BUDGET_SECONDS: "4" } });
   assert.equal(tight.code, 1, tight.out);
   assert.ok(tight.out.includes("AT12b: out of time"), tight.out);
@@ -431,6 +457,20 @@ test("AT12b (S4 decisions 14-16): a failed fixture write, a deleted outside file
   assert.ok(st.out.includes("fail: "), st.out);
   assert.ok(Date.now() - t0 < 25_000);
   assert.equal(builds(st).length, 0);
+  // S4 decision 20 (Codex PR510-r3): the lookup rule is structural. `ip` runs only inside iface_ipv4, `timeout` only inside
+  // look, step and the AT10 probe run, docker only through look, step or that run; no lookup feeds a pipeline or a for-list.
+  const code = fs.readFileSync(CHECK, "utf8").split("\n").map((l) => l.replace(/^\s*#.*$/, "").replace(/\s#\s.*$/, ""));
+  const where = (re) => code.flatMap((l, i) => (re.test(l) ? [i] : []));
+  const fnBody = (name) => { const s = code.findIndex((l) => l.startsWith(name + "() {")); const e = code.findIndex((l, i) => i > s && l === "}"); return [s, e]; };
+  const inFn = (i, name) => { const [s, e] = fnBody(name); return i > s && i < e; };
+  const isRun = (i) => /out="\$\(timeout "\$RUN_S" docker run /.test(code[i]);
+  assert.deepEqual(where(/(^|[\s;(])ip\s/).filter((i) => !inFn(i, "iface_ipv4")), [], "ip only in iface_ipv4");
+  assert.deepEqual(where(/(^|[\s;(])timeout\s/).filter((i) => !inFn(i, "look") && !inFn(i, "step") && !isRun(i)), [], "timeout only in look, step and the AT10 run");
+  assert.deepEqual(where(/(^|[\s;(])docker\s/).filter((i) => !inFn(i, "step") && !isRun(i) && !/^\s*(if )?(look \w+ "\$EX" docker |command -v docker )/.test(code[i])), [], "docker only via look, step or the AT10 run");
+  assert.deepEqual(where(/\$\(\s*(look|step|iface_ipv4|d)\s/), [], "a lookup is never a command substitution");
+  assert.deepEqual(where(/^\s*(if )?(look|iface_ipv4)\s.*(?<!\|)\|(?!\|)/), [], "a lookup never feeds a pipeline");
+  assert.deepEqual(where(/for \w+ in \$\(/), [], "no for-list over a command's output");
+  assert.deepEqual(where(/\|\s*grep\b/), [], "build output is matched with here-strings, never printf | grep -q under pipefail");
   // r3 finding 3: a probe image that cannot be removed fails the check.
   const rm = run("b-rm", { ...base(), rmFails: true });
   assert.equal(rm.code, 1, rm.out);

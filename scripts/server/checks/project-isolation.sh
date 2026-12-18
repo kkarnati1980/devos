@@ -29,24 +29,48 @@ BUDGET_S="${ISO_BUDGET_SECONDS:-100}"  # the whole check must end inside the ser
 BRIDGE_ADDR="172.17.0.1/16"            # docker0 (S4 decision 6)
 PUBLIC_IP="1.1.1.1"                    # raw TCP 443 without DNS: proves the firewall, not the resolver, blocks egress
 command -v docker >/dev/null 2>&1 || { echo "skipped: docker not installed"; exit 3; }
-d() { timeout "$EX" docker "$@" 2>/dev/null; }
 IPV4='^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$'
+# Lookups (S4 decision 20, Codex PR510-r3). Every address or state this check reads from a command goes through `look`
+# (AT12b's docker calls go through `step`, whose status is checked the same way). `look` runs ONE command, never a
+# pipeline, and its output exists only if that command exited 0; parsing happens afterwards, in bash, on that output. So
+# a lookup that prints something and then fails gives nothing, whether or not the caller checks the status.
+look() { # look <var> <seconds> <cmd...>: <var> = the command's stdout if it exited 0; else "" and status 1
+  local -n _lk="$1"; local _lt="$2"; shift 2
+  _lk="$(timeout "$_lt" "$@" 2>/dev/null)" && return 0
+  _lk=""; return 1
+}
+iface_ipv4() { # iface_ipv4 <var> <iface>: <var> = the interface's only IPv4 address as a.b.c.d/nn; else "" and status 1
+  local -n _ia="$1"; local _raw _l _h _m _a="" _n=0 _re=' inet ([0-9.]+)/([0-9]+) '
+  _ia=""
+  look _raw 5 ip -4 -o addr show dev "$2" || return 1
+  while IFS= read -r _l; do
+    [[ "$_l" =~ $_re ]] || continue
+    _h="${BASH_REMATCH[1]}" _m="${BASH_REMATCH[2]}"; _n=$((_n + 1)); _a="$_h/$_m"
+    [[ "$_h" =~ $IPV4 && "$_m" =~ ^([0-9]|[12][0-9]|3[0-2])$ ]] || return 1
+  done <<<"$_raw"
+  (( _n == 1 )) || return 1
+  _ia="$_a"
+}
 fails=() checked=0 incomplete=()
+# The variables `look` and `iface_ipv4` assign by name (declared here so `set -u` and ShellCheck see them).
+nets="" b="" ids="" line="" pin="" ts="" gw="" nl="" pl="" bridge_addr=""
+# shellcheck disable=SC2034  # iid: only the image lookup's status is used
+iid=""
 fail() { fails+=("$1"); }
 
 # --- AT11: limits on every container attached to a devos-p<idx> bridge ------------------------------------------
-nets="$(d network ls --format '{{.Name}}')" || { echo "fail: cannot list docker networks"; exit 1; }
+look nets "$EX" docker network ls --format '{{.Name}}' || { echo "fail: cannot list docker networks"; exit 1; }
 declare -A bridge_of=()
 while read -r n; do
   [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || continue
-  b="$(d network inspect --format '{{index .Options "com.docker.network.bridge.name"}}' "$n")" || { fail "AT11 network $n: cannot inspect"; continue; }
+  look b "$EX" docker network inspect --format '{{index .Options "com.docker.network.bridge.name"}}' "$n" || { fail "AT11 network $n: cannot inspect"; continue; }
   [[ "$b" =~ ^devos-p(0|[1-9][0-9]{0,3})$ ]] && bridge_of[$n]="$b"
 done <<<"$nets"
 for n in "${!bridge_of[@]}"; do
-  ids="$(d network inspect --format '{{range $id, $c := .Containers}}{{$id}} {{end}}' "$n")" || { fail "AT11 network $n: cannot list containers"; continue; }
+  look ids "$EX" docker network inspect --format '{{range $id, $c := .Containers}}{{$id}} {{end}}' "$n" || { fail "AT11 network $n: cannot list containers"; continue; }
   for id in $ids; do
     [[ "$id" =~ ^[0-9a-f]{12,64}$ ]] || continue
-    line="$(d inspect --format '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.PidsLimit}} {{json .HostConfig.SecurityOpt}}' "$id")" || { fail "AT11 ${id:0:12} on $n: cannot inspect"; continue; }
+    look line "$EX" docker inspect --format '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.PidsLimit}} {{json .HostConfig.SecurityOpt}}' "$id" || { fail "AT11 ${id:0:12} on $n: cannot inspect"; continue; }
     read -r cpu mem pids sec <<<"$line"
     checked=$((checked + 1))
     [[ "$cpu" =~ ^[1-9][0-9]*$ && "$mem" =~ ^[1-9][0-9]*$ && "$pids" =~ ^[1-9][0-9]*$ ]] || fail "AT11 ${id:0:12} on $n: missing cpu/memory/pids limit"
@@ -63,12 +87,12 @@ at10="skipped"
 # a project service can set any label). The deploy writes "name@sha256:<digest>" to $DIR/isolation/probe-image; it must
 # also be on this host (nothing is pulled).
 img=""
-pin="$(head -c 300 "$DIR/isolation/probe-image" 2>/dev/null | head -n1 | tr -d '[:space:]')"
+look pin 5 head -c 300 "$DIR/isolation/probe-image"
+pin="${pin%%$'\n'*}"; pin="${pin//[[:space:]]/}"
 if [[ "$pin" =~ ^[a-z0-9][a-z0-9._/:-]{0,150}@sha256:[0-9a-f]{64}$ ]]; then
-  if d image inspect --format '{{.Id}}' "$pin" >/dev/null; then img="$pin"; else fail "AT10/AT12b: the pinned probe image is not on this host"; fi
+  if look iid "$EX" docker image inspect --format '{{.Id}}' "$pin"; then img="$pin"; else fail "AT10/AT12b: the pinned probe image is not on this host"; fi
 fi
-ts="$(timeout 5 ip -4 -o addr show dev tailscale0 2>/dev/null | sed -n 's/.* inet \([0-9.]*\)\/.*/\1/p' | head -n1)"
-[[ "$ts" =~ $IPV4 ]] || ts=""
+iface_ipv4 ts tailscale0 && ts="${ts%/*}"  # a failed, empty or ambiguous lookup leaves ts "" (incomplete, exit 3)
 if (( ${#probe_nets[@]} )); then
   [[ -n "$img" || ${#fails[@]} -gt 0 ]] || fail "AT10: no pinned probe image (isolation/probe-image)"
   # The probe program: fixed text on stdin; its arguments are validated ip:port pairs and the fixed egress URL.
@@ -80,8 +104,7 @@ let e="blocked";try{const r=await fetch(url,{signal:AbortSignal.timeout(5000)});
   for n in "${probe_nets[@]}"; do
     [[ -n "$img" ]] || break
     env="${n##*-}"
-    gw="$(d network inspect --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}' "$n")"
-    [[ "$gw" =~ $IPV4 ]] || { fail "AT10 $n: no IPv4 gateway"; continue; }
+    look gw "$EX" docker network inspect --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}' "$n" && [[ "$gw" =~ $IPV4 ]] || { fail "AT10 $n: no IPv4 gateway"; continue; }
     targets=()
     for p in $ADMIN_PORTS; do targets+=("$gw:$p"); done
     targets+=("169.254.169.254:80")
@@ -91,11 +114,17 @@ let e="blocked";try{const r=await fetch(url,{signal:AbortSignal.timeout(5000)});
       [[ "$o" == "$n" ]] && continue
       # Codex PR180-r1: every container of the other env (at most 20) on every TCP port it exposes, so the database
       # endpoint is probed whatever its image and port; a container exposing nothing adds no target.
-      for pair in $(d network inspect --format '{{range $id, $c := .Containers}}{{$id}}={{$c.IPv4Address}} {{end}}' "$o" | tr ' ' '\n' | head -n 20); do
+      # A failed listing or port lookup is a failure line, never a shorter target list (S4 decision 20).
+      look nl "$EX" docker network inspect --format '{{range $id, $c := .Containers}}{{$id}}={{$c.IPv4Address}} {{end}}' "$o" || { fail "AT10 $o: cannot list containers"; continue; }
+      read -ra pairs <<<"$nl"
+      for pair in "${pairs[@]:0:20}"; do
         cid="${pair%%=*}" ip="${pair#*=}"; ip="${ip%%/*}"
         [[ "$cid" =~ ^[0-9a-f]{12,64}$ && "$ip" =~ $IPV4 ]] || continue
-        for port in $(d inspect --format '{{range $p, $_ := .Config.ExposedPorts}}{{$p}} {{end}}' "$cid" | tr ' ' '\n' | sed -n 's#^\([0-9]\{1,5\}\)/tcp$#\1#p' | head -n 10); do
-          targets+=("$ip:$port"); dbn=$((dbn + 1))
+        look pl "$EX" docker inspect --format '{{range $p, $_ := .Config.ExposedPorts}}{{$p}} {{end}}' "$cid" || { fail "AT10 ${cid:0:12} on $o: cannot read its exposed ports"; continue; }
+        read -ra pp <<<"$pl"; np=0
+        for p in "${pp[@]}"; do
+          [[ "$p" =~ ^([0-9]{1,5})/tcp$ ]] && (( np < 10 )) || continue
+          targets+=("$ip:${BASH_REMATCH[1]}"); dbn=$((dbn + 1)); np=$((np + 1))
         done
       done
     done
@@ -155,25 +184,24 @@ for n in "${probe_nets[@]}"; do
   step "$EX" network inspect --format '{{range $id, $c := .Containers}}{{$id}}={{$c.IPv4Address}} {{end}}' "$n"
   (( sx == 98 )) && break
   (( sx == 0 )) || { fail "AT12b $n: cannot list containers"; continue; }
-  nl="$sout"
-  for pair in $(printf '%s\n' "$nl" | tr ' ' '\n' | head -n 20); do
+  read -ra pairs <<<"$sout"
+  for pair in "${pairs[@]:0:20}"; do
     (( oot )) && break
     cid="${pair%%=*}" ip="${pair#*=}"; ip="${ip%%/*}"
     [[ "$cid" =~ ^[0-9a-f]{12,64}$ && "$ip" =~ $IPV4 ]] || continue
     step "$EX" inspect --format '{{range $p, $_ := .Config.ExposedPorts}}{{$p}} {{end}}' "$cid"
     (( sx == 98 )) && break
     (( sx == 0 )) || { fail "AT12b ${cid:0:12} on $n: cannot read its exposed ports"; continue; }
-    for port in $(printf '%s\n' "$sout" | tr ' ' '\n' | sed -n 's#^\([0-9]\{1,5\}\)/tcp$#\1#p' | head -n 10); do
-      b_eps+=("$ip:$port")
+    read -ra pp <<<"$sout"; np=0
+    for p in "${pp[@]}"; do
+      [[ "$p" =~ ^([0-9]{1,5})/tcp$ ]] && (( np < 10 )) || continue
+      b_eps+=("$ip:${BASH_REMATCH[1]}"); np=$((np + 1))
     done
   done
 done
 (( ${#probe_nets[@]} == 0 || ${#b_eps[@]} > 0 || oot )) || incomplete+=("build probe: no exposed TCP port on a probe network to try")
-# docker0 must be readable with a clean exit and carry exactly one IPv4 address (S4 decision 5; Codex PR510-r1).
-bridge_out="$(timeout 5 ip -4 -o addr show dev docker0 2>/dev/null)"; bridge_rc=$?
-bridge_all="$(printf '%s\n' "$bridge_out" | sed -n 's/.* inet \([0-9.]*\/[0-9]*\) .*/\1/p')"
-bridge_addr=""
-(( bridge_rc == 0 )) && [[ -n "$bridge_all" && "$bridge_all" != *$'\n'* ]] && bridge_addr="$bridge_all"
+# docker0 must be readable with a clean exit and carry exactly one IPv4 address (S4 decision 5; Codex PR510-r1; `iface_ipv4`).
+iface_ipv4 bridge_addr docker0
 bprobe="skipped"
 if [[ "$bridge_addr" != "$BRIDGE_ADDR" ]]; then
   fail "AT12b: docker0 is ${bridge_addr:-unreadable}, not $BRIDGE_ADDR (the build bridge rules assume it)"
@@ -243,6 +271,9 @@ let e="blocked";try{const r=await fetch(url,{signal:AbortSignal.timeout(5000)});
         fail "AT12b: the build of the probe context did not finish"
       fi
     fi
+    # Build output is never matched through `printf | grep -q` (under pipefail an early grep exit can fail the pipeline and
+    # hide a leak marker): fixed markers are bash pattern matches, the refusal and fault wording a grep on a here-string whose
+    # error status (2) never counts as "no fault" (S4 decision 20).
     # Containment: refuse, or do not read the outside file. A control build (copies of the same outside files, no symlink)
     # must show the marker first: otherwise "no marker" could mean a broken fixture or a Docker fault, not containment. The
     # symlink build may end 0 (built, nothing leaked) or 1 (refused); any other status is a fault, never "contained".
@@ -261,7 +292,7 @@ let e="blocked";try{const r=await fetch(url,{signal:AbortSignal.timeout(5000)});
       must "copy the outside $kind to its control" cp "$src" "$ctl" || continue
       bbuild "$bdir/ctl-$kind"
       (( bx == 98 )) && break
-      if (( bx != 0 )) || ! printf '%s\n' "$bout" | grep -q "$mk"; then
+      if (( bx != 0 )) || [[ "$bout" != *"$mk"* ]]; then
         fail "AT12b: the $kind containment control did not run as expected (status $bx)"; continue
       fi
       [[ -r "$link" ]] || { fail "AT12b: the $kind symlink fixture points at nothing (its outside file is gone)"; continue; }
@@ -269,10 +300,10 @@ let e="blocked";try{const r=await fetch(url,{signal:AbortSignal.timeout(5000)});
       (( bx == 98 )) && break
       refused=0
       rx="$REFUSAL"; [[ "$kind" == dockerfile ]] && rx="$REFUSAL|$REFUSAL_DF"
-      if (( bx == 1 )) && printf '%s\n' "$bout" | grep -Eqi "$rx" && ! printf '%s\n' "$bout" | grep -Eqi "$INFRA"; then refused=1; fi
-      if printf '%s\n' "$bout" | grep -q "$mk"; then fail "AT12b: $msg"
+      if (( bx == 1 )) && grep -Eqi -- "$rx" <<<"$bout"; then grep -Eqi -- "$INFRA" <<<"$bout"; (( $? == 1 )) && refused=1; fi  # 1 = surely no fault word; 2 (grep error) is no refusal
+      if [[ "$bout" == *"$mk"* ]]; then fail "AT12b: $msg"
       elif (( refused )); then :
-      elif [[ "$kind" == file ]] && (( bx == 0 )) && printf '%s\n' "$bout" | grep -q "EVALUATED"; then :
+      elif [[ "$kind" == file ]] && (( bx == 0 )) && [[ "$bout" == *EVALUATED* ]]; then :
       else fail "AT12b: the $kind symlink build was neither refused nor shown to stay inside its context (status $bx)"; fi
     done
     # Cleanup goes through `step` too, with no reserve, and its status is checked: a leaked probe image is a failure.
