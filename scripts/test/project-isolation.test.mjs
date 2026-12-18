@@ -487,6 +487,10 @@ test("AT12b (S4 decisions 14-16): a failed fixture write, a deleted outside file
   // PR512-r4-2 (S4 decision 21): the one place that calls `timeout` gives it a kill-after.
   assert.deepEqual(where(/(^|[\s;(])timeout\s/).map((i) => code[i].trim()), ['TMO() { timeout -k 2 "$@"; }'], "timeout only inside TMO, with -k");
   assert.deepEqual(where(/(^|[\s;(])docker\s/).filter((i) => !inFn(i, "step") && !isRun(i) && !/^\s*(if )?(look \w+ "\$EX" docker |command -v docker )/.test(code[i])), [], "docker only via look, step or the AT10 run");
+  // PR512-r5 (S4 decision 22): nothing is ever pulled. The one `docker run` carries --pull=never and the one `docker build` carries --pull=false.
+  assert.deepEqual(where(/docker run /).filter((i) => !/docker run --pull=never /.test(code[i])), [], "every docker run carries --pull=never");
+  assert.ok(where(/docker run /).length >= 1, "the AT10 run exists");
+  assert.deepEqual(where(/step "\$BUILD_S" build /).filter((i) => !/ --pull=false /.test(code[i])), [], "every docker build carries --pull=false");
   assert.deepEqual(where(/\$\(\s*(look|step|iface_ipv4|d)\s/), [], "a lookup is never a command substitution");
   assert.deepEqual(where(/^\s*(if )?(look|iface_ipv4)\s.*(?<!\|)\|(?!\|)/), [], "a lookup never feeds a pipeline");
   assert.deepEqual(where(/for \w+ in \$\(/), [], "no for-list over a command's output");

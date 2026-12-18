@@ -148,7 +148,7 @@ let e="blocked";try{const r=await fetch(url,{signal:AbortSignal.timeout(5000)});
     grep -q -- "--comment \"${PROBE_SLUG}/${env} egress\"" "$DIR/isolation/installed.rules" 2>/dev/null && declared=true
     [[ "$declared" == true ]] || targets+=("$PUBLIC_IP:443")
     rt=$RUN_S; (( BUDGET_S - SECONDS < rt )) && rt=$((BUDGET_S - SECONDS)); (( rt >= 1 )) || rt=1  # the same deadline (a probe cut short gives no result, so it is not a pass)
-    out="$(TMO "$rt" docker run --rm -i --network "$n" --cap-drop ALL --security-opt no-new-privileges:true --read-only \
+    out="$(TMO "$rt" docker run --pull=never --rm -i --network "$n" --cap-drop ALL --security-opt no-new-privileges:true --read-only \
       --user 65534:65534 --cpus 0.25 --memory 128m --pids-limit 32 --entrypoint node "$img" - "$EGRESS_URL" "${targets[@]}" <<<"$PROG" 2>/dev/null)" \
       || { fail "AT10 $n: the probe container did not run"; continue; }
     for x in "${targets[@]}"; do
