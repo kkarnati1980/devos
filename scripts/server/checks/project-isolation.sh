@@ -35,7 +35,11 @@ IPV4='^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-
 # pipeline, and its output exists only if that command exited 0; parsing happens afterwards, in bash, on that output. So
 # a lookup that prints something and then fails gives nothing, whether or not the caller checks the status.
 look() { # look <var> <seconds> <cmd...>: <var> = the command's stdout if it exited 0; else "" and status 1
-  local -n _lk="$1"; local _lt="$2"; shift 2
+  local -n _lk="$1"; local _lt="$2" _left=$((BUDGET_S - SECONDS)); shift 2
+  # One deadline for the whole check (Codex PR510-r3 review, S4-c1 decision 6): a lookup never runs past what is left of
+  # BUDGET_S; with no time left it fails, and a failed lookup is never a pass.
+  (( _left < _lt )) && _lt=$_left
+  if (( _lt < 1 )); then _lk=""; return 1; fi
   _lk="$(timeout "$_lt" "$@" 2>/dev/null)" && return 0
   _lk=""; return 1
 }
@@ -132,7 +136,8 @@ let e="blocked";try{const r=await fetch(url,{signal:AbortSignal.timeout(5000)});
     declared=false
     grep -q -- "--comment \"${PROBE_SLUG}/${env} egress\"" "$DIR/isolation/installed.rules" 2>/dev/null && declared=true
     [[ "$declared" == true ]] || targets+=("$PUBLIC_IP:443")
-    out="$(timeout "$RUN_S" docker run --rm -i --network "$n" --cap-drop ALL --security-opt no-new-privileges:true --read-only \
+    rt=$RUN_S; (( BUDGET_S - SECONDS < rt )) && rt=$((BUDGET_S - SECONDS)); (( rt >= 1 )) || rt=1  # the same deadline (a probe cut short gives no result, so it is not a pass)
+    out="$(timeout "$rt" docker run --rm -i --network "$n" --cap-drop ALL --security-opt no-new-privileges:true --read-only \
       --user 65534:65534 --cpus 0.25 --memory 128m --pids-limit 32 --entrypoint node "$img" - "$EGRESS_URL" "${targets[@]}" <<<"$PROG" 2>/dev/null)" \
       || { fail "AT10 $n: the probe container did not run"; continue; }
     for x in "${targets[@]}"; do

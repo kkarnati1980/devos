@@ -457,13 +457,20 @@ test("AT12b (S4 decisions 14-16): a failed fixture write, a deleted outside file
   assert.ok(st.out.includes("fail: "), st.out);
   assert.ok(Date.now() - t0 < 25_000);
   assert.equal(builds(st).length, 0);
+  // PR510-r3 review (time budget outside AT12b): AT10's port inspections stall from the first call; the one deadline cuts
+  // the lookups short, the check still ends by itself with its summary, and nothing reads as a pass.
+  const t1 = Date.now();
+  const s10 = run("b-stall-at10", { ...base(), stallFrom: 0 }, { env: { ISO_BUDGET_SECONDS: "6" } });
+  assert.notEqual(s10.code, 0, s10.out);
+  assert.ok(/fail: |incomplete/.test(s10.out), s10.out);
+  assert.ok(Date.now() - t1 < 40_000);
   // S4 decision 20 (Codex PR510-r3): the lookup rule is structural. `ip` runs only inside iface_ipv4, `timeout` only inside
   // look, step and the AT10 probe run, docker only through look, step or that run; no lookup feeds a pipeline or a for-list.
   const code = fs.readFileSync(CHECK, "utf8").split("\n").map((l) => l.replace(/^\s*#.*$/, "").replace(/\s#\s.*$/, ""));
   const where = (re) => code.flatMap((l, i) => (re.test(l) ? [i] : []));
   const fnBody = (name) => { const s = code.findIndex((l) => l.startsWith(name + "() {")); const e = code.findIndex((l, i) => i > s && l === "}"); return [s, e]; };
   const inFn = (i, name) => { const [s, e] = fnBody(name); return i > s && i < e; };
-  const isRun = (i) => /out="\$\(timeout "\$RUN_S" docker run /.test(code[i]);
+  const isRun = (i) => /out="\$\(timeout "\$rt" docker run /.test(code[i]);
   assert.deepEqual(where(/(^|[\s;(])ip\s/).filter((i) => !inFn(i, "iface_ipv4")), [], "ip only in iface_ipv4");
   assert.deepEqual(where(/(^|[\s;(])timeout\s/).filter((i) => !inFn(i, "look") && !inFn(i, "step") && !isRun(i)), [], "timeout only in look, step and the AT10 run");
   assert.deepEqual(where(/(^|[\s;(])docker\s/).filter((i) => !inFn(i, "step") && !isRun(i) && !/^\s*(if )?(look \w+ "\$EX" docker |command -v docker )/.test(code[i])), [], "docker only via look, step or the AT10 run");
