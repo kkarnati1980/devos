@@ -253,6 +253,13 @@ test("AT12b pass: two builds and two controls plus the symlink builds, from the 
   assert.equal(pr.url, "https://api.github.com/zen");
   assert.deepEqual(pr.targets, ["172.17.0.1:22", "172.17.0.1:8000", "172.17.0.1:6001", "172.17.0.1:6002", "172.17.0.1:3001", "172.17.0.1:3000", "169.254.169.254:80", "10.208.8.1:443", "10.208.7.1:443", "10.208.8.2:3306", "10.208.8.2:33060", "10.208.8.3:3000", "10.208.7.2:5432", "100.101.102.103:443"]);
   assert.ok(r.calls.some((c) => Array.isArray(c) && c[0] === "image" && c[1] === "rm"), "the throwaway image is removed");
+  // PR507-r4: every build has its own tag and every built tag is removed (no dangling image from a moved tag).
+  const tags = builds(r).map((b) => b.flags[b.flags.indexOf("-t") + 1]);
+  assert.equal(new Set(tags).size, tags.length, "one tag per build");
+  const removed = r.calls.filter((c) => Array.isArray(c) && c[0] === "image" && c[1] === "rm").map((c) => c[c.length - 1]);
+  // the refused symlink-Dockerfile build (exit 1) creates no image, so it has nothing to remove
+  const kept = builds(r).filter((b) => b.ctx !== "sym-dockerfile").map((b) => b.flags[b.flags.indexOf("-t") + 1]);
+  assert.deepEqual([...removed].sort(), [...kept].sort(), "every built tag is removed");
 });
 
 test("AT12b fail: a target that connects or is refused, a public GET that is not 200, a target missing from the log", () => {
@@ -395,5 +402,5 @@ test("AT12b (S4 decisions 14-16): a failed fixture write, a deleted outside file
   // r3 finding 3: a probe image that cannot be removed fails the check.
   const rm = run("b-rm", { ...base(), rmFails: true });
   assert.equal(rm.code, 1, rm.out);
-  assert.ok(rm.out.includes("AT12b: the throwaway image was not removed"), rm.out);
+  assert.ok(rm.out.includes("was not removed"), rm.out);
 });

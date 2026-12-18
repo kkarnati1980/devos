@@ -193,7 +193,13 @@ else
     if [[ -n "$ts" ]]; then btargets+=("$ts:443"); else incomplete+=("build probe: no tailscale0 IPv4"); fi
     # bx is the build's exit status: 0 built, 1 docker failed the build, 124 the timeout, 98 no time left, anything else an
     # infrastructure fault. Each build gets at most BUILD_S and never more than what is left of BUDGET_S (see `step`).
-    bbuild() { built=1; STEP_ERR=1; step "$BUILD_S" build --no-cache --pull=false --progress=plain -t "$btag" "$1"; STEP_ERR=0; bx=$sx; bout="$sout"; }
+    # Every build has its own tag, so no build can leave an untagged image behind by moving a shared tag (Codex review of PR507-r4);
+    # the tag of each build that finished is kept in btags and removed at the end.
+    btags=(); nb=0
+    bbuild() {
+      built=1; nb=$((nb + 1)); STEP_ERR=1; step "$BUILD_S" build --no-cache --pull=false --progress=plain -t "$btag-$nb" "$1"; STEP_ERR=0
+      bx=$sx; bout="$sout"; (( bx == 0 )) && btags+=("$btag-$nb"); return 0
+    }
     # The fixtures. The outside files hold text that only appears in a build's output if the build read them; each is
     # read back after writing, and the controls are copies of those same files (Codex PR507-r3).
     fx=1
@@ -261,8 +267,13 @@ let e="blocked";try{const r=await fetch(url,{signal:AbortSignal.timeout(5000)});
     done
     # Cleanup goes through `step` too, with no reserve, and its status is checked: a leaked probe image is a failure.
     if (( built )); then
-      RES=0; step "$EX" image rm -f "$btag"; RES=5
-      if (( sx == 0 )); then bprobe="ran"; else fail "AT12b: the throwaway image was not removed (status $sx)"; fi
+      rmok=1; RES=0
+      for t in "${btags[@]}"; do
+        step "$EX" image rm -f "$t"
+        (( sx == 0 )) || { fail "AT12b: the throwaway image $t was not removed (status $sx)"; rmok=0; }
+      done
+      RES=5
+      (( rmok )) && bprobe="ran"
     fi
   fi
 fi
