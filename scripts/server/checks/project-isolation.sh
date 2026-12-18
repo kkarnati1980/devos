@@ -29,6 +29,17 @@ BUDGET_S="${ISO_BUDGET_SECONDS:-100}"  # the whole check must end inside the ser
 BRIDGE_ADDR="172.17.0.1/16"            # docker0 (S4 decision 6)
 PUBLIC_IP="1.1.1.1"                    # raw TCP 443 without DNS: proves the firewall, not the resolver, blocks egress
 command -v docker >/dev/null 2>&1 || { echo "skipped: docker not installed"; exit 3; }
+# One daemon (Codex PR512-r4-1, S4 decision 21; the same rule as install-sandboxd.sh): the docker0 address read here and
+# the build probe run on the host's own daemon, never on a caller-chosen one. Every inherited DOCKER_*, BUILDX_* and
+# BUILDKIT_* variable is dropped (a DOCKER_CONTEXT or BUILDX_BUILDER would send `docker build` elsewhere), then the
+# endpoint is pinned.
+_ENVS="$(compgen -e)" || { echo "fail: cannot read the environment"; exit 1; }
+for _v in $_ENVS; do case "$_v" in DOCKER_*|BUILDX_*|BUILDKIT_*) unset "$_v" ;; esac; done
+export DOCKER_HOST="unix:///var/run/docker.sock"
+# Every time limit kills after a grace (Codex PR512-r4-2, S4 decision 21): `timeout` alone sends SIGTERM once and waits
+# for the command for ever if it ignores it. `step` keeps the grace inside its RES reserve; `look` and the AT10 run may
+# overshoot BUDGET_S by about 2 s, still inside the agent's limit (BUDGET_S is 100 of 120 s).
+TMO() { timeout -k 2 "$@"; }
 IPV4='^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$'
 # Lookups (S4 decision 20, Codex PR510-r3). Every address or state this check reads from a command goes through `look`
 # (AT12b's docker calls go through `step`, whose status is checked the same way). `look` runs ONE command, never a
@@ -40,7 +51,7 @@ look() { # look <var> <seconds> <cmd...>: <var> = the command's stdout if it exi
   # BUDGET_S; with no time left it fails, and a failed lookup is never a pass.
   (( _left < _lt )) && _lt=$_left
   if (( _lt < 1 )); then _lk=""; return 1; fi
-  _lk="$(timeout "$_lt" "$@" 2>/dev/null)" && return 0
+  _lk="$(TMO "$_lt" "$@" 2>/dev/null)" && return 0
   _lk=""; return 1
 }
 iface_ipv4() { # iface_ipv4 <var> <iface>: <var> = the interface's only IPv4 address as a.b.c.d/nn; else "" and status 1
@@ -137,7 +148,7 @@ let e="blocked";try{const r=await fetch(url,{signal:AbortSignal.timeout(5000)});
     grep -q -- "--comment \"${PROBE_SLUG}/${env} egress\"" "$DIR/isolation/installed.rules" 2>/dev/null && declared=true
     [[ "$declared" == true ]] || targets+=("$PUBLIC_IP:443")
     rt=$RUN_S; (( BUDGET_S - SECONDS < rt )) && rt=$((BUDGET_S - SECONDS)); (( rt >= 1 )) || rt=1  # the same deadline (a probe cut short gives no result, so it is not a pass)
-    out="$(timeout "$rt" docker run --rm -i --network "$n" --cap-drop ALL --security-opt no-new-privileges:true --read-only \
+    out="$(TMO "$rt" docker run --rm -i --network "$n" --cap-drop ALL --security-opt no-new-privileges:true --read-only \
       --user 65534:65534 --cpus 0.25 --memory 128m --pids-limit 32 --entrypoint node "$img" - "$EGRESS_URL" "${targets[@]}" <<<"$PROG" 2>/dev/null)" \
       || { fail "AT10 $n: the probe container did not run"; continue; }
     for x in "${targets[@]}"; do
@@ -168,7 +179,7 @@ step() { # step <max-seconds> <docker args...>: sets sx (exit status, 98 = no ti
     return 0
   fi
   sx=0
-  if (( STEP_ERR )); then sout="$(timeout "$t" docker "$@" 2>&1)" || sx=$?; else sout="$(timeout "$t" docker "$@" 2>/dev/null)" || sx=$?; fi
+  if (( STEP_ERR )); then sout="$(TMO "$t" docker "$@" 2>&1)" || sx=$?; else sout="$(TMO "$t" docker "$@" 2>/dev/null)" || sx=$?; fi
   (( sx != 98 )) || sx=97  # a real docker exit of 98 must never read as the out-of-time sentinel (Codex PR510-r2)
   return 0
 }
@@ -229,7 +240,7 @@ else
     for g in "${b_gws[@]}"; do btargets+=("$g:443"); done
     btargets+=("${b_eps[@]}")
     if [[ -n "$ts" ]]; then btargets+=("$ts:443"); else incomplete+=("build probe: no tailscale0 IPv4"); fi
-    # bx is the build's exit status: 0 built, 1 docker failed the build, 124 the timeout, 98 no time left, anything else an
+    # bx is the build's exit status: 0 built, 1 docker failed the build, 124 the timeout, 137 killed after the grace (TMO -k), 98 no time left, anything else an
     # infrastructure fault. Each build gets at most BUILD_S and never more than what is left of BUDGET_S (see `step`).
     # Every build has its own tag, so no build can leave an untagged image behind by moving a shared tag (Codex review of PR507-r4);
     # the tag of each build that finished is kept in btags and removed at the end.

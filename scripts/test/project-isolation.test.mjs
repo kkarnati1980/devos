@@ -20,6 +20,7 @@ const fs = require("fs");
 const sc = JSON.parse(fs.readFileSync(process.env.FAKE_SCENARIO, "utf8"));
 const a = process.argv.slice(2);
 fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify(a) + "\n");
+if (sc.recordEnv) fs.appendFileSync(process.env.FAKE_LOG + ".env", JSON.stringify([process.env.DOCKER_HOST, process.env.DOCKER_CONTEXT, process.env.BUILDX_BUILDER, process.env.BUILDKIT_HOST, process.env.DOCKER_CONFIG]) + "\n");
 const out = (s) => { process.stdout.write(s + "\n"); process.exit(0); };
 const fmt = a[a.indexOf("--format") + 1] || "";
 const last = a[a.length - 1];
@@ -39,6 +40,7 @@ if (a[0] === "network" && a[1] === "inspect") {
 if (a[0] === "inspect" && fmt.includes("ExposedPorts") && sc.failInspectPorts === last) process.exit(1);
 if (a[0] === "inspect" && fmt.includes("ExposedPorts") && sc.stallFrom !== undefined) {
   const n = fs.readFileSync(process.env.FAKE_LOG, "utf8").split("\n").filter((l) => l.includes("ExposedPorts")).length - 1;
+  if (n >= sc.stallFrom && sc.ignoreTerm) { process.on("SIGTERM", () => {}); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40000); }  // PR512-r4: ignores SIGTERM, only SIGKILL ends it
   if (n >= sc.stallFrom) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 8000);
 }
 if (a[0] === "inspect" && fmt.includes("ExposedPorts")) { const c = Object.values(sc.networks).flatMap((n) => Object.entries(n.containers || {})).find(([id]) => id === last); if (!c) process.exit(1); pf("ports:" + last, (c[1].ports || []).join(" ")); out((c[1].ports || []).join(" ")); }
@@ -479,9 +481,11 @@ test("AT12b (S4 decisions 14-16): a failed fixture write, a deleted outside file
   const where = (re) => code.flatMap((l, i) => (re.test(l) ? [i] : []));
   const fnBody = (name) => { const s = code.findIndex((l) => l.startsWith(name + "() {")); const e = code.findIndex((l, i) => i > s && l === "}"); return [s, e]; };
   const inFn = (i, name) => { const [s, e] = fnBody(name); return i > s && i < e; };
-  const isRun = (i) => /out="\$\(timeout "\$rt" docker run /.test(code[i]);
+  const isRun = (i) => /out="\$\(TMO "\$rt" docker run /.test(code[i]);
   assert.deepEqual(where(/(^|[\s;(])ip\s/).filter((i) => !inFn(i, "iface_ipv4")), [], "ip only in iface_ipv4");
-  assert.deepEqual(where(/(^|[\s;(])timeout\s/).filter((i) => !inFn(i, "look") && !inFn(i, "step") && !isRun(i)), [], "timeout only in look, step and the AT10 run");
+  assert.deepEqual(where(/(^|[\s;(])TMO\s/).filter((i) => !inFn(i, "look") && !inFn(i, "step") && !isRun(i)), [], "TMO only in look, step and the AT10 run");
+  // PR512-r4-2 (S4 decision 21): the one place that calls `timeout` gives it a kill-after.
+  assert.deepEqual(where(/(^|[\s;(])timeout\s/).map((i) => code[i].trim()), ['TMO() { timeout -k 2 "$@"; }'], "timeout only inside TMO, with -k");
   assert.deepEqual(where(/(^|[\s;(])docker\s/).filter((i) => !inFn(i, "step") && !isRun(i) && !/^\s*(if )?(look \w+ "\$EX" docker |command -v docker )/.test(code[i])), [], "docker only via look, step or the AT10 run");
   assert.deepEqual(where(/\$\(\s*(look|step|iface_ipv4|d)\s/), [], "a lookup is never a command substitution");
   assert.deepEqual(where(/^\s*(if )?(look|iface_ipv4)\s.*(?<!\|)\|(?!\|)/), [], "a lookup never feeds a pipeline");
@@ -491,4 +495,19 @@ test("AT12b (S4 decisions 14-16): a failed fixture write, a deleted outside file
   const rm = run("b-rm", { ...base(), rmFails: true });
   assert.equal(rm.code, 1, rm.out);
   assert.ok(rm.out.includes("was not removed"), rm.out);
+});
+
+test("AT10/AT12b (S4 decision 21, PR512-r4): the check pins the host daemon and ignores the caller's Docker and Buildx settings; a command that ignores SIGTERM is killed", () => {
+  const callerEnv = { DOCKER_HOST: "tcp://203.0.113.9:2375", DOCKER_CONTEXT: "remote", BUILDX_BUILDER: "other", BUILDKIT_HOST: "tcp://203.0.113.9:1234", DOCKER_CONFIG: "/nonexistent" };
+  const e = run("b-env", { ...base(), recordEnv: true }, { env: callerEnv });
+  assert.equal(e.code, 0, e.out);
+  const seen = fs.readFileSync(path.join(tmp, "b-env", "log.env"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.ok(seen.length > 5, "every docker call is recorded");
+  for (const v of seen) assert.deepEqual(v, ["unix:///var/run/docker.sock", null, null, null, null]);
+  // A docker call that ignores SIGTERM: without a kill-after, `timeout` waits for it (here 40 s); with it, the check ends by its budget.
+  const t0 = Date.now();
+  const k = run("b-ignore-term", { ...base(), stallFrom: 0, ignoreTerm: true }, { env: { ISO_BUDGET_SECONDS: "6" } });
+  assert.notEqual(k.code, 0, k.out);
+  assert.ok(/fail: |incomplete/.test(k.out), k.out);
+  assert.ok(Date.now() - t0 < 25_000, "the check ended by its own deadline");
 });
