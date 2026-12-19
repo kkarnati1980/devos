@@ -28,7 +28,14 @@ const SECRET_SHAPES: readonly RegExp[] = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   /(?<![A-Za-z0-9])(?:password|passwd|secret|token|api[_-]?key)\s*[:=]\s*(?=\S*\d)\S{6,}/i,
 ];
-const looksLikeSecret = (text: string): boolean => SECRET_SHAPES.some((re) => re.test(text));
+/**
+ * Codex PR514-r2: the stored text is the analyst's inert Markdown (`escapeInert`): `_`, `*`, `(` and the like carry a
+ * backslash and `&`, `<`, `>` are entities, so `ghp_…` is stored as `ghp\_…`. The shapes are matched against the text as
+ * a reader sees it (CommonMark: a backslash before ASCII punctuation is dropped), and against the stored bytes too.
+ */
+const asRead = (text: string): string =>
+  text.replace(/\\([!-/:-@[-`{-~])/g, "$1").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+const looksLikeSecret = (text: string): boolean => [text, asRead(text)].some((t) => SECRET_SHAPES.some((re) => re.test(t)));
 
 /** Why `main` was not changed, as a fixed code. */
 export class ProjectFilesError extends Error {
@@ -56,16 +63,25 @@ export async function commitProjectFiles(repo: CoreRepo, texts: Readonly<Record<
     if (!blobs) for (const f of files) await repo.createBlob(f);
     blobs = true;
     const tree = await repo.createTreeOn(base, files);
-    if (tree === base) return { commit: head, changed: false };
+    if (tree === base) {
+      // Codex PR514-r2: `main` may have moved while the blobs and the tree were made; only a head that is still `main`
+      // holds these texts. A moved one is read again, as a refused fast-forward is.
+      if ((await repo.mainHead()) === head) return { commit: head, changed: false };
+      continue;
+    }
     const commit = await repo.createCommit(message, tree, [head]);
     await stillMine();
     try {
       await repo.fastForwardMain(commit);
-      return { commit, changed: true };
     } catch (e) {
       // A 422 is also GitHub's answer to a rule on the branch: only a head that did move is tried again.
       if (!(e instanceof ProviderError && e.code === "http" && e.status === 422) || (await repo.mainHead()) === head) throw e;
+      continue;
     }
+    // Codex PR514-r2: a 2xx reply is not proof that `main` moved (the core step checks the same). Unconfirmed is a
+    // network-kind error: the next run reads `main` again and finds the files there, or commits them again.
+    if ((await repo.mainHead()) !== commit) throw new ProviderError("github", "network", "github main not yet showing the project files");
+    return { commit, changed: true };
   }
   throw new ProjectFilesError("main_moved");
 }

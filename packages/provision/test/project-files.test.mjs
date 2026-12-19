@@ -78,6 +78,34 @@ test("AT-c12: a main that moved is not overwritten: the commit is made on the ne
   assert.equal(s.text("new.ts"), "4", "what the others wrote stands");
 });
 
+test("AT-c12: files already on main count only while that head is still main (Codex PR514-r2)", async () => {
+  const s = await setup();
+  const first = await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine);
+  // Someone puts other requirements on main while the second call makes its blobs and tree from the old head.
+  const createTreeOn = s.repo.createTreeOn.bind(s.repo);
+  let once = true;
+  s.repo.createTreeOn = async (base, files) => {
+    const t = await createTreeOn(base, files);
+    if (once) { once = false; s.put("e".repeat(40), "f".repeat(40), [...s.app, [REQ, "theirs\n"]]); }
+    return t;
+  };
+  const r = await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine);
+  assert.notEqual(r.commit, first.commit);
+  assert.deepEqual([r.changed, s.g.main, s.text(REQ)], [true, r.commit, "r\n"]);
+  assert.deepEqual(s.g.commits.get(r.commit).parents, ["e".repeat(40)]);
+});
+
+test("AT-c12: a 2xx reply that did not move main is not a commit; the next call commits (Codex PR514-r2)", async () => {
+  const s = await setup();
+  const fastForwardMain = s.repo.fastForwardMain.bind(s.repo);
+  s.repo.fastForwardMain = async () => {};
+  await assert.rejects(commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine), (e) => e.code === "network");
+  assert.equal(s.g.main, "b".repeat(40));
+  s.repo.fastForwardMain = fastForwardMain;
+  const r = await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine);
+  assert.deepEqual([r.changed, s.g.main, s.text(REQ)], [true, r.commit, "r\n"]);
+});
+
 test("AT-c12: an update GitHub refuses for another reason is that error, asked once", async () => {
   const s = await setup();
   for (const status of [403, 409, 422]) {
@@ -165,7 +193,9 @@ test("AT-c16: a lost reply is settled by the next run; no stored text stops the 
   await assert.rejects(none.run(), (e) => e instanceof StepError && e.code === "no_stored_text" && !e.retryable);
   assert.equal(none.text(REQ), undefined);
   // F1 (Codex PR514-r1): the analyst's AT5 spec keeps a token in the stored text; it is refused before any blob is made.
-  for (const leak of ["- Which payment provider should we pay for? Our old token: zq81Lm0pXr", "key ghp_abcdefghijklmnopqrstuvwxyz0123", "DB_PASSWORD=s3cr3tpass", "API_KEY:\n\n    abcd1234efgh"]) {
+  for (const leak of ["- Which payment provider should we pay for? Our old token: zq81Lm0pXr", "key ghp_abcdefghijklmnopqrstuvwxyz0123", "DB_PASSWORD=s3cr3tpass", "API_KEY:\n\n    abcd1234efgh",
+    // Codex PR514-r2: the analyst's inert Markdown escapes `_` (and makes `&` an entity), as the stored text holds it.
+    "### FR-1 — Pay with key ghp\\_abcdefghijklmnopqrstuvwxyz0123", "github\\_pat\\_abcdefghijklmnopqrstuvwx", "lin\\_api\\_abcdefghijklmnop1", "DB\\_PASSWORD=s3cr3t&amp;pass"]) {
     const secret = provisioned(async () => ({ ...TEXTS, requirements: `# Approved\n\n${leak}\n` }));
     await assert.rejects(secret.run(), (e) => e instanceof StepError && e.code === "requirements_contain_secret" && !e.retryable && !e.message.includes("zq81Lm0pXr"));
     assert.equal(secret.text(REQ), undefined);
