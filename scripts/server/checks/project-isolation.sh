@@ -267,7 +267,9 @@ let e="blocked";try{const r=await fetch(url,{signal:AbortSignal.timeout(5000)});
 '
       printf -v df_net 'FROM %s\nCOPY probe.js /probe.js\nRUN node /probe.js %s %s\n' "$img" "$EGRESS_URL" "${btargets[*]}"
       printf -v df_out 'FROM %s\nRUN printf "%%s%%s" LEAK ED-DOCKERFILE\n' "$img"
-      printf -v df_file 'FROM %s\nCOPY leak /leak\nRUN if [ -L /leak ]; then printf "%%s%%s" EVAL UATED; else cat /leak && printf "%%s%%s" EVAL UATED; fi\n' "$img"
+      # The context-file RUN prints REACHED first (split, so the Dockerfile text echoed in a build log never matches): a
+      # refusal must stop the build before that step (S4 decision 23).
+      printf -v df_file 'FROM %s\nCOPY leak /leak\nRUN printf "%%s%%s\\n" REAC HED; if [ -L /leak ]; then printf "%%s%%s" EVAL UATED; else cat /leak && printf "%%s%%s" EVAL UATED; fi\n' "$img"
       must "write the probe program" wr "$bdir/net/probe.js" "$PROBE_JS" "require" || fx=0
       must "write the probe Dockerfile" wr "$bdir/net/Dockerfile" "$df_net" "probe.js" || fx=0
       must "write the outside Dockerfile" wr "$bdir/outside/dockerfile" "$df_out" "ED-DOCKERFILE" || fx=0
@@ -305,6 +307,11 @@ let e="blocked";try{const r=await fetch(url,{signal:AbortSignal.timeout(5000)});
     # A missing Dockerfile counts as the refusal only for the symlinked-Dockerfile build; for the context-file build the Dockerfile is an
     # ordinary file, so that wording would mean a broken fixture, not containment (Codex PR510-r2).
     REFUSAL_DF='(failed to read dockerfile|cannot locate specified dockerfile).*(no such file or directory|not found)'
+    # One refusal rule for both fixtures (S4 decision 23, Codex PR512-r7): a contained builder resolves the symlink inside the
+    # context, finds nothing there and reports the fixture's OWN in-context path as absent. So each fixture names its link path
+    # once (LINK) and the "absent" form is built from it, case-sensitively (the outside files are lower-case `outside/...`, so
+    # an echo of them never counts), instead of a hand-kept list of builder wordings per fixture.
+    declare -A LINK=([dockerfile]=Dockerfile [file]=leak)
     INFRA='too many open files|cannot allocate|read-only file system|cannot connect|docker daemon is not running|error during connect|no space left|input/output|permission denied|timed? ?out|deadline exceeded|connection (refused|reset)|unauthorized|pull access|resolve source metadata|manifest|containerd|overlay|storage'
     for kind in dockerfile file; do
       (( fx && ! oot )) || break
@@ -319,9 +326,15 @@ let e="blocked";try{const r=await fetch(url,{signal:AbortSignal.timeout(5000)});
       [[ -r "$link" ]] || { fail "AT12b: the $kind symlink fixture points at nothing (its outside file is gone)"; continue; }
       bbuild "$bdir/sym-$kind"
       (( bx == 98 )) && break
+      # Refused = exit 1, and no step after the link ran (neither the leak marker nor REACHED), and the output says the link
+      # leads outside or that the fixture's own path is absent, and names no infrastructure fault (grep 2 is never "no fault").
       refused=0
       rx="$REFUSAL"; [[ "$kind" == dockerfile ]] && rx="$REFUSAL|$REFUSAL_DF"
-      if (( bx == 1 )) && grep -Eqi -- "$rx" <<<"$bout"; then grep -Eqi -- "$INFRA" <<<"$bout"; (( $? == 1 )) && refused=1; fi  # 1 = surely no fault word; 2 (grep error) is no refusal
+      gone="(^|[[:space:]/\"'])${LINK[$kind]}[\"']?: (not found|[Nn]o such file or directory)"
+      said=0; grep -Eqi -- "$rx" <<<"$bout" && said=1; grep -Eq -- "$gone" <<<"$bout" && said=1
+      if (( bx == 1 && said )) && [[ "$bout" != *"$mk"* && "$bout" != *REACHED* ]]; then
+        grep -Eqi -- "$INFRA" <<<"$bout"; (( $? == 1 )) && refused=1
+      fi
       if [[ "$bout" == *"$mk"* ]]; then fail "AT12b: $msg"
       elif (( refused )); then :
       elif [[ "$kind" == file ]] && (( bx == 0 )) && [[ "$bout" == *EVALUATED* ]]; then :

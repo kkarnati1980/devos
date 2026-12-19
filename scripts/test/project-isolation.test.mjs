@@ -71,6 +71,15 @@ if (a[0] === "build") {
   }
   if (kind === "ctl-dockerfile" && b.deleteOutside) fs.rmSync(ctx + "/../outside/dockerfile");
   if (kind.startsWith("ctl-")) { if (b.ctlFails) process.exit(1); w("#5 0.2 " + (kind === "ctl-dockerfile" ? "LEAKED-DOCKERFILE" : "LEAKED-FILE")); process.exit(0); }
+  // PR512-r7 (S4 decision 23): BuildKit refuses the context-file symlink during cache-key calculation, echoing the Dockerfile.
+  if (b.symLeakNotFound && kind === "sym-file") {
+    const df0 = fs.readFileSync(df, "utf8").split("\n");
+    if (b.symLeakNotFound === "reached") w("#7 0.3 REACHED");
+    w("#6 ERROR: failed to calculate checksum of ref moby::q1w2e3: \"/leak\": not found");
+    w("------\n > [2/3] COPY leak /leak:\n------\nDockerfile:2\n--------------------\n   1 |     " + df0[0] + "\n   2 | >>> " + df0[1] + "\n   3 |     " + df0[2] + "\n--------------------");
+    w("ERROR: failed to build: failed to solve: failed to compute cache key: failed to calculate checksum of ref moby::q1w2e3: \"/leak\": not found" + (b.symLeakNotFound === "infra" ? " (no space left on device)" : ""));
+    process.exit(1);
+  }
   if (b.symMissingDf && kind === "sym-file") { w("ERROR: failed to read dockerfile: open Dockerfile: no such file or directory"); process.exit(1); }
   if (b.symOpenFiles && kind.startsWith("sym-")) { w(typeof b.symOpenFiles === "string" ? b.symOpenFiles : "ERROR: failed to read dockerfile: unexpected EOF"); process.exit(1); }
   if (b.symInfra && kind.startsWith("sym-")) { w("ERROR: Cannot connect to the Docker daemon"); process.exit(1); }
@@ -78,7 +87,7 @@ if (a[0] === "build") {
   if (kind === "sym-dockerfile" && !fs.lstatSync(df).isSymbolicLink()) process.exit(9);
   if (kind === "sym-file" && !fs.lstatSync(ctx + "/leak").isSymbolicLink()) process.exit(9);
   if (kind === "sym-dockerfile") { if (b.dockerfileSymlinkBuilds) { w("#5 0.2 LEAKED-DOCKERFILE"); process.exit(0); } w("#4 0.1 ERROR: failed to read dockerfile: symlink resolves outside the build context"); process.exit(1); }
-  if (kind === "sym-file") { if (b.fileSymlinkRead) w("#5 0.2 LEAKED-FILE"); if (!b.fileNoEval && fs.readFileSync(df, "utf8").includes("RUN if [ -L /leak ]; then")) w("#5 0.3 EVALUATED"); process.exit(0); }
+  if (kind === "sym-file") { if (b.fileSymlinkRead) w("#5 0.2 LEAKED-FILE"); if (!b.fileNoEval && fs.readFileSync(df, "utf8").includes("; if [ -L /leak ]; then")) w("#5 0.3 EVALUATED"); process.exit(0); }
   process.exit(1);
 }
 if (a[0] === "run") {
@@ -424,6 +433,21 @@ test("AT12b: a Docker or fixture fault is never read as contained (control fails
   const rmd = run("b-missingdf", smd);
   assert.equal(rmd.code, 1, rmd.out);
   assert.ok(rmd.out.includes("AT12b: the file symlink build was neither refused nor shown to stay inside its context (status 1)"), rmd.out);
+  // PR512-r7 (S4 decision 23): BuildKit's '"/leak": not found' (cache-key calculation) is the context-file refusal: the
+  // builder looked for the link's target inside the context. The same wording after the RUN step started, or with a fault,
+  // is not a refusal.
+  const nf = base();
+  nf.build = { symLeakNotFound: true };
+  const rnf = run("b-leak-notfound", nf);
+  assert.equal(rnf.code, 0, rnf.out);
+  assert.match(rnf.out, /AT12b build probe ran and passed$/m);
+  for (const v of ["reached", "infra"]) {
+    const nv = base();
+    nv.build = { symLeakNotFound: v };
+    const rv = run("b-leak-notfound-" + v, nv);
+    assert.equal(rv.code, 1, rv.out);
+    assert.ok(rv.out.includes("AT12b: the file symlink build was neither refused nor shown to stay inside its context (status 1)"), rv.out);
+  }
   // A symlinked file that builds without showing its steps ran is not proof either.
   const ne = base();
   ne.build = { fileNoEval: true };
@@ -502,6 +526,7 @@ test("AT12b (S4 decisions 14-16): a failed fixture write, a deleted outside file
   const gone = run("b-vanished", { ...base(), imageGoneAfter: 1 });
   assert.equal(gone.code, 1, gone.out);
   assert.ok(gone.out.includes("gone before build"), gone.out);
+  assert.equal(builds(gone).length, 0, "no build runs once the pinned image is gone");
   // r3 finding 3: a probe image that cannot be removed fails the check.
   const rm = run("b-rm", { ...base(), rmFails: true });
   assert.equal(rm.code, 1, rm.out);
