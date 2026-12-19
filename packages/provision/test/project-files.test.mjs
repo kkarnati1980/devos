@@ -165,7 +165,7 @@ test("AT-c16: a lost reply is settled by the next run; no stored text stops the 
   await assert.rejects(none.run(), (e) => e instanceof StepError && e.code === "no_stored_text" && !e.retryable);
   assert.equal(none.text(REQ), undefined);
   // F1 (Codex PR514-r1): the analyst's AT5 spec keeps a token in the stored text; it is refused before any blob is made.
-  for (const leak of ["- Which payment provider should we pay for? Our old token: zq81Lm0pXr", "key ghp_abcdefghijklmnopqrstuvwxyz0123"]) {
+  for (const leak of ["- Which payment provider should we pay for? Our old token: zq81Lm0pXr", "key ghp_abcdefghijklmnopqrstuvwxyz0123", "DB_PASSWORD=s3cr3tpass", "API_KEY:\n\n    abcd1234efgh"]) {
     const secret = provisioned(async () => ({ ...TEXTS, requirements: `# Approved\n\n${leak}\n` }));
     await assert.rejects(secret.run(), (e) => e instanceof StepError && e.code === "requirements_contain_secret" && !e.retryable && !e.message.includes("zq81Lm0pXr"));
     assert.equal(secret.text(REQ), undefined);
