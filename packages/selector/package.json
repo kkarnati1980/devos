@@ -13,14 +13,12 @@
     }
   },
   "scripts": {
-    "build": "pnpm --filter @devos/review run build && tsc -p tsconfig.json",
-    "typecheck": "pnpm --filter @devos/review run build && tsc -p tsconfig.json --noEmit",
-    "test": "pnpm --filter @devos/review run build && tsc -p tsconfig.json && node --test \"test/*.test.mjs\""
-  },
-  "dependencies": {
-    "@devos/review": "workspace:*"
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsc -p tsconfig.json && node --test \"test/*.test.mjs\""
   },
   "devDependencies": {
+    "@devos/review": "workspace:*",
     "@types/node": "^22.7.0",
     "typescript": "^5.6.3"
   }
