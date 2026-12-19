@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parse } from "yaml";
 import * as real from "@devos/provision";
+import { renderRequirementsMd } from "@devos/analyst";
 import { apply } from "../../../scripts/template/apply.mjs";
 import { fakeProviders } from "../../../packages/provision/test/fakes.mjs";
 import { buildProvisioner, buildProvisionSweep } from "../dist/provision-runtime.js";
@@ -67,6 +68,19 @@ test("AT-c14: no stored text stops the project with its own code, before it is b
   fail = false;
   assert.equal(await s.sweep.tick(), 1);
   assert.equal(s.text(REQ), "# Approved\n");
+});
+
+test("AT-c16 (F1, Codex PR514-r2): the analyst's rendered text with a token is refused before any blob, and the project stops", async () => {
+  // The stored text is what the analyst renders: `ghp_` comes out as `ghp\_`, so the check must see through the escape.
+  const TOKEN = "ghp_abcdefghijklmnopqrstuvwxyz0123";
+  const analysis = { requirements: [{ key: "FR-1", title: `Pay with key ${TOKEN}`, priority: "must", acceptance: ["done"] }], milestones: [], stack: [], openQuestions: [], outOfScope: [] };
+  const text = renderRequirementsMd(analysis, { projectName: "Acme", specVersion: 1, specSha256: "a".repeat(64), date: "2026-12-20" });
+  assert.ok(!text.includes(TOKEN) && text.includes("ghp\\_"), "the renderer escapes the token");
+  const s = wire({ approvedText: async () => text });
+  assert.equal(await s.sweep.tick(), 0);
+  assert.deepEqual([s.built, s.sweep.isParked(P.id), s.logs.at(-1).code, s.text(REQ)], [[], true, "requirements_contain_secret", undefined]);
+  const blobs = [...s.fake.gitOf("kkarnati1980/devos-acme").blobs.values()].map((b) => b.toString());
+  assert.ok(!blobs.some((b) => b.includes("abcdefghijklmnopqrstuvwxyz0123")), "no blob holds the token");
 });
 
 test("rule 23: the AT13 probe's list is the sweep's without the project's files", () => {
