@@ -13,16 +13,19 @@ const TRIES = 3;
  * M2.3's cards (`looksSecret`, apps/api/src/notify.ts); a package cannot import from the API, so it is kept here too. A
  * spec may hold a token (analyst AT5: its card withholds the question, the stored text keeps it); git history keeps
  * whatever is pushed, so such a text is refused before any blob is made, never committed and never cleaned up after.
+ * The refusal is final, so two shapes are narrower than M1.6's, or ordinary spec lines would stop a project for good
+ * (pre-review): a keyword's value must hold a digit and no blank (`Password: minimum 12 characters` and `Session token:
+ * expires after 12h` are requirements, `token: zq81Lm0pXr` is a secret), and `sk-` must start a word (`risk-assessment`).
  */
 const SECRET_SHAPES: readonly RegExp[] = [
-  /sk-[A-Za-z0-9_-]{16,}/,
+  /(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}/,
   /sk-ant-[A-Za-z0-9_-]{8,}/,
   /gh[pousr]_[A-Za-z0-9]{20,}/,
   /github_pat_[A-Za-z0-9_]{20,}/,
   /lin_api_[A-Za-z0-9]{16,}/,
   /AKIA[0-9A-Z]{16}/,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
-  /\b(?:password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S{6,}/i,
+  /\b(?:password|passwd|secret|token|api[_-]?key)\s*[:=][ \t]*(?=[^\s]*\d)[^\s]{6,}/i,
 ];
 const looksLikeSecret = (text: string): boolean => SECRET_SHAPES.some((re) => re.test(text));
 

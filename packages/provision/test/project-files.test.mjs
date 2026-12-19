@@ -172,4 +172,7 @@ test("AT-c16: a lost reply is settled by the next run; no stored text stops the 
     assert.equal(secret.text(INDEX), undefined, "no file of the step is committed");
     assert.ok(![...secret.fake.gitOf(FULL).blobs.values()].some((b) => b.toString().includes(leak)), "no blob holds the text");
   }
+  // The refusal is final, so ordinary requirement lines are not taken for secrets.
+  const plain = provisioned(async () => ({ ...TEXTS, requirements: "# Approved\n\n- Password: minimum 12 characters\n- Session token: expires after 12h\n- A risk-assessment-framework page\n" }));
+  assert.equal((await plain.run())[2].outcome, "created");
 });
