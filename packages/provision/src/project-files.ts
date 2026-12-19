@@ -8,6 +8,24 @@ import { StepError, type StepSpec } from "./runner.js";
 
 const TRIES = 3;
 
+/**
+ * F1 (Codex PR514-r1): the shapes of a secret that never go into a project's repo. The same list as M1.6's notices and
+ * M2.3's cards (`looksSecret`, apps/api/src/notify.ts); a package cannot import from the API, so it is kept here too. A
+ * spec may hold a token (analyst AT5: its card withholds the question, the stored text keeps it); git history keeps
+ * whatever is pushed, so such a text is refused before any blob is made, never committed and never cleaned up after.
+ */
+const SECRET_SHAPES: readonly RegExp[] = [
+  /sk-[A-Za-z0-9_-]{16,}/,
+  /sk-ant-[A-Za-z0-9_-]{8,}/,
+  /gh[pousr]_[A-Za-z0-9]{20,}/,
+  /github_pat_[A-Za-z0-9_]{20,}/,
+  /lin_api_[A-Za-z0-9]{16,}/,
+  /AKIA[0-9A-Z]{16}/,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /\b(?:password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S{6,}/i,
+];
+const looksLikeSecret = (text: string): boolean => SECRET_SHAPES.some((re) => re.test(text));
+
 /** Why `main` was not changed, as a fixed code. */
 export class ProjectFilesError extends Error {
   constructor(readonly code: "bad_files" | "no_main" | "main_moved") { super(`project-files-${code}`); this.name = "ProjectFilesError"; }
@@ -70,6 +88,8 @@ export function projectFilesStep(gh: GitHubClient, p: { id: string; slug: string
       // A failed read is not the project's fault: the next run reads again. A final error would park the project.
       try { t = await texts(); } catch (e) { throw new StepError(PROJECT_FILES_STEP, "provider_error", true, true, "the approved text could not be read", e); }
       if (t.requirements === null) throw new StepError(PROJECT_FILES_STEP, "no_stored_text", false, true, "the approved requirements version has no stored text");
+      // F1: final, before any write. The stored text never changes (S5-c2-c2-a), so trying again cannot help.
+      if (looksLikeSecret(t.requirements)) throw new StepError(PROJECT_FILES_STEP, "requirements_contain_secret", false, true, "the approved requirements look like they hold a secret");
       try {
         const { commit } = await commitProjectFiles(repo, { ...t.standards, "docs/requirements.md": t.requirements }, "DevOS: approved requirements and build standard", assertLock);
         return { externalId: commit, name, owned: true };

@@ -91,10 +91,24 @@ test("rule 23: the standard's files are the index and every module of the catalo
     const put = (f, t = "x\n") => writeFileSync(join(dir, "docs/standards", f), t);
     put("index.md");
     assert.throws(() => readStandardFiles(root), /standard-index-unreadable/);
-    put("index.md", "| ID | Module |\n|---|---|\n| F1 | a |\n| SM-01 | b |\n"); put("modules/F1.md"); put("modules/SM-02.md");
+    const all = catalogue.modules.map((m) => m.id);
+    const row = (ids) => `| ID | Module |\n|---|---|\n${ids.map((id) => `| ${id} | x |\n`).join("")}`;
+    // Codex PR514-r1 (AT-c17): the real catalogue, and an index that lists only part of it, is refused, floor or not.
+    writeFileSync(join(dir, "docs/standards/build-standard.yaml"), readFileSync(new URL("docs/standards/build-standard.yaml", ROOT)));
+    for (const id of all) put(`modules/${id}.md`);
+    put("index.md", row(["F1", "SM-01"]));
+    assert.throws(() => readStandardFiles(root), /standard-index-incomplete/, "a truncated index");
+    put("index.md", row(all.filter((id) => id !== "F2")));
+    assert.throws(() => readStandardFiles(root), /standard-index-incomplete/, "a floor module left out");
+    put("index.md", row([...all, "SM-01"]));
+    assert.throws(() => readStandardFiles(root), /standard-index-incomplete/, "a module listed twice");
+    put("index.md", row(all));
+    assert.deepEqual(Object.keys(readStandardFiles(root)).sort(), ["docs/standards/index.md", ...all.map((id) => `docs/standards/modules/${id}.md`)].sort());
+    put("build-standard.yaml", "version: 1.0.0\nmodules:\n  - id: F1\n");
+    assert.throws(() => readStandardFiles(root), /standard-index-incomplete/, "a catalogue without the floor");
+    writeFileSync(join(dir, "docs/standards/build-standard.yaml"), readFileSync(new URL("docs/standards/build-standard.yaml", ROOT)));
+    rmSync(join(dir, "docs/standards/modules/SM-01.md"));
     assert.throws(() => readStandardFiles(root), /ENOENT.*SM-01\.md/, "a module of the index is missing");
-    put("modules/SM-01.md");
-    assert.deepEqual(Object.keys(readStandardFiles(root)), ["docs/standards/index.md", "docs/standards/modules/F1.md", "docs/standards/modules/SM-01.md"]);
     put("modules/SM-01.md", "");
     assert.throws(() => readStandardFiles(root), /standard-file-empty/);
   } finally { rmSync(dir, { recursive: true, force: true }); }

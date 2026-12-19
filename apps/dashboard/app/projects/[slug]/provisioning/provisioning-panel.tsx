@@ -12,6 +12,7 @@ const CODE_TEXT: Record<string, string> = {
   port_range_exhausted: "no free port left",
   compose_drift: "the deploy file was changed by hand",
   no_stored_text: "the requirements you approved were not saved with this project, so it cannot be built. Trying again will not help: start a new project with the same spec",
+  requirements_contain_secret: "the requirements you approved look like they contain a password or key, so they were not put in the project's code. Trying again will not help: start a new project with the spec, without the password or key",
 };
 
 export function stepText(s: ProvisionStepView): string {
