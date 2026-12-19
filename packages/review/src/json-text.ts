@@ -1,6 +1,6 @@
 // M3.4 (docs/modules/M3.4.md, design notes "Presence is an own key, never a value" and "A number is read from its text,
 // never from its value"): the one scan of JSON text that every reader of a verdict's text runs before it trusts
-// `JSON.parse`. Internal: not exported from the package index. Used by the socket client (`readAnswer`) and by
+// `JSON.parse`. Of this file only `readJsonText` is exported from the package index (S5-c1: the selector reads its models' answers by it). Used by the socket client (`readAnswer`) and by
 // `parseVerdict`'s JSON-text branch (Codex PR396-r2), so the two readers of verdict text share one rule.
 
 /**

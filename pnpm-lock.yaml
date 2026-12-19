@@ -308,6 +308,9 @@ importers:
 
   packages/selector:
     devDependencies:
+      '@devos/review':
+        specifier: workspace:*
+        version: link:../review
       '@types/node':
         specifier: ^22.7.0
         version: 22.20.5
