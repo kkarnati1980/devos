@@ -78,6 +78,15 @@ test("AT-c11/AT-c16: a ref write whose reply cannot be parsed is settled by main
   s.repo.fastForwardMain = fastForwardMain;
   const two = await commitProjectFiles(s.repo, { [REQ]: "r2\n" }, "m", mine);
   assert.deepEqual([two.changed, s.text(REQ)], [true, "r2\n"]);
+  // Codex PR516-r2: the write took effect but the read that confirms it is malformed: uncertain, never final; the next
+  // call finds the files on main.
+  const mainHead = s.repo.mainHead.bind(s.repo);
+  let reads = 0;
+  s.repo.mainHead = async () => { if (++reads === 2) throw new ProviderError("github", "bad-response", "github GET returned invalid JSON", 200); return mainHead(); };
+  await assert.rejects(commitProjectFiles(s.repo, { [REQ]: "r3\n" }, "m", mine), (e) => e instanceof ProviderError && e.code === "network" && e.transient);
+  assert.equal(s.text(REQ), "r3\n");
+  s.repo.mainHead = mainHead;
+  assert.deepEqual((await commitProjectFiles(s.repo, { [REQ]: "r3\n" }, "m", mine)).changed, false);
 });
 
 test("AT-c12: a main that moved is not overwritten: the commit is made on the new head, at most 3 times", async () => {
@@ -175,6 +184,8 @@ const KEYED = [
   ["SECRET\\_KEY", "=", "k8s9dXq2LmPz"], ["DB\\_PASSWORD\\_PROD", ": ", "Zx81mQ2pLk"], ["client\\_secret\\_value", ": ", "9fJ2kq8Lw0"],
   ["api key", ": ", "4f9a8b7c6d5e"], ['"api key"', ': "', '4f9a8b7c6d5e"'], ["password", "%3D", "hunter22"], ["\\--password", " ", "hunter22"],
   ['"clientSecret"', ': "', '9fJ2kq8Lw0xx"'], ["accessToken", ": ", "abc123def456"], ["dbPassword", "=", "Hunter2024"],
+  // Codex PR516-r2: a bearer header and a JWT.
+  ["Authorization: Bearer", " ", "Zq81Lm0pXrT5vW2yB7nD"], ["Authorization: Bearer", " ", ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "s3cRtSig"].join(".")],
 ].map(([k, sep, v]) => k + sep + v);
 const TEXTS = { requirements: "# Approved\n", standards: { [INDEX]: "index\n", "docs/standards/modules/F1.md": "f1\n" } };
 
@@ -240,6 +251,6 @@ test("AT-c16: a lost reply is settled by reading main, or by the next run; no st
     assert.ok(![...secret.fake.gitOf(FULL).blobs.values()].some((b) => b.toString().includes(leak)), "no blob holds the text");
   }
   // The refusal is final, so ordinary requirement lines are not taken for secrets.
-  const plain = provisioned(async () => ({ ...TEXTS, requirements: "# Approved\n\n- Password: minimum 12 characters\n- Session token: expires after 12h\n- A risk-assessment-framework page\n- token\\_ttl: 3600s\n- password\\_min\\_length = 12\n- Rotate the API key: every 90 days\n" }));
+  const plain = provisioned(async () => ({ ...TEXTS, requirements: "# Approved\n\n- Password: minimum 12 characters\n- Session token: expires after 12h\n- A risk-assessment-framework page\n- token\\_ttl: 3600s\n- password\\_min\\_length = 12\n- Rotate the API key: every 90 days\n- Calls send an Authorization: Bearer token header\n" }));
   assert.equal((await plain.run())[2].outcome, "created");
 });
