@@ -70,7 +70,7 @@ test("AT-c14: no stored text stops the project with its own code, before it is b
   assert.equal(s.text(REQ), "# Approved\n");
 });
 
-test("AT-c16 (F1, Codex PR514-r2): the analyst's rendered text with a token is refused before any blob, and the project stops", async () => {
+test("AT-c16 (F1, Codex PR514-r2, design note \"Redact, don't refuse\"): the analyst's rendered text with a token is committed with the token redacted", async () => {
   // The stored text is what the analyst renders: `ghp_` comes out as `ghp\_`, so the check must see through the escape.
   // Built at run time so the repo's own secret scan (S2) has no token-shaped literal to find.
   const TOKEN = ["ghp", "abcdefghijklmnopqrstuvwxyz0123"].join("_");
@@ -78,8 +78,9 @@ test("AT-c16 (F1, Codex PR514-r2): the analyst's rendered text with a token is r
   const text = renderRequirementsMd(analysis, { projectName: "Acme", specVersion: 1, specSha256: "a".repeat(64), date: "2026-12-20" });
   assert.ok(!text.includes(TOKEN) && text.includes("ghp\\_"), "the renderer escapes the token");
   const s = wire({ approvedText: async () => text });
-  assert.equal(await s.sweep.tick(), 0);
-  assert.deepEqual([s.built, s.sweep.isParked(P.id), s.logs.at(-1).code, s.text(REQ)], [[], true, "requirements_contain_secret", undefined]);
+  assert.equal(await s.sweep.tick(), 1);
+  assert.deepEqual([s.built, s.sweep.isParked(P.id)], [[P.id], false]);
+  assert.ok(s.text(REQ).includes("[redacted by DevOS]") && !s.text(REQ).includes("abcdefghijklmnopqrstuvwxyz0123"), "the repo copy has the token redacted");
   const blobs = [...s.fake.gitOf("kkarnati1980/devos-acme").blobs.values()].map((b) => b.toString());
   assert.ok(!blobs.some((b) => b.includes("abcdefghijklmnopqrstuvwxyz0123")), "no blob holds the token");
 });

@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readdirSync } from "node:fs";
-import { CoreRepo, GitHubClient, PROJECT_FILE, ProviderError, StepError, allowAll, MemoryStore, blobSha, commitProjectFiles, looksLikeSecret, coreTemplateFiles, githubCoreStep, githubRepoStep, projectFilesStep, runProvision } from "../dist/index.js";
+import { CoreRepo, GitHubClient, PROJECT_FILE, ProviderError, StepError, allowAll, MemoryStore, blobSha, commitProjectFiles, redactRequirements, REDACTED_MARK, commitMessage, coreTemplateFiles, githubCoreStep, githubRepoStep, projectFilesStep, runProvision } from "../dist/index.js";
 import { apply } from "../../../scripts/template/apply.mjs";
 import { fakeProviders } from "./fakes.mjs";
 
@@ -261,20 +261,71 @@ test("AT-c16: a lost reply is settled by reading main, or by the next run; no st
   const none = provisioned(async () => ({ ...TEXTS, requirements: null }));
   await assert.rejects(none.run(), (e) => e instanceof StepError && e.code === "no_stored_text" && !e.retryable);
   assert.equal(none.text(REQ), undefined);
-  // F1 (Codex PR514-r1): the analyst's AT5 spec keeps a token in the stored text; it is refused before any blob is made.
-  for (const leak of ["- Which payment provider should we pay for? Our old token: zq81Lm0pXr", "key ghp_abcdefghijklmnopqrstuvwxyz0123", "DB_PASSWORD=s3cr3tpass", "API_KEY:\n\n    abcd1234efgh",
+});
+
+test("AT-c16 (F1, design note \"Redact, don't refuse\"): every secret-like value is redacted in the repo copy before any blob; the project goes on", async () => {
+  // Fixture values are built at run time so the repo's own secret scan (S2) finds no literal (as KEYED and SHAPED).
+  const V = (...p) => p.join("");
+  // Each case: the line as stored, and the secret part that no blob may hold. Built at run time (KEYED, SHAPED).
+  const cases = [
+    ["- Which payment provider should we pay for? Our old token: zq81Lm0pXr", "zq81Lm0pXr"], ["key ghp_abcdefgh" + "ijklmnopqrstuvwxyz0123", "abcdefgh" + "ijklmnopqrstuvwxyz0123"],
+    ["DB_PASSWORD=s3cr3tpass", "s3cr3tpass"], ["API_KEY:\n\n    abcd1234efgh", "abcd1234efgh"],
     // Codex PR514-r2: the analyst's inert Markdown escapes `_` (and makes `&` an entity), as the stored text holds it.
-    "### FR-1 — Pay with key ghp\\_abcdefghijklmnopqrstuvwxyz0123", "github\\_pat\\_abcdefghijklmnopqrstuvwx", "lin\\_api\\_abcdefghijklmnop1", "DB\\_PASSWORD=s3cr3t&amp;pass",
-    ...KEYED, ...SHAPED]) {
-    const secret = provisioned(async () => ({ ...TEXTS, requirements: `# Approved\n\n${leak}\n` }));
-    await assert.rejects(secret.run(), (e) => e instanceof StepError && e.code === "requirements_contain_secret" && !e.retryable && !e.message.includes("zq81Lm0pXr"));
-    assert.equal(secret.text(REQ), undefined);
-    assert.equal(secret.text(INDEX), undefined, "no file of the step is committed");
-    assert.ok(![...secret.fake.gitOf(FULL).blobs.values()].some((b) => b.toString().includes(leak)), "no blob holds the text");
+    ["### FR-1 — Pay with key ghp\\_abcdefgh" + "ijklmnopqrstuvwxyz0123", "abcdefgh" + "ijklmnopqrstuvwxyz0123"], ["github\\_pat\\_abcdefgh" + "ijklmnopqrstuvwx", "abcdefgh" + "ijklmnopqrstuvwx"],
+    ["lin\\_api\\_abcdefgh" + "ijklmnop1", "abcdefgh" + "ijklmnop1"], ["DB\\_PASSWORD=s3cr3t&amp;pass", "s3cr3t"],
+    // Codex PR517-r1: a password-only URL and a Basic credential whose base64 has no digit.
+    [["redis://", ":", V("hunt", "erpw"), "@cache.example.com:6379"].join(""), V("hunt", "erpw")], [["Authorization: Basic ", "dXNlcjpwY" + "XNzd29yZA=="].join(""), V("dXNlcjpwY", "XNzd29yZA")],
+    [["basic ", V("YWRtaW46", "c2VjcmV0")].join(""), V("YWRtaW46", "c2VjcmV0")], [["Authorization: Token ", V("abcdefgh", "ijklmnop")].join(""), V("abcdefgh", "ijklmnop")],
+    [["-----BEGIN RSA PRIVATE", " KEY-----\nMIIEowIBAAKCAQEAzq81\n-----END RSA PRIVATE KEY-----\n- FR-2 after the key"].join(""), "MIIEowIBAAKCAQEAzq81"],
+    // Pre-review of the redact design: emphasis and code marks, a digit or a second word in the name, prose, PGP.
+    ["- \\*\\*Password\\*\\*: Hunte" + "r2024!", V("Hunte", "r2024")], ["- `password`: Hunte" + "r2024!", V("Hunte", "r2024")], ["- Secret key: q8Zx7Lm2" + "Pn4Rt6Vw", V("q8Zx7Lm2", "Pn4Rt6Vw")],
+    ["- API\\_KEY\\_V2: q8Zx7Lm2" + "Pn4Rt6Vw", V("q8Zx7Lm2", "Pn4Rt6Vw")], ["- The admin password (staging): Hunte" + "r2024!", V("Hunte", "r2024")], ["- private\\_key: q8Zx7Lm2" + "Pn4Rt6Vw", V("q8Zx7Lm2", "Pn4Rt6Vw")],
+    ["- Password：Hunte" + "r2024!", V("Hunte", "r2024")], ["- password -> Hunte" + "r2024!", V("Hunte", "r2024")], ["- Admin logs in with username admin and password Hunte" + "r2024!", V("Hunte", "r2024")],
+    [["- AWS secret access key ", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"].join(""), "wJalrXUtnFEMI"], [["https://", "q8Zx7Lm2" + "Pn4Rt6VwAbCd", "@git.example.com/x.git"].join(""), V("q8Zx7Lm2", "Pn4Rt6Vw")],
+    [["postgres://admin:", "pa/ss9Xq", "@db.example.com/app"].join(""), "pa/ss9Xq"],
+    [["-----BEGIN PGP PRIVATE", " KEY BLOCK-----\nlQOYBF0abcXq\n-----END PGP PRIVATE KEY BLOCK-----"].join(""), "lQOYBF0abcXq"],
+    // Pre-review round 2: a filler word after a prose keyword or scheme, a table row, a header named in prose.
+    ["- Use bearer token abcdef" + "123456", V("abcdef", "123456")], ["- The admin password is Hunte" + "r2024!", V("Hunte", "r2024")], ["- The staging password for admin is Hunte" + "r2024!", V("Hunte", "r2024")],
+    ["- password – Hunte" + "r2024!", V("Hunte", "r2024")], ["\\| Admin password \\| Hunte" + "r2024\\! \\|", V("Hunte", "r2024")], ["- Authorization header: Token abc1" + "23xyz", V("abc1", "23xyz")],
+    ["- Set the `Authorization` header to `Token abc1" + "23xyz`", V("abc1", "23xyz")],
+    // Pre-review round 3: a `<…>` or `>` between the keyword and its separator, as read and as the analyst stores it.
+    ["- API key for <prod>: s3cr3t" + "value99", V("s3cr3t", "value99")], ["- API key for &lt;prod&gt;: s3cr3t" + "value99", V("s3cr3t", "value99")], ["- Token (length > 20): abc1" + "23def", V("abc1", "23def")],
+    ["- Authorization (see <docs>): Token abc1" + "23xyz", V("abc1", "23xyz")], ["- API key (prod) -> abc1" + "23def", V("abc1", "23def")],
+    // Pre-review round 4: a flag whose name has a prefix before the keyword.
+    ["- Run deploy --github-token Zq9Xv" + "7Lm3Kp", V("Zq9Xv", "7Lm3Kp")], ["- az login --client-secret Zq9Xv" + "7Lm3Kp", V("Zq9Xv", "7Lm3Kp")], ["- x --access-token \"Zq9Xv" + "7Lm3Kp\"", V("Zq9Xv", "7Lm3Kp")],
+    // Pre-review round 5: more gitleaks prefixes, built at run time.
+    [["- Load the model with ", "hf", "_abcdefgh" + "ijklmnopqrstuvwxyz1234"].join(""), "abcdefgh" + "ijklmnopqrstuvwxyz1234"], [["shp", "at_", "0123456789abcdef0123456789abcdef"].join(""), "0123456789abcdef0123456789abcdef"],
+    [["SG", ".", "ngeVfQFYQlKU0ufo8x5d1A", ".", "TwL2iGABf9DHoTf-09kqeF8tAmbihYzrnopKc-1s5cr"].join(""), "ngeVfQFYQlKU0ufo8x5d1A"],
+    [["- key SG", ".", "ngeVfQFYQlKU0ufo8x5d1A", ".", "TwL2iGABf9DHoTf\\-09kqeF8tAmbihYzrnopKc\\-1s5cr"].join(""), "ngeVfQFYQlKU0ufo8x5d1A"],
+    [["whsec", "\\_", "MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"].join(""), "MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"],
+    ...KEYED.map((l) => [l, l.slice(-8)]), ...SHAPED.map((l) => [l, l.slice(-10)]),
+  ];
+  for (const [leak, secretPart] of cases) {
+    const s = provisioned(async () => ({ ...TEXTS, requirements: `# Approved\n\n${leak}\n- FR-9 stays\n` }));
+    const out = await s.run();
+    assert.equal(out[2].outcome, "created", leak);
+    const repo = s.text(REQ);
+    assert.ok(repo.startsWith("# Approved\n\n") && repo.includes(REDACTED_MARK) && !repo.includes(secretPart), `${leak}: redacted in the repo copy`);
+    if (!leak.includes("BEGIN")) assert.ok(repo.endsWith("- FR-9 stays\n"), `${leak}: the rest of the text is kept`);
+    assert.ok(![...s.fake.gitOf(FULL).blobs.values()].some((b) => b.toString().includes(secretPart)), `${leak}: no blob holds the secret`);
+    const g = s.fake.gitOf(FULL);
+    const line = 3 + (leak.includes("BEGIN") ? 0 : leak.slice(0, leak.indexOf(secretPart)).split("\n").length - 1);
+    assert.match(g.commits.get(g.main).message, new RegExp(`redacted on lines ${line}(?!\\d)`), `${leak}: the commit names the line`);
   }
-  // The refusal is final, so ordinary requirement lines are not taken for secrets.
-  const plain = provisioned(async () => ({ ...TEXTS, requirements: "# Approved\n\n- Password: minimum 12 characters\n- Session token: expires after 12h\n- A risk-assessment-framework page\n- token\\_ttl: 3600s\n- password\\_min\\_length = 12\n- Rotate the API key: every 90 days\n- Calls send an Authorization: Bearer token header\n- The DSN has the form postgres://user:password@host/db\n- Use HTTP Basic auth for the admin page\n- Basic create/read/update/delete for tasks\n- Basic Internationalization support\n- xoxo-hugs-and-kisses-card template\n- Skills page lists the npm\\_ and sk\\_ prefixes\n" }));
+  // The keyword and its separator stay; the value goes to the end of its line. Over-detection loses only a value.
+  assert.deepEqual(redactRequirements("- DB\\_PASSWORD=s3cr3t more\n- Password: minimum 12 characters\n- next\n"), { text: `- DB\\_PASSWORD=${REDACTED_MARK}\n- Password: ${REDACTED_MARK}\n- next\n`, lines: [1, 2] });
+  // A prose keyword at a line end takes nothing from the next line (pre-review round 5).
+  assert.deepEqual(redactRequirements("- User can reset a forgotten password\n- Reset link expires in 1 hour\n"), { text: "- User can reset a forgotten password\n- Reset link expires in 1 hour\n", lines: [] });
+  // A private key ends the repo copy, whatever follows; every line from it on is reported.
+  assert.deepEqual(redactRequirements("a\n-----BEGIN PRIVATE KEY-----\nx\n"), { text: `a\n${REDACTED_MARK}\n`, lines: [2, 3] });
+  // A text with no secret-like value is committed byte for byte, and the commit says nothing was redacted.
+  const plainText = "# Approved\n\n- A risk-assessment-framework page\n- The DSN has the form postgres://host/db\n- xoxo-hugs-and-kisses-card template\n- Rotate keys every 90 days\n";
+  assert.deepEqual(redactRequirements(plainText), { text: plainText, lines: [] });
+  const plain = provisioned(async () => ({ ...TEXTS, requirements: plainText }));
   assert.equal((await plain.run())[2].outcome, "created");
+  assert.equal(plain.text(REQ), plainText);
+  assert.equal(commitMessage([]), "DevOS: approved requirements and build standard");
+  assert.ok(commitMessage(Array.from({ length: 40 }, (_, i) => 9_999_990 + i)).length <= 200);
 });
 
 test("AT-c16: an unreadable reply to a blob, tree or commit write is uncertain, never final; the next run commits (round 3)", async () => {
@@ -301,10 +352,10 @@ test("AT-c16: an unreadable reply to a blob, tree or commit write is uncertain, 
   }
 });
 
-test("F1: the secret check takes bounded time on a long text (Codex PR516-r3)", () => {
-  for (const run of ["a".repeat(200_000), "ab1".repeat(70_000), "sk-".repeat(70_000), "Basic ".repeat(35_000), "x://".repeat(50_000), "password=".repeat(25_000), "eyJ".repeat(66_666), `${"eyJ".repeat(66_666)}.`]) {
+test("F1: the redaction takes bounded time on a long text (Codex PR516-r3)", () => {
+  for (const run of ["a".repeat(200_000), "ab1".repeat(70_000), "sk-".repeat(70_000), "Basic ".repeat(35_000), "x://".repeat(50_000), "password=".repeat(25_000), "eyJ".repeat(66_666), `${"eyJ".repeat(66_666)}.`, "password= ".repeat(20_000), "a:".repeat(100_000), "a://b:".repeat(30_000), "\\_".repeat(100_000), "&amp;".repeat(40_000), "-----BEGIN ".repeat(18_000), "token:\n".repeat(25_000), "password ".repeat(22_000), `password${"x".repeat(199_000)}`, `secret${" a".repeat(99_000)}`, "secret access ".repeat(14_000), "--a-b-c-d-e-f-g-h ".repeat(11_000), `--${"x".repeat(199_990)}token  v`]) {
     const t0 = performance.now();
-    looksLikeSecret(run);
+    redactRequirements(run);
     assert.ok(performance.now() - t0 < 2000, `${run.slice(0, 6)}… took too long`);
   }
 });

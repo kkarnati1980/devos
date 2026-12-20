@@ -97,8 +97,6 @@ export type StepErrorCode =
   | "compose_drift"
   /** S5-c2-c2-b: the approved requirements version has no stored text, so there is nothing KK approved to commit. */
   | "no_stored_text"
-  /** S5-c2-c2-b (Codex PR514-r1, F1): the approved text looks like it holds a secret, so it is never committed. */
-  | "requirements_contain_secret"
   /** DEVOS-21 part 8: a journal-only spec (`inventory: false`) whose kind is not in `JOURNAL_ONLY_KINDS`. */
   | "journal_only_kind_unlisted";
 

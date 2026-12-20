@@ -4,64 +4,10 @@ import { CoreRepo } from "./core-repo.js";
 import type { GitHubClient } from "./github.js";
 import { ProviderError } from "./http.js";
 import { PROJECT_FILE, REPO_LIMITS, blobSha, type RepoFile } from "./repo-content.js";
+import { redactRequirements } from "./redact-requirements.js";
 import { StepError, type StepSpec } from "./runner.js";
 
 const TRIES = 3;
-
-/**
- * F1 (Codex PR514-r1): the shapes of a secret that never go into a project's repo. The same list as M1.6's notices and
- * M2.3's cards (`looksSecret`, apps/api/src/notify.ts); a package cannot import from the API, so it is kept here too. A
- * spec may hold a token (analyst AT5: its card withholds the question, the stored text keeps it); git history keeps
- * whatever is pushed, so such a text is refused before any blob is made, never committed and never cleaned up after.
- * The refusal is final, so two shapes are narrower than M1.6's, or ordinary spec lines would stop a project for good
- * (pre-review): a keyword (also after `_`, as in `DB_PASSWORD`) needs a value that holds a digit and no blank, on its
- * line or the next (`Password: minimum 12 characters` and `Session token: expires after 12h` are requirements, `token:
- * zq81Lm0pXr` is a secret), and `sk-` must start a word (`risk-assessment`).
- */
-const SECRET_SHAPES: readonly RegExp[] = [
-  /(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}/,
-  /sk-ant-[A-Za-z0-9_-]{8,}/,
-  /gh[pousr]_[A-Za-z0-9]{20,}/,
-  /github_pat_[A-Za-z0-9_]{20,}/,
-  /lin_api_[A-Za-z0-9]{16,}/,
-  /(?:AKIA|ASIA)[0-9A-Z]{16}/,
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----/i,
-  // Codex PR516-r1: the keyword's name as packages/tester/src/secrets.ts reads it (up to 24 more name characters, as in
-  // `SECRET_KEY` or `DB_PASSWORD_PROD`; `api key` with a blank), a quoted key (`"password":"example1234"`), an encoded
-  // `%3D`, a `--password value` flag, and a camelCase key (`clientSecret`, no word boundary before the keyword). The
-  // value still needs a digit (looked for within 200 characters, so a long text is not quadratic) and no blank.
-  /(?:password|passwd|secret|token|api[ _-]?key)[A-Za-z_-]{0,24}["']?\s*(?:[:=]|%3D)\s*(?=\S{0,200}\d)\S{6,}/i,
-  /--(?:password|passwd|secret|token|api[ _-]?key)[A-Za-z_-]{0,24}["']?\s+(?=\S{0,200}\d)\S{6,}/i,
-  // Codex PR516-r2: a bearer credential (an `Authorization: Bearer …` header) and a JWT. The value needs a digit, so
-  // "Bearer token" in a requirement passes.
-  /Bearer\s+(?=[A-Za-z0-9._~+/=-]{0,200}\d)[A-Za-z0-9._~+/=-]{16,}/i,
-  // Bounded (pre-review): a JWT starts a word, or a run of `eyJ` would be scanned again from every `eyJ` in it.
-  /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
-  // Pre-review for round 3 (gitleaks' default shapes): Stripe, Slack, Google, GitLab, npm, Twilio, HTTP Basic, and a URL
-  // with a password (the password needs a digit, so `user:password@host` passes).
-  /[rs]k_(?:live|test)_[A-Za-z0-9]{16,}/,
-  /xox[abpsr]-(?=[A-Za-z0-9-]{0,200}\d)[A-Za-z0-9-]{10,}/,
-  /hooks\.slack\.com\/services\/T[A-Za-z0-9]+\/B[A-Za-z0-9]+\/[A-Za-z0-9]{16,}/,
-  /AIza[0-9A-Za-z_-]{35}/,
-  // Design note "Every shape is bounded" (Codex PR516-r3): the scheme starts a word and is at most 32 characters, and the
-  // user part at most 256, so a long run of letters is not scanned again from every position.
-  /(?<![A-Za-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:\/\/[^\s:/@]{1,256}:(?=[^\s@/]{0,200}\d)[^\s@/]{6,}@/i,
-  // Basic and Slack need a digit as Bearer does (pre-review): "Basic create/read/update/delete" and "xoxo-hugs" are text.
-  // Codex PR516-r3: an HTTP scheme name is case-insensitive (`basic …`, `BEARER …`).
-  /Basic\s+(?=[A-Za-z0-9+/=]{0,200}\d)[A-Za-z0-9+/]{16,}={0,2}/i,
-  /glpat-[A-Za-z0-9_-]{20}/,
-  /npm_[A-Za-z0-9]{36}/,
-  /(?<![A-Za-z0-9])SK[0-9a-f]{32}(?![A-Za-z0-9])/,
-];
-/**
- * Codex PR514-r2: the stored text is the analyst's inert Markdown (`escapeInert`): `_`, `*`, `(` and the like carry a
- * backslash and `&`, `<`, `>` are entities, so `ghp_…` is stored as `ghp\_…`. The shapes are matched against the text as
- * a reader sees it (CommonMark: a backslash before ASCII punctuation is dropped), and against the stored bytes too.
- */
-const asRead = (text: string): string =>
-  text.replace(/\\([!-/:-@[-`{-~])/g, "$1").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
-/** F1: true when the text, as stored or as read, has a secret's shape. Exported for its timing test. */
-export const looksLikeSecret = (text: string): boolean => [text, asRead(text)].some((t) => SECRET_SHAPES.some((re) => re.test(t)));
 
 /** Why `main` was not changed, as a fixed code. */
 export class ProjectFilesError extends Error {
@@ -141,6 +87,13 @@ export async function commitProjectFiles(repo: CoreRepo, texts: Readonly<Record<
 export interface ProjectTexts { requirements: string | null; standards: Readonly<Record<string, string>> }
 export const PROJECT_FILES_STEP = "github/project_files";
 
+/** The step's commit message: it says when values were redacted, and on which lines of the requirements (at most 10). */
+export function commitMessage(lines: readonly number[]): string {
+  if (lines.length === 0) return "DevOS: approved requirements and build standard";
+  const shown = lines.slice(0, 10).join(", ") + (lines.length > 10 ? ` and ${lines.length - 10} more` : "");
+  return `DevOS: approved requirements and build standard; secret-like values redacted on lines ${shown}`;
+}
+
 /**
  * S5-c2-c2-b: the last step on the repo. It runs in the provisioning sweep, so after KK's approval, under the project's lock,
  * journalled, and before the project is `building`: no build starts without its requirements in the repo. External id: a
@@ -159,10 +112,11 @@ export function projectFilesStep(gh: GitHubClient, p: { id: string; slug: string
       // A failed read is not the project's fault: the next run reads again. A final error would park the project.
       try { t = await texts(); } catch (e) { throw new StepError(PROJECT_FILES_STEP, "provider_error", true, true, "the approved text could not be read", e); }
       if (t.requirements === null) throw new StepError(PROJECT_FILES_STEP, "no_stored_text", false, true, "the approved requirements version has no stored text");
-      // F1: final, before any write. The stored text never changes (S5-c2-c2-a), so trying again cannot help.
-      if (looksLikeSecret(t.requirements)) throw new StepError(PROJECT_FILES_STEP, "requirements_contain_secret", false, true, "the approved requirements look like they hold a secret");
+      // F1, design note "Redact, don't refuse" (Codex PR517-r1): the repo gets a copy with every secret-like value
+      // redacted, before any blob is made; the stored text keeps the original for KK. The commit names the changed lines.
+      const { text: requirements, lines } = redactRequirements(t.requirements);
       try {
-        const { commit } = await commitProjectFiles(repo, { ...t.standards, "docs/requirements.md": t.requirements }, "DevOS: approved requirements and build standard", assertLock);
+        const { commit } = await commitProjectFiles(repo, { ...t.standards, "docs/requirements.md": requirements }, commitMessage(lines), assertLock);
         return { externalId: commit, name, owned: true };
       } catch (e) {
         // Someone else is writing to `main` at this moment: the next run tries again.
