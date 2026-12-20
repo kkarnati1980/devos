@@ -261,7 +261,7 @@ test("AT-c16: a lost reply is settled by reading main, or by the next run; no st
     assert.ok(![...secret.fake.gitOf(FULL).blobs.values()].some((b) => b.toString().includes(leak)), "no blob holds the text");
   }
   // The refusal is final, so ordinary requirement lines are not taken for secrets.
-  const plain = provisioned(async () => ({ ...TEXTS, requirements: "# Approved\n\n- Password: minimum 12 characters\n- Session token: expires after 12h\n- A risk-assessment-framework page\n- token\\_ttl: 3600s\n- password\\_min\\_length = 12\n- Rotate the API key: every 90 days\n- Calls send an Authorization: Bearer token header\n- The DSN has the form postgres://user:password@host/db\n- Use HTTP Basic auth for the admin page\n- Skills page lists the npm\\_ and sk\\_ prefixes\n" }));
+  const plain = provisioned(async () => ({ ...TEXTS, requirements: "# Approved\n\n- Password: minimum 12 characters\n- Session token: expires after 12h\n- A risk-assessment-framework page\n- token\\_ttl: 3600s\n- password\\_min\\_length = 12\n- Rotate the API key: every 90 days\n- Calls send an Authorization: Bearer token header\n- The DSN has the form postgres://user:password@host/db\n- Use HTTP Basic auth for the admin page\n- Basic create/read/update/delete for tasks\n- Basic Internationalization support\n- xoxo-hugs-and-kisses-card template\n- Skills page lists the npm\\_ and sk\\_ prefixes\n" }));
   assert.equal((await plain.run())[2].outcome, "created");
 });
 

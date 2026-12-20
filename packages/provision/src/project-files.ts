@@ -39,11 +39,12 @@ const SECRET_SHAPES: readonly RegExp[] = [
   // Pre-review for round 3 (gitleaks' default shapes): Stripe, Slack, Google, GitLab, npm, Twilio, HTTP Basic, and a URL
   // with a password (the password needs a digit, so `user:password@host` passes).
   /[rs]k_(?:live|test)_[A-Za-z0-9]{16,}/,
-  /xox[abposr]-[A-Za-z0-9-]{10,}/,
+  /xox[abpsr]-(?=[A-Za-z0-9-]{0,200}\d)[A-Za-z0-9-]{10,}/,
   /hooks\.slack\.com\/services\/T[A-Za-z0-9]+\/B[A-Za-z0-9]+\/[A-Za-z0-9]{16,}/,
   /AIza[0-9A-Za-z_-]{35}/,
   /[a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:(?=[^\s@/]{0,200}\d)[^\s@/]{6,}@/i,
-  /Basic\s+[A-Za-z0-9+/]{16,}={0,2}/,
+  // Basic and Slack need a digit as Bearer does (pre-review): "Basic create/read/update/delete" and "xoxo-hugs" are text.
+  /Basic\s+(?=[A-Za-z0-9+/=]{0,200}\d)[A-Za-z0-9+/]{16,}={0,2}/,
   /glpat-[A-Za-z0-9_-]{20}/,
   /npm_[A-Za-z0-9]{36}/,
   /(?<![A-Za-z0-9])SK[0-9a-f]{32}(?![A-Za-z0-9])/,
