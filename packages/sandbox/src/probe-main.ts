@@ -40,6 +40,8 @@ try {
     if (await clearProbeRun({ docker, keys }, old)) rmSync(`${ROOT}/${old}`, { recursive: true, force: true });
     else failures.push("an earlier probe's run could not be cleared");
   }
+  // Pre-review low: a signal before the run starts ends the probe here, so no run is started that a kill would leave behind.
+  if (stop.signal.aborted) throw new Error("stopped");
   const runId = randomUUID();
   const work = `${ROOT}/${runId}/work`;
   mkdirSync(work, { recursive: true, mode: 0o700 });
@@ -58,6 +60,7 @@ try {
   failures.push(...r.failures);
   // Kept when something of the run is left, so the next probe clears it.
   if (await clearProbeRun({ docker, keys }, runId)) rmSync(`${ROOT}/${runId}`, { recursive: true, force: true });
+  else failures.push("the probe's run could not be proved gone"); // pre-review low: an unproved clear is a failure
 } catch {
   failures.push("the probe could not run (the installed build's catalogue or a directory)");
 }

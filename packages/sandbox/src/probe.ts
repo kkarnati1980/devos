@@ -192,6 +192,8 @@ export async function runProbe(d: ProbeDeps, stop?: AbortSignal): Promise<ProbeR
       if (net === null || onBridge === null) return fail("the run's network or its bridge could not be read");
       const bridge = [...new Set([...net.gateways, ...onBridge])];
       const host = d.hostAddresses().filter((h) => !bridge.includes(h));
+      // Pre-review low: a host with no address to try would pass the host scan with no connection made.
+      if (host.length === 0) return fail("the host has no address to probe");
       const ports = d.ports ?? 65_535;
       expected = { host: host.length * HOST_PORTS.length, bridge: bridge.length * ports };
       if (key === null) return fail("the model key copy was not read");

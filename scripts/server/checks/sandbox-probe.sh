@@ -32,8 +32,8 @@ if [[ ! -S "$SOCK" ]]; then
   fi
   echo "fail: the launcher has run for 30 minutes or more without a socket"; exit 1
 fi
-# Under the agent's 120 s: the probe's run lasts at most 60 s, and a TERM makes the probe cancel it and clean up.
+# Under the agent's 120 s (85 s + 15 s grace + 10 s for systemctl + margin; pre-review low): the probe's run lasts at most 60 s, and a TERM makes the probe cancel it and clean up.
 # One probe at a time: a probe takes any other probe's run for a killed one and removes it. The lock is held by this shell.
 exec 9>"$DIR/sandbox-probe.lock" && flock --nonblock 9 || { echo "fail: another probe is running"; exit 1; }
-timeout --kill-after=15 95 "$CUR/node" "$CUR/app/dist/probe-main.js" 2>/dev/null </dev/null 9>&-; rc=$?
+timeout --kill-after=15 85 "$CUR/node" "$CUR/app/dist/probe-main.js" 2>/dev/null </dev/null 9>&-; rc=$?
 case "$rc" in 0) exit 0 ;; 1) exit 1 ;; *) echo "fail: the probe did not finish (exit $rc)"; exit 1 ;; esac
