@@ -645,7 +645,7 @@ test("AT16z: the worker's socket is served from a lasting directory of its own, 
 
 for (const [what, make] of [
   ["a symlinked worker directory", (lib, outside) => { mkdirSync(lib); symlinkSync(outside, path.join(lib, "worker")); }],
-  ["a symlinked parent", (lib, outside) => { mkdirSync(path.join(outside, "worker")); symlinkSync(outside, lib); }],
+  ["a symlinked parent", (lib, outside) => { mkdirSync(path.join(outside, "worker", ".sandboxd-bind-keep"), { recursive: true }); symlinkSync(outside, lib); }],
   ["a file in the worker directory's place", (lib) => { mkdirSync(lib); writeFileSync(path.join(lib, "worker"), "x"); }],
   ["a file in the parent's place", (lib) => { writeFileSync(lib, "x"); }],
 ]) {
@@ -660,6 +660,7 @@ for (const [what, make] of [
     assert.equal(await s.exited, 1);
     assert.deepEqual(lastLine(s), { event: "sandboxd-start-failed", reason: "worker-dir" });
     assert.ok(existsSync(path.join(outside, ".sandboxd-bind-keep")), "nothing behind a link is swept");
+    if (existsSync(path.join(outside, "worker"))) assert.ok(existsSync(path.join(outside, "worker", ".sandboxd-bind-keep")), "nothing behind a linked parent is swept");
     assert.equal(statSync(outside).mode & 0o777, 0o750, "nothing behind a link is changed");
     assert.equal(existsSync(s.key), false, "the key copy was still swept");
     assert.equal(existsSync(s.paths.socket), false);
