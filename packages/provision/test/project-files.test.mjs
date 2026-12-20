@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readdirSync } from "node:fs";
-import { CoreRepo, GitHubClient, PROJECT_FILE, ProviderError, StepError, allowAll, MemoryStore, blobSha, commitProjectFiles, coreTemplateFiles, githubCoreStep, githubRepoStep, projectFilesStep, runProvision } from "../dist/index.js";
+import { CoreRepo, GitHubClient, PROJECT_FILE, ProviderError, StepError, allowAll, MemoryStore, blobSha, commitProjectFiles, looksLikeSecret, coreTemplateFiles, githubCoreStep, githubRepoStep, projectFilesStep, runProvision } from "../dist/index.js";
 import { apply } from "../../../scripts/template/apply.mjs";
 import { fakeProviders } from "./fakes.mjs";
 
@@ -132,6 +132,18 @@ test("AT-c12: a 2xx reply that did not move main is not a commit; the next call 
   assert.deepEqual([r.changed, s.g.main, s.text(REQ)], [true, r.commit, "r\n"]);
 });
 
+test("AT-c12: a refused update on a main that moved meanwhile is made again on the new head, whatever the status (Codex PR516-r3)", async () => {
+  for (const status of [409, 422, 403]) {
+    const s = await setup();
+    s.fake.faults.push({ match: (m, p) => m === "PATCH" && p.endsWith("/git/refs/heads/main"), action: { status } });
+    let moved = false;
+    const move = async () => { if (!moved) { moved = true; s.put("1".repeat(40), "c1".padEnd(40, "0"), [...s.app, ["new.ts", "1"]]); } };
+    const r = await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", move);
+    assert.deepEqual([r.changed, s.g.main, s.text(REQ), s.text("new.ts")], [true, r.commit, "r\n", "1"], `${status}`);
+    assert.deepEqual(s.g.commits.get(r.commit).parents, ["1".repeat(40)]);
+  }
+});
+
 test("AT-c12: an update GitHub refuses for another reason is that error, asked once", async () => {
   const s = await setup();
   for (const status of [403, 409, 422]) {
@@ -195,7 +207,7 @@ const SHAPED = [
   ["sk", "_live_", "4eC39HqLyjWDarjtT1zdp7dc"], ["rk", "_test_", "4eC39HqLyjWDarjtT1zdp7dc"], ["xox", "b-", "1234567890-abcdefghij"],
   ["https://hooks.slack.com/services/", "T0001ABCD/B0002EFGH/", "abcdefghij0123456789wxyz"], ["AIza", "Sy", "D3x4mpl3K3y0123456789abcdefghijklm"],
   ["glpat", "-", "abcdefghij0123456789"], ["npm", "_", "abcdefghij0123456789ABCDEFGHIJ012345"], ["S", "K", "0123456789abcdef0123456789abcdef"],
-  ["Authorization: Basic ", "dXNlcjpwYXNz", "d29yZDEyMzQ="], ["postgres://app:", "s3cr3tpw9", "@db.example.com:5432/app"],
+  ["Authorization: Basic ", "dXNlcjpwYXNz", "d29yZDEyMzQ="], ["authorization: basic ", "dXNlcjpwYXNz", "d29yZDEyMzQ="], ["BASIC ", "dXNlcjpwYXNz", "d29yZDEyMzQ="], ["postgres://app:", "s3cr3tpw9", "@db.example.com:5432/app"],
 ].map((parts) => parts.join(""));
 const TEXTS = { requirements: "# Approved\n", standards: { [INDEX]: "index\n", "docs/standards/modules/F1.md": "f1\n" } };
 
@@ -286,5 +298,13 @@ test("AT-c16: an unreadable reply to a blob, tree or commit write is uncertain, 
     assert.equal(s.text(REQ), undefined, `${tail}: nothing on main yet`);
     const again = await s.run();
     assert.deepEqual([again[2].outcome, s.text(REQ)], ["created", "# Approved\n"], `${tail}: the next run commits`);
+  }
+});
+
+test("F1: the secret check takes bounded time on a long text (Codex PR516-r3)", () => {
+  for (const run of ["a".repeat(200_000), "ab1".repeat(70_000), "sk-".repeat(70_000), "Basic ".repeat(35_000), "x://".repeat(50_000), "password=".repeat(25_000)]) {
+    const t0 = performance.now();
+    looksLikeSecret(run);
+    assert.ok(performance.now() - t0 < 2000, `${run.slice(0, 6)}… took too long`);
   }
 });

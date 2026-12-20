@@ -42,9 +42,12 @@ const SECRET_SHAPES: readonly RegExp[] = [
   /xox[abpsr]-(?=[A-Za-z0-9-]{0,200}\d)[A-Za-z0-9-]{10,}/,
   /hooks\.slack\.com\/services\/T[A-Za-z0-9]+\/B[A-Za-z0-9]+\/[A-Za-z0-9]{16,}/,
   /AIza[0-9A-Za-z_-]{35}/,
-  /[a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:(?=[^\s@/]{0,200}\d)[^\s@/]{6,}@/i,
+  // Design note "Every shape is bounded" (Codex PR516-r3): the scheme starts a word and is at most 32 characters, and the
+  // user part at most 256, so a long run of letters is not scanned again from every position.
+  /(?<![A-Za-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:\/\/[^\s:/@]{1,256}:(?=[^\s@/]{0,200}\d)[^\s@/]{6,}@/i,
   // Basic and Slack need a digit as Bearer does (pre-review): "Basic create/read/update/delete" and "xoxo-hugs" are text.
-  /Basic\s+(?=[A-Za-z0-9+/=]{0,200}\d)[A-Za-z0-9+/]{16,}={0,2}/,
+  // Codex PR516-r3: an HTTP scheme name is case-insensitive (`basic …`, `BEARER …`).
+  /Basic\s+(?=[A-Za-z0-9+/=]{0,200}\d)[A-Za-z0-9+/]{16,}={0,2}/i,
   /glpat-[A-Za-z0-9_-]{20}/,
   /npm_[A-Za-z0-9]{36}/,
   /(?<![A-Za-z0-9])SK[0-9a-f]{32}(?![A-Za-z0-9])/,
@@ -56,7 +59,8 @@ const SECRET_SHAPES: readonly RegExp[] = [
  */
 const asRead = (text: string): string =>
   text.replace(/\\([!-/:-@[-`{-~])/g, "$1").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
-const looksLikeSecret = (text: string): boolean => [text, asRead(text)].some((t) => SECRET_SHAPES.some((re) => re.test(t)));
+/** F1: true when the text, as stored or as read, has a secret's shape. Exported for its timing test. */
+export const looksLikeSecret = (text: string): boolean => [text, asRead(text)].some((t) => SECRET_SHAPES.some((re) => re.test(t)));
 
 /** Why `main` was not changed, as a fixed code. */
 export class ProjectFilesError extends Error {
@@ -116,8 +120,11 @@ export async function commitProjectFiles(repo: CoreRepo, texts: Readonly<Record<
       let now: Awaited<ReturnType<CoreRepo["mainHead"]>>;
       try { now = await repo.mainHead(); } catch { throw new ProviderError("github", "network", "github ref update not confirmed; the next run reads main again"); }
       if (now === commit) return { commit, changed: true };
+      // Design note "A refused write on a moved main is tried again" (Codex PR516-r3): main moved while the write was
+      // refused, so the refusal (422, 409 or any other) was about the old head: try again on the new one, counted in TRIES.
+      if (now !== head) continue;
+      // main is unchanged: a status GitHub gave (a 422 is a rule on the branch) is a definite refusal of this write.
       const definite = e instanceof ProviderError && (e.code === "http" || e.code === "no-token");
-      if (definite && e.code === "http" && e.status === 422 && now !== head) continue;
       if (definite || !(e instanceof ProviderError)) throw e;
       throw new ProviderError("github", "network", "github ref update not confirmed; the next run reads main again");
     }
