@@ -24,7 +24,7 @@ const SECRET_SHAPES: readonly RegExp[] = [
   /gh[pousr]_[A-Za-z0-9]{20,}/,
   /github_pat_[A-Za-z0-9_]{20,}/,
   /lin_api_[A-Za-z0-9]{16,}/,
-  /AKIA[0-9A-Z]{16}/,
+  /(?:AKIA|ASIA)[0-9A-Z]{16}/,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   // Codex PR516-r1: the keyword's name as packages/tester/src/secrets.ts reads it (up to 24 more name characters, as in
   // `SECRET_KEY` or `DB_PASSWORD_PROD`; `api key` with a blank), a quoted key (`"password":"example1234"`), an encoded
@@ -36,6 +36,17 @@ const SECRET_SHAPES: readonly RegExp[] = [
   // "Bearer token" in a requirement passes.
   /Bearer\s+(?=[A-Za-z0-9._~+/=-]{0,200}\d)[A-Za-z0-9._~+/=-]{16,}/i,
   /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
+  // Pre-review for round 3 (gitleaks' default shapes): Stripe, Slack, Google, GitLab, npm, Twilio, HTTP Basic, and a URL
+  // with a password (the password needs a digit, so `user:password@host` passes).
+  /[rs]k_(?:live|test)_[A-Za-z0-9]{16,}/,
+  /xox[abposr]-[A-Za-z0-9-]{10,}/,
+  /hooks\.slack\.com\/services\/T[A-Za-z0-9]+\/B[A-Za-z0-9]+\/[A-Za-z0-9]{16,}/,
+  /AIza[0-9A-Za-z_-]{35}/,
+  /[a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:(?=[^\s@/]{0,200}\d)[^\s@/]{6,}@/i,
+  /Basic\s+[A-Za-z0-9+/]{16,}={0,2}/,
+  /glpat-[A-Za-z0-9_-]{20}/,
+  /npm_[A-Za-z0-9]{36}/,
+  /(?<![A-Za-z0-9])SK[0-9a-f]{32}(?![A-Za-z0-9])/,
 ];
 /**
  * Codex PR514-r2: the stored text is the analyst's inert Markdown (`escapeInert`): `_`, `*`, `(` and the like carry a
@@ -147,6 +158,9 @@ export function projectFilesStep(gh: GitHubClient, p: { id: string; slug: string
       } catch (e) {
         // Someone else is writing to `main` at this moment: the next run tries again.
         if (e instanceof ProjectFilesError && e.code === "main_moved") throw new StepError(PROJECT_FILES_STEP, "create_unconfirmed", true, true, "main kept moving; the next run tries again");
+        // Design note "Every read of main is settled or uncertain", extended to the content-addressed writes (blobs, tree,
+        // commit): an unreadable reply is uncertain, never final, and making them again is harmless.
+        if (e instanceof ProviderError && e.code !== "http" && e.code !== "no-token" && !e.transient) throw new ProviderError("github", "network", "a github reply could not be read; the next run tries again");
         throw e;
       }
     },
