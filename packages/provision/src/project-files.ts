@@ -25,7 +25,7 @@ const SECRET_SHAPES: readonly RegExp[] = [
   /github_pat_[A-Za-z0-9_]{20,}/,
   /lin_api_[A-Za-z0-9]{16,}/,
   /(?:AKIA|ASIA)[0-9A-Z]{16}/,
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/i,
   // Codex PR516-r1: the keyword's name as packages/tester/src/secrets.ts reads it (up to 24 more name characters, as in
   // `SECRET_KEY` or `DB_PASSWORD_PROD`; `api key` with a blank), a quoted key (`"password":"example1234"`), an encoded
   // `%3D`, a `--password value` flag, and a camelCase key (`clientSecret`, no word boundary before the keyword). The
@@ -35,7 +35,8 @@ const SECRET_SHAPES: readonly RegExp[] = [
   // Codex PR516-r2: a bearer credential (an `Authorization: Bearer …` header) and a JWT. The value needs a digit, so
   // "Bearer token" in a requirement passes.
   /Bearer\s+(?=[A-Za-z0-9._~+/=-]{0,200}\d)[A-Za-z0-9._~+/=-]{16,}/i,
-  /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
+  // Bounded (pre-review): a JWT starts a word, or a run of `eyJ` would be scanned again from every `eyJ` in it.
+  /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
   // Pre-review for round 3 (gitleaks' default shapes): Stripe, Slack, Google, GitLab, npm, Twilio, HTTP Basic, and a URL
   // with a password (the password needs a digit, so `user:password@host` passes).
   /[rs]k_(?:live|test)_[A-Za-z0-9]{16,}/,
