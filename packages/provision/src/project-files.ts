@@ -26,7 +26,12 @@ const SECRET_SHAPES: readonly RegExp[] = [
   /lin_api_[A-Za-z0-9]{16,}/,
   /AKIA[0-9A-Z]{16}/,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
-  /(?<![A-Za-z0-9])(?:password|passwd|secret|token|api[_-]?key)\s*[:=]\s*(?=\S*\d)\S{6,}/i,
+  // Codex PR516-r1: the keyword's name as packages/tester/src/secrets.ts reads it (up to 24 more name characters, as in
+  // `SECRET_KEY` or `DB_PASSWORD_PROD`; `api key` with a blank), a quoted key (`"password":"example1234"`), an encoded
+  // `%3D`, a `--password value` flag, and a camelCase key (`clientSecret`, no word boundary before the keyword). The
+  // value still needs a digit (looked for within 200 characters, so a long text is not quadratic) and no blank.
+  /(?:password|passwd|secret|token|api[ _-]?key)[A-Za-z_-]{0,24}["']?\s*(?:[:=]|%3D)\s*(?=\S{0,200}\d)\S{6,}/i,
+  /--(?:password|passwd|secret|token|api[ _-]?key)[A-Za-z_-]{0,24}["']?\s+(?=\S{0,200}\d)\S{6,}/i,
 ];
 /**
  * Codex PR514-r2: the stored text is the analyst's inert Markdown (`escapeInert`): `_`, `*`, `(` and the like carry a
@@ -74,9 +79,19 @@ export async function commitProjectFiles(repo: CoreRepo, texts: Readonly<Record<
     try {
       await repo.fastForwardMain(commit);
     } catch (e) {
-      // A 422 is also GitHub's answer to a rule on the branch: only a head that did move is tried again.
-      if (!(e instanceof ProviderError && e.code === "http" && e.status === 422) || (await repo.mainHead()) === head) throw e;
-      continue;
+      // Design note "A ref write is settled by reading main" (Codex PR516-r1): whatever the write's error, `main` is read
+      // once. Holding the commit, the write took effect. A 422 on a head that moved is a refused fast-forward, tried again
+      // on the new head (a 422 on an unmoved head is a rule on the branch). Only a status GitHub gave (`http`), or a
+      // write never sent (`no-token`), is a definite refusal; any other error (a reply that could not be read or parsed, a timeout) leaves the write
+      // uncertain, so it is a network-kind error and the next run reads `main` again, never a final one.
+      let now: Awaited<ReturnType<CoreRepo["mainHead"]>>;
+      // The read that settles the write is itself uncertain when it fails: the next run reads again.
+      try { now = await repo.mainHead(); } catch { throw new ProviderError("github", "network", "github ref update not confirmed; the next run reads main again"); }
+      if (now === commit) return { commit, changed: true };
+      const definite = e instanceof ProviderError && (e.code === "http" || e.code === "no-token");
+      if (definite && e.code === "http" && e.status === 422 && now !== head) continue;
+      if (definite || !(e instanceof ProviderError)) throw e;
+      throw new ProviderError("github", "network", "github ref update not confirmed; the next run reads main again");
     }
     // Codex PR514-r2: a 2xx reply is not proof that `main` moved (the core step checks the same). Unconfirmed is a
     // network-kind error: the next run reads `main` again and finds the files there, or commits them again.

@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readdirSync } from "node:fs";
-import { CoreRepo, GitHubClient, PROJECT_FILE, StepError, allowAll, MemoryStore, blobSha, commitProjectFiles, coreTemplateFiles, githubCoreStep, githubRepoStep, projectFilesStep, runProvision } from "../dist/index.js";
+import { CoreRepo, GitHubClient, PROJECT_FILE, ProviderError, StepError, allowAll, MemoryStore, blobSha, commitProjectFiles, coreTemplateFiles, githubCoreStep, githubRepoStep, projectFilesStep, runProvision } from "../dist/index.js";
 import { apply } from "../../../scripts/template/apply.mjs";
 import { fakeProviders } from "./fakes.mjs";
 
@@ -55,12 +55,29 @@ test("AT-c11: one commit on top of the head, every other entry kept; the same fi
   assert.deepEqual([two.changed, s.text(REQ), s.text(INDEX)], [true, "# v2\n", "index\n"]);
 });
 
-test("AT-c11: a commit whose reply was lost is found again by the next call", async () => {
+test("AT-c11: a commit whose reply was lost is settled by reading main, and found again by the next call (Codex PR516-r1)", async () => {
   const s = await setup();
   s.fake.faults.push({ match: (m, p) => m === "PATCH" && p.endsWith("/git/refs/heads/main"), action: "timeout-after" });
-  await assert.rejects(commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine));
-  const head = s.g.main;
-  assert.deepEqual(await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine), { commit: head, changed: false });
+  const r = await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine);
+  assert.deepEqual([r, s.text(REQ), patches(s).length], [{ commit: s.g.main, changed: true }, "r\n", 1]);
+  assert.deepEqual(await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine), { commit: r.commit, changed: false });
+  assert.equal(patches(s).length, 1, "no second commit");
+});
+
+test("AT-c11/AT-c16: a ref write whose reply cannot be parsed is settled by main, never a final error (Codex PR516-r1)", async () => {
+  const s = await setup();
+  const fastForwardMain = s.repo.fastForwardMain.bind(s.repo);
+  // The write took effect, then the reply was malformed.
+  s.repo.fastForwardMain = async (c) => { await fastForwardMain(c); throw new ProviderError("github", "bad-response", "github PATCH returned invalid JSON", 200); };
+  const r = await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine);
+  assert.deepEqual([r, s.text(REQ)], [{ commit: s.g.main, changed: true }, "r\n"]);
+  // The write did not take effect: uncertain, so a network-kind (retryable) error, and the next call commits.
+  s.repo.fastForwardMain = async () => { throw new ProviderError("github", "bad-response", "github PATCH returned invalid JSON", 200); };
+  await assert.rejects(commitProjectFiles(s.repo, { [REQ]: "r2\n" }, "m", mine), (e) => e instanceof ProviderError && e.code === "network" && e.transient);
+  assert.equal(s.text(REQ), "r\n");
+  s.repo.fastForwardMain = fastForwardMain;
+  const two = await commitProjectFiles(s.repo, { [REQ]: "r2\n" }, "m", mine);
+  assert.deepEqual([two.changed, s.text(REQ)], [true, "r2\n"]);
 });
 
 test("AT-c12: a main that moved is not overwritten: the commit is made on the new head, at most 3 times", async () => {
@@ -148,6 +165,17 @@ function provisioned(texts, store = new MemoryStore(), fake = fakeProviders()) {
   const text = (path) => { const g = fake.gitOf(FULL); const e = g.trees.get(g.commits.get(g.main).tree).find((x) => x.path === path); return e && g.blobs.get(e.sha).toString(); };
   return { fake, store, run, text };
 }
+/**
+ * Codex PR516-r1: keyword secrets the step refuses, as [key, separator, fake value], joined at run time so the repo's own
+ * secret scan (S2, gitleaks) does not take these test values for real ones. A quoted key as JSON or YAML writes it; more
+ * name characters after the keyword; a spaced `api key`; `%3D`; a flag; camelCase keys.
+ */
+const KEYED = [
+  ['{"password"', ':"', 'example1234"}'], ["'api\\_key'", ": '", "abcd1234efgh'"], ['"token"', ' = "', 'zq81Lm0pXr"'],
+  ["SECRET\\_KEY", "=", "k8s9dXq2LmPz"], ["DB\\_PASSWORD\\_PROD", ": ", "Zx81mQ2pLk"], ["client\\_secret\\_value", ": ", "9fJ2kq8Lw0"],
+  ["api key", ": ", "4f9a8b7c6d5e"], ['"api key"', ': "', '4f9a8b7c6d5e"'], ["password", "%3D", "hunter22"], ["\\--password", " ", "hunter22"],
+  ['"clientSecret"', ': "', '9fJ2kq8Lw0xx"'], ["accessToken", ": ", "abc123def456"], ["dbPassword", "=", "Hunter2024"],
+].map(([k, sep, v]) => k + sep + v);
 const TEXTS = { requirements: "# Approved\n", standards: { [INDEX]: "index\n", "docs/standards/modules/F1.md": "f1\n" } };
 
 test("AT-c16: the step commits the approved bytes after the core, once; a lost journal adopts both", async () => {
@@ -164,13 +192,21 @@ test("AT-c16: the step commits the approved bytes after the core, once; a lost j
   assert.equal(again[2].externalId, out[2].externalId, "no second commit");
 });
 
-test("AT-c16: a lost reply is settled by the next run; no stored text stops the project with its own code and writes nothing", async () => {
+test("AT-c16: a lost reply is settled by reading main, or by the next run; no stored text stops the project with its own code and writes nothing", async () => {
   const s = provisioned(async () => TEXTS);
   let patched = 0;
+  // Codex PR516-r1: the write took effect and its reply was lost; main shows the commit, so the run settles it.
   s.fake.faults.push({ match: (m, p) => m === "PATCH" && p.endsWith("/git/refs/heads/main") && ++patched === 2, action: "timeout-after" });
-  await assert.rejects(s.run(), (e) => e instanceof StepError && e.code === "create_unconfirmed" && e.retryable);
-  const head = s.fake.gitOf(FULL).main;
-  assert.equal((await s.run())[2].externalId, head);
+  const lost = await s.run();
+  assert.deepEqual([lost[2].outcome, lost[2].externalId, s.text(REQ)], ["created", s.fake.gitOf(FULL).main, "# Approved\n"]);
+  // A write whose outcome stays unknown (main does not show it) is retryable, and the next run settles it.
+  const u = provisioned(async () => TEXTS);
+  let upatched = 0;
+  u.fake.faults.push({ match: (m, p) => m === "PATCH" && p.endsWith("/git/refs/heads/main") && ++upatched === 2, action: "timeout-before" });
+  await assert.rejects(u.run(), (e) => e instanceof StepError && e.code === "create_unconfirmed" && e.retryable);
+  assert.equal(u.text(REQ), undefined);
+  const settled = await u.run();
+  assert.deepEqual([settled[2].externalId, u.text(REQ)], [u.fake.gitOf(FULL).main, "# Approved\n"]);
   // A text that could not be read, and a main that never stops moving, are tried again by the next run.
   let down = true;
   const flaky = provisioned(async () => { if (down) throw new Error("db timeout"); return TEXTS; });
@@ -195,7 +231,8 @@ test("AT-c16: a lost reply is settled by the next run; no stored text stops the 
   // F1 (Codex PR514-r1): the analyst's AT5 spec keeps a token in the stored text; it is refused before any blob is made.
   for (const leak of ["- Which payment provider should we pay for? Our old token: zq81Lm0pXr", "key ghp_abcdefghijklmnopqrstuvwxyz0123", "DB_PASSWORD=s3cr3tpass", "API_KEY:\n\n    abcd1234efgh",
     // Codex PR514-r2: the analyst's inert Markdown escapes `_` (and makes `&` an entity), as the stored text holds it.
-    "### FR-1 — Pay with key ghp\\_abcdefghijklmnopqrstuvwxyz0123", "github\\_pat\\_abcdefghijklmnopqrstuvwx", "lin\\_api\\_abcdefghijklmnop1", "DB\\_PASSWORD=s3cr3t&amp;pass"]) {
+    "### FR-1 — Pay with key ghp\\_abcdefghijklmnopqrstuvwxyz0123", "github\\_pat\\_abcdefghijklmnopqrstuvwx", "lin\\_api\\_abcdefghijklmnop1", "DB\\_PASSWORD=s3cr3t&amp;pass",
+    ...KEYED]) {
     const secret = provisioned(async () => ({ ...TEXTS, requirements: `# Approved\n\n${leak}\n` }));
     await assert.rejects(secret.run(), (e) => e instanceof StepError && e.code === "requirements_contain_secret" && !e.retryable && !e.message.includes("zq81Lm0pXr"));
     assert.equal(secret.text(REQ), undefined);
@@ -203,6 +240,6 @@ test("AT-c16: a lost reply is settled by the next run; no stored text stops the 
     assert.ok(![...secret.fake.gitOf(FULL).blobs.values()].some((b) => b.toString().includes(leak)), "no blob holds the text");
   }
   // The refusal is final, so ordinary requirement lines are not taken for secrets.
-  const plain = provisioned(async () => ({ ...TEXTS, requirements: "# Approved\n\n- Password: minimum 12 characters\n- Session token: expires after 12h\n- A risk-assessment-framework page\n" }));
+  const plain = provisioned(async () => ({ ...TEXTS, requirements: "# Approved\n\n- Password: minimum 12 characters\n- Session token: expires after 12h\n- A risk-assessment-framework page\n- token\\_ttl: 3600s\n- password\\_min\\_length = 12\n- Rotate the API key: every 90 days\n" }));
   assert.equal((await plain.run())[2].outcome, "created");
 });
