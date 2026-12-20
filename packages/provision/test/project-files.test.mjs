@@ -187,6 +187,16 @@ const KEYED = [
   // Codex PR516-r2: a bearer header and a JWT.
   ["Authorization: Bearer", " ", "Zq81Lm0pXrT5vW2yB7nD"], ["Authorization: Bearer", " ", ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "s3cRtSig"].join(".")],
 ].map(([k, sep, v]) => k + sep + v);
+/**
+ * Round 3 (gitleaks' default shapes): Stripe, Slack (token and webhook), Google, GitLab, npm, Twilio, HTTP Basic and a URL
+ * with a password, each built from parts at run time for the same reason as KEYED.
+ */
+const SHAPED = [
+  ["sk", "_live_", "4eC39HqLyjWDarjtT1zdp7dc"], ["rk", "_test_", "4eC39HqLyjWDarjtT1zdp7dc"], ["xox", "b-", "1234567890-abcdefghij"],
+  ["https://hooks.slack.com/services/", "T0001ABCD/B0002EFGH/", "abcdefghij0123456789wxyz"], ["AIza", "Sy", "D3x4mpl3K3y0123456789abcdefghijklm"],
+  ["glpat", "-", "abcdefghij0123456789"], ["npm", "_", "abcdefghij0123456789ABCDEFGHIJ012345"], ["S", "K", "0123456789abcdef0123456789abcdef"],
+  ["Authorization: Basic ", "dXNlcjpwYXNz", "d29yZDEyMzQ="], ["postgres://app:", "s3cr3tpw9", "@db.example.com:5432/app"],
+].map((parts) => parts.join(""));
 const TEXTS = { requirements: "# Approved\n", standards: { [INDEX]: "index\n", "docs/standards/modules/F1.md": "f1\n" } };
 
 test("AT-c16: the step commits the approved bytes after the core, once; a lost journal adopts both", async () => {
@@ -243,7 +253,7 @@ test("AT-c16: a lost reply is settled by reading main, or by the next run; no st
   for (const leak of ["- Which payment provider should we pay for? Our old token: zq81Lm0pXr", "key ghp_abcdefghijklmnopqrstuvwxyz0123", "DB_PASSWORD=s3cr3tpass", "API_KEY:\n\n    abcd1234efgh",
     // Codex PR514-r2: the analyst's inert Markdown escapes `_` (and makes `&` an entity), as the stored text holds it.
     "### FR-1 — Pay with key ghp\\_abcdefghijklmnopqrstuvwxyz0123", "github\\_pat\\_abcdefghijklmnopqrstuvwx", "lin\\_api\\_abcdefghijklmnop1", "DB\\_PASSWORD=s3cr3t&amp;pass",
-    ...KEYED]) {
+    ...KEYED, ...SHAPED]) {
     const secret = provisioned(async () => ({ ...TEXTS, requirements: `# Approved\n\n${leak}\n` }));
     await assert.rejects(secret.run(), (e) => e instanceof StepError && e.code === "requirements_contain_secret" && !e.retryable && !e.message.includes("zq81Lm0pXr"));
     assert.equal(secret.text(REQ), undefined);
@@ -251,6 +261,30 @@ test("AT-c16: a lost reply is settled by reading main, or by the next run; no st
     assert.ok(![...secret.fake.gitOf(FULL).blobs.values()].some((b) => b.toString().includes(leak)), "no blob holds the text");
   }
   // The refusal is final, so ordinary requirement lines are not taken for secrets.
-  const plain = provisioned(async () => ({ ...TEXTS, requirements: "# Approved\n\n- Password: minimum 12 characters\n- Session token: expires after 12h\n- A risk-assessment-framework page\n- token\\_ttl: 3600s\n- password\\_min\\_length = 12\n- Rotate the API key: every 90 days\n- Calls send an Authorization: Bearer token header\n" }));
+  const plain = provisioned(async () => ({ ...TEXTS, requirements: "# Approved\n\n- Password: minimum 12 characters\n- Session token: expires after 12h\n- A risk-assessment-framework page\n- token\\_ttl: 3600s\n- password\\_min\\_length = 12\n- Rotate the API key: every 90 days\n- Calls send an Authorization: Bearer token header\n- The DSN has the form postgres://user:password@host/db\n- Use HTTP Basic auth for the admin page\n- Skills page lists the npm\\_ and sk\\_ prefixes\n" }));
   assert.equal((await plain.run())[2].outcome, "created");
+});
+
+test("AT-c16: an unreadable reply to a blob, tree or commit write is uncertain, never final; the next run commits (round 3)", async () => {
+  // Only the step's own writes are broken (the core's writes carry none of these): its blob of the approved text, its
+  // tree that adds docs/requirements.md, and its commit.
+  const mark = { "/git/blobs": Buffer.from("# Approved\n").toString("base64"), "/git/trees": REQ, "/git/commits": "approved requirements" };
+  for (const [tail, needle] of Object.entries(mark)) {
+    const fake = fakeProviders();
+    const real = fake.fetchImpl;
+    let broken = 0;
+    fake.fetchImpl = async (url, init = {}) => {
+      const res = await real(url, init);
+      if ((init.method ?? "GET") === "POST" && new URL(url).pathname.endsWith(tail) && String(init.body).includes(needle) && broken++ === 0) {
+        return new Response("{not json", { status: 201, headers: { "content-type": "application/json" } });
+      }
+      return res;
+    };
+    const s = provisioned(async () => TEXTS, new MemoryStore(), fake);
+    await assert.rejects(s.run(), (e) => !(e instanceof StepError && !e.retryable) && !(e instanceof ProviderError && !e.transient), `${tail}: not final`);
+    assert.equal(broken, 1, `${tail}: the step's write was the one broken`);
+    assert.equal(s.text(REQ), undefined, `${tail}: nothing on main yet`);
+    const again = await s.run();
+    assert.deepEqual([again[2].outcome, s.text(REQ)], ["created", "# Approved\n"], `${tail}: the next run commits`);
+  }
 });
