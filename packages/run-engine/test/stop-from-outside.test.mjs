@@ -258,6 +258,17 @@ test("AT16a a runtime that fails to report after a limit or a cancel ends the ru
     await s.cancelProjectRuns("p1", "x");
     assert.deepEqual([(await out).status, a.cancels], ["cancelled", 2]);
   }
+  // The runtime reports while the stop's cancel is still on its way, and that cancel then fails: cancelled once more too.
+  for (const [what, result] of Object.entries(reports)) {
+    const s = storeWith(row()); const a = broken();
+    a.result = result;
+    let live = true;
+    a.cancel = async () => { a.cancels += 1; if (a.cancels === 1) { a.finish(); await new Promise((r) => setTimeout(r, 60)); throw new Error("launcher-down"); } live = false; };
+    const out = run(s, a);
+    await until(() => a.started === 1);
+    await s.cancelProjectRuns("p1", "x");
+    assert.deepEqual([(await out).status, a.cancels, live], ["cancelled", 2, false], `a cancel in flight, ${what}`);
+  }
   // The stream ends just past max seconds, where no cancel had been sent yet.
   {
     const s = storeWith(row({ maxSeconds: 0.05 })); const a = broken();
