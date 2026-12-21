@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { EDITED_CHECKS, provenBy, ReadinessError, type StandardCheck } from "./index.js";
 
 /** Where a finding is (`object`: the git blob, which may be an earlier version of `file`), and the rule that found it. Never the matched text: it can be the secret itself (decision 10). */
-export interface Finding { rule: string; file: string; line: number | null; object: string | null }
+export interface Finding { rule: string; file: string; line: number | null; object: string | null; package?: string }
 export interface ScanResult { check: string; ok: boolean; total: number; findings: Finding[] }
 export interface SourceInput {
   /** A bare, complete clone made by DevOS. */
@@ -37,14 +37,15 @@ const LEAD = 512;
 const PIECE = 9_400;
 const STEP = 2_800;
 
-const failed = (message: string): never => { throw new ReadinessError("scan_failed", message); };
+export const failed = (message: string): never => { throw new ReadinessError("scan_failed", message); };
 
 interface Ran { code: number; out: Buffer; err: string }
-function run(cmd: string, args: string[], { timeoutMs = TIMEOUT_MS, input, maxBuffer = MAX_OUTPUT }: { timeoutMs?: number; input?: string; maxBuffer?: number } = {}): Promise<Ran> {
+export function run(cmd: string, args: string[], { timeoutMs = TIMEOUT_MS, input, maxBuffer = MAX_OUTPUT, env = {}, cwd }: { timeoutMs?: number; input?: string; maxBuffer?: number; env?: Record<string, string | undefined>; cwd?: string } = {}): Promise<Ran> {
   return new Promise((resolve, reject) => {
     const child = execFile(cmd, args, {
       // No setting of the host, of the user or of an earlier command reaches git or the scanner.
-      env: { PATH: process.env.PATH, HOME: devNull, GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1", LC_ALL: "C" },
+      env: { PATH: process.env.PATH, HOME: devNull, GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1", LC_ALL: "C", ...env },
+      cwd,
       timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer, encoding: "buffer",
     }, (e, out, err) => {
       // A program that did not start, was killed or said too much has no exit code of its own.
@@ -61,9 +62,9 @@ async function git({ repo, timeoutMs }: SourceInput, args: string[], more: { inp
 }
 const text = async (src: SourceInput, args: string[]): Promise<string> => (await git(src, args)).toString("utf8").trim();
 
-interface Entry { mode: string; id: string; path: string }
+export interface Entry { mode: string; id: string; path: string }
 /** Checks that the clone can be trusted to hold the whole commit, and lists its files. */
-async function tree(src: SourceInput): Promise<Entry[]> {
+export async function tree(src: SourceInput): Promise<Entry[]> {
   if (!/^[0-9a-f]{40}$/.test(src.sha)) throw new ReadinessError("bad_input", "sha must be 40 lower-case hex characters");
   if ((await text(src, ["rev-parse", "--is-bare-repository"])) !== "true") failed("the clone is not bare");
   if ((await text(src, ["rev-parse", "--is-shallow-repository"])) !== "false") failed("the clone is shallow");
@@ -91,7 +92,7 @@ function deadline({ timeoutMs = TIMEOUT_MS }: SourceInput): () => void {
  * Gives each blob's raw bytes, as git stores them: no attribute, filter or line-ending rule of the app plays a part.
  * `written`: what `use` will write for a blob of that size; over the limit in all, nothing is read or written.
  */
-async function eachBlob(src: SourceInput, ids: readonly string[], use: (id: string, bytes: Buffer) => void, written: (id: string, size: number) => number = () => 0): Promise<number> {
+export async function eachBlob(src: SourceInput, ids: readonly string[], use: (id: string, bytes: Buffer) => void, written: (id: string, size: number) => number = () => 0): Promise<number> {
   if (ids.length === 0) return 0;
   const sizes = (await git(src, ["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"], { input: `${ids.join("\n")}\n` })).toString("utf8").trim().split("\n").map((l) => l.split(" "));
   if (sizes.length !== ids.length) failed("git cat-file left an object out");
@@ -114,9 +115,9 @@ async function eachBlob(src: SourceInput, ids: readonly string[], use: (id: stri
   return blobs.length;
 }
 
-const result = (check: string, findings: Finding[]): ScanResult =>
+export const result = (check: string, findings: Finding[]): ScanResult =>
   ({ check, ok: findings.length === 0, total: findings.length, findings: findings.slice(0, MAX_FINDINGS) });
-const at = (rule: string, f: Pick<Entry, "path" | "id">): Finding => ({ rule, file: shown(f.path), line: null, object: f.id });
+export const at = (rule: string, f: Pick<Entry, "path" | "id">): Finding => ({ rule, file: shown(f.path), line: null, object: f.id });
 /** What would make the built source differ from the bytes that were scanned: files of another repo, and rewriting at checkout. */
 async function notAsStored(src: SourceInput, files: Entry[]): Promise<Finding[]> {
   const rewrites = new Set<string>();
