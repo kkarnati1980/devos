@@ -4,8 +4,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
-import { mkdtempSync, writeFileSync, readFileSync, chmodSync, rmSync, mkdirSync, existsSync, statSync, symlinkSync } from "node:fs";
-import { spawn } from "node:child_process";
+import { mkdtempSync, writeFileSync, readFileSync, chmodSync, rmSync, mkdirSync, existsSync, statSync, symlinkSync, readdirSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
 import { connect } from "node:net";
 import { pathToFileURL } from "node:url";
 import { dockerCli, fileKeys, listenPrivate, SWEEP_LISTING_OUTPUT } from "../../packages/sandbox/dist/index.js";
@@ -92,7 +92,7 @@ test("AT8 (ADR-0011): dockerCli passes argv without a shell, kills a call at its
 test("AT8 (decision 1; AT16v): the launcher listens on /run/devos-sandbox/sandbox.sock and reads its own build's catalogue", { timeout: 20_000 }, async () => {
   const { hostPaths } = await import("../../packages/sandbox/dist/sandboxd-start.js");
   const b = "i-20261209014800-0123abcd";
-  const fixed = { socket: "/run/devos-sandbox/sandbox.sock", keyRoot: "/run/devos-sandbox/keys", docker: "docker" };
+  const fixed = { socket: "/run/devos-sandbox/sandbox.sock", workerSocket: "/var/lib/devos-sandbox/worker/sandbox.sock", keyRoot: "/run/devos-sandbox/keys", docker: "docker" };
   const real = `/root/.devos/sandbox/builds/${b}/app/dist/sandboxd-main.js`;
   const id = (p) => p;
   const good = hostPaths(`file://${real}`, id);
@@ -324,6 +324,13 @@ test("AT8 (decision 5, Codex PR376-r2): the key source must be a regular file of
   }
 });
 
+/** A socket whose server was killed, as a kill during the launcher's bind leaves it. */
+const staleSocket = (p) => {
+  const r = spawnSync(process.execPath, ["-e", `require("node:net").createServer().listen(${JSON.stringify(p)}, () => process.kill(process.pid, "SIGKILL"))`]);
+  assert.equal(r.signal, "SIGKILL");
+  assert.ok(statSync(p).isSocket());
+};
+
 test("c2-b (c1-b v4 pre-review, nit): sweepBindDirs removes only leftover .sandboxd-bind-* directories, never through a symlink", async (t) => {
   const { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, readdirSync, existsSync, rmSync: rm } = await import("node:fs");
   const { tmpdir } = await import("node:os");
@@ -333,7 +340,7 @@ test("c2-b (c1-b v4 pre-review, nit): sweepBindDirs removes only leftover .sandb
   const outside = mkdtempSync(join(tmpdir(), "sbd-outside-"));
   t.after(() => { rm(dir, { recursive: true, force: true }); rm(outside, { recursive: true, force: true }); });
   mkdirSync(join(dir, ".sandboxd-bind-a1"));
-  writeFileSync(join(dir, ".sandboxd-bind-a1", "sock"), "");
+  staleSocket(join(dir, ".sandboxd-bind-a1", "sock"));
   mkdirSync(join(dir, ".sandboxd-bind-b2"));
   writeFileSync(join(dir, ".sandboxd-bind-file"), "keep");
   writeFileSync(join(outside, "precious"), "keep");
@@ -347,6 +354,21 @@ test("c2-b (c1-b v4 pre-review, nit): sweepBindDirs removes only leftover .sandb
   assert.equal(sweepBindDirs(join(dir, "missing", "sandbox.sock")), 0);
   writeFileSync(join(dir, "not-a-dir"), "");
   assert.equal(sweepBindDirs(join(dir, "not-a-dir", "sandbox.sock")), 1);
+  // Codex PR519-r3: a directory with the launcher's name and anything the launcher never makes is counted, and stays whole.
+  const mine = mkdtempSync(join(dir, "mine-"));
+  const not = {
+    ".sandboxd-bind-backup": (d) => writeFileSync(join(d, "precious"), "keep"),
+    ".sandboxd-bind-both": (d) => { staleSocket(join(d, "sock")); writeFileSync(join(d, "precious"), "keep"); },
+    ".sandboxd-bind-regular": (d) => writeFileSync(join(d, "sock"), "keep"),
+    ".sandboxd-bind-deep": (d) => { mkdirSync(join(d, "sock")); writeFileSync(join(d, "sock", "precious"), "keep"); },
+    ".sandboxd-bind-linked": (d) => symlinkSync(join(outside, "precious"), join(d, "sock")),
+  };
+  for (const [n, make] of Object.entries(not)) { mkdirSync(join(mine, n)); make(join(mine, n)); }
+  const before = readdirSync(mine, { recursive: true }).sort();
+  mkdirSync(join(mine, ".sandboxd-bind-c3"));
+  assert.equal(sweepBindDirs(join(mine, "sandbox.sock")), 5);
+  assert.deepEqual(readdirSync(mine, { recursive: true }).sort(), before);
+  assert.ok(existsSync(join(outside, "precious")));
 });
 
 test("c2-b (Codex PR391-r2, PR391-r4, design note \"Restart cleanup needs nothing and reaches everything\"): the entry point sweeps Docker, then keys, then bind directories, before the catalogue is read, and serves only after a complete sweep", () => {
@@ -435,10 +457,10 @@ setTimeout(() => { clearInterval(t); process.exit(7); }, 400);`;
 // `catalogue.src`, so a catalogue read before the Docker sweep finds no file and the start fails.
 const realStart = (dir, prepare = () => {}, extraEnv = {}) => {
   const bin = path.join(dir, "bin");
-  mkdirSync(bin);
+  mkdirSync(bin, { recursive: true }); // a second start in the same directory (AT16z) finds it there
   const calls = path.join(dir, "docker-calls");
   // Codex PR427-r2 (1): one run-time trace of the whole start-up, in order. The fake docker appends its calls; a preload
-  // (`--import`) wraps the child's own `rmSync` and `readFileSync` (every import of node:fs sees the wrapper, through
+  // (`--import`) wraps the child's own `rmSync`, `rmdirSync` and `readFileSync` (every import of node:fs sees the wrapper, through
   // `syncBuiltinESMExports`) and appends each one under this directory, so the trace shows the Docker sweep, the key
   // sweep, the bind sweep and the catalogue read in the order the launcher really ran them.
   const trace = path.join(dir, "trace");
@@ -446,7 +468,7 @@ const realStart = (dir, prepare = () => {}, extraEnv = {}) => {
   writeFileSync(preload, `import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 const append = fs.appendFileSync;
-for (const name of ["rmSync", "readFileSync"]) {
+for (const name of ["rmSync", "rmdirSync", "readFileSync"]) {
   const real = fs[name];
   fs[name] = function (p, ...rest) {
     if (typeof p === "string" && p.startsWith(${JSON.stringify(dir)}) && p !== ${JSON.stringify(trace)}) append(${JSON.stringify(trace)}, name + " " + p + "\\n");
@@ -455,7 +477,7 @@ for (const name of ["rmSync", "readFileSync"]) {
 }
 syncBuiltinESMExports();
 `);
-  const paths = { catalogue: path.join(dir, "catalogue.json"), socket: path.join(dir, "run", "sandbox.sock"), keyRoot: path.join(dir, "run", "keys"), docker: path.join(bin, "docker") };
+  const paths = { catalogue: path.join(dir, "catalogue.json"), socket: path.join(dir, "run", "sandbox.sock"), workerSocket: path.join(dir, "lib", "worker", "sandbox.sock"), keyRoot: path.join(dir, "run", "keys"), docker: path.join(bin, "docker") };
   const src = path.join(dir, "catalogue.src");
   const key = path.join(paths.keyRoot, run(1));
   const bind = path.join(dir, "run", ".sandboxd-bind-x1");
@@ -468,7 +490,7 @@ printf 'docker %s\\n' "$*" >> '${trace}'
 [ -e '${src}' ] && [ ! -e '${paths.catalogue}' ] && cp '${src}' '${paths.catalogue}'
 exit 0
 `, { mode: 0o755 });
-  mkdirSync(path.join(dir, "run"), { mode: 0o750 });
+  mkdirSync(path.join(dir, "run"), { mode: 0o750, recursive: true });
   prepare(paths, { src, key, bind });
   const entry = path.join(dir, "start.mjs");
   const mod = new URL("../../packages/sandbox/dist/sandboxd-start.js", import.meta.url).href;
@@ -489,7 +511,7 @@ exit 0
 const assertOrder = (s) => {
   const t = s.traced();
   const key = t.indexOf(`rmSync ${s.key}`);
-  const bind = t.indexOf(`rmSync ${s.bind}`);
+  const bind = t.indexOf(`rmdirSync ${s.bind}`);
   const cat = t.indexOf(`readFileSync ${s.paths.catalogue}`);
   assert.ok(key > 0 && bind > key && cat > bind, t.join("\n"));
   // Everything before the key sweep is the Docker restart sweep (a serving launcher's later calls come after the read).
@@ -582,4 +604,141 @@ test("c2-b-ii-a-1 (Codex PR426-r1 (3)): a symlinked key root is never swept or f
   assert.deepEqual(lines.at(-1), { event: "sandboxd-start-failed", reason: "keys" });
   assert.ok(existsSync(path.join(outside, run(2), "precious")), "nothing under the link's target was removed");
   assert.equal(existsSync(s.paths.socket), false);
+});
+
+// c2-b-ii-b (AT16z), design note "The worker mounts a directory of its own": the real start-up serves the worker's socket
+// from a directory that outlives every launcher, holds nothing but that socket, and is closed to other host accounts.
+const goodCatalogue = (dir) => {
+  const D = "a".repeat(64);
+  return JSON.stringify({
+    images: { builder: `ghcr.io/devos/sandbox-builder@sha256:${D}`, tester: `ghcr.io/devos/sandbox-tester@sha256:${D}`, architect: `ghcr.io/devos/sandbox-architect@sha256:${D}` },
+    proxyImage: `ghcr.io/devos/sandbox-egress@sha256:${D}`,
+    hosts: { builder: ["registry.npmjs.org"], tester: ["registry.npmjs.org"], architect: [] },
+    caps: { wallMinutes: 45, memoryMb: 2048, cpus: 2, pids: 512, concurrent: 2 },
+    worktreeRoot: "/srv/devos/worktrees",
+    modelKeyFile: path.join(dir, "model-key"),
+  });
+};
+const ask = (socket) => new Promise((resolve, reject) => {
+  const c = connect(socket);
+  let buf = "";
+  c.on("data", (d) => { buf += d; });
+  c.on("end", () => resolve(JSON.parse(buf)));
+  c.on("error", reject);
+  c.end(`${JSON.stringify({ op: "list" })}\n`);
+});
+const lastLine = (s) => JSON.parse(s.err().trim().split("\n").at(-1));
+
+test("AT16z: the worker's socket is served from a lasting directory of its own, the same directory after a restart", { timeout: 30_000 }, async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sbd-worker-"));
+  const lib = path.join(dir, "lib");
+  const worker = path.join(lib, "worker");
+  // As Docker leaves them when a deploy comes first (0755), plus a killed start's private directory and a stale entry.
+  mkdirSync(path.join(worker, ".sandboxd-bind-x1"), { recursive: true });
+  staleSocket(path.join(worker, ".sandboxd-bind-x1", "sock"));
+  chmodSync(lib, 0o755);
+  chmodSync(worker, 0o777);
+  staleSocket(path.join(worker, "sandbox.sock")); // a killed launcher's
+  const ino = statSync(worker).ino;
+  const start = () => realStart(dir, (paths, f) => { rmSync(paths.socket, { force: true }); leftovers(f); writeFileSync(f.src, goodCatalogue(dir)); });
+  const one = start();
+  t.after(() => { one.child.kill("SIGKILL"); rmSync(dir, { recursive: true, force: true }); });
+  await until(() => existsSync(one.paths.socket));
+  const check = async (s) => {
+    const st = statSync(s.paths.workerSocket);
+    assert.ok(st.isSocket());
+    assert.equal(st.mode & 0o777, 0o666);
+    assert.equal(statSync(s.paths.socket).mode & 0o777, 0o660, "the launcher's own socket is unchanged");
+    assert.equal(statSync(lib).mode & 0o7777, 0o700, "no other host account reaches the directory");
+    assert.equal(statSync(worker).mode & 0o7777, 0o755);
+    assert.equal(statSync(worker).ino, ino, "the directory a container mounted is kept, never replaced");
+    assert.deepEqual(readdirSync(worker), ["sandbox.sock"], "the worker's directory holds the socket and nothing else");
+    assert.equal((await ask(s.paths.workerSocket)).ok, true);
+    assert.equal((await ask(s.paths.socket)).ok, true);
+  };
+  await check(one);
+  one.child.kill("SIGKILL");
+  await one.exited;
+  await assert.rejects(ask(one.paths.workerSocket), { code: "ECONNREFUSED" }, "a stopped launcher's socket answers nobody");
+  const two = start();
+  t.after(() => two.child.kill("SIGKILL"));
+  await until(() => existsSync(two.paths.socket));
+  await check(two);
+});
+
+for (const [what, make] of [
+  ["a symlinked worker directory", (lib, outside) => { mkdirSync(lib); symlinkSync(outside, path.join(lib, "worker")); }],
+  ["a symlinked parent", (lib, outside) => { mkdirSync(path.join(outside, "worker", ".sandboxd-bind-keep"), { recursive: true }); symlinkSync(outside, lib); }],
+  ["a file in the worker directory's place", (lib) => { mkdirSync(lib); writeFileSync(path.join(lib, "worker"), "x"); }],
+  ["a file in the parent's place", (lib) => { writeFileSync(lib, "x"); }],
+]) {
+  test(`AT16z: ${what} fails the start with worker-dir, after every cleanup, and serves nobody`, { timeout: 20_000 }, async (t) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "sbd-worker-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const outside = path.join(dir, "outside");
+    mkdirSync(path.join(outside, ".sandboxd-bind-keep"), { recursive: true });
+    chmodSync(outside, 0o750);
+    const s = realStart(dir, (paths, f) => { make(path.join(dir, "lib"), outside); leftovers(f); writeFileSync(f.src, goodCatalogue(dir)); });
+    t.after(() => s.child.kill("SIGKILL"));
+    assert.equal(await s.exited, 1);
+    assert.deepEqual(lastLine(s), { event: "sandboxd-start-failed", reason: "worker-dir" });
+    assert.ok(existsSync(path.join(outside, ".sandboxd-bind-keep")), "nothing behind a link is swept");
+    if (existsSync(path.join(outside, "worker"))) assert.ok(existsSync(path.join(outside, "worker", ".sandboxd-bind-keep")), "nothing behind a linked parent is swept");
+    assert.equal(statSync(outside).mode & 0o777, 0o750, "nothing behind a link is changed");
+    assert.equal(existsSync(s.key), false, "the key copy was still swept");
+    assert.equal(existsSync(s.paths.socket), false);
+  });
+}
+
+for (const [what, make] of [
+  ["a file", (p) => writeFileSync(p, "precious")],
+  ["a directory", (p) => { mkdirSync(p); writeFileSync(path.join(p, "precious"), "precious"); }],
+  ["a dangling link", (p) => symlinkSync("/nonexistent", p)],
+  ["a file in the socket's place", (p) => writeFileSync(p, "precious"), "sandbox.sock"],
+  ["a link in the socket's place", (p) => symlinkSync("/nonexistent", p), "sandbox.sock"],
+  ["a directory in the socket's place", (p) => mkdirSync(p), "sandbox.sock"],
+  ["a file named like a bind directory", (p) => writeFileSync(p, "precious"), ".sandboxd-bind-file"],
+  ["a directory named like a bind directory (PR519-r3)", (p) => { mkdirSync(p); writeFileSync(path.join(p, "precious"), "precious"); }, ".sandboxd-bind-backup"],
+].map(([w, m, n = "stray"]) => [w, (dir) => m(path.join(dir, n))])) {
+  test(`AT16z (Codex PR519-r2): ${what} in the worker's directory fails the start with worker-dir, is not deleted, and nobody is served`, { timeout: 20_000 }, async (t) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "sbd-worker-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const worker = path.join(dir, "lib", "worker");
+    const s = realStart(dir, (paths, f) => {
+      mkdirSync(path.join(worker, ".sandboxd-bind-x1"), { recursive: true });
+      make(worker);
+      leftovers(f);
+      writeFileSync(f.src, goodCatalogue(dir));
+    });
+    t.after(() => s.child.kill("SIGKILL"));
+    assert.equal(await s.exited, 1);
+    assert.deepEqual(lastLine(s), { event: "sandboxd-start-failed", reason: "worker-dir" });
+    assert.ok(s.err().includes(JSON.stringify({ event: "sandboxd-worker-dir-stray", count: 1 })));
+    assert.equal(readdirSync(worker).length, 1, "only the killed start's own directory was removed, and no socket was made");
+    if (what === "a file in the socket's place") assert.equal(readFileSync(path.join(worker, "sandbox.sock"), "utf8"), "precious");
+    if (what === "a file") assert.equal(readFileSync(path.join(worker, "stray"), "utf8"), "precious");
+    if (what === "a directory") assert.equal(readFileSync(path.join(worker, "stray", "precious"), "utf8"), "precious");
+    if (what.endsWith("(PR519-r3)")) assert.equal(readFileSync(path.join(worker, ".sandboxd-bind-backup", "precious"), "utf8"), "precious");
+    assert.equal(existsSync(s.key), false, "the key copy was still swept");
+    assert.equal(existsSync(s.paths.socket), false);
+  });
+}
+
+test("AT16z: the launcher's own socket is published only once the worker's is, and neither serves after a failed start", { timeout: 20_000 }, async (t) => {
+  for (const broken of ["workerSocket", "socket"]) {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "sbd-worker-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const s = realStart(dir, (paths, f) => {
+      // The worker's: a path no socket can be bound at (over the 107 bytes of `sun_path`), since anything in the socket's
+      // place already fails `worker-dir`. The launcher's own: a directory in its place, so the rename that publishes fails.
+      if (broken === "workerSocket") paths.workerSocket = path.join(dir, "lib", "w".repeat(120), "sandbox.sock");
+      else mkdirSync(paths.socket, { recursive: true });
+      leftovers(f); writeFileSync(f.src, goodCatalogue(dir));
+    });
+    t.after(() => s.child.kill("SIGKILL"));
+    assert.equal(await s.exited, 1, broken);
+    assert.deepEqual(lastLine(s), { event: "sandboxd-start-failed", reason: "listen" }, broken);
+    if (broken === "workerSocket") assert.equal(existsSync(s.paths.socket), false, "the installer and c4 never see a launcher the worker cannot reach");
+    else await assert.rejects(ask(s.paths.workerSocket), { code: "ECONNREFUSED" });
+  }
 });
