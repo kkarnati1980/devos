@@ -18,7 +18,7 @@ These rules bind every agent working in this repo. `CLAUDE.md` (Claude) and `AGE
 
 ## Every change
 - One module or task sub-issue = one PR. Split a module too large to review in one pass (about 800 changed lines of non-generated source, or more than one concern) into task sub-issues. The branch name carries the Linear id (e.g. `kishore/devos-33-...`) or the PR body says `Fixes DEVOS-33`.
-- A PR must pass CI (install, typecheck, lint, test) **and** a Codex PASS on the same commit before merge.
+- A PR must pass CI (install, typecheck, lint, test) **and** a Codex PASS on the same commit, or one the review watcher carried to it over a clean merge of main (decision 0042), before merge.
 - Store evidence (commands, exit codes, output) for each acceptance test, per commit SHA.
 - Before opening a PR, a separate review agent reviews only the diff against the contract and the Review guidelines; accepted findings are fixed before the PR opens, and the PR body records `Pre-review: <n> findings, <m> fixed` (ADR-0013).
 - Merge in dependency order.

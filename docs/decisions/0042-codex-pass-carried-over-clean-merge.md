@@ -14,7 +14,16 @@ Anything else is reviewed normally. One carry per chain: H1 must itself be a rev
 
 ## Design (decisions, with reasons)
 - **Where git runs.** A bare mirror `$DIR/mirror.git`, fetched with the same read-only deploy key the runner already uses (`review-commit.sh`), only for the heads being checked (`git fetch origin <H2> <H1> main`). The watcher never checks out or runs PR code. Reason: `merge-tree` and `merge-base` need objects; GitHub's REST API cannot prove the tree equality.
-- **Record.** `verdicts/<H2>.json` is written by the watcher with the fields every reader already checks (verdict PASS, summary) plus `carriedFrom: "<H1>"`, `carriedAt`, `mergeParent: "<M>"`. Readers (merge gate, pass-rule reader, `evaluate-gate.mjs`) accept a verdict whose `carriedFrom` is present only if it re-checks conditions 1 and 3 and that `verdicts/<carriedFrom>.json` is a PASS without `carriedFrom` itself. Reason: the PASS must stay checkable by an independent reader, not only by the watcher.
-- **Status.** `codex-review` = success, description `PASS carried from <H1 short> (clean merge of main)`. A PR comment `### Codex review PR<n>-carry` states H1, M and the two tree ids.
+- **Record and readers (revised at build, 21 Dec 2026).** `verdicts/<H2>.json` is H1's verdict plus `carriedFrom`,
+  `mergeParent` and `carriedAt`. The merge gate, ci-gate and the gate evaluator run off the server and read only the
+  GitHub status and PR comment, never `verdicts/`. So the watcher publishes a carry in the same shape as a review:
+  status `Codex PASS (PR<n>-r<k>) carried from <H1 short> (clean merge of main)` and a PASS comment for H2 with H1's
+  Summary (which holds any FLOOR-GUARD lines) and findings. No reader changes, so no gate code is loosened.
+- **Trust.** The proof is made only by the watcher, the one account whose `codex-review` status the gate already trusts
+  (`codexCreator`). A reader that re-proved it would add nothing against a forged status.
+- **Condition 5** is defensive: with conditions 3 and 4 it can fail only in unusual histories, such as a rename on main.
+- **Not done in a `--dry-run`**, which writes no state: it reports the head as one it would review.
+- **Contract line.** A PR body edited to name another contract after H1 still carries: the change reviewed is the same,
+  and only trusted authors' PRs are reviewed.
 - **Order in the tick.** The carry check runs after the CI-green check and before the candidate is queued, so a carried head never occupies the one-review-per-tick slot. A failed carry check of any kind (git error, fetch failure) means a normal review, never a carry (fail closed).
-- **Tests.** One per condition, each asserting the head gets a normal review: conflict-resolved merge, merge with an extra edit, M not on main, H1 without a stored PASS, rebase instead of merge, H1 itself carried. Plus the carry case and the three readers.
+- **Tests.** One per condition, each asserting the head gets a normal review: conflict-resolved merge, merge with an extra edit, M not on main, H1 without a stored PASS, rebase instead of merge, H1 itself carried. Plus the carry case and the merge gate's readers.

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # DevOS — review watcher: run the Codex review automatically on each new PR head (DEVOS-60)
-# Version: 1.7.0
+# Version: 1.8.0
+# v1.8.0 (DEVOS-296, decision 0042): a head that only merges main into a head this watcher already passed keeps that
+#   PASS without a paid review, when git proves it (try_carry). Any doubt or failure means a normal review.
 # a0b-3 (DEVOS-283, rule 23): the heartbeat is stateless and uses GitHub's clock (see heartbeat() below); no
 #   heartbeat file is read or written. The heartbeat POST's time limit is at most 60 s.
 # a0b-4 (DEVOS-283, rule 24): curl parses GitHub's headers (%{header_json}, curl 7.83+); status contexts are
@@ -83,6 +85,8 @@ REVIEW_RETRY_BASE="${REVIEW_RETRY_BASE:-600}"; [[ "$REVIEW_RETRY_BASE" =~ ^[1-9]
 REVIEW_RETRY_FAST="${REVIEW_RETRY_FAST:-120}"; [[ "$REVIEW_RETRY_FAST" =~ ^[0-9]{1,4}$ ]] || REVIEW_RETRY_FAST=120
 REVIEW_RETRY_CAP="${REVIEW_RETRY_CAP:-3600}";  [[ "$REVIEW_RETRY_CAP" =~ ^[1-9][0-9]{0,5}$ ]] || REVIEW_RETRY_CAP=3600
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >&2; }
+MIRROR="$DIR/mirror.git"   # DEVOS-296: bare objects only; PR code is never checked out or run here
+CARRY_REMOTE="${CARRY_REMOTE:-git@github.com:$REPO.git}"   # read with the review runner's read-only deploy key
 REVIEW_AUTHORS="${REVIEW_AUTHORS:-kkarnati1980}"   # space-separated GitHub logins whose PRs are reviewed
 trusted_pr() {  # one PR object on stdin -> 0 only when its head is in $REPO and its author is on REVIEW_AUTHORS
   jq -e --arg r "$REPO" --arg a " $REVIEW_AUTHORS " \
@@ -495,8 +499,9 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
 }
 
 verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from the stored verdict
-  local sha="$1" label="$2" contract="$3" v
+  local sha="$1" label="$2" contract="$3" v from
   v="$(jq -r .verdict "$VDIR/$sha.json")"
+  from="$(jq -r '.carriedFrom // ""' "$VDIR/$sha.json")"
   {
     printf '### Codex review %s — **%s**\n\n' "$label" "$v"
     printf -- '- **Commit:** `%s`\n- **Contract:** `%s`\n- **Summary:** %s\n\n' "$sha" "$contract" "$(jq -r .summary "$VDIR/$sha.json")"
@@ -505,10 +510,70 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
       jq -r '.findings[] | "| \(.severity) | `\(.file):\(.line)` | \(.evidence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) | \(.consequence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) |"' "$VDIR/$sha.json"
       printf '\n'
     fi
+    if [[ -n "$from" ]]; then
+      printf 'No new Codex review ran (decision 0042): this head only merges main (`%s`) into `%s`, which passed. Summary and findings are copied from that review.\n\n' "$(jq -r .mergeParent "$VDIR/$sha.json")" "$from"
+    fi
     printf 'Merge gate (D1): green CI **and** a PASS on this exact SHA. Verdict stored on the server as `verdicts/%s.json`.\n' "$sha"
   } | redact > "$STATE/$sha.msg"
-  if [[ "$v" == "PASS" ]]; then echo "success Codex PASS ($label)" > "$STATE/$sha.state"
+  # DEVOS-296: the description starts "Codex PASS (PR<n>-r<k>)" as for a review, so every reader takes it unchanged.
+  if [[ "$v" == "PASS" ]]; then echo "success Codex PASS ($label)${from:+ carried from ${from:0:7} (clean merge of main)}" > "$STATE/$sha.state"
   else echo "failure Codex CHANGES_REQUESTED ($label)" > "$STATE/$sha.state"; fi
+}
+
+# DEVOS-296 (decision 0042): <sha> keeps the PASS of its first parent H1 only when all of these hold: two parents H1 and
+# M; H1 has a PASS this watcher reviewed (not itself carried) and published for this PR; M is in main; merging H1 and M
+# gives exactly <sha>'s tree with no conflict; and <sha> changes no file against main that H1 did not. The PR's base is
+# checked by the caller. It runs under `if`, where errexit is off, so every step returns on failure.
+passed_here() {  # pr sha -> 0 when this watcher reviewed <sha> for this PR, passed it and published that
+  local pr="$1" sha="$2"
+  [[ -s "$VDIR/$sha.json" && -e "$STATE/$sha.published" && "$(cat "$STATE/$sha.pr" 2>/dev/null)" == "$pr" ]] || return 1
+  [[ "$(cat "$STATE/$sha.state" 2>/dev/null)" == "success Codex PASS ("* ]] || return 1
+  jq -e '.verdict == "PASS" and (has("carriedFrom") | not)' "$VDIR/$sha.json" >/dev/null 2>&1
+}
+mgit() { GIT_TERMINAL_PROMPT=0 timeout -k 10 120 git --git-dir="$MIRROR" "$@" 7>&- 8>&-; }
+changed_files() {  # head outfile -> the files <head> changes since its merge base with main, NUL-ended and sorted
+  local base
+  base="$(mgit merge-base "$1" refs/carry/main)" || return 1
+  mgit diff --no-renames --name-only -z "$base" "$1" > "$TMP/carry.diff" || return 1
+  LC_ALL=C sort -z "$TMP/carry.diff" > "$2"
+}
+try_carry() {  # pr sha contract -> 0 carried (recorded and published); 1 review normally
+  local pr="$1" sha="$2" contract="$3" line h1 m tree want f round=1 label any=0
+  for f in "$STATE"/*.pr; do   # no PASS of this PR stored -> nothing to carry, and nothing is fetched
+    [[ -f "$f" && "$(cat "$f")" == "$pr" ]] || continue
+    f="${f##*/}"; passed_here "$pr" "${f%.pr}" && { any=1; break; }
+  done
+  (( any )) || return 1
+  [[ -d "$MIRROR" ]] || timeout 30 git init -q --bare "$MIRROR" >/dev/null 2>&1 || { log "PR #$pr: carry: cannot make the mirror"; return 1; }
+  mgit fetch -q --no-tags "$CARRY_REMOTE" +refs/heads/main:refs/carry/main "+refs/pull/$pr/head:refs/carry/head" >/dev/null 2>&1 \
+    || { log "PR #$pr ${sha:0:7}: carry: fetch failed; normal review"; return 1; }
+  [[ "$(mgit rev-parse --verify -q refs/carry/head)" == "$sha" ]] || return 1
+  line="$(mgit rev-list --parents -n 1 "$sha")" || return 1
+  [[ "$line" =~ ^$sha\ ([0-9a-f]{40})\ ([0-9a-f]{40})$ ]] || return 1
+  h1="${BASH_REMATCH[1]}"; m="${BASH_REMATCH[2]}"
+  passed_here "$pr" "$h1" || return 1
+  mgit merge-base --is-ancestor "$m" refs/carry/main || return 1
+  tree="$(mgit merge-tree --write-tree "$h1" "$m")" || return 1   # exit 1 = conflict
+  want="$(mgit rev-parse --verify -q "$sha^{tree}")" || return 1
+  [[ "${tree%%$'\n'*}" == "$want" ]] || return 1
+  changed_files "$sha" "$TMP/carry.new" && changed_files "$h1" "$TMP/carry.old" || return 1
+  LC_ALL=C comm -z -23 "$TMP/carry.new" "$TMP/carry.old" > "$TMP/carry.extra" || return 1
+  [[ ! -s "$TMP/carry.extra" ]] || return 1
+
+  for f in "$STATE"/*.pr; do
+    if [[ -f "$f" && "$(cat "$f")" == "$pr" ]]; then round=$((round + 1)); fi
+  done
+  label="PR${pr}-r${round}"
+  jq --arg h "$h1" --arg m "$m" --arg at "$(date -u +%FT%TZ)" '. + {carriedFrom: $h, mergeParent: $m, carriedAt: $at}' \
+    "$VDIR/$h1.json" > "$TMP/carry.json" || return 1
+  # Label and PR first: if the tick dies after the verdict is stored, the next one publishes it under this label.
+  echo "$label" > "$STATE/$sha.label" && echo "$pr" > "$STATE/$sha.pr" || return 1
+  cp "$TMP/carry.json" "$VDIR/$sha.json.tmp" && mv -f "$VDIR/$sha.json.tmp" "$VDIR/$sha.json" || return 1
+  tried[$sha]=1
+  log "PR #$pr ${sha:0:7}: PASS carried from ${h1:0:7} (clean merge of main) as $label"
+  verdict_msg "$sha" "$label" "$contract"
+  if publish "$pr" "$sha"; then rerun_cigate "$sha"; fi
+  return 0
 }
 
 waiting=0           # PRs whose CI is not green yet (heartbeat)
@@ -575,6 +640,9 @@ for i in $(seq 0 $((count - 1))); do
       if [[ -s "$TMP/cigate.$sha" ]]; then cp "$TMP/cigate.$sha" "$STATE/$sha.fgred"; else echo none > "$STATE/$sha.fgred"; fi
     fi
   elif [[ $ci -ne 0 ]]; then log "PR #$pr ${sha:0:7}: CI not green yet"; waiting=$((waiting + 1)); continue; fi
+
+  # DEVOS-296: a clean merge of main over a passed head needs no review, so it never takes the tick's one review.
+  if [[ $DRY -eq 0 ]] && jq -e ".[$i].base.ref == \"main\"" <<<"$prs" >/dev/null && try_carry "$pr" "$sha" "$contract" </dev/null; then continue; fi
 
   # DEVOS-172: a head whose review could not run waits for its back-off. A value further ahead than the cap
   # (clock stepped back, or a bad file) never blocks it for longer than the cap.

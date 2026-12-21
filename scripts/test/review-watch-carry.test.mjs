@@ -1,0 +1,198 @@
+// DEVOS-296 (decision 0042): the watcher carries a PASS over a clean merge of main, proved by git, against a mock
+// GitHub API and a local bare repository. Every head that fails a condition gets a normal review instead.
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { execFile, execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { codexPass, passVerdictText, namesChange } from "../release/merge.mjs";
+
+const WATCH = path.resolve(import.meta.dirname, "../review/review-watch.sh");
+const TOKEN = "ghp_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4";
+const SUMMARY = "ok\nFLOOR-GUARD CHANGE scripts/floor-guard/x.mjs";
+let srv, port, root, dir, remote, work, M, n = 0;
+
+before(async () => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), "rwc-"));
+  srv = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const p = new URL(req.url, "http://x").pathname;
+      const send = (code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
+      if (p.endsWith("/pulls")) return send(200, M.prs);
+      if (p.endsWith("/actions/runs")) {
+        const head_sha = new URL(req.url, "http://x").searchParams.get("head_sha");
+        return send(200, { total_count: 1, workflow_runs: [{ id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", head_sha, status: "completed", conclusion: "success" }] });
+      }
+      if (/\/issues\/7\/comments$/.test(p)) {
+        if (req.method === "POST") { M.comments.push(JSON.parse(body).body); return send(201, {}); }
+        return send(200, M.comments.map((b) => ({ body: b, user: { login: "kkarnati1980" } })));
+      }
+      const st = p.match(/\/statuses\/([0-9a-f]{40})$/);
+      if (st && req.method === "POST") { M.statuses.push({ sha: st[1], ...JSON.parse(body) }); return send(201, {}); }
+      send(404, {});
+    });
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  port = srv.address().port;
+});
+after(() => { srv.close(); fs.rmSync(root, { recursive: true, force: true }); });
+
+const git = (...a) => execFileSync("git", ["-C", work, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+const rev = (r) => git("rev-parse", r);
+const commit = (file, text, msg = file) => {
+  fs.mkdirSync(path.dirname(path.join(work, file)), { recursive: true });
+  fs.writeFileSync(path.join(work, file), text);
+  git("add", "-A"); git("commit", "-qm", msg);
+  return rev("HEAD");
+};
+const lines = (first, last) => [first, "b", "c", "d", "e", "f", "g", last].join("\n") + "\n";
+
+// A fresh remote, work tree and state dir. main has shared.txt; the PR branch `pr` changes its first line and adds own.txt.
+function setup() {
+  n += 1;
+  M = { prs: [], comments: [], statuses: [] };
+  remote = path.join(root, `remote${n}.git`); work = path.join(root, `work${n}`); dir = path.join(root, `devos${n}`);
+  execFileSync("git", ["init", "-q", "--bare", "-b", "main", remote]);
+  execFileSync("git", ["init", "-q", "-b", "main", work]);
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "github-review.env"), `GITHUB_REVIEW_TOKEN=${TOKEN}\n`, { mode: 0o600 });
+  fs.writeFileSync(path.join(dir, "runner.sh"), `#!/usr/bin/env bash\necho "$2" >> "${dir}/runner.log"\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: SUMMARY, findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  commit("shared.txt", lines("a", "h"));
+  git("checkout", "-qb", "pr");
+  commit("shared.txt", lines("A-from-pr", "h"));
+  return commit("own.txt", "pr\n");
+}
+const advanceMain = (file = "other.txt", text = "main\n") => { git("checkout", "-q", "main"); const m = commit(file, text); git("checkout", "-q", "pr"); return m; };
+const mergeMain = () => { git("merge", "-q", "--no-ff", "-m", "merge main", "main"); return rev("HEAD"); };
+const reviewed = () => (fs.existsSync(path.join(dir, "runner.log")) ? fs.readFileSync(path.join(dir, "runner.log"), "utf8").trim().split("\n") : []);
+const statusOf = (sha) => M.statuses.filter((s) => s.sha === sha && s.context === "codex-review").at(-1);
+async function tick(head, { base = "main", args = [] } = {}) {
+  git("push", "-qf", remote, "main", "pr", `${head}:refs/pull/7/head`);
+  M.prs = [{ number: 7, draft: false, user: { login: "kkarnati1980" }, base: { ref: base }, head: { sha: head, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S1.md" }];
+  return new Promise((resolve) => execFile("bash", [WATCH, ...args], {
+    env: { ...process.env, GITHUB_API: `http://127.0.0.1:${port}`, DEVOS_DIR: dir, REVIEW_RUNNER: path.join(dir, "runner.sh"), CARRY_REMOTE: remote, HEARTBEAT_SECONDS: "3600" },
+  }, (err, stdout, stderr) => resolve({ code: err ? err.code : 0, out: stdout + stderr })));
+}
+async function passed() {
+  const h1 = setup();
+  const r = await tick(h1);
+  assert.deepEqual(reviewed(), [h1], r.out);
+  assert.equal(statusOf(h1).state, "success");
+  return h1;
+}
+// The head must be reviewed normally: the runner sees it and no record says it was carried.
+async function assertReviewed(h1, head, opts) {
+  const r = await tick(head, opts);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(reviewed(), [h1, head], r.out);
+  assert.doesNotMatch(r.out, /PASS carried/);
+}
+
+test("a clean merge of main keeps the PASS without a review, and the merge gate's readers accept it", async () => {
+  const h1 = await passed();
+  const m = advanceMain("shared.txt", lines("a", "H-from-main"));
+  const h2 = mergeMain();
+  const r = await tick(h2);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(reviewed(), [h1], "no second review");
+  const s = statusOf(h2);
+  assert.equal(s.state, "success");
+  assert.equal(s.description, `Codex PASS (PR7-r2) carried from ${h1.slice(0, 7)} (clean merge of main)`);
+  const rec = JSON.parse(fs.readFileSync(path.join(dir, "verdicts", `${h2}.json`), "utf8"));
+  assert.deepEqual([rec.verdict, rec.carriedFrom, rec.mergeParent], ["PASS", h1, m]);
+  const { passLabel, reasons } = codexPass([{ ...s, creator: { login: "kkarnati1980" } }], 7);
+  assert.deepEqual([passLabel, reasons], ["PR7-r2", []]);
+  let page = 0;
+  const comments = M.comments.map((body) => ({ body, user: { login: "kkarnati1980" } }));
+  const text = await passVerdictText({ get: async () => (page++ ? [] : comments) }, "kkarnati1980/devos", 7, h2, passLabel, "kkarnati1980");
+  assert.ok(namesChange(text, "scripts/floor-guard/x.mjs"), "H1's FLOOR-GUARD lines are carried in the Summary");
+});
+
+test("a carry is never carried again: the next clean merge is reviewed", async () => {
+  const h1 = await passed();
+  advanceMain();
+  const h2 = mergeMain();
+  await tick(h2);
+  assert.deepEqual(reviewed(), [h1]);
+  advanceMain("third.txt");
+  await assertReviewed(h1, mergeMain());
+});
+
+test("a conflict-resolved merge is reviewed", async () => {
+  const h1 = await passed();
+  advanceMain("shared.txt", lines("A-from-main", "h"));
+  assert.throws(() => mergeMain());
+  fs.writeFileSync(path.join(work, "shared.txt"), lines("resolved", "h"));
+  git("add", "-A"); git("commit", "-qm", "resolved");
+  await assertReviewed(h1, rev("HEAD"));
+});
+
+test("a merge with an extra edit is reviewed", async () => {
+  const h1 = await passed();
+  advanceMain();
+  mergeMain();
+  fs.writeFileSync(path.join(work, "own.txt"), "extra\n");
+  git("add", "-A"); git("commit", "-q", "--amend", "--no-edit");
+  await assertReviewed(h1, rev("HEAD"));
+});
+
+test("a merge of a commit that is not on main is reviewed", async () => {
+  const h1 = await passed();
+  git("checkout", "-qb", "side", "main");
+  commit("side.txt", "never reviewed\n");
+  git("checkout", "-q", "pr");
+  git("merge", "-q", "--no-ff", "-m", "merge side", "side");
+  await assertReviewed(h1, rev("HEAD"));
+});
+
+test("a first parent with no stored PASS is reviewed", async () => {
+  const h1 = await passed();
+  commit("own.txt", "unreviewed\n");
+  advanceMain();
+  await assertReviewed(h1, mergeMain());
+});
+
+test("a first parent whose review asked for changes is reviewed", async () => {
+  const h1 = await passed();
+  const f = path.join(dir, "verdicts", `${h1}.json`);
+  fs.writeFileSync(f, JSON.stringify({ verdict: "CHANGES_REQUESTED", summary: "no", findings: [] }));
+  advanceMain();
+  await assertReviewed(h1, mergeMain());
+});
+
+test("a rebase is reviewed", async () => {
+  const h1 = await passed();
+  advanceMain();
+  git("rebase", "-q", "main");
+  await assertReviewed(h1, rev("HEAD"));
+});
+
+test("a PR whose base is not main is reviewed", async () => {
+  const h1 = await passed();
+  advanceMain();
+  await assertReviewed(h1, mergeMain(), { base: "other" });
+});
+
+// Conditions 3 and 4 already force this in ordinary history; a rename on main is the case they let through: the PR's
+// edit moves to a file the passed head never touched.
+test("a head that changes a file against main that the passed head did not is reviewed", async () => {
+  const h1 = await passed();
+  git("checkout", "-q", "main"); git("mv", "shared.txt", "moved.txt"); git("commit", "-qm", "rename"); git("checkout", "-q", "pr");
+  await assertReviewed(h1, mergeMain());
+});
+
+test("a fetch that fails means a normal review", async () => {
+  const h1 = await passed();
+  advanceMain();
+  const h2 = mergeMain();
+  git("push", "-qf", remote, "main", "pr", `${h2}:refs/pull/7/head`);
+  const keep = `${remote}.away`;
+  M.prs = [{ number: 7, draft: false, user: { login: "kkarnati1980" }, base: { ref: "main" }, head: { sha: h2, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S1.md" }];
+  const r = await new Promise((resolve) => execFile("bash", [WATCH], { env: { ...process.env, GITHUB_API: `http://127.0.0.1:${port}`, DEVOS_DIR: dir, REVIEW_RUNNER: path.join(dir, "runner.sh"), CARRY_REMOTE: keep } }, (e, o, s) => resolve(o + s)));
+  assert.match(r, /carry: fetch failed; normal review/);
+  assert.deepEqual(reviewed(), [h1, h2]);
+});
