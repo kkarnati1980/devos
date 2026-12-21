@@ -129,10 +129,10 @@ class Pieces {
     const n = this.holders.push([file]) - 1;
     this.known.set(key, n);
     // DevOS's own rule for private keys (decision 12): gitleaks drops one that stands behind a marker and the word "false".
-    // A key whose END line the cut went through is whole in the next piece; its text here would not be the one a public package
-    // holds. Every other one counts, also when another BEGIN line or a broken END line ends it.
-    for (const { text: t, cut } of privateKeys(bytes)) if (!cut || last) {
-      const text = Buffer.from(t, "latin1").toString("latin1"); // a copy: a slice would hold its whole piece
+    // A key that runs over the cut is judged in the last piece that holds its BEGIN line. So one without an END line counts
+    // whatever follows it. Its text is as long as every such piece holds, so it is the same behind any length of text.
+    for (const { at, text: t, cut } of privateKeys(bytes)) if (!cut || last || at < STEP) {
+      const text = Buffer.from(t.slice(0, PIECE - STEP), "latin1").toString("latin1"); // a copy: a slice would hold its whole piece
       this.own += 2 * text.length + 300; // the map's key and the text itself
       if (this.own > MAX_OWN) failed("the image holds too many private keys to list");
       (this.hits.get(n) ?? this.hits.set(n, new Map()).get(n)!).set(`private-key ${text}`, { rule: "private-key", match: text, secret: text });
@@ -189,7 +189,10 @@ async function save(id: string, dir: string, docker: string, timeoutMs = TIMEOUT
   const text = (name: string): unknown => JSON.parse(readFileSync(files.get(name) ?? failed("docker save left a file out"), "utf8"));
   const list = text("manifest.json") as { Config: string; Layers: string[] }[];
   if (list.length !== 1) failed("docker save gave another number of images");
-  return { layers: list[0]!.Layers.map((name) => ({ name, file: files.get(name) ?? failed("docker save left a layer out") })), strings: strings(text(list[0]!.Config)) };
+  const config = text(list[0]!.Config) as { config?: { Labels?: Record<string, unknown> | null } } | null;
+  // A label also as Docker shows it: some values are known as secrets only by the name before them.
+  const labels = Object.entries(config?.config?.Labels ?? {}).map(([k, v]) => `${k}=${String(v)}`);
+  return { layers: list[0]!.Layers.map((name) => ({ name, file: files.get(name) ?? failed("docker save left a layer out") })), strings: [...strings(config), ...labels] };
 }
 
 /** A layer as a tar; Docker stores it plain, with gzip or with zstd. */
@@ -202,6 +205,7 @@ function unpacked(file: string): Readable {
   return raw.pipe(as);
 }
 
+const NO_BODY = new Set(["link", "symlink", "character-device", "block-device", "directory", "fifo"]);
 const PACKAGE_FILE = /^(.*\/node_modules\/(?:@[^/]+\/)?[^/]+)\/(.+)$/;
 const body = async (from: AsyncIterable<Buffer>, max: number): Promise<Buffer | null> => {
   const parts: Buffer[] = [];
@@ -280,12 +284,18 @@ const ASSETS = /^assets$/i;
 const PAGE = /\.(html?|rsc|body)$/i;
 /** Deeper than any real file; such a one counts as served, so a path cannot be made costly to judge. */
 const MAX_DEPTH = 64;
+/** A link of a layer: `to` as it is written, from the folder `base`. */
+interface Link { path: string; base: string; to: string }
+/** As in Linux: a name or a link's text is no longer, and one name leads through no more links. */
+const MAX_PATH = 4_096, MAX_HOPS = 40;
+/** Names that are looked up at most for all links of an image. An image that needs more counts as served as a whole. */
+const MAX_STEPS = 1_000_000;
 /**
  * Says which files the browser gets. Below `.next` Next.js's own two folders decide, since what is under them is named
  * by the app's routes. Then a folder of CLIENT, or what a served link leads to, gives all that is in it. A folder with an
  * index.html does so too, except for what is in a folder of SERVER inside it.
  */
-function bundleOf(files: readonly Seen[], links: readonly { path: string; to: string }[]): (path: string) => boolean {
+function bundleOf(files: readonly Seen[], links: readonly Link[]): (path: string) => boolean {
   const all = new Set(files.map((f) => f.path)), pages = new Set<string>(), linked = new Set<string>();
   for (const p of all) {
     const folder = posix.dirname(p);
@@ -316,9 +326,43 @@ function bundleOf(files: readonly Seen[], links: readonly { path: string; to: st
   const sorted = [...links].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)), next = sorted.map((_, i) => i);
   next.push(sorted.length);
   const free = (i: number): number => { while (next[i] !== i) { next[i] = next[next[i]!]!; i = next[i]!; } return i; };
-  const first = (path: string): number => { let lo = 0, hi = sorted.length; while (lo < hi) { const m = (lo + hi) >> 1; if (sorted[m]!.path < path) lo = m + 1; else hi = m; } return lo; };
+  const search = (size: number, name: (i: number) => string, path: string): number => { let lo = 0, hi = size; while (lo < hi) { const m = (lo + hi) >> 1; if (name(m) < path) lo = m + 1; else hi = m; } return lo; };
+  const first = (path: string): number => search(sorted.length, (i) => sorted[i]!.path, path);
+  const names = [...all].sort();
+  const folder = (path: string): boolean => names[search(names.length, (i) => names[i]!, `${path}/`)]?.startsWith(`${path}/`) === true;
   const queue: string[] = [];
-  const take = (i: number): void => { next[i] = i + 1; queue.push(sorted[i]!.to); };
+  let steps = 0;
+  /** Where a link leads, name by name as the kernel goes: a folder on the way can be a link too. Each layer's version of such a link counts, and so does a folder with files that a layer has in its place. */
+  const leads = ({ base, to }: Link): Set<string> => {
+    const parts = (s: string): string[] => s.split("/").filter((n) => n !== "" && n !== ".");
+    const found = new Set<string>(), start = to.startsWith("/") ? "/" : base;
+    if (to.length > MAX_PATH) return found; // no such link can be made
+    const ways = [{ at: start, rest: parts(to), hops: 0 }];
+    for (let way = ways.pop(); way !== undefined && steps <= MAX_STEPS; way = ways.pop()) {
+      const { rest, hops } = way;
+      let at = way.at;
+      for (let i = 0; i < rest.length && at.length <= MAX_PATH; i += 1) {
+        steps += 1;
+        if (rest[i] === "..") { at = posix.dirname(at); continue; }
+        at = posix.join(at, rest[i]!);
+        if (i === rest.length - 1 || hops === MAX_HOPS) continue; // the loop below follows a link at the end
+        let link = false;
+        for (let j = first(at); j < sorted.length && sorted[j]!.path === at; j += 1) {
+          const by = sorted[j]!;
+          link = true;
+          if (by.to.length > MAX_PATH) continue;
+          const more = [...parts(by.to), ...rest.slice(i + 1)];
+          steps += more.length;
+          if (steps > MAX_STEPS) break;
+          ways.push({ at: by.to.startsWith("/") ? "/" : by.base, rest: more, hops: hops + 1 });
+        }
+        if (link && !folder(at)) { at = ""; break; }
+      }
+      if (at !== "" && at.length <= MAX_PATH) found.add(at);
+    }
+    return steps > MAX_STEPS ? new Set(["/"]) : found;
+  };
+  const take = (i: number): void => { next[i] = i + 1; queue.push(...leads(sorted[i]!)); };
   sorted.forEach((l, i) => { if (inside(l.path) || inside(`${l.path}/x`)) take(i); });
   for (let to = queue.pop(); to !== undefined; to = queue.pop()) {
     if (linked.has(to)) continue;
@@ -367,7 +411,7 @@ export async function imageScan(input: ImageInput, tools: ImageTools): Promise<I
     const stop = Date.now() + (timeoutMs ?? TIMEOUT_MS) * 4;
     const pieces = new Pieces(dir, server.length === 0 ? null : new RegExp(`(?<![A-Za-z0-9_])(?:${server.join("|")})(?![A-Za-z0-9_])`, "g"), tools, stop, timeoutMs);
     let tooMany = false;
-    const links: { path: string; to: string }[] = [], manifests = new Map<string, { name: string; version: string }>();
+    const links: Link[] = [], manifests = new Map<string, { name: string; version: string }>();
     // The configuration holds the variables, the labels and each build step with its arguments.
     await pieces.add(CONFIG, Readable.from([Buffer.from(own.strings.filter((s) => !publicStrings.has(s)).join("\n"))]));
     for (const l of own.layers) {
@@ -376,8 +420,8 @@ export async function imageScan(input: ImageInput, tools: ImageTools): Promise<I
         if (Date.now() > stop) failed("the image was not read in time");
         if (pieces.files.length + links.length >= MAX_FILES) { tooMany = true; return; }
         const path = posix.join("/", Buffer.from(e.header.name).toString("utf8")), { type, linkname } = e.header;
-        if ((type === "symlink" || type === "link") && linkname) links.push({ path, to: type === "link" ? posix.join("/", linkname) : posix.resolve(posix.dirname(path), linkname) });
-        if (type !== "file" && type !== "contiguous-file") return;
+        if ((type === "symlink" || type === "link") && linkname) links.push({ path, base: type === "link" ? "/" : posix.dirname(path), to: linkname });
+        if (NO_BODY.has(type ?? "")) return; // an entry of a type that is not known is read like a file
         const [, folder, inside] = PACKAGE_FILE.exec(path) ?? [];
         if (folder === undefined || inside !== "package.json" || (e.header.size ?? 0) > MAX_JSON) { await pieces.add(path, e as AsyncIterable<Buffer>); return; }
         const bytes = await body(e as AsyncIterable<Buffer>, MAX_JSON) ?? failed("a package.json is too long");

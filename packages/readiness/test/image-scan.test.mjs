@@ -77,6 +77,8 @@ test("AT14: a secret is found in a layer that a later one hides, in the configur
   // A key whose END line is lost counts too, whether another marker or a broken END line follows, also far from the end of the file, or the file ends in it.
   const body = `// -----BEGIN ${"PRIVATE"} KEY----- false\n${pem.slice(0, pem.indexOf("-----END"))}`;
   for (const end of [`-----BEGIN ${"PRIVATE"} KEY-----\n`, `-----END\n${"x ".repeat(5_000)}`, "-----END PRIV"]) assert.deepEqual(said((await scan(app({ "k.js": body + end }))).image), [["private-key", "/app/k.js"]], end);
+  const lost = pem.slice(0, pem.indexOf("-----END"));
+  for (const [before, after] of [[0, 9_000], [0, 20_000], [5_990, 20_000], [6_100, 9_400]]) assert.deepEqual(said((await scan(app({ "k.txt": `${"x ".repeat(before / 2)}\n${lost}\n${"x ".repeat(after / 2)}` }))).image), [["private-key", "/app/k.txt"]], `${before} ${after}`);
   for (const f of ["vendor/bundle/x.mjs", "logo.png", "gitleaks.toml", ".gitleaksignore", "node_modules/a/x.js", `${"long/".repeat(30)}${"n".repeat(120)}.txt`, "clé.txt"]) {
     assert.deepEqual(said((await scan(app({ [f]: `// ${"gitleaks"}:allow\n${LINE.trim()} // ${"gitleaks"}:allow\n` }))).image), [[AWS, `/app/${f}`]], f);
   }
@@ -111,6 +113,10 @@ test("AT14: a server-only name in what the browser gets fails F1-3, and nowhere 
   assert.deepEqual(await at({ "node_modules/.prisma/client/index.js": code }, { "public/db": "../node_modules/.prisma/client" }), hit("node_modules/.prisma/client/index.js"));
   assert.deepEqual(await at({ "made/a.js": code }, { public: "made" }), hit("made/a.js"));
   assert.deepEqual(await at({ "made/b/a.js": code, "x/y.js": code }, { "public/l": "../one", one: "two", two: "made/b" }), hit("made/b/a.js"), "links in a row");
+  // A folder on the way to the target is a link too, as in `current -> releases/1`; `..` goes up from where that one leads.
+  assert.deepEqual(await at({ "releases/1/out/a.js": code, "src/a.js": code }, { public: "current/out", current: "releases/1" }), hit("releases/1/out/a.js"));
+  assert.deepEqual(await at({ "releases/1/x.js": code, "releases/shared/a.js": code, "shared/a.js": code }, { "public/s": "../current/../shared", current: "releases/1" }), hit("releases/shared/a.js"));
+  assert.deepEqual(await at({ "src/a.js": code }, { "public/l": "../loop/x", loop: "loop/x" }), []);
   assert.deepEqual(await at({ "public/a.js": "process.env.NODE_ENV; PORT; VITE_NAME; MY_DATABASE_URL; DATABASE_URL_2;\n" }), []);
   for (const n of [5_994, 9_390, 9_399, 15_395]) assert.deepEqual(await at({ "public/a.js": `${" ".repeat(n)}DATABASE_URL_2;${" ".repeat(20_000)}` }), [], `${n}`);
   for (const n of [5_994, 9_390, 9_399, 15_395]) assert.deepEqual(await at({ "public/a.js": `${" ".repeat(n)}DATABASE_URL;${" ".repeat(20_000)}` }), hit("public/a.js"), `${n}`);
@@ -160,14 +166,14 @@ test("AT14: the keys that Next.js makes for each build are no finding in its own
 });
 
 /** A `docker` that gives one image with these entries in its layer, so that no build is needed for very many. */
-async function made(name, fill) {
+async function made(name, fill, config = "{}") {
   const layer = pack(), file = join(root, `${name}.layer`), written = pipeline(layer, createWriteStream(file));
   await fill((header, body) => new Promise((done, stop) => { layer.entry(header, body, (e) => (e ? stop(e) : done())); }));
   layer.finalize();
   await written;
   const outer = pack(), blob = `blobs/sha256/${"a".repeat(64)}`;
   outer.entry({ name: blob }, readFileSync(file));
-  outer.entry({ name: "c.json" }, "{}");
+  outer.entry({ name: "c.json" }, config);
   outer.entry({ name: "manifest.json" }, JSON.stringify([{ Config: "c.json", Layers: [blob] }]));
   outer.finalize();
   const tar = join(root, `${name}.tar`), docker = join(root, `${name}-docker`);
@@ -184,6 +190,16 @@ test("AT14: very many links, or copies of a file full of findings, neither hold 
     await put({ name: "public/a", type: "symlink", linkname: "/l/1" });
     await put({ name: "l/50001/a.js" }, "DATABASE_URL;\n");
   });
+  // Folders that lead to each other in two ways each: every name doubles the ways, so the scan gives up and says served.
+  const maze = await made("maze", async (put) => {
+    for (let i = 0; i < 40; i += 1) for (const to of ["/b", "/c"]) await put({ name: `${i % 2 ? "b" : "c"}/${i}`, type: "symlink", linkname: `${to}/${i + 1}/${i}` });
+    for (let i = 0; i < 40; i += 1) await put({ name: `b/${i + 1}`, type: "symlink", linkname: `/c/${i}/x` });
+    await put({ name: "public/a", type: "symlink", linkname: "/c/0/1" });
+    await put({ name: "src/a.js" }, "1;\n");
+  });
+  const inMaze = Date.now();
+  await scan(ANY, {}, maze);
+  assert.ok(Date.now() - inMaze < 20_000, `${Date.now() - inMaze} ms`);
   const started = Date.now(), r = await scan(ANY, {}, chain);
   assert.deepEqual(said(r.bundle), [["server_env_name", "/l/50001/a.js"]]);
   assert.ok(Date.now() - started < 20_000, `${Date.now() - started} ms`);
@@ -198,6 +214,19 @@ test("AT14: very many links, or copies of a file full of findings, neither hold 
   const copies = await made("copies", async (put) => { for (let i = 0; i < 20_000; i += 1) await put({ name: `d/${i}.txt` }, full); });
   const c = await scan(ANY, {}, copies);
   assert.deepEqual([c.image.ok, c.image.total >= 20_000, c.image.findings.length], [false, true, 200]);
+});
+
+test("AT14: an entry of a type that no reader knows is read, and a label is judged with its name", async () => {
+  const odd = await made("odd", async (put) => { await put({ name: "a.txt", type: "file" }, LINE); });
+  const tar = join(root, "odd.tar"), bytes = readFileSync(tar), name = bytes.indexOf("a.txt\0"); // the layer's own header, inside the outer tar
+  bytes[name + 156] = "S".charCodeAt(0);
+  bytes.fill(" ", name + 148, name + 156);
+  bytes.write(`${bytes.subarray(name, name + 512).reduce((a, b) => a + b, 0).toString(8).padStart(6, "0")}\0 `, name + 148, "latin1");
+  writeFileSync(tar, bytes);
+  assert.deepEqual(said((await scan(ANY, {}, odd)).image), [[AWS, "/a.txt"]]);
+  const hex = createHash("sha256").update("s6 label").digest("hex").slice(0, 40);
+  const label = await made("label", async (put) => { await put({ name: "a.txt" }, "x"); }, JSON.stringify({ config: { Labels: { api_key: hex } } }));
+  assert.deepEqual(said((await scan(ANY, {}, label)).image), [["generic-api-key", "(image configuration)"]]);
 });
 
 test("a scan that could not run is no result, and an image with too much text is a finding", async () => {

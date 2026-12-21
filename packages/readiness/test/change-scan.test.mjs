@@ -227,7 +227,7 @@ test("F2-1: a raw client behind a lone line end, in a file without an ending, or
     "src/x.JSON": [["src/main.cjs", 'require("./x.JSON");\n'], ["src/x.JSON", CALL]], "src/a#b.txt": [["src/main.cjs", 'require("./a#b.txt");\n'], ["src/a#b.txt", CALL]],
     "lib/c.txt": [["lib/package.json", '{"main":"c.txt"}'], ["lib/c.txt", CALL]], "src/i.txt": [["package.json", '{"imports":{"#x":{"default":"./src/*.txt"}}}'], ["src/i.txt", CALL]],
     "bin/tool": [["bin/tool", `#!/usr/bin/env node\n${CALL}`]],
-    "LICENSE": [["src/main.cjs", 'require("../LICENSE");\n'], ["LICENSE", CALL]],
+    "LICENSE": [["src/main.cjs", 'require("../LICENSE");\n'], ["LICENSE", CALL]], "NOTES": [["src/main.mjs", 'import "../\\x4eOTE\\u0053";\n'], ["NOTES", CALL]],
   };
   for (const [file, puts] of Object.entries(cases)) {
     const r = await rawClientScan(project({ steps: [(s) => { for (const [f, t] of puts) s.put(f, t); }] }), FLOOR_CHECK, TEMPLATE);

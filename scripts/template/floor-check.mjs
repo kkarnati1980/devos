@@ -68,7 +68,7 @@ function codeFiles(dir, files) {
   for (const f of read) { // grows while it is walked
     if (/\.py$/i.test(f)) continue;
     for (const m of blankComments(text(f)).matchAll(LOADED)) {
-      const spec = m[1] ?? m[2] ?? m[3], bareSpec = spec.replace(/[?#].*$/s, "");
+      const spec = jsUnescape((m[1] ?? m[2] ?? m[3]).replace(/\\x([0-9a-fA-F]{2})/g, "\\u00$1")), bareSpec = spec.replace(/[?#].*$/s, "");
       let decoded = bareSpec;
       try { decoded = decodeURIComponent(bareSpec); } catch { /* not an encoded path */ }
       for (const s of [spec, bareSpec, decoded]) add(path.join(path.dirname(f), s)); // `require` takes the first, `import` the last

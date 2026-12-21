@@ -135,10 +135,10 @@ async function notAsStored(src: SourceInput, files: Entry[]): Promise<Finding[]>
  * last of a key has, also when the key is written as a string. The run begins within 400 characters (an encrypted or a PGP
  * key has some lines of its own first), so a library that holds both a marker and the base64 alphabet is no key.
  */
-export function privateKeys(bytes: Buffer): { line: number; text: string; cut: boolean }[] {
+export function privateKeys(bytes: Buffer): { at: number; line: number; text: string; cut: boolean }[] {
   if (!bytes.includes("PRIVATE KEY")) return [];
   const s = bytes.toString("latin1");
-  const keys: { line: number; text: string; cut: boolean }[] = [];
+  const keys: { at: number; line: number; text: string; cut: boolean }[] = [];
   let line = 1, counted = 0;
   for (const m of s.matchAll(/-----BEGIN[ A-Z0-9_-]{0,100}?PRIVATE KEY(?: BLOCK)?-----/gi)) {
     const from = m.index + m[0].length;
@@ -149,7 +149,7 @@ export function privateKeys(bytes: Buffer): { line: number; text: string; cut: b
     for (; counted < m.index; counted++) if (s.charCodeAt(counted) === 10) line += 1;
     // As gitleaks gives it: with its END line. `cut`: the bytes end before it is known whether an END line is there.
     const foot = /^-----END[ A-Z0-9_-]{0,100}?KEY(?: BLOCK)?-----/i.exec(s.slice(end, end + 130))?.[0];
-    keys.push({ line, text: s.slice(m.index, end) + (foot ?? ""), cut: foot === undefined && end + 130 > s.length });
+    keys.push({ at: m.index, line, text: s.slice(m.index, end) + (foot ?? ""), cut: foot === undefined && end + 130 > s.length });
   }
   return keys;
 }
