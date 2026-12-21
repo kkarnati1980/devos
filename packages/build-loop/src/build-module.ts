@@ -54,11 +54,14 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
 
   return async (request) => {
     const { moduleId, agent, base, signal } = request;
-    const command = Object.freeze([...request.testCommand]);
+    const given: unknown = request.testCommand;
+    const bad = () => new BuildLoopError("bad_input", `the declared test command of ${describe(moduleId)} is 1–${HANDOFF_LIMITS.command} characters of non-empty arguments`);
+    // Bounded and checked before anything joins it.
+    if (!Array.isArray(given) || given.length === 0 || given.length > HANDOFF_LIMITS.command) throw bad();
+    const command = Object.freeze([...given]) as readonly string[];
+    if (!command.every((a) => typeof a === "string" && a !== "" && a.length <= HANDOFF_LIMITS.command && !a.includes("\0"))) throw bad();
     const shown = command.join(" ");
-    if (command.length === 0 || !command.every((a) => typeof a === "string" && a !== "" && !a.includes("\0")) || shown.length > HANDOFF_LIMITS.command) {
-      throw new BuildLoopError("bad_input", `the declared test command of ${describe(moduleId)} is 1–${HANDOFF_LIMITS.command} characters of non-empty arguments`);
-    }
+    if (shown.length > HANDOFF_LIMITS.command) throw bad();
 
     const failed = (reason: BuildFailure, headSha: string | null = null, tests: readonly HandoffTest[] = [], errorType: string | null = null): BuildEnd =>
       Object.freeze({ kind: "failed", reason, errorType, headSha, tests: Object.freeze(tests) });
@@ -87,6 +90,10 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
       signal?.aborted ? cancelled : timedOut ? failed("timeout", headSha, tests) : null;
 
     try {
+      // A cancel seen while the checkout was opened starts no run.
+      const beforeBuild = stopped(null);
+      if (beforeBuild !== null) return beforeBuild;
+
       // Both ports are awaited even after an abort: the lane is not free while a run can still write.
       let end: BuilderEnd;
       try {
@@ -113,7 +120,7 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
         return failed("bad_result");
       }
 
-      // Committed before the test, so a test run cannot add to the commit the handoff names.
+      // Committed before the test, so the test runs on exactly the commit the handoff names.
       let headSha: string;
       try {
         ({ headSha } = await host.commit(moduleId, { agent, message: `build(${moduleId}): Builder run` }));
@@ -124,11 +131,23 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
       const beforeTest = stopped(headSha);
       if (beforeTest !== null) return beforeTest;
 
+      // Tested in a throwaway export of the commit: no ignored or left-over file is seen, and nothing the test writes
+      // can reach the Builder's checkout or a later commit.
+      let copy: Awaited<ReturnType<WorktreeHost["exportCommit"]>>;
+      try {
+        copy = await host.exportCommit(headSha);
+      } catch {
+        return stopped(headSha) ?? failed("checkout", headSha);
+      }
       let exitCode: number;
       try {
-        ({ exitCode } = await runTest({ command, checkout: opened.path, signal: stop.signal }));
+        const early = stopped(headSha);
+        if (early !== null) return early;
+        ({ exitCode } = await runTest({ command, checkout: copy.path, signal: stop.signal }));
       } catch {
         return stopped(headSha) ?? failed("runner_error", headSha);
+      } finally {
+        await copy.remove();
       }
       const afterTest = stopped(headSha);
       if (afterTest !== null) return afterTest;
@@ -143,8 +162,9 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", cancel);
-      // Released on every end. The checkout stays until cleanup finds it clean (rule 19).
-      await host.release(moduleId, agent);
+      // Released on every end. The checkout stays until cleanup finds it clean (rule 19). A release that is refused
+      // (the claim is already gone) never replaces the run's end.
+      await host.release(moduleId, agent).catch(() => undefined);
     }
   };
 }

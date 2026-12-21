@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { lstat, open, readdir, readFile, realpath } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { isAbsolute, join, sep } from "node:path";
 import {
   addReader,
@@ -55,6 +55,8 @@ export interface WorktreeHost {
   commit(moduleId: string, request: { agent: string; message: string }): Promise<{ headSha: string; changed: boolean }>;
   release(moduleId: string, agent: string): Promise<void>;
   cleanup(): Promise<{ removed: readonly string[]; kept: readonly string[] }>;
+  /** The files of one commit in a new directory with no `.git`; `remove` deletes that directory (rule 25). */
+  exportCommit(headSha: string): Promise<{ path: string; remove: () => Promise<void> }>;
   registry(): Worktrees;
 }
 
@@ -90,9 +92,9 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     "-c", "user.email=builder@devos.invalid",
   ];
 
-  const run = (args: readonly string[], cwd: string): Promise<string> =>
+  const run = (args: readonly string[], cwd: string, extra: Record<string, string> = {}): Promise<string> =>
     new Promise((resolve, reject) => {
-      execFile(git, [...fixed, ...args], { cwd, env, timeout: timeoutMs, maxBuffer: MAX_OUTPUT, encoding: "utf8", killSignal: "SIGKILL" }, (error, stdout) => {
+      execFile(git, [...fixed, ...args], { cwd, env: { ...env, ...extra }, timeout: timeoutMs, maxBuffer: MAX_OUTPUT, encoding: "utf8", killSignal: "SIGKILL" }, (error, stdout) => {
         // The command line and stderr can hold file names chosen by a run, so neither is put in the error.
         if (error) reject(new WorktreeHostError("git_failed", `git ${args.find((a) => !a.startsWith("-")) ?? ""} failed`));
         else resolve(stdout);
@@ -296,7 +298,31 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     return Object.freeze({ removed: Object.freeze(removed), kept: Object.freeze([...remove, ...keep].sort()) });
   };
 
+  const exportCommit = async (headSha: string): Promise<{ path: string; remove: () => Promise<void> }> => {
+    if (typeof headSha !== "string" || !SHA_RE.test(headSha)) throw new WorktreeHostError("bad_input", "a commit is a full SHA");
+    const common = await commonDir();
+    const base = await checkoutPath("snapshots");
+    await mkdir(base, { recursive: true });
+    const scratch = await mkdtemp(join(base, "c-"));
+    // Best effort: a run under another user can leave files the host may not delete.
+    const remove = () => rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+    const path = join(scratch, "tree");
+    try {
+      await chmod(scratch, 0o755);
+      await mkdir(path);
+      const at = [`--git-dir=${common}`, `--work-tree=${path}`];
+      const index = { GIT_INDEX_FILE: join(scratch, "index") };
+      await run([...at, "read-tree", headSha], path, index);
+      await run([...at, "checkout-index", "--all"], path, index);
+    } catch {
+      await remove();
+      throw new WorktreeHostError("git_failed", "the commit could not be exported");
+    }
+    return Object.freeze({ path, remove });
+  };
+
   return Object.freeze({
+    exportCommit,
     open: (request: { moduleId: string; agent: string; base: string }) => serial(() => openWorktree(request)),
     addReader: (moduleId: string, agent: string) =>
       serial(async () => {

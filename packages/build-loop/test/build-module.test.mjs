@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -41,7 +41,7 @@ test("AT22: a module is built and committed, and the handoff names the tested co
     host,
     runBuilder: writes("new.txt"),
     runTest: async ({ command, checkout }) => {
-      tested = { command, head: git(checkout, "rev-parse", "HEAD") };
+      tested = { command, checkout, files: readdirSync(checkout).sort() };
       writeFileSync(join(checkout, "from-test.txt"), "not committed\n");
       return { exitCode: 0, output: "ok" };
     },
@@ -53,9 +53,29 @@ test("AT22: a module is built and committed, and the handoff names the tested co
     moduleId: "m1", branch: "build/m1", headSha: head,
     tests: [{ command: "npm test", exitCode: 0 }], summary: "added the file", openItems: [], deadlocked: false,
   });
-  assert.deepEqual(tested, { command: ["npm", "test"], head });
+  assert.deepEqual(tested.command, ["npm", "test"]);
+  assert.deepEqual(tested.files, ["a.txt", "new.txt"]);
+  assert.equal(existsSync(tested.checkout), false, "the test's copy is removed");
   assert.equal(git(repoDir, "diff", "--name-only", base, head), "new.txt");
-  assert.equal(host.registry() && (await host.cleanup()).kept.length, 1, "the file the test wrote keeps the checkout");
+  assert.deepEqual((await host.cleanup()).removed, ["worktrees/m1"], "a built checkout is clean");
+});
+
+test("AT22: the test sees only the commit, and a later run commits nothing a test wrote", async () => {
+  const { repoDir, host, base } = setup();
+  const hides = async ({ checkout }) => {
+    writeFileSync(join(checkout, ".gitignore"), "secret.txt\n");
+    writeFileSync(join(checkout, "secret.txt"), "hidden\n");
+    return done;
+  };
+  const rewrites = async ({ checkout }) => {
+    assert.equal(existsSync(join(checkout, "secret.txt")), false, "an ignored file is not tested");
+    writeFileSync(join(checkout, "expected.snap"), "rewritten by the test\n");
+    writeFileSync(join(checkout, "a.txt"), "rewritten by the test\n");
+    return { exitCode: 1, output: "" };
+  };
+  assert.equal((await createModuleBuilder({ host, runBuilder: hides, runTest: rewrites })(run(base))).reason, "tests_failed");
+  assert.equal((await createModuleBuilder({ host, runBuilder: writes("real.txt"), runTest: passes })(run(base))).kind, "built");
+  assert.equal(git(repoDir, "diff", "--name-only", base, "build/m1"), ".gitignore\nreal.txt");
 });
 
 test("AT23: a run that did not build ends as failed, is never a handoff, and leaves the module free for the next run", async () => {
@@ -97,12 +117,29 @@ test("AT24: a cancel or the time limit ends the run without a handoff, after the
   setTimeout(() => stop.abort(), 200);
   assert.deepEqual(await running, { kind: "cancelled" });
   assert.equal(returned, true);
+  returned = false;
   assert.equal(git(repoDir, "rev-parse", "build/m1"), base);
 
   const late = await createModuleBuilder({ host, runBuilder: slow, runTest: passes, timeoutMs: 300 })(run(base));
   assert.deepEqual(late, { kind: "failed", reason: "timeout", errorType: null, headSha: null, tests: [] });
+  assert.equal(returned, true);
+  assert.equal(git(repoDir, "rev-parse", "build/m1"), base);
 
   const already = await createModuleBuilder({ host, runBuilder: writes("y.txt"), runTest: passes })(run(base, { signal: stop.signal }));
   assert.deepEqual(already, { kind: "cancelled" });
+
+  // A cancel while the checkout is being opened starts no run.
+  const during = new AbortController();
+  let started = false;
+  const slowOpen = { ...host, open: async (r) => { const o = await host.open(r); during.abort(); return o; } };
+  const builds = async () => { started = true; return done; };
+  assert.deepEqual(await createModuleBuilder({ host: slowOpen, runBuilder: builds, runTest: passes })(run(base, { signal: during.signal })), { kind: "cancelled" });
+  assert.equal(started, false);
+
+  // A cancel during the test: the commit stays, and there is no handoff.
+  const testing = new AbortController();
+  const cancels = async () => { testing.abort(); return { exitCode: 0, output: "" }; };
+  assert.deepEqual(await createModuleBuilder({ host, runBuilder: writes("z.txt"), runTest: cancels })(run(base, { signal: testing.signal })), { kind: "cancelled" });
+  assert.notEqual(git(repoDir, "rev-parse", "build/m1"), base);
   await assert.rejects(createModuleBuilder({ host, runBuilder: slow, runTest: passes })(run(base, { testCommand: [] })), { code: "bad_input" });
 });
