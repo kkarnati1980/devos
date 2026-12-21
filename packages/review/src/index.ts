@@ -9,3 +9,4 @@ export * from "./rule-pack.js";
 // S5-c1: the selector reads its models' JSON by the same rule (no member named twice, bounded before it is parsed).
 export { readJsonText, type JsonBounds } from "./json-text.js";
 export * from "./tiebreak.js";
+export * from "./serve.js";

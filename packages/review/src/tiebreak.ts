@@ -111,6 +111,23 @@ export function parseRulings(raw: unknown, disputed: readonly string[]): TieBrea
   }
 }
 
+/** What Opus writes, `{"rulings":[...]}`: 3 levels, the object, the list and 100 rulings, 99 commas between them and 2 in each. */
+const TEXT_BOUNDS = { depth: 3, containers: 2 + MAX_DISPUTES, separators: (MAX_DISPUTES - 1) + 2 * MAX_DISPUTES, length: MAX_REPLY_BYTES } as const;
+
+/**
+ * For the host service: the `rulings` value of Opus's own text, read by the same bounded reader as every other M3.4 text
+ * (a member named twice has no one reading). One Markdown code fence around the whole object is allowed. Anything else is
+ * null; the client's `parseRulings` judges the value.
+ */
+export function readRulingsText(said: string): unknown {
+  try {
+    const t = said.trim();
+    const v = readJsonText(/^```(?:json)?\n([\s\S]*)\n```$/.exec(t)?.[1] ?? t, TEXT_BOUNDS);
+    const [rulings] = readExact(v, ["rulings"], "answer");
+    return rulings;
+  } catch { return null; }
+}
+
 /** The answer's schema sizes: answer, rulings and a ruling are 3 levels; 103 objects and arrays; at most 306 commas. */
 const ANSWER_BOUNDS = { depth: 3, containers: 3 + MAX_DISPUTES, separators: 3 + 4 + (MAX_DISPUTES - 1) + 2 * MAX_DISPUTES, length: MAX_REPLY_BYTES } as const;
 
