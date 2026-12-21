@@ -228,7 +228,7 @@ export async function advance(deps: DriverDeps, prIn: PrRef): Promise<AdvanceRes
     if (busy) return { step, enqueued: false, jobKey, blocked: "pr_busy" };
     if (step === "tie-break" && !tieBreakCanDecide(h, req.tieBreak?.round ?? -1)) {
       // a2 reads a ruling only on the newest round that ran, with no newer head reviewed since: a paid call on any other
-      // round would decide nothing. A dispute logged after a newer head's review started leads here; it is refused, never
+      // round would decide nothing. A verdict stored late for an older round can lead here (a late dispute is refused by the log); it is refused, never
       // paid for, and c2-b-2b-3 raises KK's card for it.
       return { step, enqueued: false, jobKey, blocked: "ruling_cannot_decide" };
     }
