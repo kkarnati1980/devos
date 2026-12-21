@@ -2,7 +2,7 @@
 // request per connection, one answer, every call bounded as a whole. What the launcher answers is checked before it is
 // returned, and no error carries a byte of it.
 import net from "node:net";
-import { parseRequest, type StartRequest } from "./schema.js";
+import { UUID, parseRequest, type StartRequest } from "./schema.js";
 import type { RunState } from "./launcher.js";
 
 /**
@@ -89,7 +89,7 @@ export class LauncherClient {
     const a = await this.#ask({ op: "list" }, this.#askMs);
     if (a.ok !== true || !Array.isArray(a.runs)) throw new LauncherError("bad_answer");
     return a.runs.map((r: unknown) => {
-      if (!isObj(r) || typeof r.runId !== "string" || !isState(r.state)) throw new LauncherError("bad_answer");
+      if (!isObj(r) || typeof r.runId !== "string" || !UUID.test(r.runId) || !isState(r.state)) throw new LauncherError("bad_answer");
       return { runId: r.runId, state: r.state };
     });
   }
