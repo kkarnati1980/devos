@@ -1,8 +1,8 @@
 // S5-c2-c1 (docs/modules/S5.md, rule 23; AT-c11, AT-c12): DevOS's own files on a project's main, over the fake GitHub.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readdirSync } from "node:fs";
-import { CoreRepo, GitHubClient, PROJECT_FILE, ProviderError, StepError, allowAll, MemoryStore, blobSha, commitProjectFiles, redactRequirements, REDACTED_MARK, commitMessage, coreTemplateFiles, githubCoreStep, githubRepoStep, projectFilesStep, runProvision } from "../dist/index.js";
+import { readFileSync, readdirSync } from "node:fs";
+import { CoreRepo, GitHubClient, PROJECT_FILE, ProviderError, StepError, allowAll, MemoryStore, blobSha, commitProjectFiles, redactRequirements, MAX_COPY, REDACTED_MARK, SHORT_MARK, commitMessage, coreTemplateFiles, githubCoreStep, githubRepoStep, projectFilesStep, runProvision } from "../dist/index.js";
 import { apply } from "../../../scripts/template/apply.mjs";
 import { fakeProviders } from "./fakes.mjs";
 
@@ -298,6 +298,13 @@ test("AT-c16 (F1, design note \"Redact, don't refuse\"): every secret-like value
     [["SG", ".", "ngeVfQFYQlKU0ufo8x5d1A", ".", "TwL2iGABf9DHoTf-09kqeF8tAmbihYzrnopKc-1s5cr"].join(""), "ngeVfQFYQlKU0ufo8x5d1A"],
     [["- key SG", ".", "ngeVfQFYQlKU0ufo8x5d1A", ".", "TwL2iGABf9DHoTf\\-09kqeF8tAmbihYzrnopKc\\-1s5cr"].join(""), "ngeVfQFYQlKU0ufo8x5d1A"],
     [["whsec", "\\_", "MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"].join(""), "MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"],
+    // Codex PR518-r2: a key right after an encoded `=`, and a flag that an earlier keyword of the line used to hide.
+    ["key%3Dsk" + "-abcdefgh" + "ijklmnopqrstuvwxyz012345", "abcdefgh" + "ijklmnopqrstuvwxyz012345"], ["key%3dsk" + "-proj", "-proj"], ["Xsk" + "-abcdefgh1", "-abcdefgh1"], ["tasksk" + "-abcdefgh1", "-abcdefgh1"],
+    ["Pass the token via --token exampl" + "e123 --region=us", V("exampl", "e123")], ["The secret goes in --password Hunte" + "r2 and --user: x", V("Hunte", "r2")], ["Token docs: Reset password Hunte" + "r2 now", V("Hunte", "r2")],
+    ["The token, see bearer abc" + "defgh then x=1", V("abc", "defgh")], ["x%20Bearer%20abc" + "defgh", V("abc", "defgh")], ["auth%3A%20password%3A%20Hunte" + "r2", V("Hunte", "r2")],
+    // The misses known until then (DEVOS-66), closed with it: a short name, a table cell, `is`, and a key of no known shape.
+    ["DB\\_PASS=Hunte" + "r2", V("Hunte", "r2")], ["- pass: Hunte" + "r2", V("Hunte", "r2")], ["api.key=zq7" + "wx1", V("zq7", "wx1")], ["- Access key: abc" + "defgh", V("abc", "defgh")], ["\\| API key \\| abc" + "defgh \\|", V("abc", "defgh")],
+    ["\\| **Token** \\| abc" + "defgh \\|", V("abc", "defgh")], ["- The API key is zq7" + "wx123", V("zq7", "wx123")], ["- Our vendor gave us q8Zx7Lm2" + "Pn4Rt6VwAbCd to use", V("q8Zx7Lm2", "Pn4Rt6VwAbCd")],
     ...KEYED.map((l) => [l, l.slice(-8)]), ...SHAPED.map((l) => [l, l.slice(-10)]),
   ];
   for (const [leak, secretPart] of cases) {
@@ -316,6 +323,20 @@ test("AT-c16 (F1, design note \"Redact, don't refuse\"): every secret-like value
   assert.deepEqual(redactRequirements("- DB\\_PASSWORD=s3cr3t more\n- Password: minimum 12 characters\n- next\n"), { text: `- DB\\_PASSWORD=${REDACTED_MARK}\n- Password: ${REDACTED_MARK}\n- next\n`, lines: [1, 2] });
   // A prose keyword at a line end takes nothing from the next line (pre-review round 5).
   assert.deepEqual(redactRequirements("- User can reset a forgotten password\n- Reset link expires in 1 hour\n"), { text: "- User can reset a forgotten password\n- Reset link expires in 1 hour\n", lines: [] });
+  // A line with no letter or digit holds no value yet (a code fence, YAML's block, a shell's continuation, a table's rule),
+  // so the next line goes too; a blank line between them stays.
+  const M = REDACTED_MARK;
+  const value = V("Hunte", "r2");
+  for (const [text, copy, lines] of [
+    [`Password:\n\`\`\`\n${value}\n\`\`\`\nnext\n`, `Password:\n${M}\n${M}\n\`\`\`\nnext\n`, [2, 3]],
+    [`password: |\n\n  ${value} x\nnext\n`, `password: ${M}\n\n  ${M}\nnext\n`, [1, 3]],
+    [`run --token \\\n  ${value}\nnext`, `run --token ${M}\n  ${M}\nnext`, [1, 2]],
+    [`| Password |\n| --- |\n| ${value} |\nnext\n`, `| Password ${M}\n${M}\n${M}\nnext\n`, [1, 2, 3]],
+    ["password: |", `password: ${M}`, [1]],
+  ]) assert.deepEqual(redactRequirements(text), { text: copy, lines }, text);
+  // Ordinary requirements with the common words keep every byte: only a value, or what looks like one, is lost.
+  const words = "- The session token is refreshed on login\n- Bypass: none\n- Keep task-list and risk-assessment pages\n- The secret santa page\n- A deployment-configuration-overview page\n- Pass the tests\n";
+  assert.deepEqual(redactRequirements(words), { text: words, lines: [] });
   // A private key ends the repo copy, whatever follows; every line from it on is reported.
   assert.deepEqual(redactRequirements("a\n-----BEGIN PRIVATE KEY-----\nx\n"), { text: `a\n${REDACTED_MARK}\n`, lines: [2, 3] });
   // A text with no secret-like value is committed byte for byte, and the commit says nothing was redacted.
@@ -352,8 +373,29 @@ test("AT-c16: an unreadable reply to a blob, tree or commit write is uncertain, 
   }
 });
 
+test("AT-c16 (Codex PR518-r2): the repo copy of a text the store accepts is never too long for the selection", () => {
+  const limit = (file) => Number(/export const MAX_REQUIREMENTS_TEXT = ([0-9_]+);/.exec(readFileSync(new URL(file, import.meta.url), "utf8"))[1].replaceAll("_", ""));
+  assert.equal(limit("../../selector/src/prompts.ts"), MAX_COPY);
+  assert.equal(limit("../../../apps/api/src/requirements-store.ts"), MAX_COPY);
+  const tail = "\nPassword: x\n";
+  const full = redactRequirements("a ".repeat((MAX_COPY - tail.length) / 2).padEnd(MAX_COPY - tail.length, "a") + tail);
+  assert.equal(full.text.length, MAX_COPY);
+  assert.ok(full.text.endsWith(`\nPassword: ${SHORT_MARK}\n`));
+  // Every line or every word a value, a private key at the end, no line end: never longer than the approved text.
+  for (const unit of ["pwd:x\n", "sk-a ", "sk-a\n", "pwd=\n|\nx\n", "a://@ "]) {
+    for (const end of ["", "\n", "-----BEGIN PRIVATE KEY-----"]) {
+      const text = (unit.repeat(MAX_COPY / 4).slice(0, MAX_COPY - end.length - 1) + (end.startsWith("-") ? "\n" : "x") + end);
+      assert.equal(text.length, MAX_COPY);
+      const r = redactRequirements(text);
+      assert.ok(r.text.length <= MAX_COPY && r.lines.length > 0 && !r.text.includes("sk-a"), JSON.stringify([unit, end, r.text.length]));
+    }
+  }
+  // Below the limit the mark is the long one, also when the copy grows.
+  assert.equal(redactRequirements("Password: x\n").text, `Password: ${REDACTED_MARK}\n`);
+});
+
 test("F1: the redaction takes bounded time on a long text (Codex PR516-r3)", () => {
-  for (const run of ["a".repeat(200_000), "ab1".repeat(70_000), "sk-".repeat(70_000), "Basic ".repeat(35_000), "x://".repeat(50_000), "password=".repeat(25_000), "eyJ".repeat(66_666), `${"eyJ".repeat(66_666)}.`, "password= ".repeat(20_000), "a:".repeat(100_000), "a://b:".repeat(30_000), "\\_".repeat(100_000), "&amp;".repeat(40_000), "-----BEGIN ".repeat(18_000), "token:\n".repeat(25_000), "password ".repeat(22_000), `password${"x".repeat(199_000)}`, `secret${" a".repeat(99_000)}`, "secret access ".repeat(14_000), "--a-b-c-d-e-f-g-h ".repeat(11_000), `--${"x".repeat(199_990)}token  v`]) {
+  for (const run of ["a".repeat(200_000), "a1".repeat(100_000), "token is ".repeat(22_000), "token is" + " ".repeat(190_000), "--token".repeat(28_000), "--pass ".repeat(28_000), "token |".repeat(28_000), "password:\n|\n".repeat(16_000), "password%20".repeat(18_000), `sk-${"a-".repeat(99_000)}`, "ask-".repeat(50_000), "secret  ".repeat(25_000), "ab1".repeat(70_000), "sk-".repeat(70_000), "Basic ".repeat(35_000), "x://".repeat(50_000), "password=".repeat(25_000), "eyJ".repeat(66_666), `${"eyJ".repeat(66_666)}.`, "password= ".repeat(20_000), "a:".repeat(100_000), "a://b:".repeat(30_000), "\\_".repeat(100_000), "&amp;".repeat(40_000), "-----BEGIN ".repeat(18_000), "token:\n".repeat(25_000), "password ".repeat(22_000), `password${"x".repeat(199_000)}`, `secret${" a".repeat(99_000)}`, "secret access ".repeat(14_000), "--a-b-c-d-e-f-g-h ".repeat(11_000), `--${"x".repeat(199_990)}token  v`]) {
     const t0 = performance.now();
     redactRequirements(run);
     assert.ok(performance.now() - t0 < 2000, `${run.slice(0, 6)}… took too long`);

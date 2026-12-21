@@ -7,28 +7,38 @@
 // rules start at a literal and consume each blank run once, and the URL and PEM checks are plain scans.
 
 export const REDACTED_MARK = "[redacted by DevOS]";
+/**
+ * The longest text the standard selection reads (`MAX_REQUIREMENTS_TEXT` of @devos/selector and of the API's store, which
+ * refuses a longer one before KK approves it). Codex PR518-r2: a mark is longer than a short value, so a copy that would
+ * pass this limit is made with `SHORT_MARK` instead. That is one character, and every value has at least one, so such a
+ * copy is never longer than the text KK approved.
+ */
+export const MAX_COPY = 200_000;
+export const SHORT_MARK = "█";
 
 /**
  * Value shapes, tested on each whitespace-separated token, as stored and as read. A token that matches any of them is
  * replaced whole. Each is in its shortest detecting form (a fixed count, no `+` or `{n,}`), so a long token is scanned
  * once per shape. The provider prefixes of M1.6's notices, the tester's `SECRET_SOURCES` (packages/tester/src/secrets.ts)
- * and gitleaks' default rules; `sk-` counts at a word start whatever follows (`risk-assessment` is not a word start).
+ * and gitleaks' default rules. No shape asks for a word start (Codex PR518-r2: `key%3Dsk-…` has a letter before it), but
+ * for `sk-`: after a lower-case letter (`risk-assessment`) it counts only with a digit or a capital in what follows.
  */
 const VALUE_SHAPES: readonly RegExp[] = [
-  /(?<![A-Za-z0-9])sk-[A-Za-z0-9_*.-]/,
+  /(?:(?<![a-z])|(?<=%[0-9A-Fa-f]{2}))sk-[A-Za-z0-9_*.-]/,
+  /sk-[a-z_*.-]{0,40}[A-Z0-9]/,
   /sk-ant-[A-Za-z0-9_-]{8}/,
   /gh[pousr]_[A-Za-z0-9]{20}/,
   /github_pat_[A-Za-z0-9_]{20}/,
   /lin_api_[A-Za-z0-9]{16}/,
   /(?:AKIA|ASIA)[0-9A-Z]{16}/,
-  /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8}/,
+  /eyJ[A-Za-z0-9_-]{8}/,
   /[rs]k_(?:live|test)_[A-Za-z0-9]{8}/,
   /xox[abeprs]-[A-Za-z0-9-]{8}/,
   /hooks\.slack\.com\/services\/T/,
   /AIza[0-9A-Za-z_-]{30}/,
   /glpat-[A-Za-z0-9_-]{16}/,
   /npm_[A-Za-z0-9]{30}/,
-  /(?<![A-Za-z0-9])SK[0-9a-f]{32}/,
+  /SK[0-9a-f]{32}/,
   // Opus pre-review round 5: more of gitleaks' default prefixes (Hugging Face, Shopify, PyPI, DigitalOcean, age, Slack app,
   // Stripe webhook, SendGrid).
   /hf_[A-Za-z0-9]{30}/,
@@ -41,34 +51,44 @@ const VALUE_SHAPES: readonly RegExp[] = [
   /SG\.[A-Za-z0-9_-]{16}/,
 ];
 
+/**
+ * A run of 20 or more letters and digits that holds both: no word looks like that and most generated keys do, so a
+ * provider that no shape above names is caught too. A hash or a long id in the requirements is lost with it, which is fine.
+ */
+const RUN = /[A-Za-z0-9]{20,}/g;
+const looksRandom = (t: string): boolean => (t.match(RUN) ?? []).some((run) => /[0-9]/.test(run) && /[A-Za-z]/.test(run));
+
 /** The keywords whose value is a secret (the tester's `KEYWORD_VALUE_SOURCES`, widened by pre-review). */
-const KEYWORD = "(?:password|passwd|passphrase|pwd|secret|token|credentials?|api[ _-]?key|private[ _-]?key|authorization)";
+const KEYWORD = "(?:password|passwd|passphrase|passcode|pwd|secret|token|credentials?|(?:api|access|private)[ _.-]?key|authorization)";
+/** `:`, `=`, a full-width colon, `->`, `→`, or `=` and `:` as a URL writes them. */
+const SEPARATOR = "(?:[:=：→]|->|%3D|%3A)";
 /**
- * Rules whose value runs to the end of its line: a keyword, then up to 40 characters of the same line that are not a
- * separator (`**Password**`, `DB_PASSWORD_2`, `Secret key`, `The admin password (staging)`, `Password is`), then `:`,
- * `=`, a full-width colon, `->`, `→` or `%3D`; a `--` flag and blanks, the keyword anywhere in
- * the flag's name (`--client-secret`, `--github-token`; Opus pre-review round 4). `authorization` is a keyword too, so a header with
- * any scheme (`Token …` included) counts, also in prose (`Authorization header: Token …`). A value of any length and any characters counts, and may be on a later line (`API_KEY:` then the
- * value); then that line is redacted. Pre-review: the narrow bridge of the tester (name characters only) let emphasis,
- * a digit in the name and a second word through, so the bridge is any 40 characters but a separator or a line end. A lone `>` or `<` is bridged (`API key for <prod>:`, Opus pre-review round 3); `->` is still
- * found as the separator, as the bridge is lazy.
+ * Where a value starts: each match ends right before its first character, and the value runs to the end of its line.
+ * Codex PR518-r2: every rule is searched on its own. In one expression a match of one rule used up the text in which
+ * another began (`the token via --token V --region=R` matched from the first `token` to `R` and left V), so a rule could
+ * hide a value. On its own, the first rule to start on a line wins, whatever the others match.
  */
-const LINE_VALUE = new RegExp(
-  [
-    `${KEYWORD}[^\\n:=：→]{0,40}?\\s*(?:[:=：→]|->|%3D)\\s*(?=\\S)`,
-    `--[A-Za-z0-9_-]{0,24}?${KEYWORD}[A-Za-z_-]{0,24}["']?\\s+(?=\\S)`,
-  ].map((s) => `(?:${s})`).join("|"),
-  "gi",
-);
-/**
- * Credentials named in prose, with no separator: an HTTP `Basic` or `Bearer` scheme in any case (`Use bearer token abc…`),
- * and `password`, `passwd`, `passphrase` or `secret (access) key` (`The admin password is Hunter2024!`, a table row
- * `| Admin password | … |`), and an `Authorization header` named in prose (``set the `Authorization` header to `Token …` ``). As for a keyword value, everything from the next token to the end of the line is redacted
- * (pre-review round 2: only the next token let a filler word stand in for the secret). A bare "token" in prose is left
- * alone: it is too common in requirements, and a token value is caught by its shape, a separator or a scheme. The value
- * must be on the same line (pre-review round 5: `Reset password` at a line end took the next acceptance criterion).
- */
-const NEXT_TOKEN_VALUE = /(?<![A-Za-z0-9])(?:basic|bearer|password|passwd|passphrase|secret(?:[ _-]access)?[ _-]key|authorization["'`]?\s+header["'`]?)[^\S\n]+(?=\S)/gi;
+const VALUE_STARTS: readonly RegExp[] = [
+  // A keyword, then up to 40 characters of the same line that are no separator (`**Password**`, `DB_PASSWORD_2`, `Secret
+  // key`, `The admin password (staging)`, `API key for <prod>`), then a separator. `authorization` is a keyword, so a header
+  // with any scheme counts. A value of any length and characters counts, and may be on a later line (`API_KEY:`).
+  new RegExp(`${KEYWORD}[^\\n:=：→]{0,40}?\\s*${SEPARATOR}\\s*(?=\\S)`, "gi"),
+  // `DB_PASS=…`, `pass: …`, not `bypass:`.
+  new RegExp(`(?<![a-z])pass["'\`*]{0,3}\\s*${SEPARATOR}\\s*(?=\\S)`, "gi"),
+  // A `--` flag and blanks, the keyword anywhere in its name (`--client-secret`, `--github-token`).
+  new RegExp(`--[A-Za-z0-9_-]{0,24}?(?:${KEYWORD}|pass)[A-Za-z_-]{0,24}["']?\\s+(?=\\S)`, "gi"),
+  // The next cell of a table row that names a keyword at the end of a cell.
+  new RegExp(`${KEYWORD}s?["'\`*_)]{0,4}[^\\S\\n]*\\|[^\\S\\n]*(?=[^\\s|])`, "gi"),
+  // Credentials named in prose, with no separator: an HTTP `Basic` or `Bearer` scheme, `password`, `passwd`, `passphrase`,
+  // `secret (access) key` and an `Authorization header`. Everything from the next token on counts, since a filler word can
+  // stand before the secret (`The admin password is …`). On the same line only: `Reset password` at a line end takes nothing.
+  /(?:basic|bearer|password|passwd|passphrase|secret(?:[ _-]access)?[ _-]key|authorization["'`]?\s+header["'`]?)(?:[^\S\n]|%20)+(?=\S)/gi,
+  // The other keywords are common words in requirements (`the session token is refreshed`), so in prose they count only
+  // where `is` and a value with a digit follow (`The API key is abc123`).
+  new RegExp(`${KEYWORD}s?["'\`*]{0,3}[^\\S\\n]+(?:is|was|are|were)[^\\S\\n]+(?=\\S{0,200}[0-9])`, "gi"),
+];
+/** A letter or digit of any script. */
+const WORD = /[\p{L}\p{N}]/u;
 /** A private-key BEGIN line (PEM, OpenSSH, PGP's `… PRIVATE KEY BLOCK-----`): from the token holding it, the rest of the text is redacted (no END line is trusted, as in M3.3). */
 const PEM_BEGIN = /-----BEGIN [A-Z ]{0,40}PRIVATE KEY/i;
 
@@ -121,44 +141,59 @@ export function redactRequirements(text: string): { text: string; lines: number[
   // A PEM BEGIN line ends the repo copy.
   const pem = PEM_BEGIN.exec(readText);
   const pemFrom = pem === null ? parts.length : tokenAt(pem.index);
-  // Keyword, header and prose values: from the value's first character to the end of its line. Both rules' value starts
-  // are taken in order, so each token is dropped at most once.
-  const valueStarts = [...readText.matchAll(LINE_VALUE), ...readText.matchAll(NEXT_TOKEN_VALUE)].map((m) => m.index + m[0].length).sort((a, b) => a - b);
+  // Keyword, header and prose values: from the value's first character to the end of its line. The value starts of all
+  // rules are taken in order, so each token is dropped at most once. A line with no letter or digit in it holds no value
+  // yet (a code fence, YAML's `|`, a shell's `\\`, a table's `---`), so the line after it goes too.
+  const valueStarts = VALUE_STARTS.flatMap((re) => [...readText.matchAll(re)]).map((m) => m.index + m[0].length).sort((a, b) => a - b);
   let doneTo = -1;
   for (const v of valueStarts) {
     const k = tokenAt(v);
     if (k <= doneTo || k >= pemFrom) continue;
     const r = reads[k] as { read: string; at: number[] };
-    cutAt(k, r.at[v - (starts[k] as number)] as number);
+    const from = v - (starts[k] as number);
+    cutAt(k, r.at[from] as number);
+    let some = WORD.test(r.read.slice(from));
     let j = k + 1;
-    while (j < parts.length && !(j % 2 === 1 && (parts[j] as string).includes("\n"))) { drop.add(j); j++; }
+    for (; j < pemFrom; j++) {
+      if (j % 2 === 1) {
+        if (!(parts[j] as string).includes("\n")) { drop.add(j); continue; }
+        if (some || j + 1 >= pemFrom || (parts[j + 1] as string).length === 0) break;
+        cutAt(j + 1, 0);
+      } else if (!cut.has(j)) drop.add(j);
+      if (j % 2 === 0) some ||= WORD.test((reads[j] as { read: string }).read);
+    }
     doneTo = j - 1;
   }
   for (let k = 0; k < pemFrom; k += 2) {
     const stored = parts[k] as string;
     if (stored.length === 0) continue;
     const read = (reads[k] as { read: string }).read;
-    if (VALUE_SHAPES.some((re) => re.test(stored) || re.test(read)) || urlWithUserinfo(read)) cutAt(k, 0);
+    if (VALUE_SHAPES.some((re) => re.test(stored) || re.test(read)) || urlWithUserinfo(read) || looksRandom(read)) cutAt(k, 0);
   }
-  let out = "";
-  let line = 1;
-  const lines = new Set<number>();
-  for (let k = 0; k < parts.length; k++) {
-    const p = parts[k] as string;
-    if (k === pemFrom) {
-      out += REDACTED_MARK + (text.endsWith("\n") ? "\n" : "");
-      const rest = parts.slice(k).join("");
-      const last = line + countNewlines(rest) - (rest.endsWith("\n") ? 1 : 0);
-      for (let l = line; l <= last; l++) lines.add(l);
-      break;
+  const marked = write(REDACTED_MARK);
+  return marked.text.length > MAX_COPY ? write(SHORT_MARK) : marked;
+
+  function write(mark: string): { text: string; lines: number[] } {
+    let out = "";
+    let line = 1;
+    const lines = new Set<number>();
+    for (let k = 0; k < parts.length; k++) {
+      const p = parts[k] as string;
+      if (k === pemFrom) {
+        out += mark + (text.endsWith("\n") ? "\n" : "");
+        const rest = parts.slice(k).join("");
+        const last = line + countNewlines(rest) - (rest.endsWith("\n") ? 1 : 0);
+        for (let l = line; l <= last; l++) lines.add(l);
+        break;
+      }
+      const c = cut.get(k);
+      if (drop.has(k)) lines.add(line);
+      else if (c !== undefined) { out += p.slice(0, c) + mark; lines.add(line); }
+      else out += p;
+      line += countNewlines(p);
     }
-    const c = cut.get(k);
-    if (drop.has(k)) lines.add(line);
-    else if (c !== undefined) { out += p.slice(0, c) + REDACTED_MARK; lines.add(line); }
-    else out += p;
-    line += countNewlines(p);
+    return { text: out, lines: [...lines].sort((a, b) => a - b) };
   }
-  return { text: out, lines: [...lines].sort((a, b) => a - b) };
 }
 
 function countNewlines(s: string): number {
