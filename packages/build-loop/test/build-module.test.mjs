@@ -127,6 +127,15 @@ test("AT24: a cancel or the time limit ends the run without a handoff, after the
   assert.equal(returned, true);
   assert.equal(git(repoDir, "rev-parse", "build/m1"), base);
 
+  // A cancel while the commit is waiting commits nothing, and one while a failing open is pending ends cancelled.
+  const queued = new AbortController();
+  const lateHost = { ...host, commit: (id, r) => { queued.abort(); return host.commit(id, r); } };
+  assert.deepEqual(await createModuleBuilder({ host: lateHost, runBuilder: writes("q.txt"), runTest: passes })(run(base, { signal: queued.signal })), { kind: "cancelled" });
+  assert.equal(git(repoDir, "rev-parse", "build/m1"), base);
+  const failing = new AbortController();
+  const noOpen = { ...host, open: async () => { failing.abort(); throw new Error("down"); } };
+  assert.deepEqual(await createModuleBuilder({ host: noOpen, runBuilder: writes("q.txt"), runTest: passes })(run(base, { signal: failing.signal })), { kind: "cancelled" });
+
   const already = await createModuleBuilder({ host, runBuilder: writes("y.txt"), runTest: passes })(run(base, { signal: stop.signal }));
   assert.deepEqual(already, { kind: "cancelled" });
 

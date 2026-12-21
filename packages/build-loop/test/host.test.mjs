@@ -153,3 +153,19 @@ test("AT18: a later process takes over only a recorded checkout, and settings an
   assert.equal(second.registry().entries["worktrees/m2"], undefined);
   assert.equal(existsSync(marker), false);
 });
+
+test("AT15: one run per claim, and a commit holds no lockfile or shared manifest unless its writer owns integration", async () => {
+  const { repoDir, host, base } = setup();
+  const one = await host.open({ moduleId: "m1", agent: "builder-1", base });
+  await assert.rejects(host.open({ moduleId: "m1", agent: "builder-1", base }), { code: "busy" });
+  for (const file of ["pnpm-lock.yaml", "package.json"]) {
+    writeFileSync(join(one.path, file), "x\n");
+    await assert.rejects(host.commit("m1", { agent: "builder-1", message: "shared" }), { code: "forbidden_path" });
+    assert.equal(git(repoDir, "rev-parse", "build/m1"), base);
+    assert.equal(git(one.path, "diff", "--cached", "--name-only"), "", "nothing stays staged");
+    rmSync(join(one.path, file));
+  }
+  const owner = await host.open({ moduleId: "int", agent: "release", base });
+  writeFileSync(join(owner.path, "pnpm-lock.yaml"), "x\n");
+  assert.equal((await host.commit("int", { agent: "release", message: "lock" })).changed, true);
+});

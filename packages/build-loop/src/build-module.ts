@@ -73,7 +73,8 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
     try {
       opened = await host.open({ moduleId, agent, base });
     } catch {
-      return failed("checkout");
+      // A cancel seen while the open was pending still ends as cancelled (rule 27).
+      return signal?.aborted ? cancelled : failed("checkout");
     }
 
     const stop = new AbortController();
@@ -123,7 +124,7 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
       // Committed before the test, so the test runs on exactly the commit the handoff names.
       let headSha: string;
       try {
-        ({ headSha } = await host.commit(moduleId, { agent, message: `build(${moduleId}): Builder run` }));
+        ({ headSha } = await host.commit(moduleId, { agent, message: `build(${moduleId}): Builder run`, signal: stop.signal }));
       } catch {
         return stopped(null) ?? failed("checkout");
       }

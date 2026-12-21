@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
-import { chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, opendir, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { isAbsolute, join, sep } from "node:path";
 import {
   addReader,
   assignWriter,
   branchFor,
+  canWritePath,
   cleanupPlan,
   describe,
   emptyRegistry,
@@ -20,7 +21,7 @@ import {
 // package that does I/O. A sandboxed Builder run can write anything inside its checkout, so nothing read from a
 // checkout ever chooses what git runs or where git looks (rule 17).
 
-export type WorktreeHostErrorCode = "bad_input" | "exists" | "not_open" | "tampered" | "unsupported" | "git_failed";
+export type WorktreeHostErrorCode = "bad_input" | "exists" | "busy" | "not_open" | "tampered" | "unsupported" | "forbidden_path" | "cancelled" | "git_failed";
 
 export class WorktreeHostError extends Error {
   readonly code: WorktreeHostErrorCode;
@@ -37,6 +38,8 @@ export interface WorktreeHostOptions {
   /** Checkouts are made under `<root>/worktrees/<moduleId>`. Outside the repository's git directory. */
   readonly root: string;
   readonly git?: string;
+  /** The schedule's integration owner (rule 6): the only agent whose commits may touch lockfiles and shared manifests. */
+  readonly integrationOwner?: string;
   readonly timeoutMs?: number;
 }
 
@@ -52,7 +55,7 @@ export interface OpenedWorktree {
 export interface WorktreeHost {
   open(request: { moduleId: string; agent: string; base: string }): Promise<OpenedWorktree>;
   addReader(moduleId: string, agent: string): Promise<void>;
-  commit(moduleId: string, request: { agent: string; message: string }): Promise<{ headSha: string; changed: boolean }>;
+  commit(moduleId: string, request: { agent: string; message: string; signal?: AbortSignal }): Promise<{ headSha: string; changed: boolean }>;
   release(moduleId: string, agent: string): Promise<void>;
   cleanup(): Promise<{ removed: readonly string[]; kept: readonly string[]; keptCopies: readonly string[] }>;
   /** The files of one commit in a new directory with no `.git`; `remove` deletes that directory (rule 25). */
@@ -67,7 +70,7 @@ const MAX_ENTRIES = 200_000;
 const MAX_OUTPUT = 16 * 1024 * 1024;
 
 export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
-  const { repoDir, root, git = "git", timeoutMs = 120_000 } = options;
+  const { repoDir, root, git = "git", timeoutMs = 120_000, integrationOwner = "release" } = options;
   if (typeof repoDir !== "string" || !isAbsolute(repoDir) || typeof root !== "string" || !isAbsolute(root)) {
     throw new WorktreeHostError("bad_input", "repoDir and root must be absolute paths");
   }
@@ -190,7 +193,8 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     const pending = [path];
     while (pending.length > 0) {
       const dir = pending.pop()!;
-      for (const item of await readdir(dir, { withFileTypes: true })) {
+      // Read entry by entry, so the bound holds before a directory is ever held whole.
+      for await (const item of await opendir(dir)) {
         if (++seen > MAX_ENTRIES) throw new WorktreeHostError("unsupported", "the checkout holds too many files to check");
         if (item.name.toLowerCase() === ".git") {
           if (dir !== path || item.name !== ".git") throw new WorktreeHostError("unsupported", "the checkout holds a nested repository");
@@ -212,6 +216,9 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     const worktree = worktreeFor(moduleId);
     const branch = branchFor(moduleId);
     if (typeof base !== "string" || !SHA_RE.test(base)) throw new WorktreeHostError("bad_input", "base must be a full commit SHA");
+    // One run per claim (rule 28): the same agent opening again would share the checkout, and either run's release
+    // would free it under the other.
+    if (worktreeState(registry, worktree)?.writer === agent) throw new WorktreeHostError("busy", `${describe(worktree)} is already open`);
     // Claimed first, so a refused writer never touches the disk.
     const claimed = assignWriter(registry, worktree, agent);
     const path = await checkoutPath(worktree);
@@ -237,8 +244,12 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     return Object.freeze({ path, worktree, branch, headSha, reused });
   };
 
-  const commit = async (moduleId: string, request: { agent: string; message: string }): Promise<{ headSha: string; changed: boolean }> => {
-    const { agent, message } = request;
+  const commit = async (moduleId: string, request: { agent: string; message: string; signal?: AbortSignal }): Promise<{ headSha: string; changed: boolean }> => {
+    const { agent, message, signal } = request;
+    const stopIfCancelled = (): void => {
+      if (signal?.aborted) throw new WorktreeHostError("cancelled", "the commit was cancelled");
+    };
+    stopIfCancelled();
     const worktree = worktreeFor(moduleId);
     if (worktreeState(registry, worktree)?.writer !== agent) throw new WorktreeHostError("not_open", `${describe(worktree)} is not open for that writer`);
     if (typeof message !== "string" || message.trim() === "" || message.length > 4000 || message.includes("\0")) {
@@ -252,14 +263,24 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       throw new WorktreeHostError("tampered", "the checkout left its module branch");
     }
     await refuseNested(path, admin);
+    stopIfCancelled();
     await inCheckout(path, admin, ["add", "--all"]);
-    // Again on what was staged: a repository made after the walk is refused before it is committed.
-    await refuseSubmodules(path, admin).catch(async (error: unknown) => {
-      // The refused entry does not stay staged. The files are untouched.
+    let staged: string;
+    try {
+      // Again on what was staged: a repository made after the walk is refused before it is committed.
+      await refuseSubmodules(path, admin);
+      // --no-renames: a lockfile moved away is listed under its own name too.
+      staged = await inCheckout(path, admin, ["diff", "--cached", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"]);
+      // Rule 6 on the commit itself: a run can write any file in its checkout, whatever the edit tool refuses.
+      if (!staged.split("\0").every((p) => p === "" || canWritePath(p, agent, integrationOwner))) {
+        throw new WorktreeHostError("forbidden_path", "the changes touch a file only the integration owner may write");
+      }
+      stopIfCancelled();
+    } catch (error) {
+      // Nothing refused stays staged. The files are untouched.
       await inCheckout(path, admin, ["reset", "--quiet"]);
       throw error;
-    });
-    const staged = await inCheckout(path, admin, ["diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"]);
+    }
     if (staged !== "") await inCheckout(path, admin, ["commit", "--quiet", "--no-verify", "-m", message]);
     return Object.freeze({ headSha: await headOf(path, admin), changed: staged !== "" });
   };
@@ -306,9 +327,15 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
 
   // A run can leave directories without write permission. Only real directories are walked, never a link.
   const makeWritable = async (dir: string): Promise<void> => {
-    await chmod(dir, 0o700);
-    for (const item of await readdir(dir, { withFileTypes: true })) {
-      if (item.isDirectory()) await makeWritable(join(dir, item.name));
+    let seen = 0;
+    const pending = [dir];
+    while (pending.length > 0) {
+      const next = pending.pop()!;
+      await chmod(next, 0o700);
+      for await (const item of await opendir(next)) {
+        if (++seen > MAX_ENTRIES) return; // Too large to repair: the removal fails and the copy is reported.
+        if (item.isDirectory()) pending.push(join(next, item.name));
+      }
     }
   };
 
@@ -372,7 +399,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         if (worktreeState(registry, worktree) === null) throw new WorktreeHostError("not_open", `${describe(worktree)} is not open`);
         registry = addReader(registry, worktree, agent);
       }),
-    commit: (moduleId: string, request: { agent: string; message: string }) => serial(() => commit(moduleId, request)),
+    commit: (moduleId: string, request: { agent: string; message: string; signal?: AbortSignal }) => serial(() => commit(moduleId, request)),
     release: (moduleId: string, agent: string) =>
       serial(async () => {
         registry = release(registry, worktreeFor(moduleId), agent);
