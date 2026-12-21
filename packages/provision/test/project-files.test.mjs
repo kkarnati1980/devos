@@ -305,6 +305,10 @@ test("AT-c16 (F1, design note \"Redact, don't refuse\"): every secret-like value
     // The misses known until then (DEVOS-66), closed with it: a short name, a table cell, `is`, and a key of no known shape.
     ["DB\\_PASS=Hunte" + "r2", V("Hunte", "r2")], ["- pass: Hunte" + "r2", V("Hunte", "r2")], ["api.key=zq7" + "wx1", V("zq7", "wx1")], ["- Access key: abc" + "defgh", V("abc", "defgh")], ["\\| API key \\| abc" + "defgh \\|", V("abc", "defgh")],
     ["\\| **Token** \\| abc" + "defgh \\|", V("abc", "defgh")], ["- The API key is zq7" + "wx123", V("zq7", "wx123")], ["- Our vendor gave us q8Zx7Lm2" + "Pn4Rt6VwAbCd to use", V("q8Zx7Lm2", "Pn4Rt6VwAbCd")],
+    // Pre-review of the PR518-r2 fix: `pass` in a name, a scheme with a separator, a cell after a longer name or an empty
+    // cell, a flag with a digit, a mark or a long prefix, `is` further on.
+    ...["DBPASS=", "PGPASS=", "smtppass=", "dbPass: ", "DB\\_PASS\\_2=", "- Bearer: ", "- Basic: ", "- `Bearer` ", "\\| API key (prod) \\| ", "\\| API\\_KEY\\_V2 \\| ", "\\| DB\\_PASSWORD\\_2 \\| ", "\\| Token (staging) \\| ",
+      "\\| pass \\| ", "\\| Token \\| \\| ", "deploy --token2 ", "x --api-key-v2 ", "`--token` ", "x --db-pass ", "x --google-application-default-client-secret ", "The API key (prod) is ", "The API key for prod is "].map((l) => [l + V("Hunte", "r2"), V("Hunte", "r2")]),
     ...KEYED.map((l) => [l, l.slice(-8)]), ...SHAPED.map((l) => [l, l.slice(-10)]),
   ];
   for (const [leak, secretPart] of cases) {
@@ -333,9 +337,11 @@ test("AT-c16 (F1, design note \"Redact, don't refuse\"): every secret-like value
     [`run --token \\\n  ${value}\nnext`, `run --token ${M}\n  ${M}\nnext`, [1, 2]],
     [`| Password |\n| --- |\n| ${value} |\nnext\n`, `| Password ${M}\n${M}\n${M}\nnext\n`, [1, 2, 3]],
     ["password: |", `password: ${M}`, [1]],
+    [`Password:\n\`\`\`text\n${value}\n\`\`\`\n`, `Password:\n${M}\n${M}\n\`\`\`\n`, [2, 3]],
+    [`password: |2\n  ${value}\nnext\n`, `password: ${M}\n  ${M}\nnext\n`, [1, 2]],
   ]) assert.deepEqual(redactRequirements(text), { text: copy, lines }, text);
   // Ordinary requirements with the common words keep every byte: only a value, or what looks like one, is lost.
-  const words = "- The session token is refreshed on login\n- Bypass: none\n- Keep task-list and risk-assessment pages\n- The secret santa page\n- A deployment-configuration-overview page\n- Pass the tests\n";
+  const words = "- The session token is refreshed on login\n- Bypass: none\n- Trespass: none, compass: north\n- Keep task-list and risk-assessment pages\n- The secret santa page\n- A deployment-configuration-overview page\n- Pass the tests\n";
   assert.deepEqual(redactRequirements(words), { text: words, lines: [] });
   // A private key ends the repo copy, whatever follows; every line from it on is reported.
   assert.deepEqual(redactRequirements("a\n-----BEGIN PRIVATE KEY-----\nx\n"), { text: `a\n${REDACTED_MARK}\n`, lines: [2, 3] });
