@@ -1,4 +1,4 @@
-// M1.5 AT16 (docs/modules/M1.5.md; used by M3.4's review jobs): a queue whose jobs can come back later. The handler says
+// M1.5 AT18 (docs/modules/M1.5.md; used by M3.4's review jobs): a queue whose jobs can come back later. The handler says
 // per delivery whether the job is done, must be delivered again after a delay, or failed for good. Neither
 // coming back, an unexpected error nor a crash of the worker fails a job, so it only leaves the queue by its handler's word.
 import { DelayedError, Queue, Worker, type Job } from "bullmq";

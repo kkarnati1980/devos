@@ -39,6 +39,8 @@ export interface RunEngineOptions {
   idleTimeoutMs?: number;
   /** Wait for adapter.result after the event stream ends or a cancel (ms, default 15 s). */
   resultTimeoutMs?: number;
+  /** How often a running run asks the store whether it was stopped from outside (ms, default 2 s; M1.5 AT16). */
+  stopPollMs?: number;
 }
 
 export interface RunOutcome {
@@ -60,6 +62,17 @@ class Timeout extends Error {
     super(label);
   }
 }
+
+/** A plain error of the adapter's own, told apart from one of the store's (rule 15). */
+class AdapterError extends Error {
+  constructor(readonly original: unknown) {
+    super("adapter-error");
+  }
+}
+const ofAdapter = <T>(p: Promise<T>): Promise<T> =>
+  p.catch((e: unknown) => {
+    throw e instanceof RunFailure ? e : new AdapterError(e);
+  });
 
 /** The recorded outcome of an attempt and how far its bookkeeping got (checkpointed per step). */
 interface Ending {
@@ -130,7 +143,7 @@ function withinDeadline<T>(p: Promise<T>, ownMs: number, leftMs: number, label: 
 
 export class RunEngine {
   private readonly now: () => number;
-  private readonly active = new Map<string, { adapter: RunAdapter; reason: "cancelled" | "limit" | null }>();
+  private readonly active = new Map<string, { adapter: RunAdapter; reason: "cancelled" | "limit" | null; unstopped: boolean }>();
 
   constructor(private readonly opts: RunEngineOptions) {
     this.now = opts.now ?? Date.now;
@@ -141,8 +154,39 @@ export class RunEngine {
     const a = this.active.get(runId);
     if (!a) return false;
     a.reason = "cancelled";
+    // Not stopped until a cancel has worked: one that failed, hangs or is still on its way when the run ends is not a stop,
+    // and execute then sends one more (rule 15).
+    a.unstopped = true;
     await a.adapter.cancel(runId);
+    a.unstopped = false;
     return true;
+  }
+
+  /**
+   * M1.5 AT16: another process (Archive, in the API) stops a run by ending its row, so a running run asks the store every
+   * `stopPollMs` and then cancels itself. A failed read or a failed cancel is tried again at the next tick; a run that is
+   * already ending on a limit is left to it. The returned function ends the watch.
+   */
+  private watchStop(runId: string, slot: { reason: "cancelled" | "limit" | null; unstopped: boolean }): () => void {
+    const ms = this.opts.stopPollMs ?? 2_000;
+    let over = false;
+    let timer: NodeJS.Timeout;
+    const tick = async (): Promise<void> => {
+      try {
+        if ((await this.opts.store.isRunStopped(runId)) && !over && slot.reason !== "limit") {
+          await within(this.cancel(runId), this.opts.resultTimeoutMs ?? 15_000, "cancel");
+          return;
+        }
+      } catch {
+        // the next tick asks again
+      }
+      if (!over) timer = setTimeout(() => void tick(), ms);
+    };
+    timer = setTimeout(() => void tick(), ms);
+    return () => {
+      over = true;
+      clearTimeout(timer);
+    };
   }
 
   async execute(input: RunInput): Promise<RunOutcome> {
@@ -203,6 +247,21 @@ export class RunEngine {
     // recorded cost after the last checkpoint).
     state.costUsd = Math.max(state.costUsd, await store.runCostUsd(run.id));
 
+    const endStopped = async (): Promise<RunOutcome> => {
+      const ending: Ending = {
+        step: "record", status: "cancelled", errorType: "cancelled", message: "cancelled", retryable: false, countsAsAttempt: false,
+        reservationId: null, usd: 0, tokens: 0, usage: ZERO_USAGE, costEstimated: false, provider: input.provider, totalUsd: state.costUsd, seqBefore: seq,
+      };
+      state.state.ending = ending;
+      await checkpoint();
+      return this.finalize(run, state, ending, emit, checkpoint, () => seq);
+    };
+    // ---- stopped from outside before this execute (M1.5 AT16): never start, and end a runtime a killed worker left ----
+    if (await store.isRunStopped(run.id)) {
+      if (seq > 0) await within(this.opts.adapterFor(input.provider).cancel(run.id), this.opts.resultTimeoutMs ?? 15_000, "cancel").catch(() => undefined);
+      return endStopped();
+    }
+
     if (await store.isProjectPaused(run.projectId)) {
       if (retried) {
         // A retry that meets a paused project would leave the run row at the failure it just
@@ -249,6 +308,8 @@ export class RunEngine {
       decision = null; // decide rejected → deny (M1.7 interface)
     }
     if (!decision || decision.enforcedOutcome !== "allow") {
+      // A stop during the decision wins over the deny: no pause and no card for a run that was stopped.
+      if (await store.isRunStopped(run.id)) return endStopped();
       const type: RunErrorType = decision?.stop === "budget_exceeded" ? "budget_exceeded" : "policy_denied";
       const reason = decision?.reason ?? "policy-unavailable";
       await emit("status", { state: "stopped", reason });
@@ -273,8 +334,18 @@ export class RunEngine {
 
     // ---- run ----
     const adapter = this.opts.adapterFor(input.provider);
-    const slot = { adapter, reason: null as "cancelled" | "limit" | null };
+    const slot = { adapter, reason: null as "cancelled" | "limit" | null, unstopped: false };
     this.active.set(run.id, slot);
+    const endWatch = this.watchStop(run.id, slot);
+    // Bounded, and never the run's own failure (M1.5 AT17): a cancel that fails must not turn a limit into a retried error.
+    // Resolves whether the cancel succeeded: the event loop never waits on for a runtime it could not stop.
+    const cancelRuntime = (): Promise<boolean> =>
+      within((async () => adapter.cancel(run.id))(), this.opts.resultTimeoutMs ?? 15_000, "cancel").then(() => true, () => false).then((ok) => {
+        slot.unstopped = !ok;
+        return ok;
+      });
+    let cancelledAgain = false;
+    let startCalled = false;
     const started = this.now();
     const deadline = started + run.maxSeconds * 1000;
     let limit: RunErrorType | null = null;
@@ -286,29 +357,35 @@ export class RunEngine {
     };
     let result;
     try {
-      await store.markRunning(run.id);
+      if (!(await store.markRunning(run.id))) {
+        slot.reason = "cancelled"; // stopped since the check above: the row stays cancelled
+        throw new RunFailure("cancelled", "cancelled-before-start", false);
+      }
       await emit("status", { state: cp ? "resumed" : "started", fromTurn: state.turn, adapter: adapter.name });
       // Every wait is bounded by the run's max_seconds deadline as well as its own timeout.
       const left = () => Math.max(1, deadline - this.now());
-      await withinDeadline(adapter.start(task, envelope), this.opts.startTimeoutMs ?? 30_000, left(), "start");
+      // A cancel that came before the start ends the run here: an adapter need not remember it.
+      if (slot.reason === "cancelled") throw new RunFailure("cancelled", "cancelled-before-start", false);
+      startCalled = true;
+      await withinDeadline(ofAdapter(adapter.start(task, envelope)), this.opts.startTimeoutMs ?? 30_000, left(), "start");
 
       const it = adapter.events()[Symbol.asyncIterator]();
       for (;;) {
         const wait = Math.min(this.opts.idleTimeoutMs ?? 600_000, Math.max(1, deadline - this.now()));
         let step: IteratorResult<AdapterEvent>;
         try {
-          step = await within(it.next(), wait, "idle");
+          step = await within(ofAdapter(it.next()), wait, "idle");
         } catch (e) {
           if (!(e instanceof Timeout)) throw e;
           limit = "timeout";
-          slot.reason = "limit";
-          await adapter.cancel(run.id);
+          slot.reason ??= "limit";
+          await cancelRuntime();
           break;
         }
         if (step.done) {
           if (this.now() > deadline && !limit) {
             limit = "timeout";
-            slot.reason = "limit";
+            slot.reason ??= "limit";
           }
           break;
         }
@@ -325,38 +402,46 @@ export class RunEngine {
           await checkpoint();
           if (state.turn >= run.maxTurns && !limit) {
             limit = "internal"; // turn limit → limit_hit (recorded below as max-turns)
-            slot.reason = "limit";
-            await adapter.cancel(run.id);
+            slot.reason ??= "limit";
+            if (!(await cancelRuntime())) break;
           }
         }
         if (this.now() > deadline && !limit) {
           limit = "timeout";
-          slot.reason = "limit";
-          await adapter.cancel(run.id);
+          slot.reason ??= "limit";
+          if (!(await cancelRuntime())) break;
         }
       }
-      result = await (limit ? within(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, "result") : withinDeadline(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, left(), "result")).catch(
+      result = await (limit ? within(ofAdapter(adapter.result()), this.opts.resultTimeoutMs ?? 15_000, "result") : withinDeadline(ofAdapter(adapter.result()), this.opts.resultTimeoutMs ?? 15_000, left(), "result")).catch(
         async (e) => {
           if (!(e instanceof Timeout) || limit || !(e.deadlineCap || this.now() >= deadline)) throw e;
           limit = "timeout"; // max_seconds ran out while waiting for the result
-          slot.reason = "limit";
-          await adapter.cancel(run.id);
-          return within(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, "result");
+          slot.reason ??= "limit";
+          await cancelRuntime();
+          return within(ofAdapter(adapter.result()), this.opts.resultTimeoutMs ?? 15_000, "result");
         },
       );
       if (this.now() > deadline && !limit) {
         limit = "timeout";
-        slot.reason = "limit";
+        slot.reason ??= "limit";
       }
-    } catch (e) {
+    } catch (thrown) {
+      const e = thrown instanceof AdapterError ? thrown.original : thrown;
       streamError = e instanceof RunFailure ? { type: e.type, message: e.message } : e instanceof Timeout ? { type: "timeout", message: `adapter-${e.message}-timeout` } : { type: "internal", message: "engine-error" };
       if (e instanceof Timeout && (e.deadlineCap || this.now() >= deadline) && !limit) {
         limit = "timeout"; // the run's max_seconds, not just an adapter call, ran out
-        slot.reason = "limit";
+        slot.reason ??= "limit";
       }
-      if (!(e instanceof RunFailure && e.type === "sandbox_error")) await adapter.cancel(run.id).catch(() => undefined);
-      result = await within(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, "result").catch(() => null);
-      if (streamError.type === "internal" && !(e instanceof RunFailure)) {
+      if (!(e instanceof RunFailure && e.type === "sandbox_error")) {
+        cancelledAgain = true;
+        await cancelRuntime();
+      }
+      // An adapter that was never started has no result to wait for.
+      result = startCalled ? await within(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, "result").catch(() => null) : null;
+      // Rule 15: a run already ending on a limit or a cancel keeps that ending when its runtime cannot be reached. It was
+      // cancelled once more just above. Thrown on, the queue would run and pay for the whole run again.
+      const known = thrown instanceof AdapterError && slot.reason !== null;
+      if (streamError.type === "internal" && !(e instanceof RunFailure) && !known) {
         // The store failed mid-run (the worker is as good as dead): settle the money, then rethrow so
         // the queue retries and the next execute resumes from the last checkpoint.
         const crashTokens = Math.max(runTokens, usageTokens(result?.usage));
@@ -366,8 +451,13 @@ export class RunEngine {
         throw e;
       }
     } finally {
+      endWatch();
+      // Rule 15: no cancel has worked and none was sent since, whatever the runtime then reported: one more, best effort.
+      if (slot.unstopped && !cancelledAgain) await cancelRuntime();
       this.active.delete(run.id);
     }
+    // A stop since the last tick: the outcome agrees with the row (a failed read leaves the run's own ending).
+    if (!slot.reason && (await store.isRunStopped(run.id).catch(() => false))) slot.reason = "cancelled";
 
     // ---- ending: outcome first, then settle → cost → record → event → finish ----
     const usage = result?.usage ?? ZERO_USAGE;

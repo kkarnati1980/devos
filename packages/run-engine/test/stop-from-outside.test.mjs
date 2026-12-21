@@ -1,0 +1,313 @@
+// M1.5 AT16: a run is stopped from outside by ending its row (Archive, M3.1 AT15), and the process that executes it obeys.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { MemoryRunStore, PrismaRunStore, RunEngine, RunFailure } from "../dist/index.js";
+import { ProbeGateAdapter } from "../dist/probe-adapter.js";
+
+const row = (o = {}) => ({ id: "r1", taskId: "t", projectId: "p1", role: "builder", model: "m", attempt: 1, status: "queued", maxTurns: 9, maxSeconds: 60, maxCostUsd: 1, turns: 0, ...o });
+const storeWith = (...rows) => { const s = new MemoryRunStore(); for (const r of rows) s.runs.set(r.id, r); return s; };
+const ZERO = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+
+function runtime({ failCancels = 0 } = {}) {
+  let end;
+  const ended = new Promise((r) => (end = r));
+  const a = {
+    name: "claude-agent-sdk", started: 0, cancels: 0, finish: () => end("succeeded"),
+    async start() { a.started += 1; },
+    async *events() { await ended; },
+    async cancel() { a.cancels += 1; if (a.cancels <= failCancels) throw new Error("launcher-down"); end("cancelled"); },
+    async result() { if (!a.started) return new Promise(() => {}); return { status: await ended, costUsd: 0, costEstimated: false, usage: ZERO }; },
+  };
+  return a;
+}
+function policy(hook) {
+  const p = { decided: 0, released: [], async decide() { p.decided += 1; if (hook) await hook(); return { outcome: "allow", enforcedOutcome: "allow", reservationId: "res-1" }; }, async reconcile() {}, async release(id) { p.released.push(id); } };
+  return p;
+}
+const run = (store, adapter, p = policy(), o = {}) => new RunEngine({ store, policy: p, adapterFor: () => adapter, stopPollMs: 5, ...o }).execute({ runId: "r1", provider: "anthropic", prompt: "x", cwd: "." });
+const until = async (ok) => { for (let i = 0; i < 400; i++) { if (ok()) return; await new Promise((r) => setTimeout(r, 5)); } assert.fail("never happened"); };
+const ends = (s) => s.events.filter((e) => e.type === "done" || e.type === "error").map((e) => [e.type, e.payload.status]);
+
+test("AT16 cancelProjectRuns ends only the project's open runs and reports how many", async () => {
+  const statuses = ["queued", "running", "succeeded", "failed", "limit_hit", "cancelled"];
+  const s = storeWith(...statuses.map((status) => row({ id: status, status })), row({ id: "other", projectId: "p2", status: "running" }));
+  assert.equal(await s.cancelProjectRuns("p1", "project-archived"), 2);
+  assert.deepEqual(statuses.map((id) => s.runs.get(id).status), ["cancelled", "cancelled", "succeeded", "failed", "limit_hit", "cancelled"]);
+  assert.equal(s.runs.get("other").status, "running");
+  assert.equal(s.finished.get("running").error, "cancelled:project-archived");
+  assert.equal(await s.cancelProjectRuns("p1", "project-archived"), 0, "safe to repeat");
+  const never = new PrismaRunStore({ $transaction: async () => assert.fail("no transaction may start") });
+  for (const bad of [undefined, null, "", 7]) {
+    await assert.rejects(s.cancelProjectRuns(bad, "x"), /project-id-required/);
+    await assert.rejects(never.cancelProjectRuns(bad, "x"), /project-id-required/);
+  }
+});
+
+test("AT16 a running run stops its runtime when its row is cancelled, or its project is archived", async () => {
+  for (const stop of [(s) => s.cancelProjectRuns("p1", "project-archived"), (s) => s.stages.set("p1", "archived"), (s) => s.stages.set("p1", "purged")]) {
+    const s = storeWith(row()); const a = runtime(); const p = policy();
+    const out = run(s, a, p);
+    await until(() => a.started === 1);
+    await stop(s);
+    assert.equal((await out).status, "cancelled");
+    assert.equal((await out).countsAsAttempt, false);
+    assert.equal(a.cancels, 1);
+    assert.equal(s.runs.get("r1").status, "cancelled");
+    assert.deepEqual(ends(s), [["error", "cancelled"]]);
+    assert.deepEqual(p.released, ["res-1"], "the reservation is settled");
+  }
+});
+
+test("AT16 a failed read or a failed cancel is tried again", async () => {
+  const s = storeWith(row()); const a = runtime({ failCancels: 2 });
+  const real = s.isRunStopped.bind(s);
+  let reads = 0;
+  s.isRunStopped = async (id) => { reads += 1; if (reads === 2 || reads === 3) throw new Error("store-down"); return real(id); };
+  const out = run(s, a);
+  await until(() => a.started === 1);
+  await s.cancelProjectRuns("p1", "x");
+  assert.equal((await out).status, "cancelled");
+  assert.equal(a.cancels, 3);
+});
+
+test("AT16 a run stopped before it starts never starts: no reservation, no runtime", async () => {
+  for (const stop of [(s) => s.cancelProjectRuns("p1", "x"), (s) => s.stages.set("p1", "archived")]) {
+    const s = storeWith(row()); const a = runtime(); const p = policy();
+    await stop(s);
+    const out = await run(s, a, p);
+    assert.deepEqual([out.status, out.retryable, out.countsAsAttempt], ["cancelled", false, false]);
+    assert.deepEqual([a.started, a.cancels, p.decided], [0, 0, 0]);
+    assert.equal(s.runs.get("r1").status, "cancelled");
+    assert.deepEqual(ends(s), [["error", "cancelled"]]);
+    assert.equal((await run(s, a, p)).status, "cancelled", "a second delivery returns the same ending");
+    assert.deepEqual(ends(s), [["error", "cancelled"]]);
+  }
+});
+
+test("AT16 a stop between the check and the start wins: the row stays cancelled, the reservation is released", async () => {
+  const s = storeWith(row()); const a = runtime();
+  const p = policy(() => s.cancelProjectRuns("p1", "project-archived"));
+  const t0 = Date.now();
+  assert.equal((await run(s, a, p)).status, "cancelled");
+  assert.ok(Date.now() - t0 < 5_000, "no wait for the result of a runtime that never started");
+  assert.equal(a.started, 0);
+  assert.deepEqual(p.released, ["res-1"]);
+  assert.equal(s.runs.get("r1").status, "cancelled");
+  assert.equal(s.finished.get("r1").error, "cancelled:project-archived", "the stop's own reason is kept");
+});
+
+test("AT16 a run whose worker was killed is ended, and the runtime it left is cancelled", async () => {
+  const s = storeWith(row({ status: "running" })); const a = runtime({ failCancels: 1 });
+  await s.appendEvent({ runId: "r1", seq: 1, ts: 0, type: "status", payload: { state: "started" } });
+  await s.saveCheckpoint("r1", 0, { turn: 1, lastSeq: 0, costUsd: 0, tokens: 0, state: {} });
+  await s.cancelProjectRuns("p1", "x");
+  assert.equal((await run(s, a)).status, "cancelled", "also when that cancel fails");
+  assert.deepEqual([a.started, a.cancels], [0, 1]);
+});
+
+test("AT16 as the worker wires it (ProbeGateAdapter): a stop before the runtime's start, and a runtime left by a killed worker", async () => {
+  // The stop is seen while the started event is still being written.
+  for (const stop of [(s) => s.cancelProjectRuns("p1", "x"), (s) => s.stages.set("p1", "archived")]) {
+    const s = storeWith(row({ maxSeconds: 3 })); const a = runtime();
+    const real = s.appendEvent.bind(s);
+    s.appendEvent = async (e) => { if (e.payload?.state === "started") { await stop(s); await new Promise((r) => setTimeout(r, 60)); } return real(e); };
+    assert.equal((await run(s, new ProbeGateAdapter("anthropic", () => a))).status, "cancelled");
+    assert.equal(a.started, 0, "the runtime never starts");
+  }
+  const s = storeWith(row({ status: "running" })); const a = runtime();
+  await s.appendEvent({ runId: "r1", seq: 1, ts: 0, type: "status", payload: { state: "started" } }); // killed before any checkpoint
+  await s.cancelProjectRuns("p1", "x");
+  assert.equal((await run(s, new ProbeGateAdapter("anthropic", () => a))).status, "cancelled");
+  assert.deepEqual([a.started, a.cancels], [0, 1], "the provider's adapter gets the cancel");
+});
+
+test("AT16 a stop during a denied decision is a stop: no card, no pause", async () => {
+  const s = storeWith(row()); const a = runtime();
+  const p = { async decide() { await s.cancelProjectRuns("p1", "x"); return { outcome: "deny", enforcedOutcome: "deny", reason: "budget", stop: "budget_exceeded", reservationId: null }; }, async reconcile() {}, async release() {} };
+  assert.equal((await run(s, a, p)).status, "cancelled");
+  assert.deepEqual([s.cards.length, s.paused.size, a.started], [0, 0, 0]);
+});
+
+test("AT16 a cancel that hangs is tried again; a limit that comes after the stop does not replace it", async () => {
+  const s = storeWith(row({ maxSeconds: 0.2 })); const a = runtime();
+  const real = a.cancel; let n = 0;
+  a.cancel = async () => { n += 1; if (n === 1) return new Promise(() => {}); await new Promise((r) => setTimeout(r, 400)); return real(); };
+  const out = run(s, a, policy(), { resultTimeoutMs: 1_000 });
+  await until(() => a.started === 1);
+  await s.cancelProjectRuns("p1", "x");
+  assert.equal((await out).status, "cancelled");
+  assert.ok(n >= 2);
+});
+
+test("AT16 a retry of a failed run does not start once its project is archived", async () => {
+  const s = storeWith(row()); let a = runtime();
+  a.result = async () => ({ status: "failed", costUsd: 0, costEstimated: false, usage: ZERO, error: { type: "rate_limited", message: "x", retryable: true } });
+  a.finish();
+  assert.equal((await run(s, a)).status, "failed");
+  assert.equal(await s.cancelProjectRuns("p1", "x"), 0, "a failed run is not open");
+  s.stages.set("p1", "archived");
+  a = runtime();
+  assert.equal((await run(s, a)).status, "cancelled");
+  assert.equal(a.started, 0);
+});
+
+test("AT16 a run that finishes just after a stop reports the stop; its finish never hides it", async () => {
+  const s = storeWith(row()); const a = runtime();
+  const out = run(s, a, policy(), { stopPollMs: 60_000 });
+  await until(() => a.started === 1);
+  await s.cancelProjectRuns("p1", "project-archived");
+  a.finish();
+  assert.equal((await out).status, "cancelled");
+  await s.finishRun("r1", "succeeded", 4);
+  assert.equal(s.runs.get("r1").status, "cancelled");
+  const bare = storeWith(row({ status: "cancelled" }));
+  await bare.finishRun("r1", "succeeded", 1);
+  assert.equal(bare.runs.get("r1").status, "cancelled", "as in Postgres, whoever cancelled it");
+  assert.deepEqual(s.finished.get("r1"), { status: "cancelled", turns: 4, error: "cancelled:project-archived" });
+});
+
+test("AT16 in Postgres a finish on a cancelled row writes the turns and a new end time, never the status or error", async () => {
+  const writes = [];
+  const run = { updateMany: async () => ({ count: 0 }), update: async (a) => { writes.push(a); } };
+  const before = Date.now();
+  await new PrismaRunStore({ $transaction: (f) => f({ $queryRaw: async () => [], run }) }).finishRun("r1", "succeeded", 3, "x");
+  assert.equal(writes.length, 1);
+  const { endedAt, ...rest } = writes[0].data;
+  assert.deepEqual([writes[0].where, rest], [{ id: "r1" }, { turns: 3 }]);
+  assert.ok(endedAt.getTime() >= before, "M3.6 rule 18b: later than the error the engine wrote just before");
+});
+
+test("AT16 a run on its limit keeps that ending", async () => {
+  const s = storeWith(row({ maxSeconds: 0.05 })); const a = runtime();
+  const real = a.cancel;
+  a.cancel = async () => { await s.cancelProjectRuns("p1", "x"); await new Promise((r) => setTimeout(r, 40)); return real(); };
+  const out = await run(s, a);
+  assert.deepEqual([out.status, a.cancels], ["limit_hit", 1]);
+});
+
+test("AT17 a limit whose cancel fails or hangs is still that limit, ended in bounded time, never a retried error", async () => {
+  for (const cancel of [async () => { throw new Error("launcher-down"); }, () => new Promise(() => {})]) {
+    const s = storeWith(row({ maxSeconds: 0.05 })); const a = runtime();
+    a.cancel = cancel;
+    const t0 = Date.now();
+    const out = await run(s, a, policy(), { resultTimeoutMs: 200, stopPollMs: 60_000 });
+    assert.deepEqual([out.status, out.errorType, out.retryable], ["limit_hit", "timeout", false]);
+    assert.ok(Date.now() - t0 < 3_000);
+    assert.deepEqual(ends(s), [["error", "limit_hit"]]);
+  }
+});
+
+test("AT17 at max_turns a runtime that cannot be cancelled is left at once: no further turn is read", async () => {
+  for (const cancel of [async () => { throw new Error("launcher-down"); }, () => new Promise(() => {}), () => { throw new Error("sync"); }]) {
+    const s = storeWith(row({ maxTurns: 2, maxSeconds: 5 })); const a = runtime();
+    a.cancel = cancel;
+    a.events = async function* () { for (let turn = 1; ; turn++) { await new Promise((r) => setTimeout(r, 10)); yield { type: "usage", payload: { turn, ...ZERO, inputTokens: 1, contextTokens: 1 } }; } };
+    const t0 = Date.now();
+    const out = await run(s, a, policy(), { resultTimeoutMs: 100 });
+    assert.deepEqual([out.status, out.turns, s.telemetry.length, out.retryable], ["limit_hit", 2, 2, false]);
+    assert.equal(s.errors.at(-1).message, "max-turns");
+    assert.ok(Date.now() - t0 < 2_000);
+    assert.ok(out.costUsd > 0, "unreported spend is charged the whole reservation");
+  }
+});
+
+test("AT16a a runtime that fails to report after a limit or a cancel ends the run once, for the reason it had", async () => {
+  const turn = { turn: 1, model: "m", inputTokens: 5, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, contextSize: 0, toolResultBytes: {}, outputBytes: {}, repeatedCalls: 0 };
+  const broken = (usage) => { const a = runtime(); const { events } = a; a.events = async function* () { if (usage) yield { type: "usage", payload: usage }; yield* events(); }; a.result = async () => { throw new Error("launcher-down"); }; return a; };
+  const cases = {
+    "max seconds": [row({ maxSeconds: 0.05 }), undefined, "limit_hit", 0],
+    "max turns": [row({ maxTurns: 1 }), turn, "limit_hit", 1],
+    "cancelled": [row(), undefined, "cancelled", 0],
+  };
+  for (const [name, [r, usage, status, usd]] of Object.entries(cases)) {
+    const s = storeWith(r); const a = broken(usage);
+    const out = run(s, a);
+    if (status === "cancelled") { await until(() => a.started === 1); await s.cancelProjectRuns("p1", "x"); }
+    const o = await out;
+    assert.deepEqual([o.status, o.countsAsAttempt, o.retryable, o.costUsd], [status, false, false, usd], `${name}: tokens with no reported cost charge the reservation`);
+    assert.deepEqual(ends(s), [["error", status]], name);
+    assert.equal((await run(s, a)).status, status, `${name}: delivered again, the ending stands`);
+    assert.equal(a.started, 1, name);
+  }
+  // The launcher is down for a moment: the cancel fails too. It is sent again, and the run still ends once.
+  for (const [name, r, usage, status] of [["max seconds", row({ maxSeconds: 0.05 }), undefined, "limit_hit"], ["max turns", row({ maxTurns: 1 }), turn, "limit_hit"], ["cancelled", row(), undefined, "cancelled"]]) {
+    const s = storeWith(r); const a = broken(usage);
+    let live = true;
+    a.cancel = async () => { a.cancels += 1; if (a.cancels === 1) { if (name === "cancelled") a.finish(); throw new Error("launcher-down"); } live = false; a.finish(); };
+    const out = run(s, a);
+    if (status === "cancelled") { await until(() => a.started === 1); await s.cancelProjectRuns("p1", "x"); }
+    // A cancel from outside that fails leaves the stop to the next tick or to the end of the stream.
+    assert.equal((await out).status, status, name);
+    assert.deepEqual([a.started, live], [1, false], `${name}: the runtime is stopped, not left or started again`);
+    assert.deepEqual(ends(s), [["error", status]], name);
+  }
+  // What the runtime reports after the failed cancel does not matter: it is cancelled once more, and only once.
+  const reports = {
+    "a sandbox error": async () => { throw new RunFailure("sandbox_error", "launcher-down", true); },
+    "a result": async () => ({ status: "failed", costUsd: 0, costEstimated: false, usage: ZERO }),
+  };
+  for (const [what, result] of Object.entries(reports)) {
+    for (const [name, r, usage, status] of [["max seconds", row({ maxSeconds: 0.05 }), undefined, "limit_hit"], ["max turns", row({ maxTurns: 1 }), turn, "limit_hit"], ["cancelled", row(), undefined, "cancelled"]]) {
+      const s = storeWith(r); const a = broken(usage);
+      a.result = result;
+      let live = true;
+      a.cancel = async () => { a.cancels += 1; if (a.cancels === 1) { if (name === "cancelled") a.finish(); throw new Error("launcher-down"); } live = false; };
+      const out = run(s, a, policy(), { stopPollMs: name === "cancelled" ? 5 : 60_000 });
+      if (status === "cancelled") { await until(() => a.started === 1); await s.cancelProjectRuns("p1", "x"); }
+      assert.equal((await out).status, status, `${name}, ${what}`);
+      assert.deepEqual([a.started, a.cancels, live], [1, 2, false], `${name}, ${what}: the runtime is cancelled once more`);
+      assert.deepEqual(ends(s), [["error", status]], `${name}, ${what}`);
+    }
+  }
+  // A stop from outside whose cancel hangs, and a runtime that then reports on its own: cancelled once more too.
+  {
+    const s = storeWith(row()); const a = broken();
+    a.result = reports["a result"];
+    a.cancel = async () => { a.cancels += 1; if (a.cancels === 1) { setTimeout(a.finish, 60); return new Promise(() => {}); } };
+    const out = run(s, a, policy(), { resultTimeoutMs: 30, stopPollMs: 100 });
+    await until(() => a.started === 1);
+    await s.cancelProjectRuns("p1", "x");
+    assert.deepEqual([(await out).status, a.cancels], ["cancelled", 2]);
+  }
+  // The runtime reports while the stop's cancel is still on its way, and that cancel then fails: cancelled once more too.
+  for (const [what, result] of Object.entries(reports)) {
+    const s = storeWith(row()); const a = broken();
+    a.result = result;
+    let live = true;
+    a.cancel = async () => { a.cancels += 1; if (a.cancels === 1) { a.finish(); await new Promise((r) => setTimeout(r, 60)); throw new Error("launcher-down"); } live = false; };
+    const out = run(s, a);
+    await until(() => a.started === 1);
+    await s.cancelProjectRuns("p1", "x");
+    assert.deepEqual([(await out).status, a.cancels, live], ["cancelled", 2, false], `a cancel in flight, ${what}`);
+  }
+  // The stream ends just past max seconds, where no cancel had been sent yet.
+  {
+    const s = storeWith(row({ maxSeconds: 0.05 })); const a = broken();
+    let t = 0;
+    a.events = async function* () { t = 60; };
+    const o = await run(s, a, policy(), { now: () => t });
+    assert.deepEqual([o.status, a.cancels, a.started], ["limit_hit", 1, 1]);
+  }
+  // The store's own failure is never taken for the runtime's, whatever the run was ending on.
+  {
+    const s = storeWith(row({ maxTurns: 1 })); const a = runtime();
+    a.events = async function* () { yield { type: "usage", payload: turn }; yield { type: "text", payload: { text: "after the limit" } }; };
+    const { appendEvent } = s;
+    s.appendEvent = async (e) => { if (e.type === "text") throw new Error("store-down"); return appendEvent.call(s, e); };
+    await assert.rejects(run(s, a), /store-down/);
+    assert.ok(a.cancels >= 1, "the limit had been reached");
+  }
+  // A cancel that never answers is bounded like every adapter call.
+  {
+    const s = storeWith(row({ maxTurns: 1 })); const a = broken(turn);
+    a.cancel = () => { a.cancels += 1; return new Promise(() => {}); };
+    assert.equal((await run(s, a, policy(), { resultTimeoutMs: 50 })).status, "limit_hit");
+    assert.equal(a.cancels, 2);
+  }
+  // With no such reason a failed report is still the engine's error, so the queue retries it.
+  const s = storeWith(row()); const a = broken();
+  const out = run(s, a);
+  await until(() => a.started === 1);
+  a.finish();
+  await assert.rejects(out, /launcher-down/);
+});

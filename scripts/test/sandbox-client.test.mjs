@@ -1,0 +1,311 @@
+// M3.1-c3-b (DEVOS-290, docs/modules/M3.1.md "Part c split", AT15b): the launcher client, against the real launcher (with a
+// fake `docker`) over a real unix socket, and against servers that break the protocol.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { mkdtempSync, rmSync } from "node:fs";
+import { Launcher, LauncherClient, LauncherError, SandboxError } from "../../packages/sandbox/dist/index.js";
+
+const D = "a".repeat(64);
+const img = (n) => `ghcr.io/devos/${n}@sha256:${D}`;
+const CAT = {
+  images: { builder: img("b"), tester: img("t"), architect: img("a") }, proxyImage: img("p"),
+  hosts: { builder: [], tester: [], architect: [] }, caps: { wallMinutes: 45, memoryMb: 2048, cpus: 2, pids: 512, concurrent: 2 },
+  worktreeRoot: "/srv/devos/worktrees", modelKeyFile: "/root/.devos/sandbox/model-key",
+};
+const id = (n) => `0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f${n}`;
+const req = (n, o = {}) => ({ runId: id(n), projectSlug: "demo-app", worktree: "demo-app-t42", role: "builder", ...o });
+const FAST = { askMs: 1_000, startMs: 2_000, cancelMs: 2_000, pollMs: 10 };
+const until = async (f) => { for (let i = 0; i < 400; i++) { if (await f()) return; await new Promise((r) => setTimeout(r, 5)); } assert.fail("never"); };
+const code = (c) => (e) => e instanceof LauncherError && e.code === c;
+
+function tmp(t) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sbc-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return path.join(dir, "s.sock");
+}
+async function listen(t, server, sock) {
+  const open = new Set();
+  server.on("connection", (c) => { open.add(c); c.on("error", () => {}); c.on("close", () => open.delete(c)); });
+  await new Promise((r) => server.listen(sock, r));
+  const stop = () => new Promise((r) => { for (const c of open) c.destroy(); server.close(r); });
+  t.after(stop);
+  return stop;
+}
+/** The real launcher; `behave(argv)` may answer a docker call itself. */
+async function real(t, behave = () => null, more = {}) {
+  const calls = []; const waits = new Map();
+  const ok = { code: 0, stdout: "", timeout: false };
+  const docker = async (argv) => {
+    calls.push(argv);
+    const b = await behave(argv);
+    if (b) return b;
+    if (argv[0] === "image") return { ...ok, stdout: JSON.stringify({ Env: [] }) };
+    if (argv[0] === "wait") return new Promise((r) => waits.set(argv[1], r));
+    if (argv[0] === "rm") for (const n of argv.slice(2)) waits.get(n)?.({ ...ok, stdout: "137\n" }); // as Docker: the wait succeeds and prints the code
+    return ok;
+  };
+  const l = new Launcher({ catalogue: CAT, docker, keys: { async put() {}, async remove() {} }, log: () => {}, settleMs: 5, callTimeoutMs: 300, ...more });
+  const sock = tmp(t);
+  const stop = await listen(t, l.server(), sock);
+  return { l, calls, sock, stop, client: new LauncherClient(sock, FAST) };
+}
+/** A server that answers each request with `reply(request, socket, n)`: a string to send and close, or undefined to do nothing. */
+async function fake(t, reply) {
+  const seen = [];
+  const sock = tmp(t);
+  const server = net.createServer((c) => {
+    let buf = "";
+    c.on("data", (d) => {
+      buf += d;
+      if (!buf.includes("\n")) return;
+      const r = JSON.parse(buf); buf = ""; seen.push(r.op);
+      const a = reply(r, c, seen.length);
+      if (a !== undefined) c.end(a);
+    });
+  });
+  await listen(t, server, sock);
+  return { seen, sock, client: new LauncherClient(sock, FAST) };
+}
+const line = (o) => `${JSON.stringify(o)}\n`;
+
+test("AT15b against the real launcher: start, status, list, busy, cancel, and a cancel of an unknown or ended run", { timeout: 30_000 }, async (t) => {
+  const { l, client, calls } = await real(t);
+  assert.equal(await client.status(id(1)), null);
+  assert.deepEqual(await client.start(req(1)), { ok: true });
+  assert.deepEqual(await client.status(id(1)), { state: "running", reason: null });
+  assert.deepEqual(await client.start(req(1)), { ok: false, error: "bad_request" }, "a run id is used once");
+  await client.start(req(2));
+  assert.deepEqual(await client.start(req(3)), { ok: false, error: "busy" });
+  assert.deepEqual(await client.list(), [{ runId: id(1), state: "running" }, { runId: id(2), state: "running" }]);
+  await client.cancel(id(1));
+  assert.equal(l.runs.get(id(1)).state, "ended", "resolved only once the run is gone");
+  assert.deepEqual(await client.status(id(1)), { state: "ended", reason: "cancel" });
+  assert.ok(calls.some((a) => a[0] === "rm" && a.at(-1).includes(id(1))));
+  assert.equal(l.runs.get(id(2)).state, "running");
+  await client.cancel(id(1));
+  await client.cancel(id(9));
+});
+
+test("AT15b a second cancel waits for the one under way; a removal that fails is not_stopped for both", { timeout: 30_000 }, async (t) => {
+  for (const good of [true, false]) {
+    let release; const gate = new Promise((r) => (release = r));
+    const { l, client, sock } = await real(t, async (a) => {
+      if (a[0] !== "rm") return null;
+      await gate;
+      return good ? null : { code: 1, stdout: "", timeout: false };
+    });
+    await client.start(req(1));
+    let done = 0;
+    const one = client.cancel(id(1)).finally(() => { done += 1; });
+    await until(() => l.runs.get(id(1)).state === "cleaning");
+    const two = new LauncherClient(sock, FAST).cancel(id(1)).finally(() => { done += 1; });
+    const both = Promise.allSettled([one, two]);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(done, 0, "neither resolves while the cleanup runs");
+    release();
+    const out = await both;
+    if (good) assert.deepEqual(out.map((x) => x.status), ["fulfilled", "fulfilled"]);
+    else assert.deepEqual(out.map((x) => x.reason?.code), ["not_stopped", "not_stopped"]);
+  }
+});
+
+test("AT15b a cancel that overtakes this client's own start still ends the run", { timeout: 30_000 }, async (t) => {
+  // The start's request is held back on its way, so the launcher sees the cancel first.
+  const { l, sock } = await real(t);
+  const front = tmp(t); let held = null; let cancels = 0;
+  await listen(t, net.createServer({ allowHalfOpen: true }, (c) => c.once("data", (d) => {
+    const go = () => { const up = net.connect(sock); up.on("error", () => {}); up.on("data", (x) => c.write(x)); up.on("end", () => c.end()); up.write(d); };
+    if (d.toString().includes('"start"')) held = go; else { cancels += 1; go(); }
+  })), front);
+  const client = new LauncherClient(front, FAST);
+  const started = client.start(req(1));
+  await until(() => held !== null);
+  const cancelled = client.cancel(id(1));
+  await until(() => cancels === 1);
+  held();
+  assert.deepEqual(await started, { ok: true });
+  await cancelled;
+  assert.equal(l.runs.get(id(1)).state, "ended");
+});
+
+test("AT15b one client: repeated cancels share one connection, a repeated start is refused", { timeout: 30_000 }, async (t) => {
+  let go; const gate = new Promise((r) => (go = r));
+  const { seen, client } = await fake(t, (r, c) => {
+    if (r.op === "cancel" && seen.length === 1) { void gate.then(() => c.end(line({ ok: true, runId: id(1) }))); return undefined; }
+    return line({ ok: true, runId: id(1) });
+  });
+  const all = Promise.all([client.cancel(id(1)), client.cancel(id(1)), client.cancel(id(1))]);
+  await until(() => seen.length === 1);
+  const started = client.start(req(1));
+  assert.deepEqual(await client.start(req(1)), { ok: false, error: "bad_request" });
+  go();
+  await all;
+  assert.deepEqual(await started, { ok: true });
+  assert.deepEqual(seen.filter((x) => x === "start").length, 1);
+  assert.ok(seen.filter((x) => x === "cancel").length <= 2, "three cancels, one at a time");
+  const before = seen.length;
+  await client.cancel(id(1));
+  assert.equal(seen.length, before + 1, "a finished cancel is not remembered");
+});
+
+test("AT15b a start made during a cancel, which reaches the launcher after it, is ended too", { timeout: 30_000 }, async (t) => {
+  const { l, sock } = await real(t);
+  const front = tmp(t); const held = { start: null, cancel: null }; let cancels = 0;
+  await listen(t, net.createServer({ allowHalfOpen: true }, (c) => c.once("data", (d) => {
+    const go = () => { const up = net.connect(sock); up.on("error", () => {}); up.on("data", (x) => c.write(x)); up.on("end", () => c.end()); up.write(d); };
+    if (d.toString().includes('"start"')) held.start = go;
+    else if (++cancels === 1) held.cancel = go;
+    else go();
+  })), front);
+  const client = new LauncherClient(front, FAST);
+  const cancelled = client.cancel(id(1));
+  await until(() => held.cancel !== null);
+  const started = client.start(req(1));
+  await until(() => held.start !== null);
+  held.cancel();
+  await new Promise((r) => setTimeout(r, 50));
+  held.start();
+  assert.deepEqual(await started, { ok: true });
+  await cancelled;
+  assert.equal(cancels, 2);
+  assert.equal(l.runs.get(id(1)).state, "ended");
+});
+
+test("AT15b a cancel survives a launcher that is away for a while, and gives up at its limit", { timeout: 30_000 }, async (t) => {
+  const sock = tmp(t);
+  const client = new LauncherClient(sock, { ...FAST, cancelMs: 3_000 });
+  const p = client.cancel(id(1));
+  await new Promise((r) => setTimeout(r, 80));
+  await listen(t, net.createServer((c) => c.on("data", () => c.end(line({ ok: true, runId: id(1) })))), sock);
+  await p;
+  const t0 = performance.now();
+  await assert.rejects(new LauncherClient(tmp(t), { ...FAST, cancelMs: 200 }).cancel(id(1)), code("unreachable"));
+  assert.ok(performance.now() - t0 < 1_500);
+  // Dropped without an answer, then the state of a run that never ends.
+  const drop = await fake(t, (r, c, n) => { if (n < 3) c.destroy(); else return line(r.op === "cancel" ? { ok: false, error: "cancel_pending", runId: id(1) } : { ok: true, runId: id(1), state: "cleaning", reason: "cancel" }); });
+  await assert.rejects(drop.client.cancel(id(1)), code("not_stopped"));
+  assert.deepEqual(drop.seen.slice(0, 4), ["cancel", "cancel", "cancel", "status"]);
+  // The limit cuts off the last question: what the launcher said before stands, whatever the timing.
+  for (const answered of [1, 2]) {
+    const cut = await fake(t, (r, _c, n) => (n > answered ? undefined : line(r.op === "cancel" ? { ok: false, error: "cancel_pending", runId: id(1) } : { ok: true, runId: id(1), state: "cleaning", reason: "cancel" })));
+    await assert.rejects(new LauncherClient(cut.sock, { ...FAST, askMs: 5_000, cancelMs: 1_000 }).cancel(id(1)), code("not_stopped"));
+    assert.deepEqual(cut.seen, ["cancel", "status", "status"].slice(0, answered + 1));
+  }
+});
+
+test("AT15b while a cancel is pending: an ended or unknown run is done, a failed cleanup is not_stopped", { timeout: 30_000 }, async (t) => {
+  const state = async (a) => (await fake(t, (r) => line(r.op === "cancel" ? { ok: false, error: "cancel_pending", runId: id(1) } : a))).client.cancel(id(1));
+  await state({ ok: true, runId: id(1), state: "ended", reason: "cancel" });
+  await state({ ok: false, error: "unknown_run" });
+  await assert.rejects(state({ ok: true, runId: id(1), state: "cleanup-failed", reason: "cancel" }), code("not_stopped"));
+});
+
+test("AT15b every call is bounded as a whole, and says whether the launcher may have acted", { timeout: 30_000 }, async (t) => {
+  const away = new LauncherClient(tmp(t), FAST);
+  await assert.rejects(away.start(req(1)), (e) => code("unreachable")(e) && e.maybeActed === false);
+  const drip = await fake(t, (_r, c) => { const h = setInterval(() => c.write(" "), 20); c.on("close", () => clearInterval(h)); });
+  const t0 = performance.now();
+  await assert.rejects(drip.client.status(id(1)), (e) => code("no_answer")(e) && e.maybeActed === true);
+  assert.ok(performance.now() - t0 < 1_900, "a dripped answer does not extend the limit");
+  const cut = await fake(t, () => '{"ok":true');
+  await assert.rejects(cut.client.start(req(1)), code("no_answer"));
+});
+
+test("AT15b an answer outside the protocol is refused, and no error repeats it", { timeout: 30_000 }, async (t) => {
+  const secret = "SECRET-sk-1";
+  const status = { ok: true, runId: id(1), state: "running", reason: null };
+  for (const bad of ["nope\n", "[]\n", "null\n", line({ ok: "yes" }), line({ ok: false }), line({ ok: false, error: `${secret} x` }), line({ ...status, runId: id(2) }),
+    line({ ...status, state: secret }), line({ ...status, reason: `${secret}!` }), line(status) + "x", Buffer.from([0x7b, 0xff, 0x7d, 0x0a]), " ".repeat(70_000) + line(status)]) {
+    const { client } = await fake(t, () => bad);
+    await assert.rejects(client.status(id(1)), (e) => code("bad_answer")(e) && !String(e.stack).includes(secret), String(bad).slice(0, 80));
+  }
+  const bent = async (a) => (await fake(t, () => line(a))).client;
+  await assert.rejects((await bent({ ok: true, runId: id(2) })).start(req(1)), code("bad_answer"));
+  await assert.rejects((await bent({ ok: true, runId: id(2) })).cancel(id(1)), code("bad_answer"));
+  await assert.rejects((await bent({ ok: false, error: "bad_request" })).cancel(id(1)), code("bad_answer"));
+  await assert.rejects((await bent({ ok: true })).list(), code("bad_answer"));
+  await assert.rejects((await bent({ ok: true, runs: [{ runId: id(1), state: "x" }] })).list(), code("bad_answer"));
+  await assert.rejects((await bent({ ok: true, runs: [{ runId: secret, state: "running" }] })).list(), code("bad_answer"));
+});
+
+test("AT15b a request outside the launcher's schema is never sent; a bad socket path is refused", async (t) => {
+  const { seen, client } = await fake(t, () => line({ ok: true }));
+  for (const p of [() => client.status("nope"), () => client.cancel("../x"), () => client.start(req(1, { image: "x" })), () => client.start(req(1, { worktree: "../x" }))]) {
+    await assert.rejects(p(), (e) => e instanceof SandboxError && e.code === "bad_request");
+  }
+  assert.deepEqual(seen, []);
+  for (const p of [undefined, "", "rel.sock", "/a\0b", `/${"x".repeat(107)}`]) assert.throws(() => new LauncherClient(p), /launcher-socket-path-invalid/);
+});
+
+test("AT15c status gives the sandbox's own exit code for a run that ended by itself, and only then", { timeout: 30_000 }, async (t) => {
+  const ends = { [id(1)]: "0\n", [id(2)]: "137\n", [id(3)]: "", [id(4)]: "1\n2\n", [id(5)]: "256\n", [id(6)]: "-1\n" };
+  const { client } = await real(t, (argv) => {
+    const run = argv[0] === "wait" ? Object.keys(ends).find((k) => argv[1].includes(k)) : undefined;
+    return run === undefined ? null : { code: 0, stdout: ends[run], timeout: false };
+  });
+  const want = { [id(1)]: { exitCode: 0 }, [id(2)]: { exitCode: 137 }, [id(3)]: {}, [id(4)]: {}, [id(5)]: {}, [id(6)]: {} };
+  for (const [n, run] of Object.keys(ends).entries()) {
+    await client.start(req(n + 1));
+    await until(async () => (await client.status(run)).state === "ended");
+    assert.deepEqual(await client.status(run), { state: "ended", reason: "exited", ...want[run] }, JSON.stringify(ends[run]));
+  }
+  const ended = { ok: true, runId: id(1), state: "ended", reason: "exited" };
+  for (const bad of [{ ...ended, exitCode: "0" }, { ...ended, exitCode: 0.5 }, { ...ended, exitCode: -1 }, { ...ended, exitCode: 256 }, { ...ended, exitCode: null }, { ...ended, reason: "cancel", exitCode: 0 }, { ...ended, state: "running", reason: null, exitCode: 0 }, { ...ended, state: "running", exitCode: 0 }]) {
+    const { client: c } = await fake(t, () => line(bad));
+    await assert.rejects(c.status(id(1)), code("bad_answer"), JSON.stringify(bad));
+  }
+});
+
+test("AT15c no other end has an exit code, whatever `docker wait` printed: a cancel, the wall clock, a failed or timed-out wait", { timeout: 30_000 }, async (t) => {
+  const zero = { code: 0, stdout: "0\n", timeout: false };
+  // The launcher's own answer is read too, so the client's check cannot hide a wrong one.
+  const end = async (l, client, reason) => {
+    await until(() => l.runs.get(id(1)).state === "ended");
+    assert.deepEqual(await l.handle({ op: "status", runId: id(1) }), { ok: true, runId: id(1), state: "ended", reason });
+    assert.deepEqual(await client.status(id(1)), { state: "ended", reason });
+  };
+  /** A run whose wait answers `printed` once its container is removed, or when `answer` is called; `fireWall` fires the wall timer. */
+  const started = async (printed) => {
+    let wall; let shift = 0; let answer;
+    const clock = {
+      now: () => performance.now() + shift,
+      setTimer: (fn, ms) => { if (ms > 60_000 && ms <= 45 * 60_000) wall = fn; return setTimeout(fn, ms); },
+      clearTimer: (h) => clearTimeout(h),
+    };
+    const r = await real(t, (argv) => {
+      if (argv[0] === "wait") return new Promise((ok) => { answer = () => ok(printed); });
+      if (argv[0] === "rm") answer?.();
+      return null;
+    }, { clock });
+    assert.deepEqual(await r.client.start(req(1)), { ok: true });
+    await until(() => answer !== undefined);
+    return { ...r, answer: () => answer(), fireWall: () => wall(), pass: (ms) => { shift += ms; } };
+  };
+  for (const printed of [zero, { ...zero, stdout: "137\n" }]) {
+    const cancelled = await started(printed);
+    await cancelled.client.cancel(id(1));
+    await end(cancelled.l, cancelled.client, "cancel");
+    const walled = await started(printed);
+    walled.fireWall();
+    await end(walled.l, walled.client, "wall-clock");
+  }
+  // The wait answers 0 after the deadline, before the wall timer fired.
+  const late = await started(zero);
+  late.pass(46 * 60_000);
+  late.answer();
+  await end(late.l, late.client, "wall-clock");
+  const failed = await started({ ...zero, code: 1 });
+  failed.answer();
+  await end(failed.l, failed.client, "wait-failed");
+  const cut = await started({ ...zero, timeout: true });
+  cut.answer();
+  await end(cut.l, cut.client, "wall-clock");
+  // The control: the same fake, ended by itself in time.
+  const own = await started(zero);
+  own.answer();
+  await until(() => own.l.runs.get(id(1)).state === "ended");
+  assert.deepEqual(await own.client.status(id(1)), { state: "ended", reason: "exited", exitCode: 0 });
+});

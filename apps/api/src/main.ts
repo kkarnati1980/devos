@@ -5,6 +5,7 @@ import { loadConfig, loadTls, startupErrorCode } from "./config.js";
 import { stdoutSink } from "./http.js";
 import { TailscaleWhoisResolver } from "./identity.js";
 import { buildRuntime, type DbClient } from "./runtime.js";
+import type { ProjectRunCancel } from "./teardown-runtime.js";
 import type { LinearReader } from "./runner-watchdog-runtime.js";
 import type { DeadLetterQueue } from "./dead-letters.js";
 import { analystModelPass, buildAnalystEngine, type RunEngineModule } from "./analyst-adapter.js";
@@ -47,6 +48,12 @@ async function main(): Promise<void> {
       // DEVOS-244: @devos/teardown, imported at runtime like @devos/provision.
       const teardownModuleName = "@devos/teardown";
       return import(teardownModuleName);
+    },
+    loadRunCancel: async (db) => {
+      // M3.1 AT15: Archive ends the project's runs through M1.5's store, imported at runtime like @devos/db.
+      const runEngineName = "@devos/run-engine";
+      const { PrismaRunStore } = (await import(runEngineName)) as { PrismaRunStore: new (db: unknown) => ProjectRunCancel };
+      return new PrismaRunStore(db);
     },
     loadDb: async (url) => {
       // @devos/db is a declared dependency of @devos/api (PR14-r1); it is imported at runtime so the

@@ -533,3 +533,55 @@ test("DB: two concurrent claims at one seq append one event (AT15)", async () =>
   assert.ok(other.status === "fulfilled" ? other.value === "not_owner" : other.reason?.code === "P2002" || /run_event_run_id_seq/.test(String(other.reason?.message)), String(other.reason ?? other.value));
   assert.equal(await store.lastEventSeq(f.runId), 2);
 });
+
+test("DB: AT16 cancelProjectRuns ends only the project's open runs; a start or a finish never undoes it", async () => {
+  const store = new PrismaRunStore(db);
+  const f = await runFixture(db);
+  const other = await runFixture(db);
+  assert.equal(await store.isRunStopped(f.runId), false);
+  assert.equal(await store.markRunning(f.runId), true);
+  const startedAt = (await db.run.findUnique({ where: { id: f.runId } })).startedAt.getTime();
+  assert.equal(await store.markRunning(f.runId), true);
+  assert.equal((await db.run.findUnique({ where: { id: f.runId } })).startedAt.getTime(), startedAt, "the first start is kept");
+  assert.equal(await store.cancelProjectRuns(f.projectId, "project-archived"), 1);
+  assert.equal(await store.cancelProjectRuns(f.projectId, "project-archived"), 0);
+  const cut = await db.run.findUnique({ where: { id: f.runId } });
+  assert.deepEqual([cut.status, cut.error], ["cancelled", "cancelled:project-archived"]);
+  assert.ok(cut.endedAt);
+  assert.equal((await db.run.findUnique({ where: { id: other.runId } })).status, "queued", "no other project's run");
+  assert.equal(await store.isRunStopped(f.runId), true);
+  assert.equal(await store.markRunning(f.runId), false);
+  // As the engine ends a stopped run: its error first, then the end.
+  await store.recordErrorOnce(f.runId, "cancelled", "stopped", false, false);
+  await new Promise((r) => setTimeout(r, 5));
+  await store.finishRun(f.runId, "succeeded", 3);
+  const after = await db.run.findUnique({ where: { id: f.runId } });
+  assert.deepEqual([after.status, after.turns, after.error], ["cancelled", 3, "cancelled:project-archived"]);
+  const [failure] = await db.runError.findMany({ where: { runId: f.runId } });
+  assert.ok(failure.createdAt < after.endedAt && cut.endedAt < after.endedAt, "the end is later than the error, so M3.6 reads the run as settled");
+  const nobody = "00000000-0000-0000-0000-000000000000";
+  assert.equal(await store.isRunStopped(nobody), false);
+  assert.equal(await store.markRunning(nobody), false);
+  await assert.rejects(store.finishRun(nobody, "succeeded", 0));
+
+  // The project's stage alone stops a run.
+  assert.equal(await store.isRunStopped(other.runId), false);
+  await db.project.update({ where: { id: other.projectId }, data: { stage: "archived" } });
+  assert.equal(await store.isRunStopped(other.runId), true);
+});
+
+test("DB: AT16 a running run ends cancelled, with its money settled, when another store cancels its project's runs", async () => {
+  const f = await runFixture(db);
+  let aborted = false;
+  const hang = ({ options }) => (async function* () {
+    yield { type: "system", subtype: "init", session_id: "s" };
+    await new Promise((_, reject) => options.abortController.signal.addEventListener("abort", () => { aborted = true; reject(Object.assign(new Error("aborted"), { name: "AbortError" })); }));
+  })();
+  const p = new RunEngine({ store: new PrismaRunStore(db), policy: policyFor(), adapterFor: () => new ClaudeAgentSdkAdapter({ query: hang }), stopPollMs: 50 }).execute({ runId: f.runId, provider: "anthropic", prompt: "x", cwd: "." });
+  for (let i = 0; i < 200 && (await db.run.findUnique({ where: { id: f.runId } })).status !== "running"; i++) await new Promise((r) => setTimeout(r, 25));
+  assert.equal(await new PrismaRunStore(db).cancelProjectRuns(f.projectId, "project-archived"), 1);
+  assert.equal((await p).status, "cancelled");
+  assert.equal(aborted, true);
+  assert.equal((await db.run.findUnique({ where: { id: f.runId } })).status, "cancelled");
+  assert.equal((await db.budgetReservation.findFirst({ where: { runId: f.runId } })).status, "released");
+});

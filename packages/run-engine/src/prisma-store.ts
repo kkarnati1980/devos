@@ -3,7 +3,7 @@
 // timeout/maxWait and a transaction-local statement_timeout (ADR-0011: timeouts on every call).
 // The M1.1 triggers still enforce a gapless, append-only run_event and run_error_not_an_attempt.
 import type { CapabilityEnvelope } from "@devos/policy";
-import { OPEN_RUN_STATUSES, assertAttemptType, assertClaim, judgeClaim, assertEndStatus, assertRunId, telemetrySnapshot } from "./store.js";
+import { OPEN_RUN_STATUSES, STOPPED_STAGES, assertAttemptType, assertClaim, judgeClaim, assertEndStatus, assertProjectId, assertRunId, telemetrySnapshot } from "./store.js";
 import type { CardRow, ClaimOwner, ClaimResult, CostRow, RunRow, RunStore } from "./store.js";
 import type { CheckpointData, RunErrorType, RunEvent, RunStatus, TurnUsage } from "./types.js";
 
@@ -201,16 +201,39 @@ export class PrismaRunStore implements RunStore {
     }, READ_COMMITTED);
   }
 
-  markRunning(runId: string): Promise<void> {
+  markRunning(runId: string): Promise<boolean> {
     return this.tx(async (tx) => {
-      const r = await tx.run.findUnique({ where: { id: runId }, select: { startedAt: true } });
-      await tx.run.update({ where: { id: runId }, data: { status: "running", ...(r?.startedAt ? {} : { startedAt: new Date() }) } });
+      const r = await tx.run.updateMany({ where: { id: runId, status: { not: "cancelled" } }, data: { status: "running" } });
+      if (r.count > 1) throw new Error("conditional-update-matched-many");
+      if (r.count === 0) return false;
+      await tx.run.updateMany({ where: { id: runId, startedAt: null }, data: { startedAt: new Date() } });
+      return true;
     });
   }
 
   finishRun(runId: string, status: RunStatus, turns: number, error?: string): Promise<void> {
     return this.tx(async (tx) => {
-      await tx.run.update({ where: { id: runId }, data: { status, turns, endedAt: new Date(), error: error ?? null } });
+      const r = await tx.run.updateMany({ where: { id: runId, status: { not: "cancelled" } }, data: { status, turns, endedAt: new Date(), error: error ?? null } });
+      if (r.count > 1) throw new Error("conditional-update-matched-many");
+      // Already cancelled: the turns, and the end time, which has to be later than the errors this run just wrote: M3.6's
+      // readers (rules 18b, 21c) take a run with a later error for one still in flight. A missing row still rejects here.
+      if (r.count === 0) await tx.run.update({ where: { id: runId }, data: { turns, endedAt: new Date() } });
+    });
+  }
+
+  /** One conditional UPDATE over the project's open runs (M1.5 AT16). */
+  async cancelProjectRuns(projectId: string, why: string): Promise<number> {
+    assertProjectId(projectId);
+    return this.tx(async (tx) => {
+      const r = await tx.run.updateMany({ where: { projectId, status: { in: [...OPEN_RUN_STATUSES] } }, data: { status: "cancelled", endedAt: new Date(), error: `cancelled:${why}` } });
+      return r.count as number;
+    });
+  }
+
+  isRunStopped(runId: string): Promise<boolean> {
+    return this.tx(async (tx) => {
+      const r = await tx.run.findUnique({ where: { id: runId }, select: { status: true, project: { select: { stage: true } } } });
+      return r !== null && (r.status === "cancelled" || STOPPED_STAGES.includes(String(r.project.stage)));
     });
   }
 

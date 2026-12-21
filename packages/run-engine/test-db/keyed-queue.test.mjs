@@ -1,4 +1,4 @@
-// M1.5 AT16 against a real Redis: a job leaves the keyed queue only by its handler's word. Deferring, an unexpected error
+// M1.5 AT18 against a real Redis: a job leaves the keyed queue only by its handler's word. Deferring, an unexpected error
 // and a crashed worker all bring it back without using it up, and what a delivery saved is there in the next one.
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
@@ -21,7 +21,7 @@ async function until(fn, ms = 20_000) {
   throw new Error("timed out");
 }
 
-test("AT16: a deferred job comes back after its delay with everything saved, as often as its handler says", async () => {
+test("AT18: a deferred job comes back after its delay with everything saved, as often as its handler says", async () => {
   const q = make();
   const seen = [];
   await q.add("a", { runId: "r1", n: 0 });
@@ -41,7 +41,7 @@ test("AT16: a deferred job comes back after its delay with everything saved, as 
   assert.ok(seen[1].at - seen[0].at >= 140, `came back after ${seen[1].at - seen[0].at} ms`);
 });
 
-test("AT16: one id is one job: adding it again while it waits, runs or has ended changes nothing", async () => {
+test("AT18: one id is one job: adding it again while it waits, runs or has ended changes nothing", async () => {
   const q = make();
   await q.add("a", { v: 1 });
   await q.add("a", { v: 2 });
@@ -53,7 +53,7 @@ test("AT16: one id is one job: adding it again while it waits, runs or has ended
   assert.deepEqual(ran, [1, 1]);
 });
 
-test("AT16: an unexpected error only delays the job; a failure for good is a dead letter, and KK's retry runs it with changed data", async () => {
+test("AT18: an unexpected error only delays the job; a failure for good is a dead letter, and KK's retry runs it with changed data", async () => {
   const q = make();
   const seen = [];
   await q.add("a", { runId: "r9", tries: 3 });
@@ -74,7 +74,7 @@ test("AT16: an unexpected error only delays the job; a failure for good is a dea
   assert.equal(await q.retryDead("a", (d) => d), false, "a finished job is not a dead letter");
 });
 
-test("AT16: a save or a deferral that fails never fails the job, and a failed save's fields go with the next one", async () => {
+test("AT18: a save or a deferral that fails never fails the job, and a failed save's fields go with the next one", async () => {
   const q = make({ opTimeoutMs: 150 });
   let n = 0;
   const seen = [];
@@ -99,7 +99,7 @@ test("AT16: a save or a deferral that fails never fails the job, and a failed sa
   assert.deepEqual(await q.deadLetters(), []);
 });
 
-test("AT16: saves that overlap are all kept; a delay beyond the cap is cut to 24 hours", async () => {
+test("AT18: saves that overlap are all kept; a delay beyond the cap is cut to 24 hours", async () => {
   const q = make();
   await q.add("a", {});
   q.start(async (job) => { await Promise.all([job.save({ a: 1 }), job.save({ b: 2 }), job.save({ c: 3 })]); return { deferMs: Infinity }; });
@@ -109,7 +109,7 @@ test("AT16: saves that overlap are all kept; a delay beyond the cap is cut to 24
   assert.ok(Math.abs(j.delay - 24 * 3600_000) < 5_000, String(j.delay));
 });
 
-test("AT16: before a deferral, saves nobody awaited are finished and a failed one is tried again; a bad value spoils only itself", async () => {
+test("AT18: before a deferral, saves nobody awaited are finished and a failed one is tried again; a bad value spoils only itself", async () => {
   const q = make();
   const seen = [];
   await q.add("a", {});
@@ -136,7 +136,7 @@ test("AT16: before a deferral, saves nobody awaited are finished and a failed on
   assert.deepEqual(seen, [{}, { x: 1, y: 2 }, { x: 1, y: 2, paid: "verdict" }]);
 });
 
-test("AT16: a worker that lost the job can no longer write its data", async () => {
+test("AT18: a worker that lost the job can no longer write its data", async () => {
   const name = `m15k-${randomBytes(4).toString("hex")}`;
   const fast = { name, lockDurationMs: 400, stalledIntervalMs: 200 };
   const old = make(fast);
@@ -159,7 +159,7 @@ test("AT16: a worker that lost the job can no longer write its data", async () =
   assert.deepEqual(data, { v: 1, paid: "verdict" });
 });
 
-test("AT16: a worker that dies again and again never fails the job; the next one takes it over", async () => {
+test("AT18: a worker that dies again and again never fails the job; the next one takes it over", async () => {
   const name = `m15k-${randomBytes(4).toString("hex")}`;
   const fast = { name, lockDurationMs: 400, stalledIntervalMs: 200 };
   const q = make(fast);
