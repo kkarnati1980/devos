@@ -9,6 +9,8 @@ import { hostPaths } from "../../packages/sandbox/dist/sandboxd-start.js";
 
 const compose = parse(readFileSync(new URL("../../deploy/compose.yaml", import.meta.url), "utf8"), { merge: true });
 const host = hostPaths("file:///not-installed");
+/** The services that start sandbox runs (design note, "Who mounts it"). */
+const STARTS_RUNS = ["worker"];
 /** A mount's host side, for the long syntax and for a short `source:target[:mode]` string. */
 const sourceOf = (v) => (typeof v === "string" ? v.split(":")[0] : v.source);
 
@@ -22,14 +24,14 @@ test("AT16z: the worker mounts the launcher's worker directory read-only, at the
   }]);
 });
 
-test("AT16z: no other service gets it, and no service gets the launcher's own directory, its keys or a Docker socket", () => {
+test("AT16z: only the services that start runs get it, and no service gets the launcher's own directory, its keys or a Docker socket", () => {
   const covers = (dir, p) => p === dir || p.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
   for (const [name, svc] of Object.entries(compose.services)) {
     for (const v of svc.volumes ?? []) {
       const src = sourceOf(v);
       // Read only as a path: `${NAME:-/default}` stands for its default.
       const p = /^\$\{[A-Z_]+:-(\/[^}]*)\}$/.exec(src)?.[1] ?? src;
-      if (name !== "worker") assert.ok(!covers(p, host.workerSocket), `${name}: ${src}`);
+      if (!STARTS_RUNS.includes(name)) assert.ok(!covers(p, host.workerSocket), `${name}: ${src}`);
       for (const secret of [host.socket, `${host.keyRoot}/x/model-key`, "/run/docker.sock", "/var/run/docker.sock"]) {
         assert.ok(!covers(p, secret), `${name}: ${src} holds ${secret}`);
       }
