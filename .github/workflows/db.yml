@@ -2,7 +2,7 @@
 name: db
 on:
   push:
-    branches: [main]
+    branches: [main, wip/ci-trial-m33-stack]
   pull_request:
     branches: [main]
 concurrency:
