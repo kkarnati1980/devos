@@ -46,6 +46,8 @@ export interface LauncherOptions {
   clock?: LauncherClock;
   /** Ended runs kept for `status` and `list` (tests lower it). */
   maxEnded?: number;
+  /** How many cancelled ids that no run had are remembered (design note "A cancelled id never starts"). */
+  maxCancelled?: number;
   /** The host's wall clock in ms since the epoch, compared with Docker's `Created` times by the sweep (AT9). */
   wallNow?: () => number;
   /** The sweep's listing driver: the host gives it a larger output cap (design note "A sweep is one bounded pass…"). */
@@ -85,8 +87,26 @@ function proved(r: unknown): { stdout: string } | null {
 }
 
 /** `cleanup-failed`: a removal was not confirmed, so the run keeps its slot (design note "An end is confirmed, not assumed"). */
-export type RunState = "preflight" | "steps" | "running" | "cleaning" | "cleanup-failed" | "ended";
-export type Answer = Record<string, unknown> & { ok: boolean };
+export const LIVE_STATES = ["preflight", "steps", "running"] as const;
+/** The other states follow a run's end, so a run in one of them has a reason, and a live one has none. */
+export const RUN_STATES = [...LIVE_STATES, "cleaning", "cleanup-failed", "ended"] as const;
+export type RunState = (typeof RUN_STATES)[number];
+/** Every reason a run can end for: before its sandbox started (a `start` is then refused with it), and after. */
+export const START_END_REASONS = ["bad_request", "bad_image", "cancel", "internal", "key-failed", "step-failed", "timeout", "wall-clock"] as const;
+export const END_REASONS = [...START_END_REASONS, "exited", "wait-failed"] as const;
+export type EndReason = (typeof END_REASONS)[number];
+interface RefusalShape { readonly must?: readonly string[]; readonly may?: readonly string[]; readonly reasons?: readonly EndReason[] }
+/** Every refusal of each question, with the fields it has besides `ok` and `error`. The client accepts these only. */
+export const REFUSALS = {
+  start: { cancelled: {}, bad_request: { may: ["reason"], reasons: ["bad_request"] }, busy: {}, "start-failed": { must: ["reason"], reasons: START_END_REASONS.filter((r) => r !== "bad_request") }, internal: {} },
+  status: { unknown_run: {}, internal: {} },
+  list: { internal: {} },
+  cancel: { cancel_pending: { must: ["runId"] }, "cleanup-failed": { must: ["runId"] }, internal: {} },
+} as const satisfies Record<string, Record<string, RefusalShape>>;
+type RefusalOf<T> = { [K in keyof T]: keyof T[K] }[keyof T];
+/** The compiler keeps every refusal to a code of these tables; which question it belongs to, and its fields, the client and its tests check. */
+export type Answer = Record<string, unknown> & ({ ok: true } | { ok: false; error: RefusalOf<typeof REFUSALS> });
+export type { RefusalShape };
 
 const CALL_MS = 30_000;
 const RM_MS = 60_000;
@@ -107,6 +127,8 @@ const SETTLE_CHECKS = 3;
 const SETTLE_MS = 5_000;
 /** Ended runs kept for `status` and `list`. */
 const MAX_ENDED = 256;
+/** Cancelled ids that no run had: about 0.5 MB when full. */
+const MAX_CANCELLED = 4_096;
 /** Decision 8: the sweep runs on start and every 10 minutes, and removes what is older than the cap plus 5 minutes. */
 const SWEEP_EVERY_MS = 10 * 60_000;
 const SWEEP_GRACE_MS = 5 * 60_000;
@@ -211,7 +233,7 @@ export async function restartSweep(deps: RestartSweepDeps): Promise<{ removed: s
  */
 class Run {
   state: RunState = "preflight";
-  reason: string | null = null;
+  reason: EndReason | null = null;
   /** The sandbox's own exit code as `docker wait` printed it, only for a run that ended as `exited` (AT15c). */
   exitCode: number | null = null;
   names: SandboxPlan["names"] | null = null;
@@ -375,7 +397,7 @@ class Run {
     if (w.timeout || this.#overdue()) return this.end("wall-clock");
     if (w.code !== 0) return this.end("wait-failed");
     // Read outside the sandbox, so nothing in it can write it. Output that is not one exit code leaves it unknown.
-    const code = /^(\d{1,3})\r?\n?$/.exec(w.stdout)?.[1];
+    const code = /^(0|[1-9]\d{0,2})\r?\n?$/.exec(w.stdout)?.[1];
     if (code !== undefined && Number(code) <= 255) this.exitCode = Number(code);
     return this.end("exited");
   }
@@ -492,7 +514,7 @@ class Run {
   }
   #reclaiming = false;
 
-  end(reason: string): Promise<void> {
+  end(reason: EndReason): Promise<void> {
     if (this.#ending) return this.#ending;
     this.reason = reason;
     this.#ending = this.#cleanup();
@@ -603,6 +625,9 @@ export class Launcher {
   #held = 0;
   readonly #ended: string[] = [];
   readonly #maxEnded: number;
+  /** Cancelled ids that no run had, oldest first, with the time of their last cancel (design note "A cancelled id never starts"). */
+  readonly #cancelled = new Map<string, number>();
+  readonly #maxCancelled: number;
   readonly #wallNow: () => number;
   #sweeping: Promise<SweepResult> | null = null;
   readonly #sweepDocker: DockerRun;
@@ -640,6 +665,8 @@ export class Launcher {
     // Codex PR382-r1 (low): a non-finite override (NaN, Infinity) would turn pruning off, so only a finite integer ≥ 1 is taken.
     const m = o.maxEnded ?? MAX_ENDED;
     this.#maxEnded = Number.isFinite(m) ? Math.max(1, Math.floor(m)) : MAX_ENDED;
+    const mk = o.maxCancelled ?? MAX_CANCELLED;
+    this.#maxCancelled = Number.isFinite(mk) ? Math.max(1, Math.floor(mk)) : MAX_CANCELLED;
     // Pre-review c1-a-ii (low): 0 or a non-finite count would skip the label check (fail open) or never end it.
     const n = o.settleChecks ?? SETTLE_CHECKS;
     this.settleChecks = Number.isFinite(n) ? Math.max(1, Math.floor(n)) : SETTLE_CHECKS;
@@ -691,6 +718,22 @@ export class Launcher {
     while (this.#ended.length > this.#maxEnded) this.runs.delete(this.#ended.shift() as string);
   }
   get held(): number { return this.#held; }
+
+  /**
+   * Remembers that a run id without a run was cancelled, so a `start` of it that is still on its way is refused whenever
+   * it arrives. A request is dispatched within the whole-request limit of its connection, so an id older than that has no
+   * such start left and may make room when the memory is full. False when it is full of younger ones: then nothing is promised.
+   */
+  #rememberCancel(runId: string): boolean {
+    const now = this.clock.now();
+    if (!this.#cancelled.delete(runId) && this.#cancelled.size >= this.#maxCancelled) {
+      const [oldest, at] = this.#cancelled.entries().next().value as [string, number];
+      if (now - at <= this.#totalMs) return false;
+      this.#cancelled.delete(oldest);
+    }
+    this.#cancelled.set(runId, now);
+    return true;
+  }
 
   /**
    * AT9 (decision 8; design note "The sweep removes by age, by label, by id"): removes every Docker container and network
@@ -780,6 +823,7 @@ export class Launcher {
     }
     if (req.op === "cancel") {
       const r = this.runs.get(req.runId);
+      if (!r && !this.#rememberCancel(req.runId)) return { ok: false, error: "internal" };
       if (r && r.state !== "ended") {
         // Design note "A slow answer holds few places" (Codex PR391-r1, medium): at most one cancel per run waits for its
         // cleanup; another cancel of that run answers `cancel_pending` at once. Starts beyond the cap answer `busy` at
@@ -793,6 +837,7 @@ export class Launcher {
       return { ok: true, runId: req.runId };
     }
     if (this.runs.has(req.runId)) return { ok: false, error: "bad_request" };
+    if (this.#cancelled.has(req.runId)) return { ok: false, error: "cancelled" };
     if (this.#held >= this.#cat.caps.concurrent) return { ok: false, error: "busy" };
     const run = new Run(req.runId, this);
     this.runs.set(req.runId, run);

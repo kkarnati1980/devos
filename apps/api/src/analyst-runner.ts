@@ -219,7 +219,8 @@ export class PrismaAnalystRunSweeper {
 
   /**
    * Ids of open (queued/running) analyst runs past `max_seconds` + grace, oldest first. A cancelled run (M1.5 AT16: Archive
-   * ends the row first) is listed while it still holds an open reservation.
+   * ends the row first) is listed while it still holds an open reservation, or while its task still runs: the API process may
+   * have died before the run reserved anything (PR521-r1).
    */
   staleRunIds(limit: number = ANALYST_SWEEP_BATCH, now: number = Date.now()): Promise<string[]> {
     const graceSecs = this.graceMs / 1000;
@@ -227,7 +228,8 @@ export class PrismaAnalystRunSweeper {
       const rows = (await tx.$queryRaw`
         SELECT id::text AS id FROM run
         WHERE role = 'analyst'::role AND (status IN ('queued'::run_status, 'running'::run_status)
-            OR (status = 'cancelled'::run_status AND EXISTS (SELECT 1 FROM budget_reservation b WHERE b.run_id = run.id AND b.status = 'reserved'::budget_status)))
+            OR (status = 'cancelled'::run_status AND (EXISTS (SELECT 1 FROM budget_reservation b WHERE b.run_id = run.id AND b.status = 'reserved'::budget_status)
+              OR EXISTS (SELECT 1 FROM task t WHERE t.id = run.task_id AND t.status = 'running'::task_status))))
           AND COALESCE(started_at, created_at) + make_interval(secs => max_seconds + ${graceSecs}::float8) < ${new Date(now)}::timestamptz
         ORDER BY COALESCE(started_at, created_at), id
         LIMIT ${Math.max(1, Math.floor(limit))}::int`) as { id: string }[];
@@ -252,7 +254,8 @@ export class PrismaAnalystRunSweeper {
           error = CASE WHEN status = 'cancelled'::run_status THEN error ELSE 'analyst-run-stale' END,
           ended_at = CASE WHEN status = 'cancelled'::run_status THEN ended_at ELSE now() END, updated_at = now()
         WHERE id = ${runId}::uuid AND role = 'analyst'::role AND (status IN ('queued'::run_status, 'running'::run_status)
-            OR (status = 'cancelled'::run_status AND EXISTS (SELECT 1 FROM budget_reservation b WHERE b.run_id = run.id AND b.status = 'reserved'::budget_status)))
+            OR (status = 'cancelled'::run_status AND (EXISTS (SELECT 1 FROM budget_reservation b WHERE b.run_id = run.id AND b.status = 'reserved'::budget_status)
+              OR EXISTS (SELECT 1 FROM task t WHERE t.id = run.task_id AND t.status = 'running'::task_status))))
           AND COALESCE(started_at, created_at) + make_interval(secs => max_seconds + ${graceSecs}::float8) < ${new Date(now)}::timestamptz
         RETURNING task_id::text AS task_id`) as { task_id: string }[];
       if (!closed.length) return false;

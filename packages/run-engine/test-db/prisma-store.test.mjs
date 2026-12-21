@@ -572,13 +572,17 @@ test("DB: AT16 cancelProjectRuns ends only the project's open runs; a start or a
 
 test("DB: AT16 a running run ends cancelled, with its money settled, when another store cancels its project's runs", async () => {
   const f = await runFixture(db);
-  let aborted = false;
+  let aborted = false; let running = false; // the runtime itself: the row says so before the runtime starts
   const hang = ({ options }) => (async function* () {
     yield { type: "system", subtype: "init", session_id: "s" };
-    await new Promise((_, reject) => options.abortController.signal.addEventListener("abort", () => { aborted = true; reject(Object.assign(new Error("aborted"), { name: "AbortError" })); }));
+    await new Promise((_, reject) => {
+      options.abortController.signal.addEventListener("abort", () => { aborted = true; reject(Object.assign(new Error("aborted"), { name: "AbortError" })); });
+      running = true;
+    });
   })();
   const p = new RunEngine({ store: new PrismaRunStore(db), policy: policyFor(), adapterFor: () => new ClaudeAgentSdkAdapter({ query: hang }), stopPollMs: 50 }).execute({ runId: f.runId, provider: "anthropic", prompt: "x", cwd: "." });
-  for (let i = 0; i < 200 && (await db.run.findUnique({ where: { id: f.runId } })).status !== "running"; i++) await new Promise((r) => setTimeout(r, 25));
+  for (let i = 0; i < 400 && !running; i++) await new Promise((r) => setTimeout(r, 25));
+  assert.equal(running, true, "the runtime runs before the stop");
   assert.equal(await new PrismaRunStore(db).cancelProjectRuns(f.projectId, "project-archived"), 1);
   assert.equal((await p).status, "cancelled");
   assert.equal(aborted, true);

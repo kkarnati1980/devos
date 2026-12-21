@@ -82,6 +82,7 @@ test("PL1 paste: spec v1, requirement and milestone rows, draft doc linked to on
   const doc = await store.latestDoc(P1);
   assert.deepEqual({ status: doc.status, approvalId: doc.approvalId }, { status: "draft", approvalId: r.approvalId });
   assert.equal(store.docs[0].repoPath, "docs/requirements.md");
+  assert.equal(store.docs[0].content, r.markdown, "S5-c2-c2: the version keeps its exact text");
   const c = reqCards[0];
   assert.equal(c.gate, "requirements");
   assert.equal(c.action, "requirements.approve");
@@ -95,6 +96,18 @@ test("PL1 paste: spec v1, requirement and milestone rows, draft doc linked to on
   assert.match(r.markdown, /spec version 1|version 1/i);
   assert.deepEqual(r.counts, { requirements: 3, milestones: 2, openQuestions: 3, proposed: 0 });
   assert.deepEqual(r.warnings, []);
+});
+
+test("S5-c2-c2: each version keeps the text made for it, and a refused submission keeps none", async () => {
+  const { store, pipeline } = setup();
+  const one = await pipeline.submitSpec(P1, { kind: "paste", text: SPEC });
+  const two = await pipeline.submitSpec(P1, { kind: "paste", text: SPEC });
+  assert.deepEqual(store.docs.map((d) => d.content), [one.markdown, two.markdown]);
+  assert.match(two.markdown, /from spec version 2 /);
+  assert.notEqual(one.markdown, two.markdown);
+  store.docs[1].status = "approved";
+  await rejects(pipeline.submitSpec(P1, { kind: "paste", text: SPEC }), "requirements-already-approved", 409);
+  assert.equal(store.docs.length, 2);
 });
 
 test("PL2 file upload and a second version: v1 superseded, rows upserted, dropped keys kept and reported", async () => {

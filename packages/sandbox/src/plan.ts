@@ -6,6 +6,8 @@ import { SandboxError } from "./errors.js";
 import { effectiveLimits, parseRequest, readCatalogue, type Catalogue, type StartRequest } from "./schema.js";
 
 export const EGRESS_BRIDGE = "devos-sb-egress";
+/** The Docker names of one run's objects: the plan makes them, and the client checks a start's answer against them. */
+export const runNames = (id: string): { network: string; proxy: string; sandbox: string } => ({ network: `devos-sb-${id}`, proxy: `devos-sb-${id}-egress`, sandbox: `devos-sb-${id}-run` });
 export const PROXY_ALIAS = "egress";
 export const PROXY_PORT = 3128;
 export const MODEL_PORT = 8080;
@@ -242,7 +244,7 @@ export function sandboxPlan(req: StartRequest, cat: Catalogue, token: string): S
   cat = readCatalogue(plainCopy(cat, "bad_catalogue"));
   const lim = effectiveLimits(req, cat);
   const id = req.runId;
-  const names = { network: `devos-sb-${id}`, proxy: `devos-sb-${id}-egress`, sandbox: `devos-sb-${id}-run` };
+  const names = runNames(id);
   const env = sandboxEnv(id, token);
   const proxyEnv: Record<string, string> = {};
   const sandboxSecrets: Record<string, string> = {};
