@@ -86,6 +86,10 @@ function proved(r: unknown): { stdout: string } | null {
 
 /** `cleanup-failed`: a removal was not confirmed, so the run keeps its slot (design note "An end is confirmed, not assumed"). */
 export type RunState = "preflight" | "steps" | "running" | "cleaning" | "cleanup-failed" | "ended";
+/** Every reason a run can end for: before its sandbox started (a `start` is then refused with it), and after. */
+export const START_END_REASONS = ["bad_request", "bad_image", "cancel", "internal", "key-failed", "step-failed", "timeout", "wall-clock"] as const;
+export const END_REASONS = [...START_END_REASONS, "exited", "wait-failed"] as const;
+export type EndReason = (typeof END_REASONS)[number];
 export type Answer = Record<string, unknown> & { ok: boolean };
 
 const CALL_MS = 30_000;
@@ -211,7 +215,9 @@ export async function restartSweep(deps: RestartSweepDeps): Promise<{ removed: s
  */
 class Run {
   state: RunState = "preflight";
-  reason: string | null = null;
+  reason: EndReason | null = null;
+  /** The sandbox's own exit code as `docker wait` printed it, only for a run that ended as `exited` (AT15c). */
+  exitCode: number | null = null;
   names: SandboxPlan["names"] | null = null;
   #cleanupArgv: string[][] = [];
   #ending: Promise<void> | null = null;
@@ -371,7 +377,11 @@ class Run {
     const w = await this.l.call(["wait", plan.names.sandbox], left + 1_000, this.#track);
     if (this.#ending) return;
     if (w.timeout || this.#overdue()) return this.end("wall-clock");
-    return this.end(w.code === 0 ? "exited" : "wait-failed");
+    if (w.code !== 0) return this.end("wait-failed");
+    // Read outside the sandbox, so nothing in it can write it. Output that is not one exit code leaves it unknown.
+    const code = /^(\d{1,3})\r?\n?$/.exec(w.stdout)?.[1];
+    if (code !== undefined && Number(code) <= 255) this.exitCode = Number(code);
+    return this.end("exited");
   }
 
   /**
@@ -486,7 +496,7 @@ class Run {
   }
   #reclaiming = false;
 
-  end(reason: string): Promise<void> {
+  end(reason: EndReason): Promise<void> {
     if (this.#ending) return this.#ending;
     this.reason = reason;
     this.#ending = this.#cleanup();
@@ -770,7 +780,7 @@ export class Launcher {
     }
     if (req.op === "status") {
       const r = this.runs.get(req.runId);
-      return r ? { ok: true, runId: r.runId, state: r.state, reason: r.reason } : { ok: false, error: "unknown_run" };
+      return r ? { ok: true, runId: r.runId, state: r.state, reason: r.reason, ...(r.exitCode === null ? {} : { exitCode: r.exitCode }) } : { ok: false, error: "unknown_run" };
     }
     if (req.op === "cancel") {
       const r = this.runs.get(req.runId);
