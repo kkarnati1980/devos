@@ -70,6 +70,7 @@ export class KeyedQueue<T extends object> {
   async add(id: string, data: T): Promise<void> {
     await deadline(this.queue.add(JOB, data, {
       jobId: id, attempts: MAX_TRIES, backoff: { type: "fixed", delay: this.opts.errorDeferMs ?? 120_000 }, removeOnComplete: 1000, removeOnFail: false,
+      stackTraceLimit: 5, // with this many tries, one stack per throw would grow the job without end
     }), this.ms, "enqueue");
   }
 
