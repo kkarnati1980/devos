@@ -78,7 +78,7 @@ function world(t, { exits = {}, project } = {}) {
         leave: () => {},
       };
     }
-    async sweep(cancel) { w.sweeps++; await cancel("left-over"); return []; }
+    async sweep(cancel, signal) { assert.ok(signal instanceof AbortSignal, "a stop reaches the sweep"); w.sweeps++; await cancel("left-over"); return []; }
   }
   w.build = (o = {}) => buildTester({
     load: async () => ({ tester: { ...realTester, FolderRoot }, sandbox: { LauncherClient } }),

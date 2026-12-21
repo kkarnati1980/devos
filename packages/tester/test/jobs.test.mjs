@@ -1,7 +1,7 @@
 // M3.3-c2-b-2c AT9e (docs/modules/M3.3.md, decision 19): the Tester's jobs, over a fake sandbox and store.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { EvidenceStoreError, FIRST_WAIT_MS, MAX_WAIT_MS, SWEEP_EVERY_MS, TesterJobs, testPlan, testsState } from "../dist/index.js";
+import { EvidenceStoreError, FIRST_WAIT_MS, MAX_WAIT_MS, RESWEEP_MS, SWEEP_EVERY_MS, TesterJobs, testPlan, testsState } from "../dist/index.js";
 
 const P1 = "11111111-1111-4111-8111-111111111111", P2 = "22222222-2222-4222-8222-222222222222";
 const A = "a".repeat(40), B = "b".repeat(40);
@@ -21,7 +21,7 @@ function world({ run = async () => pass, mayRun = async () => true, sweep = asyn
     async evidenceOn(p, s) { return JSON.stringify(at(p, s)); }, ...over,
   };
   w.jobs = new TesterJobs({
-    store: w.store, mayRun, sweep: async () => { w.sweeps++; return sweep(); }, log: (e) => w.logs.push(e), now: () => w.clock, ...opt,
+    store: w.store, mayRun, sweep: async (signal) => { w.sweeps++; return sweep(signal); }, log: (e) => w.logs.push(e), now: () => w.clock, ...opt,
     sandboxFor: (j, mayStart) => ({
       sandbox: async (sha, entry, signal) => { if (!(await mayStart())) return none("project-stopped"); w.calls.push([j.projectId, sha[0], entry.id]); w.most = Math.max(w.most, ++w.live); try { return await run(sha, entry, signal, w); } finally { w.live--; } },
       close: async () => { w.closed.push(j.sha[0]); },
@@ -122,6 +122,32 @@ test("AT9e: the sweep runs before the first job, then hourly; one that fails or 
   }
   assert.equal(w.sweeps, 3);
   assert.equal(w.logs.filter((l) => l.msg === "tester-sweep-incomplete").length, 2);
+});
+
+test("AT9e: a sweep that failed or left something is tried again after five minutes, then ten, doubling up to an hour", async () => {
+  let clean = false, n = 0;
+  const w = world({ sweep: async () => { if (clean) return []; if (w.sweeps === 1) throw new Error("x"); return ["t-1"]; } });
+  /** Whether a job that starts `ms` later is preceded by a sweep. */
+  const sweptAfter = async (ms) => {
+    w.clock += ms;
+    const before = w.sweeps, j = job((n++).toString(16).padStart(40, "0"));
+    w.jobs.start(j); await w.idle(j);
+    return w.sweeps > before;
+  };
+  assert.equal(await sweptAfter(0), true);
+  for (const wait of [1, 2, 4, 8, 12, 12].map((k) => k * RESWEEP_MS)) assert.deepEqual([await sweptAfter(wait - 1), await sweptAfter(1)], [false, true]);
+  clean = true;
+  assert.deepEqual([await sweptAfter(SWEEP_EVERY_MS), await sweptAfter(SWEEP_EVERY_MS - 1)], [true, false]);
+  clean = false; // after a clean one the short wait is back
+  assert.deepEqual([await sweptAfter(1), await sweptAfter(RESWEEP_MS)], [true, true]);
+});
+
+test("AT9e: a stop reaches a sweep that is under way, and no sandbox run follows it", async () => {
+  const w = world({ sweep: (signal) => new Promise((r) => signal.addEventListener("abort", () => r(["t-1"]))) });
+  w.jobs.start(job());
+  await until(() => w.sweeps === 1);
+  await w.jobs.stop();
+  assert.deepEqual([w.calls, w.logs, w.jobs.state(P1, A)], [[], [], { state: "idle" }]);
 });
 
 test("AT9e: a log that throws ends no other job; a job is the caller's object as it was when it was asked", async () => {

@@ -12,8 +12,8 @@ export interface TesterJobsDeps {
   sandboxFor(job: Readonly<TestJob>, mayStart: () => Promise<boolean>): { sandbox: TestSandbox; close(): Promise<void> };
   /** Whether the project may still run code: false when it is paused, archived or purged. Read before every sandbox run. */
   mayRun(projectId: string): Promise<boolean>;
-  /** Removes what earlier jobs left (`FolderRoot.sweep`); resolves the names that are still there. */
-  sweep(): Promise<readonly string[]>;
+  /** Removes what earlier jobs left (`FolderRoot.sweep`), until `signal`; resolves the names it could not remove. */
+  sweep(signal: AbortSignal): Promise<readonly string[]>;
   /** Fixed codes only. */
   log(e: { level: "info" | "warn"; msg: string; projectId?: string; reason?: string }): void;
   now?: () => number;
@@ -25,6 +25,8 @@ export type JobState = { state: "running" } | { state: "waiting"; until: number;
 export const FIRST_WAIT_MS = 60_000;
 export const MAX_WAIT_MS = 60 * 60_000;
 export const SWEEP_EVERY_MS = 60 * 60_000;
+/** The wait after a sweep that failed or left something; it doubles up to `SWEEP_EVERY_MS`, since a sweep holds up its job. */
+export const RESWEEP_MS = 5 * 60_000;
 /** The most commits whose wait is remembered. */
 const MAX_WAITS = 1_000;
 /** A reason is a code of the port or the launcher; anything else is not repeated. */
@@ -39,7 +41,9 @@ export class TesterJobs {
   readonly #waits = new Map<string, Wait>();
   readonly #stop = new AbortController();
   #last: Promise<void> = Promise.resolve();
-  #sweptAt = -Infinity;
+  #sweepFrom = -Infinity;
+  /** Sweeps in a row that failed or left something. */
+  #unclean = 0;
 
   constructor(d: TesterJobsDeps) { this.#d = d; }
 
@@ -101,10 +105,13 @@ export class TesterJobs {
   }
 
   async #sweep(): Promise<void> {
-    if (this.#now() - this.#sweptAt < SWEEP_EVERY_MS) return;
-    this.#sweptAt = this.#now();
-    const left = await this.#d.sweep().catch(() => null);
-    if (left === null || left.length > 0) this.#log({ level: "warn", msg: "tester-sweep-incomplete" });
+    if (this.#now() < this.#sweepFrom) return;
+    const left = await this.#d.sweep(this.#stop.signal).catch(() => null);
+    if (this.#stop.signal.aborted) return; // cut short by the stop, which is no fault; no job follows
+    const clean = left !== null && left.length === 0;
+    this.#sweepFrom = this.#now() + (clean ? SWEEP_EVERY_MS : Math.min(RESWEEP_MS * 2 ** this.#unclean, SWEEP_EVERY_MS));
+    this.#unclean = clean ? 0 : this.#unclean + 1;
+    if (!clean) this.#log({ level: "warn", msg: "tester-sweep-incomplete" });
   }
 }
 

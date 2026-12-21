@@ -23,7 +23,7 @@ export interface Tester {
 interface Remote { url: string; env?: Record<string, string> }
 interface Jobs { start(job: TesterJob): TesterJobState; stop(): Promise<void> }
 interface Outputs { save(projectId: string, runId: string, text: string): Promise<string> }
-interface Folders { of(remote: () => Promise<Remote>): unknown; sweep(cancel: (runId: string) => Promise<void>): Promise<string[]> }
+interface Folders { of(remote: () => Promise<Remote>): unknown; sweep(cancel: (runId: string) => Promise<void>, signal?: AbortSignal): Promise<string[]> }
 /** The parts of `@devos/tester` and `@devos/sandbox` this wiring uses. */
 export interface TesterModule {
   FolderRoot: new (o: { root: string }) => Folders;
@@ -124,7 +124,7 @@ export async function buildTester(w: TesterWiring): Promise<Tester | null> {
       saveOutput: (runId: string, text: string) => outputs.save(job.projectId, runId, text),
     } as never),
     mayRun: (id: string) => rows.mayRun(id),
-    sweep: () => root.sweep((runId) => launcher.cancel(runId)),
+    sweep: (signal: AbortSignal) => root.sweep((runId) => launcher.cancel(runId), signal),
     log: w.log,
   } as never);
   return {

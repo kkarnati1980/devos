@@ -199,6 +199,17 @@ test("sweep: takes what no job holds once its run is gone, and nothing that is n
   assert.deepEqual(w.ls(), [held, "build-m1", "t-x"].sort());
 });
 
+test("sweep: a stop takes no further folder, and the next sweep takes the rest", async (t) => {
+  const w = world(t);
+  for (const n of [name(), name(), name()]) fs.mkdirSync(path.join(w.root, n));
+  const stop = new AbortController();
+  let asked = 0;
+  assert.deepEqual(await w.at.sweep(async () => { asked++; stop.abort(); }, stop.signal), []);
+  assert.deepEqual([asked, w.ls().length], [1, 2]);
+  assert.deepEqual(await w.at.sweep(async () => {}), []);
+  assert.deepEqual(w.ls(), []);
+});
+
 test("make: git is the first thing the kernel ends when memory runs out, not this process", async (t) => {
   const w = world(t);
   const bin = path.join(w.base, "bin"), seen = path.join(w.base, "seen");

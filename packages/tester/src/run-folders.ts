@@ -82,11 +82,12 @@ export class FolderRoot {
   /**
    * Removes what was left behind: a folder of an earlier process, or one whose run was not confirmed gone. `cancel` is the
    * launcher client's: it resolves only when the run is gone, and then for a run the launcher does not know too. Resolves
-   * the names that are still there. Other folders under the root are not the Tester's and are not touched.
+   * the names it could not remove. Once `signal` is aborted it takes no further folder. Other folders under the root are not the Tester's and are not touched.
    */
-  async sweep(cancel: (runId: string) => Promise<void>): Promise<string[]> {
+  async sweep(cancel: (runId: string) => Promise<void>, signal?: AbortSignal): Promise<string[]> {
     const left: string[] = [];
     for (const name of await readdir(this.#o.root)) {
+      if (signal?.aborted) break; // the rest waits for the next sweep
       const runId = RUN_RE.exec(name)?.[1];
       try {
         if (GONE_RE.test(name)) await this.#purge(path.join(this.#o.root, name));
