@@ -87,6 +87,10 @@ const SEPARATOR = "(?:[:=：→]|->|%3D|%3A|\\|(?:[^\\S\\n]*\\|)*)";
 const BRIDGE = "[^\\n:=：→|]{0,40}?";
 /** Up to 6 closing marks after a word (quotes of any kind, brackets, emphasis, code): no letter, digit, blank, separator or `,.;?!`, which end a phrase. */
 const MARKS = "[^\\p{L}\\p{N}\\s:=：→|,.;?!]{0,6}";
+/** A name in code that holds a keyword or `pass`, up to 40 characters after it. */
+const NAMED = `(?:${KEYWORD}|${PASS})[^\\s:=：→|<>()"'\`“‘”’,]{0,40}`;
+/** A value in code follows. A placeholder ends its name with a mark (`/reset/<token>/confirm`, `<token>, valid for 1 hour`), so not one of those. */
+const CODE_VALUE = "(?=[^\\s<>,.;:?!/()\"'`\\]}])";
 /**
  * Where a value starts: each match ends right before its first character, and the value runs to the end of its line.
  * Codex PR518-r2: every rule is searched on its own. In one expression a match of one rule used up the text in which
@@ -103,6 +107,17 @@ const VALUE_STARTS: readonly RegExp[] = [
   // `secret (access) key` and an `Authorization header`. Everything from the next token on counts, since a filler word can
   // stand before the secret (`The admin password is …`). On the same line only: `Reset password` at a line end takes nothing.
   new RegExp(`(?:basic|bearer|password|passwd|passphrase|secret(?:${JOIN}access)?${JOIN}key|authorization${JOIN}header)${MARKS}(?:[^\\S\\n]|%20)+(?=\\S)`, "giu"),
+  // Code that names a value without a separator: the text of an XML element (`<password>V</password>`, `<token> V </token>`),
+  // the first quoted argument of a call (`setPassword(user, "V")`), and the quoted item after a quoted name
+  // (`"--token","V"`, `set("Authorization", "V")`).
+  new RegExp(`${NAMED}>(?:${CODE_VALUE}|[^\\S\\n]+(?=[^\\s<][^\\n<]{0,200}</))`, "giu"),
+  new RegExp(`${NAMED}\\([^\\n()"'\`“‘]{0,80}["'\`“‘]${CODE_VALUE}`, "giu"),
+  new RegExp(`${NAMED}["'\`”’][^\\S\\n]{0,4},[^\\S\\n]{0,4}["'\`“‘]${CODE_VALUE}`, "giu"),
+  // Any other code around a name (`<property name="password">V 1</property>`, `setPassword(getUser(), "V 1")`): the first
+  // `>` before a `</`, or opening quote, within 80 characters whose text has a digit in its first 60. A digit, because prose
+  // quotes words too (`the token uses "JWT"`). A quote before a blank or one of `,.;:)>` closes. `<token>V1` needs no `</`.
+  new RegExp(`(?:${KEYWORD}|${PASS})[^\\n]{0,80}?(?:>[^\\S\\n]{0,8}(?=[^\\s<])(?=[^\\n<]{0,60}[0-9][^\\n<]{0,200}</)|["'\`“‘«„](?=[^\\s,.;:)>][^\\n"'\`”’»]{0,60}[0-9]|[0-9]))`, "giu"),
+  new RegExp(`(?:${KEYWORD}|${PASS})[^\\n]{0,80}?[>"'\`“‘«„][^\\S\\n]{0,4}${CODE_VALUE}(?=[^\\s<>"'\`”’»]{0,60}[0-9])`, "giu"),
   // The other keywords are common words in requirements (`the session token is refreshed`), so in prose they count only
   // where `is`, `was`, `are` or `were` follows and the word after it has a digit (`The API key (prod) is abc123`).
   new RegExp(`${KEYWORD}${BRIDGE}[^\\S\\n](?:is|was|are|were)[^\\S\\n]+(?=\\S{0,200}[0-9])`, "giu"),
@@ -132,6 +147,8 @@ function flagValue(read: string): number | "next" | null {
 }
 /** What opens a Markdown list item, a heading (`##` or deeper; one `#` is a comment) or the analyst's `Priority:` line: a text of its own, so a line above that showed no value (`Password: ****`) does not take it. */
 const ITEM = /^(?:[-*+]|[0-9]{1,9}[.)]|#{2,6}|Priority:)$/;
+/** The lines of those that only the analyst writes: a value never starts there, also not right below a bare separator (`- Ask for an API key:`, then the next requirement's heading). */
+const OWN_LINE = /^(?:#{2,6}|Priority:)$/;
 /** A letter or digit of any script. */
 const WORD = /[\p{L}\p{N}]/u;
 /**
@@ -174,9 +191,9 @@ function readToken(stored: string): { read: string; at: number[] } {
 
 /**
  * A token whose read form may hold URL userinfo: an `@` anywhere after a `://` (`scheme://user:pw@host`, an empty user, a
- * token alone as the user, a raw `/` or `#` in the password). Over-detects (`https://x/@scope/pkg`), which is harmless.
+ * token alone as the user, a raw `/` or `#` in the password), its slashes escaped as JSON may (`:\/\/`) or not. Over-detects (`https://x/@scope/pkg`), which is harmless.
  */
-const urlWithUserinfo = (t: string): boolean => { const i = t.indexOf("://"); return i !== -1 && t.indexOf("@", i + 3) !== -1; };
+const urlWithUserinfo = (token: string): boolean => { const t = token.replaceAll("\\/", "/"); const i = t.indexOf("://"); return i !== -1 && t.indexOf("@", i + 3) !== -1; };
 
 /**
  * The approved text with every secret-like value redacted, and the 1-based lines that changed. A text that has none comes
@@ -211,7 +228,10 @@ export function redactRequirements(text: string): { text: string; lines: number[
       if (typeof v === "number") return [(starts[k] as number) + v];
       const onLine = k + 2 < reads.length && (parts[k + 2] as string).length > 0 && !(parts[k + 1] as string).includes("\n");
       return v === "next" && onLine ? [starts[k + 2] as number] : [];
-    })).sort((a, b) => a - b);
+    })).filter((v) => {
+      const k = tokenAt(v);
+      return !(v === starts[k] && k > 0 && (parts[k - 1] as string).includes("\n") && OWN_LINE.test(parts[k] as string));
+    }).sort((a, b) => a - b);
   let doneTo = -1;
   let next = 0; // the first value start not yet passed
   /**
