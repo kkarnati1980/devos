@@ -166,6 +166,17 @@ test("AT16 a run that finishes just after a stop reports the stop; its finish ne
   assert.deepEqual(s.finished.get("r1"), { status: "cancelled", turns: 4, error: "cancelled:project-archived" });
 });
 
+test("AT16 in Postgres a finish on a cancelled row writes the turns and a new end time, never the status or error", async () => {
+  const writes = [];
+  const run = { updateMany: async () => ({ count: 0 }), update: async (a) => { writes.push(a); } };
+  const before = Date.now();
+  await new PrismaRunStore({ $transaction: (f) => f({ $queryRaw: async () => [], run }) }).finishRun("r1", "succeeded", 3, "x");
+  assert.equal(writes.length, 1);
+  const { endedAt, ...rest } = writes[0].data;
+  assert.deepEqual([writes[0].where, rest], [{ id: "r1" }, { turns: 3 }]);
+  assert.ok(endedAt.getTime() >= before, "M3.6 rule 18b: later than the error the engine wrote just before");
+});
+
 test("AT16 a run on its limit keeps that ending", async () => {
   const s = storeWith(row({ maxSeconds: 0.05 })); const a = runtime();
   const real = a.cancel;
@@ -257,6 +268,17 @@ test("AT16a a runtime that fails to report after a limit or a cancel ends the ru
     await until(() => a.started === 1);
     await s.cancelProjectRuns("p1", "x");
     assert.deepEqual([(await out).status, a.cancels], ["cancelled", 2]);
+  }
+  // The runtime reports while the stop's cancel is still on its way, and that cancel then fails: cancelled once more too.
+  for (const [what, result] of Object.entries(reports)) {
+    const s = storeWith(row()); const a = broken();
+    a.result = result;
+    let live = true;
+    a.cancel = async () => { a.cancels += 1; if (a.cancels === 1) { a.finish(); await new Promise((r) => setTimeout(r, 60)); throw new Error("launcher-down"); } live = false; };
+    const out = run(s, a);
+    await until(() => a.started === 1);
+    await s.cancelProjectRuns("p1", "x");
+    assert.deepEqual([(await out).status, a.cancels, live], ["cancelled", 2, false], `a cancel in flight, ${what}`);
   }
   // The stream ends just past max seconds, where no cancel had been sent yet.
   {

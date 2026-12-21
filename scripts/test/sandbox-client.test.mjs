@@ -218,7 +218,7 @@ test("AT15b an answer outside the protocol is refused, and no error repeats it",
   const secret = "SECRET-sk-1";
   const status = { ok: true, runId: id(1), state: "running", reason: null };
   for (const bad of ["nope\n", "[]\n", "null\n", line({ ok: "yes" }), line({ ok: false }), line({ ok: false, error: `${secret} x` }), line({ ...status, runId: id(2) }),
-    line({ ...status, state: secret }), line({ ...status, reason: `${secret}!` }), line(status) + "x", Buffer.from([0x7b, 0xff, 0x7d, 0x0a]), `${" ".repeat(70_000)}\n`]) {
+    line({ ...status, state: secret }), line({ ...status, reason: `${secret}!` }), line(status) + "x", Buffer.from([0x7b, 0xff, 0x7d, 0x0a]), " ".repeat(70_000) + line(status)]) {
     const { client } = await fake(t, () => bad);
     await assert.rejects(client.status(id(1)), (e) => code("bad_answer")(e) && !String(e.stack).includes(secret), String(bad).slice(0, 80));
   }
@@ -228,6 +228,7 @@ test("AT15b an answer outside the protocol is refused, and no error repeats it",
   await assert.rejects((await bent({ ok: false, error: "bad_request" })).cancel(id(1)), code("bad_answer"));
   await assert.rejects((await bent({ ok: true })).list(), code("bad_answer"));
   await assert.rejects((await bent({ ok: true, runs: [{ runId: id(1), state: "x" }] })).list(), code("bad_answer"));
+  await assert.rejects((await bent({ ok: true, runs: [{ runId: secret, state: "running" }] })).list(), code("bad_answer"));
 });
 
 test("AT15b a request outside the launcher's schema is never sent; a bad socket path is refused", async (t) => {
