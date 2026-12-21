@@ -21,7 +21,7 @@ const uncertain = (what: string): ProviderError => new ProviderError("github", "
  *
  * Design note "After a ref write, only a refusal on an unmoved main is final" (Codex PR514-r2, PR516-r1 to r3): what a ref
  * write did is read from `main`, whatever its reply, 2xx or not. `main` at the commit: done. On another head: made again
- * there, counted in TRIES. Unmoved: final only when GitHub gave a status or the write was never sent (`definite`). From the
+ * there, counted in TRIES. Unmoved: final only when GitHub refused it (a status that is not transient: a 5xx may have landed) or it was never sent (`definite`). From the
  * first ref write on, any other failure of GitHub is uncertain, whichever call it comes from and whatever its status: a
  * network-kind error, so the next run reads `main` again and finds the files or commits them.
  */
@@ -57,7 +57,7 @@ export async function commitProjectFiles(repo: CoreRepo, texts: Readonly<Record<
       try { await repo.fastForwardMain(commit); } catch (e) { reply = e; }
       const now = await readMain(repo);
       if (now === commit) return { commit, changed: true };
-      const definite = reply !== null && (!(reply instanceof ProviderError) || reply.code === "http" || reply.code === "no-token");
+      const definite = reply !== null && (!(reply instanceof ProviderError) || (reply.code === "http" && !reply.transient) || reply.code === "no-token");
       if (!definite) mayHaveLanded = true;
       if (now === null || now === "empty") throw uncertain("main not found after a write");
       if (now !== head) continue;
