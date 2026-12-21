@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -190,4 +190,18 @@ test("AT15: rule 6 goes by name (route folders commit, a moved or nested lockfil
   git(later.path, "mv", "pnpm-lock.yaml", "kept.txt");
   await assert.rejects(host.commit("int", { agent: "builder-1", message: "moved" }), { code: "forbidden_path" });
   assert.throws(() => createWorktreeHost({ repoDir, root: repoDir, integrationOwner: "" }), { code: "bad_input" });
+});
+
+test("AT18: a copy holding names that are not UTF-8 and links out of it is removed, and nothing outside is touched", async () => {
+  const { host, base, dir } = setup();
+  writeFileSync(join(dir, "outside"), "keep\n");
+  const copy = await host.exportCommit(base);
+  const bytes = (...parts) => Buffer.concat([Buffer.from(`${copy.path}/`), ...parts.map((p) => Buffer.from(p))]);
+  writeFileSync(bytes([0xff]), "x\n");
+  mkdirSync(bytes("d", [0xfe]));
+  writeFileSync(bytes("d", [0xfe], "/f"), "x\n");
+  symlinkSync(join(dir, "outside"), join(copy.path, "out"));
+  await copy.remove();
+  assert.equal(existsSync(copy.path), false);
+  assert.equal(readFileSync(join(dir, "outside"), "utf8"), "keep\n");
 });

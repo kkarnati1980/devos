@@ -346,19 +346,24 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
    * leave directories without write permission, so each is made writable first. A link is removed, never followed.
    */
   const discard = async (dir: string): Promise<boolean> => {
-    const pending = [dir];
+    // Paths stay bytes: a run can create names that are not UTF-8, and a decoded name points at nothing.
+    const pending: Buffer[] = [Buffer.from(dir)];
+    const under = (at: Buffer, name: Buffer): Buffer => Buffer.concat([at, Buffer.from(sep), name]);
     try {
       while (pending.length > 0) {
         const at = pending[pending.length - 1]!;
-        await chmod(at, 0o700);
-        let below: string | null = null;
+        // Best effort: a directory of another user may be removable although its mode cannot be set.
+        await chmod(at, 0o700).catch(() => undefined);
+        let below: Buffer | null = null;
         let removed = 0;
-        for await (const item of await opendir(at)) {
+        // "buffer" makes the names Buffers; the types only know string encodings.
+        for await (const item of await opendir(at, { encoding: "buffer" as BufferEncoding })) {
+          const name = item.name as unknown as Buffer;
           if (item.isDirectory()) {
-            below = join(at, item.name);
+            below = under(at, name);
             break;
           }
-          await unlink(join(at, item.name));
+          await unlink(under(at, name));
           removed++;
         }
         if (below !== null) {
