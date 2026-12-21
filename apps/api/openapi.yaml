@@ -295,7 +295,7 @@ paths:
         "404": { description: "`project-not-found`" }
         "408": { description: "`body-timeout`" }
         "409": { description: "`project-not-in-intake`, `requirements-already-approved`" }
-        "413": { description: "`spec-too-large` and M2.1 size refusals" }
+        "413": { description: "`spec-too-large`, `too-many-requirements`, `requirements-too-long` and M2.1 size refusals" }
         "415": { description: "`body-unsupported-type`" }
         "422": { description: "M2.1 conversion faults (`parse-timeout`, `parse-memory`, `parse-failed`)" }
         "500": { description: "`requirements-store-error`" }

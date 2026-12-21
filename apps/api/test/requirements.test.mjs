@@ -256,3 +256,10 @@ test("AT-CA3a route (CR-a3, DEVOS-199): GET /projects/by-slug/:slug/preflight â€
     await plain.app.close();
   }
 });
+
+test("S5 rule 23: the longest text a version may store is the longest one the standard selection reads", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { MAX_REQUIREMENTS_TEXT } = await import("../dist/requirements-store.js");
+  const selector = /^export const MAX_REQUIREMENTS_TEXT = ([0-9_]+);$/m.exec(readFileSync(new URL("../../../packages/selector/src/prompts.ts", import.meta.url), "utf8"));
+  assert.equal(MAX_REQUIREMENTS_TEXT, Number(selector[1].replaceAll("_", "")));
+});

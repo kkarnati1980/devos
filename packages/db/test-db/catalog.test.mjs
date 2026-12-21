@@ -86,6 +86,8 @@ const TRIGGERS = [
   "capability_envelope_no_delete", "capability_envelope_no_truncate",
   // M3.3-c1 (docs/modules/M3.3.md)
   "test_evidence_tester_immutable", "test_evidence_tester_no_delete", "test_evidence_no_truncate", "test_output_immutable",
+  "test_evidence_tester_immutable", "test_evidence_tester_no_delete", "test_evidence_no_truncate",
+  "requirements_doc_content_fixed",
 ];
 
 test("AT4 every contract table exists, and no others", async () => {
