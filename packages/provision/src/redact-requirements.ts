@@ -90,6 +90,8 @@ const PASS = "(?<!(?<!\\p{L})(?:by|com|tres|sur))pass[0-9_]{0,8}";
  * only where a rule below says so.
  */
 const SHORT = `(?:${PASS}|(?:key|pw)[0-9_]{0,8}(?!\\p{L}))`;
+/** What may stand between such a name and its separator: a joined suffix (`_PROD`, `-v2`, `.staging`) and one bracket (` (prod)`). Never a plain word, so prose keeps its text. */
+const SUFFIX = "(?:[_.\\-‐-―−][\\p{L}\\p{N}_.\\-‐-―−]{0,40})?(?:[^\\S\\n]{0,2}[(\\[][^\\n()\\[\\]]{0,40}[)\\]])?";
 /** What ends a name and begins its value: `:`, `=`, a full-width colon, `->`, `→`, `=` and `:` as a URL writes them, or the edge of a table cell (empty cells are passed over). */
 const SEPARATOR = "(?:[:=：→]|->|%3D|%3A|\\|(?:[^\\S\\n]*\\|)*)";
 /** Up to 40 characters of the same line that are no separator: `**Password**`, `DB_PASSWORD_2`, `The admin password (staging)`, `API key for <prod>`. */
@@ -111,7 +113,7 @@ const VALUE_STARTS: readonly RegExp[] = [
   // characters counts, and may be on a later line (`API_KEY:`).
   new RegExp(`${KEYWORD}${BRIDGE}\\s*${SEPARATOR}\\s*(?=\\S)`, "giu"),
   // `pass`, `key`, `pw`, `Basic` and `Bearer` are common words, so they count only right before the separator.
-  new RegExp(`(?:${SHORT}|basic|bearer)${MARKS}\\s*${SEPARATOR}\\s*(?=\\S)`, "giu"),
+  new RegExp(`(?:${SHORT}${SUFFIX}|basic|bearer)${MARKS}\\s*${SEPARATOR}\\s*(?=\\S)`, "giu"),
   // Credentials named in prose, with no separator: an HTTP `Basic` or `Bearer` scheme, `password`, `passwd`, `passphrase`,
   // `secret (access) key` and an `Authorization header`. Everything from the next token on counts, since a filler word can
   // stand before the secret (`The admin password is …`). On the same line only: `Reset password` at a line end takes nothing.
