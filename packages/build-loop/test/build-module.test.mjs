@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -142,4 +142,24 @@ test("AT24: a cancel or the time limit ends the run without a handoff, after the
   assert.deepEqual(await createModuleBuilder({ host, runBuilder: writes("z.txt"), runTest: cancels })(run(base, { signal: testing.signal })), { kind: "cancelled" });
   assert.notEqual(git(repoDir, "rev-parse", "build/m1"), base);
   await assert.rejects(createModuleBuilder({ host, runBuilder: slow, runTest: passes })(run(base, { testCommand: [] })), { code: "bad_input" });
+});
+
+test("AT22: a copy the test left read-only is still removed, and cleanup sweeps a left-over copy", async () => {
+  const { host, base, repoDir } = setup();
+  let copy;
+  const locks = async ({ checkout }) => {
+    copy = checkout;
+    mkdirSync(join(checkout, "cache", "inner"), { recursive: true });
+    writeFileSync(join(checkout, "cache", "inner", "f"), "x\n");
+    chmodSync(join(checkout, "cache", "inner"), 0o500);
+    chmodSync(join(checkout, "cache"), 0o500);
+    return { exitCode: 0, output: "" };
+  };
+  assert.equal((await createModuleBuilder({ host, runBuilder: writes("new.txt"), runTest: locks })(run(base))).kind, "built");
+  assert.equal(existsSync(copy), false);
+
+  const orphan = await host.exportCommit(base);
+  const later = createWorktreeHost({ repoDir, root: join(orphan.path, "..", "..", "..") });
+  await later.cleanup();
+  assert.equal(existsSync(orphan.path), false, "a later process removes what an earlier one left");
 });

@@ -294,8 +294,40 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       registry = retire(registry, worktree, epoch);
       removed.push(worktree);
     }
+    const left = await sweepExports();
     const { remove, keep } = cleanupPlan(registry);
-    return Object.freeze({ removed: Object.freeze(removed), kept: Object.freeze([...remove, ...keep].sort()) });
+    return Object.freeze({ removed: Object.freeze(removed), kept: Object.freeze([...remove, ...keep, ...left].sort()) });
+  };
+
+  // Exports in use by this process; every other directory under snapshots/ is a left-over (rule 25).
+  const exporting = new Set<string>();
+
+  // A run can leave directories without write permission. Only real directories are walked, never a link.
+  const makeWritable = async (dir: string): Promise<void> => {
+    await chmod(dir, 0o700);
+    for (const item of await readdir(dir, { withFileTypes: true })) {
+      if (item.isDirectory()) await makeWritable(join(dir, item.name));
+    }
+  };
+
+  /** True when the directory is gone. */
+  const discard = async (dir: string): Promise<boolean> => {
+    const gone = () => rm(dir, { recursive: true, force: true }).then(() => true, () => false);
+    if (await gone()) return true;
+    await makeWritable(dir).catch(() => undefined);
+    return gone();
+  };
+
+  /** Removes what a crash or a refused removal left; returns what still cannot be removed. */
+  const sweepExports = async (): Promise<string[]> => {
+    const base = await checkoutPath("snapshots");
+    if (!(await exists(base))) return [];
+    const left: string[] = [];
+    for (const name of await readdir(base)) {
+      const dir = join(base, name);
+      if (name.startsWith("c-") && !exporting.has(dir) && !(await discard(dir))) left.push(`snapshots/${name}`);
+    }
+    return left;
   };
 
   const exportCommit = async (headSha: string): Promise<{ path: string; remove: () => Promise<void> }> => {
@@ -304,8 +336,12 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     const base = await checkoutPath("snapshots");
     await mkdir(base, { recursive: true });
     const scratch = await mkdtemp(join(base, "c-"));
-    // Best effort: a run under another user can leave files the host may not delete.
-    const remove = () => rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+    exporting.add(scratch);
+    // Files of another user may not be removable: `cleanup` tries again and reports them.
+    const remove = async () => {
+      await discard(scratch);
+      exporting.delete(scratch);
+    };
     const path = join(scratch, "tree");
     try {
       await chmod(scratch, 0o755);
