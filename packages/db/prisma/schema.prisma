@@ -426,6 +426,8 @@ model RequirementsDoc {
   preflight       Json?
   /// DEVOS-204: newest KK comment time on the approved intake card already read for re-answers.
   answersSyncedAt DateTime?             @map("answers_synced_at") @db.Timestamptz(6)
+  /// S5-c2-c2: the exact text KK approves; fixed once written (trigger). Null for a version drafted before it was stored.
+  content         String?
   createdAt       DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt       DateTime              @updatedAt @map("updated_at") @db.Timestamptz(6)
 
