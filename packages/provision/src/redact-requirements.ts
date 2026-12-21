@@ -168,14 +168,14 @@ export function redactRequirements(text: string): { text: string; lines: number[
   let next = 0; // the first value start not yet passed
   /**
    * What the line has shown once token `j`, from read index `from` on, is passed. Every value start on the line asks for its
-   * own value: after a later one (`Token: run deploy --token \\`), only what follows it counts.
+   * own value: after a later one (`Token: run deploy --token \\`), only what follows it counts, but never after an `opener`.
    */
   const pass = (j: number, from: number, before: Seen): Seen => {
     const { read } = reads[j] as { read: string };
     const end = (starts[j] as number) + read.length;
     let last = -1;
     while (next < valueStarts.length && (valueStarts[next] as number) < end) last = valueStarts[next++] as number;
-    return last === -1 ? see(read, before, false) : see(read.slice(Math.max(from, last - (starts[j] as number))), "none", true);
+    return last === -1 || before === "opener" ? see(read, before, false) : see(read.slice(Math.max(from, last - (starts[j] as number))), "none", true);
   };
   for (const v of valueStarts) {
     const k = tokenAt(v);
