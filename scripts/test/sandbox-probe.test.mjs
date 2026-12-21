@@ -4,12 +4,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
-import { clearProbeRun, judgeProbe, PROBE_PROGRAM, runProbe, sandboxPlan } from "../../packages/sandbox/dist/index.js";
+import { clearProbeRun, judgeProbe, PROBE_PROGRAM, probeOnce, runProbe, sandboxPlan } from "../../packages/sandbox/dist/index.js";
 
 const ROOT = path.resolve(import.meta.dirname, "../..");
 const RUN = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0";
@@ -200,6 +200,46 @@ test("AT11c: what cannot be shown fails, and a stopped or killed probe leaves no
   assert.equal(left.calls.length, before);
 });
 
+test("AT11c: a probe's directory stays until its run is proved gone, and the next probe clears a killed one first", async () => {
+  const root = temp();
+  const add = (d, id) => { for (const n of ["", "-run", "-egress"]) d.objects.add(`devos-sb-${id}${n}`); d.copies.add(id); };
+  const good = async () => ({ failures: [], summary: "s" });
+  try {
+    // A killed probe left its directory, objects and key copy. Another name in the root is never touched.
+    mkdirSync(`${root}/${RUN}/work`, { recursive: true }); mkdirSync(`${root}/other`);
+    const d = daemon(); add(d, RUN);
+    let seen;
+    const r = await probeOnce({ ...d.deps, root }, async (id, dir) => {
+      seen = id;
+      assert.deepEqual([d.objects.size, d.copies.size], [0, 0], "cleared before the new run");
+      assert.deepEqual(readdirSync(root).sort(), [id, "other"].sort());
+      assert.equal(dir, `${root}/${id}`);
+      add(d, id);
+      return good();
+    });
+    assert.ok(seen !== undefined && seen !== RUN);
+    assert.deepEqual(r, { failures: [], summary: "s" });
+    assert.deepEqual([d.objects.size, d.copies.size, readdirSync(root)], [0, 0, ["other"]]);
+    // What cannot be proved gone fails and keeps its directory, for the next probe.
+    const stuck = daemon({ docker: (a) => (a[0] === "rm" ? { code: 1, stdout: "", timeout: false } : undefined) });
+    let kept;
+    const s = await probeOnce({ ...stuck.deps, root }, async (id) => { kept = id; add(stuck, id); return good(); });
+    assert.match(s.failures.join(), /could not be proved gone/);
+    assert.deepEqual(readdirSync(root).sort(), [kept, "other"].sort());
+    const again = await probeOnce({ ...stuck.deps, root }, good);
+    assert.match(again.failures.join(), /earlier probe's run could not be cleared/);
+    assert.ok(readdirSync(root).includes(kept));
+    // A run that throws is a failure and is cleared; a stopped probe starts no run.
+    const t = daemon();
+    assert.match((await probeOnce({ ...t.deps, root }, async (id) => { add(t, id); throw new Error("x"); })).failures.join(), /could not run/);
+    assert.deepEqual([t.objects.size, t.copies.size], [0, 0]);
+    let ran = false;
+    const c = await probeOnce({ ...daemon().deps, root }, async () => { ran = true; return good(); }, AbortSignal.abort());
+    assert.ok(!ran && c.failures.length === 1);
+    assert.deepEqual(readdirSync(root), ["other"]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("AT11d: the server check passes only on a pass of the probe, and skips only while there is nothing to probe", async () => {
   const dir = temp();
   const bin = `${dir}/bin`, cur = `${dir}/devos/sandbox/current`, state = `${dir}/devos/agent/sandboxd.state`;
@@ -208,7 +248,7 @@ test("AT11d: the server check passes only on a pass of the probe, and skips only
   try {
     for (const d of [bin, `${cur}/app/dist`, path.dirname(state)]) mkdirSync(d, { recursive: true });
     stub(`${bin}/docker`, "exit 0"); stub(`${bin}/getfacl`, "exit 0"); stub(`${bin}/setfacl`, "exit 0");
-    stub(`${bin}/systemctl`, 'case "$1" in is-active) echo "${ACTIVE:-active}" ;; show) echo "${SINCE:-1000000}" ;; esac');
+    stub(`${bin}/systemctl`, 'case "$1" in is-active) echo "${ACTIVE:-active}" ;; show) case "$3" in NRestarts) echo "${RESTARTS-0}" ;; *) echo "${SINCE:-1000000}" ;; esac ;; esac');
     writeFileSync(`${dir}/up`, "2000.55 1.00\n");
     await new Promise((r) => { srv.listen(`${dir}/s.sock`, r); });
     const check = (env = {}) => {
@@ -218,7 +258,7 @@ test("AT11d: the server check passes only on a pass of the probe, and skips only
     is(check(), 3, /not installed/);
     writeFileSync(state, "1 abc running\n"); is(check(), 3, /install is running/);
     writeFileSync(state, "1 abc fail (getfacl-missing)\n"); is(check(), 1, /last install failed \(getfacl-missing\)/);
-    writeFileSync(state, "1 abc ok\n");
+    writeFileSync(state, "1 abc ok\n"); is(check(), 1, /installed build is missing/);
     stub(`${cur}/node`, 'echo "ok: AT11 passed"; test "$1" = "$(dirname "$0")/app/dist/probe-main.js"');
     is(check(), 3, /has no probe yet/);
     writeFileSync(`${cur}/app/dist/probe-main.js`, "");
@@ -226,6 +266,9 @@ test("AT11d: the server check passes only on a pass of the probe, and skips only
     rmSync(state); is(check(), 0, /ok: AT11 passed/);
     is(check({ ACTIVE: "activating" }), 1, /not running/);
     is(check({ SANDBOX_SOCK: `${dir}/none`, SINCE: "201000000" }), 3, /is starting/);
+    // A launcher that crashes and is started again has a young start each time; it is down, not starting.
+    for (const RESTARTS of ["1", "900", ""]) is(check({ SANDBOX_SOCK: `${dir}/none`, SINCE: "1999000000", RESTARTS }), 1, /keeps stopping/);
+    is(check({ RESTARTS: "3" }), 0, /ok: AT11 passed/);
     is(check({ SANDBOX_SOCK: `${dir}/none`, SINCE: "199000000" }), 1, /without a socket/);
     is(check({ SANDBOX_SOCK: `${dir}/none`, SINCE: "0" }), 1, /without a socket/);
     const other = spawn("flock", [`${dir}/devos/sandbox-probe.lock`, "sh", "-c", "echo held; read x"], { stdio: ["pipe", "pipe", "inherit"] });

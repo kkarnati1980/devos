@@ -1,7 +1,8 @@
 // M3.1-c4 (docs/modules/M3.1.md, AT11, section "c4, the live probe"): one real sandbox run whose program tries to get out and
 // to find the model key. It uses the launcher's own `Launcher`, plan, images, key copy and cleanup; only the role image's
 // entry point is replaced, because a role's own program is not a probe (and is a placeholder until M3.2).
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, readdirSync, rmSync } from "node:fs";
 import { isIP } from "node:net";
 import { Launcher, type Answer, type DockerRun, type RunKeys } from "./launcher.js";
 import { plainCopy, sandboxPlan } from "./plan.js";
@@ -223,4 +224,32 @@ export async function runProbe(d: ProbeDeps, stop?: AbortSignal): Promise<ProbeR
   // The launcher holds a run whose step failed even when its removals worked, so this is not the line above.
   else if (at.state !== "ended") failures.push("the launcher could not confirm the cleanup of the probe's run");
   return { failures, summary: `${expected.bridge} bridge and ${expected.host} host connections tried, as ${role}` };
+}
+
+/**
+ * One probe with its directory under `root`, named by the run id. The directory stays while anything of the run may be left, so
+ * a name found here is a probe that was killed: its run is cleared before a new one starts. `run` gets the id and the directory.
+ */
+export async function probeOnce(d: Pick<ProbeDeps, "docker" | "keys"> & { root: string }, run: (runId: string, dir: string) => Promise<ProbeResult>, stop?: AbortSignal): Promise<ProbeResult> {
+  const failures: string[] = [];
+  const clear = async (id: string, why: string): Promise<void> => {
+    if (await clearProbeRun(d, id)) rmSync(`${d.root}/${id}`, { recursive: true, force: true });
+    else failures.push(why);
+  };
+  mkdirSync(d.root, { recursive: true, mode: 0o700 });
+  for (const old of readdirSync(d.root).filter((n) => UUID.test(n))) await clear(old, "an earlier probe's run could not be cleared");
+  // A signal before the run starts ends the probe here, so no run is started that a kill would leave behind.
+  if (stop?.aborted === true) return { failures: [...failures, "the probe was stopped before its run"], summary: "" };
+  const runId = randomUUID();
+  let summary = "";
+  mkdirSync(`${d.root}/${runId}`, { mode: 0o700 });
+  try {
+    const r = await run(runId, `${d.root}/${runId}`);
+    summary = r.summary;
+    failures.push(...r.failures);
+  } catch {
+    failures.push("the probe could not run");
+  }
+  await clear(runId, "the probe's run could not be proved gone");
+  return { failures, summary };
 }
