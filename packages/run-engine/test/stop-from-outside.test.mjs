@@ -162,6 +162,21 @@ test("AT16a no ending is recorded over a runtime that may run: a failed last can
   a.result = async () => null;
   assert.equal((await run(s, a, policy(), { stopPollMs: 20 })).status, "cancelled");
   assert.ok(a.cancels >= 1, "cancelled once it had started");
+  // The same early cancel, then a start that never answers or whose answer is lost: the first cancel of the runtime that is up fails once.
+  for (const how of ["never answers", "rejects"]) {
+    const s = storeWith(row()); const a = runtime(); let live = false; const sent = [];
+    a.start = async () => {
+      await s.cancelProjectRuns("p1", "x"); await until(() => sent.length >= 1);
+      a.started += 1; live = true;
+      if (how === "rejects") throw new Error("answer-lost");
+      await new Promise(() => {});
+    };
+    a.cancel = async () => { sent.push(live); if (sent.filter(Boolean).length === 1 && live) throw new Error("launcher-down"); live = false; };
+    a.result = async () => null;
+    // One early cancel by the watch, and the next tick only after the start's limit, so the failure path sends the second.
+    assert.equal((await run(s, a, policy(), { stopPollMs: 100, startTimeoutMs: 180, resultTimeoutMs: 40 })).status, "cancelled", how);
+    assert.equal(live, false, `${how}: the runtime is stopped`);
+  }
 });
 
 test("AT16 a run stopped before it starts never starts: no reservation, no runtime", async () => {
