@@ -2,7 +2,7 @@
 // projects made by S3's `apply`.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createHash, generateKeyPairSync } from "node:crypto";
@@ -175,7 +175,8 @@ test("writing has a deadline of its own", async () => {
 
 test("a file that checkout would rewrite fails both scans: the bytes that were read are not the ones that are built", async () => {
   for (const rule of ["*.mjs working-tree-encoding=UTF-16LE", "\v#x.mjs working-tree-encoding=UTF-16LE", "*.mjs ident", "[attr]m ident", "*.bin filter=lfs"]) {
-    const p = project({ steps: [(s) => s.put("src/.gitattributes", `${rule}\n`)] });
+    // The client's time is moved, so git always reads it again under the new rule, however fast the two commits follow.
+    const p = project({ steps: [(s) => { s.put("src/.gitattributes", `${rule}\n`); utimesSync(join(s.dir, "src/safe-fetch.mjs"), 1, 1); }] });
     const rewritten = ["rewritten_on_checkout", "src/.gitattributes"];
     assert.deepEqual((await secrets(p)).findings.map((f) => [f.rule, f.file]), [rewritten], rule);
     // This one also made git store other bytes for the template's client, which is a finding of its own.
