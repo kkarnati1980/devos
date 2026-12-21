@@ -170,7 +170,7 @@ test("AT16 in Postgres a finish on a cancelled row writes the turns and a new en
   const writes = [];
   const run = { updateMany: async () => ({ count: 0 }), update: async (a) => { writes.push(a); } };
   const before = Date.now();
-  await new PrismaRunStore({ $transaction: (f) => f({ run }) }).finishRun("r1", "succeeded", 3, "x");
+  await new PrismaRunStore({ $transaction: (f) => f({ $queryRaw: async () => [], run }) }).finishRun("r1", "succeeded", 3, "x");
   assert.equal(writes.length, 1);
   const { endedAt, ...rest } = writes[0].data;
   assert.deepEqual([writes[0].where, rest], [{ id: "r1" }, { turns: 3 }]);
