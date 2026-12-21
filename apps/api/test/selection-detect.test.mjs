@@ -36,7 +36,7 @@ async function setup(selection = none()) {
   s.read = async () => selector.parseSelection(await s.files.fileAt(s.files.repo("acme"), s.main()));
   s.d = new SelectionDetector({
     files: s.files, mod: provision, selector, signals, store: s.store, names, log: (e) => s.logs.push(e.msg),
-    rows: { source: async () => (s.live ? { last: commit } : null), isArchived: async () => false, moved: async (id, c) => { s.moved.push([id, c]); } },
+    rows: { source: async () => (s.live ? { last: commit } : null), isArchived: async () => false, moved: async (id, c) => { if (s.noJournal) throw new Error("down"); s.moved.push([id, c]); } },
     policy: { decide: async () => ({ enforcedOutcome: s.outcome }) },
     notify: async (n) => { if (s.fail-- > 0) throw new Error("down"); const v = parseNotice(n); assert.equal(typeof v, "object", String(v)); s.notices.push(v); },
   });
@@ -101,6 +101,16 @@ test("AT-c26: a commit whose reply was lost is told at the next try, and becomes
   assert.deepEqual(s.moved, [[P.id, s.main()]]);
   await s.d.checked(P, UPLOAD);
   assert.equal(s.notices.length, 1);
+});
+
+test("AT-c26: a journal write that failed is made up for at the next check of that head, and KK is told once", async () => {
+  const s = await setup();
+  s.noJournal = true;
+  assert.ok((await s.d.checked(P, UPLOAD)).includes("SM-17"));
+  assert.deepEqual([s.moved, s.logs.includes("selection-journal-failed"), s.notices.length], [[], true, 1]);
+  s.noJournal = false;
+  assert.deepEqual(await s.d.checked(P, UPLOAD), []);
+  assert.deepEqual([s.moved, s.notices.length], [[[P.id, s.main()]], 1]);
 });
 
 test("AT-c26: a selection that changed while this one was being committed is not overwritten", async () => {

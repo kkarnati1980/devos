@@ -59,7 +59,7 @@ export interface SelectionRows {
   /** The project's approved text as stored (rule 23: it can hold a secret, so only its redacted copy is used), its commit and what its earlier selection runs cost; null when it is in no stage of `SELECTION_STAGES`, or is paused or archived. */
   source(projectId: string): Promise<SelectionSource | null>;
   isArchived(projectId: string): Promise<boolean>;
-  /** The commit of the last finished selection is now this one (the PR hook's); a row that waits for a new choice stays as it is. */
+  /** The commit that holds the selection in force is now this one (the PR hook's). Only the commit: a request that is open stays open, and a failed one failed. */
   moved(projectId: string, commit: string): Promise<void>;
 }
 
@@ -122,7 +122,7 @@ export class PrismaSelectionRows implements SelectionRows {
   }
 
   async moved(projectId: string, commit: string): Promise<void> {
-    await this.tx(async (tx) => tx.provisionStep.updateMany({ where: { projectId, key: SELECTION_STEP.key, status: "done" }, data: { externalId: commit } }));
+    await this.tx(async (tx) => tx.provisionStep.updateMany({ where: { projectId, key: SELECTION_STEP.key, externalId: { not: null } }, data: { externalId: commit } }));
   }
 }
 
@@ -240,7 +240,8 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
       // and none can come back in a reason, and the file records the hash of the repo's own `docs/requirements.md`.
       const { text: requirements, lines: redacted } = mod.redactRequirements(s.requirements);
       // KK's own words go into the same file: the route refuses what plainly is a secret, and this leaves out the rest.
-      const kk = s.kk.map((i) => ({ ...i, reason: mod.redactRequirements(i.reason).text }));
+      // One line first, as the loop makes it: a value on the next line would otherwise be joined to its keyword only after this.
+      const kk = s.kk.map((i) => ({ ...i, reason: mod.redactRequirements(selector.oneLine(i.reason)).text }));
       const cap = (s.capMicro ?? selector.DEFAULT_CAP) - s.spentMicro;
       if (cap <= 0) return { status: "no_selection", reason: "budget", redacted };
       // Asked before anything is paid: Claude's answer would be lost if the rest cannot follow.

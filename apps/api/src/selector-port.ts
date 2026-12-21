@@ -26,7 +26,7 @@ export interface SelectionInput {
   previous: any; mode: "intake" | "override"; kk: readonly KkInstruction[]; cap: number; costs: CallCosts;
 }
 /** The parts of the package the job's wiring loads at run time. */
-export interface SelectorModule { DEFAULT_CAP: number; parseSelection(text: string): unknown; select(input: SelectionInput, ask: AskModel, review: ReviewReader): Promise<SelectionOutcome> }
+export interface SelectorModule { DEFAULT_CAP: number; parseSelection(text: string): unknown; oneLine(text: string): string; select(input: SelectionInput, ask: AskModel, review: ReviewReader): Promise<SelectionOutcome> }
 /** M3.4's readers, which the driver takes from its caller (rule 20). */
 export interface ReviewReader {
   readJsonText(text: string, bounds: { length: number; depth: number; containers: number; separators: number }): unknown;

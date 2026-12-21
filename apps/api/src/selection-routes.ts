@@ -42,7 +42,7 @@ export function parseOverride(body: unknown, modules: { has(id: string): boolean
   for (const raw of b.instructions as unknown[]) {
     const i = record(raw, ["module", "do", "level", "reason"]);
     if (!i || typeof i.module !== "string" || !modules.has(i.module) || out.has(i.module)) return "invalid:module";
-    if (typeof i.reason !== "string" || i.reason.length > REASON_MAX || !/[\p{L}\p{N}]/u.test(i.reason) || /[\0\p{Cs}]/u.test(i.reason)) return "invalid:reason";
+    if (typeof i.reason !== "string" || i.reason.length > REASON_MAX || !/[\p{L}\p{N}]/u.test(i.reason.replace(/\p{Default_Ignorable_Code_Point}/gu, "")) || /[\0\p{Cs}]/u.test(i.reason)) return "invalid:reason";
     // Postgres stores neither a NUL nor half a character (above). It is committed to the project's repo.
     if (looksSecret(i.reason)) return "reason-contains-secret";
     if (i.do === "add" && (i.level === "lite" || i.level === "full")) out.set(i.module, { module: i.module, do: "add", level: i.level, reason: i.reason });

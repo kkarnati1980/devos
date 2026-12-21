@@ -446,7 +446,7 @@ paths:
                       do: { type: string, enum: [add, drop] }
                       level: { type: string, enum: [lite, full], description: "With `add` only, and required there" }
                       reason: { type: string, minLength: 1, maxLength: 500 }
-                capUsd: { type: number, minimum: 0.5, maximum: 5, description: "The project's whole cap for choosing build rules, earlier runs included" }
+                capUsd: { type: [number, "null"], minimum: 0.5, maximum: 5, description: "The project's whole cap for choosing build rules, earlier runs included" }
       responses:
         "202": { description: "`{ queued: true }`" }
         "400": { $ref: "#/components/responses/BadRequest" }

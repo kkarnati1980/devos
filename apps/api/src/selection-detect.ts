@@ -46,11 +46,12 @@ export class SelectionDetector {
       const r = files.repo(p.slug);
       if (added.length === 0) {
         // A commit for this very head that landed while its reply was lost, or before a restart: the file says so, and KK was not told.
-        const landed = this.told.has(head) ? [] : (before.selection.autoAdded as SignalHit[]).filter((h) => h.sha === change.sha);
+        // Journalled at each check of that head, so a journal write that failed is made up for; told once.
+        const landed = (before.selection.autoAdded as SignalHit[]).filter((h) => h.sha === change.sha);
         // Never a `main` whose file nobody can read: the journal must keep the commit that replaces it.
         const main = landed.length > 0 && before.text === selector.renderSelection(before.selection) ? await r.mainHead() : null;
         if (main !== null) await moved(main);
-        return { hits, added, news: landed };
+        return { hits, added, news: this.told.has(head) ? [] : landed };
       }
       const decision = await notArchived(rows, p.id, policyAuthorizer(this.d.policy, p.id))("provision.github.project_files", `project:${p.id}`);
       if (decision !== "allow") throw new Error("selection-commit-refused");

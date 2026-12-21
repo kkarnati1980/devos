@@ -146,12 +146,20 @@ test("AT-c25: the panel's state: nothing before the first run has ended, then it
   assert.deepEqual(await overrides.state(p.slug), { projectId: p.id, paused: true, status: "failed", code: "selection_refused", inForce: true, kept: ["SM-13"], capUsd: 1.25, spentUsd: 0.47 });
 });
 
-test("AT-c26: the PR hook's commit becomes the last one of a finished selection, and never ends a request that is open", async () => {
+test("AT-c26: the PR hook's commit becomes the one that holds the selection in force, and never ends a request that is open", async () => {
   const p = await project();
   await step(p, { status: "done", externalId: HEAD });
   await rows.moved(p.id, "d".repeat(40));
   assert.equal((await rows.source(p.id)).last, "d".repeat(40));
   await overrides.request(p.id, { instructions: [ADD], capUsd: null });
   await rows.moved(p.id, "e".repeat(40));
-  assert.deepEqual([await isDue(p), (await rows.source(p.id)).last], [true, "d".repeat(40)]);
+  assert.deepEqual([await isDue(p), (await rows.source(p.id)).last], [true, "e".repeat(40)]);
+  const q = await project();
+  await step(q, { status: "failed", externalId: HEAD, lastError: "selection_budget" });
+  await rows.moved(q.id, "f".repeat(40));
+  assert.deepEqual([await isDue(q), (await rows.source(q.id)).last], [false, "f".repeat(40)], "a failed request leaves the earlier selection in force, and the hook's commit is the one that holds it");
+  const never = await project();
+  await step(never, { status: "failed", externalId: null, lastError: "selection_refused" });
+  await rows.moved(never.id, "f".repeat(40));
+  assert.equal((await rows.source(never.id)).last, null);
 });

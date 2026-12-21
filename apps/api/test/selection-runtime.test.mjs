@@ -217,15 +217,20 @@ test("AT-c22: a secret in KK's own reason that the route's check does not know r
   const token = "gh" + "p_" + "Ab1".repeat(12), pass = "hunter2" + "pass9";
   const s = await setup({ requirements: REQUIREMENTS.replace("sees its title", `sees its title with ${token}`) });
   await s.job.tick();
-  const reason = `The admin pass${"word"} is ${pass}`;
-  assert.equal(typeof parseOverride({ instructions: [{ ...ADD, reason }] }, new Set([ADD.module])), "object", "the route takes it");
-  await ask(s, [{ ...ADD, reason }], null);
-  assert.equal(await s.job.tick(), 1, s.logs.join());
-  const blobs = [...s.git().blobs.values()].map(String);
-  for (const v of [token, pass]) for (const text of [...s.prompts, ...blobs, JSON.stringify(s.notices)]) assert.ok(!text.includes(v) && !text.replaceAll("\\", "").includes(v));
-  assert.equal(s.prompts.length, 4);
-  const row = selector.parseSelection(s.text(FILE)).selected.find((r) => r.module === ADD.module);
-  assert.deepEqual([row.by, row.reason], ["kk", `The admin pass${"word"} ${provision.REDACTED_MARK}`]);
+  // On one line, and with the value on the next one, which the file joins to it.
+  let asked = 2;
+  for (const gap of [" ", "\n", "\u2028"]) {
+    const reason = `The admin pass${"word"} is${gap}${pass}`;
+    assert.equal(typeof parseOverride({ instructions: [{ ...ADD, reason }] }, new Set([ADD.module])), "object", "the route takes it");
+    await ask(s, [{ ...ADD, reason }], null);
+    assert.equal(await s.job.tick(), 1, s.logs.join());
+    const blobs = [...s.git().blobs.values()].map(String);
+    for (const v of [token, pass]) for (const text of [...s.prompts, ...blobs, JSON.stringify(s.notices)]) assert.ok(!text.includes(v) && !text.replaceAll("\\", "").includes(v));
+    asked += 2;
+    assert.equal(s.prompts.length, asked);
+    const row = selector.parseSelection(s.text(FILE)).selected.find((r) => r.module === ADD.module);
+    assert.deepEqual([row.by, row.reason], ["kk", `The admin pass${"word"} ${provision.REDACTED_MARK}`]);
+  }
 });
 
 test("AT-c22: a file that nobody can read any more is replaced from the last one DevOS made; one that changed during the run is read again", async () => {
