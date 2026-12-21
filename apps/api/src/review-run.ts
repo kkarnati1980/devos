@@ -178,7 +178,7 @@ export const RESUMED = "review-resumed";
 const NOT_CALLED_REASON = "review-not_called";
 /** A repeat delivery that could not read the run: nothing written, nothing called, left for a later delivery. */
 const UNREADABLE = "review-run_unreadable";
-const INTERRUPTED = "review-interrupted";
+export const INTERRUPTED = "review-interrupted";
 /**
  * A delivery that writes an outcome or progress event holds the run until it writes the next one. A repeat delivery
  * resumes from an event only once it is older than this lease, so it never races a live delivery's write (two
@@ -247,7 +247,7 @@ function sameJson(a: unknown, b: unknown): boolean {
  * own store only when the stored verdict is the very verdict paid for (Codex PR403-r1 (3), PR403-r2 (1): an earlier
  * store that committed but lost its reply, or whose event failed, is recognised; another run's different verdict is not).
  */
-async function storeVerdict(deps: ReviewRunDeps, u: Unstored): Promise<boolean | null> {
+export async function storeVerdict(deps: ReviewRunDeps, u: Unstored): Promise<boolean | null> {
   let code: unknown;
   try { await deps.record(rowCopy(u)); return true; } catch (e) {
     try { code = (e as { code?: unknown } | null)?.code; } catch { code = undefined; }
