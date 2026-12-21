@@ -14,6 +14,10 @@
     "./host": {
       "types": "./dist/host.d.ts",
       "default": "./dist/host.js"
+    },
+    "./edit-check": {
+      "types": "./dist/edit-check.d.ts",
+      "default": "./dist/edit-check.js"
     }
   },
   "scripts": {
