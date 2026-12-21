@@ -6,7 +6,7 @@ import type { Remote } from "./commit.js";
 
 /** `config.json`. It names where the secrets are and never holds one. */
 export interface ReviewConfig {
-  /** The socket the API's worker is given (its directory, owner and group are the unit's). */
+  /** The service's socket. The API's container mounts its directory; the directory's parent is the unit's, root's only. */
   socket: string;
   /** Where commits are checked out; the model's user must be able to reach it, so it is not under /root. */
   root: string;

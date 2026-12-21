@@ -498,6 +498,8 @@ for (const [name, patch] of [
 
 // v1.9.0 (DEVOS-269): the Linear mirror settings for the G2 run, sent with the provisioning variables.
 const MIRROR_KEYS = ["DEVOS_LINEAR_SYNC", "DEVOS_LINEAR_SYNC_PROJECTS"];
+/** Every fixed setting the agent sends beside the owner and the server uuid, in order (v1.12.0 added the last). */
+const SETTING_KEYS = [...MIRROR_KEYS, "DEVOS_REVIEW_SOCKET"];
 
 // M2.4-d4b (DEVOS-21): the GIT_SHA upsert also sets the provisioning sweep's owner and Coolify server uuid, runtime.
 const provEnv = (k) => M.envs.filter((e) => e.key === k);
@@ -553,6 +555,38 @@ for (const [name, mutate] of [
     assert.match(r.out, /provisioning variables did not read back/);
   });
 }
+
+// v1.12.0 (DEVOS-20, M3.4-c3-c-2b): the switch for paid model calls follows the review service's own proof.
+for (const [name, host, want] of [
+  ["no review service on the host", () => {}, "off"],
+  ["a build that was installed and never proved", (r) => { fs.mkdirSync(path.join(r, "builds/b1"), { recursive: true }); fs.writeFileSync(path.join(r, "builds/b1/config.json"), "{}"); fs.symlinkSync("builds/b1", path.join(r, "current")); }, "off"],
+  ["a proved link whose build is gone", (r) => { fs.mkdirSync(r); fs.symlinkSync("builds/b1", path.join(r, "proved")); }, "off"],
+  ["a proved directory that is no link", (r) => { fs.mkdirSync(path.join(r, "proved"), { recursive: true }); fs.writeFileSync(path.join(r, "proved/config.json"), "{}"); }, "off"],
+  ["a proved build", (r) => { fs.mkdirSync(path.join(r, "builds/b1"), { recursive: true }); fs.writeFileSync(path.join(r, "builds/b1/config.json"), "{}"); fs.symlinkSync("builds/b1", path.join(r, "proved")); }, "/run/devos-review/review.sock"],
+]) {
+  test(`v1.12.0 (DEVOS-20): ${name} sends DEVOS_REVIEW_SOCKET=${want}, runtime, in place of what is stored`, async () => {
+    resetMock(); freshState({ deploy: true });
+    const review = path.join(D(), "review");
+    host(review);
+    M.envs.push({ key: "DEVOS_REVIEW_SOCKET", value: want === "off" ? "/run/devos-review/review.sock" : "off", is_preview: false, is_buildtime: false, is_runtime: true });
+    const sha = commit({ ...baseFiles(), [`x112-${name.length}`]: "1" }, `review socket ${name}`);
+    M.main = sha; green(sha); pass(sha);
+    const r = await runAgent();
+    assert.equal(r.code, 0, r.out);
+    assert.deepEqual(provEnv("DEVOS_REVIEW_SOCKET"), [{ key: "DEVOS_REVIEW_SOCKET", value: want, is_preview: false, is_buildtime: false, is_runtime: true }]);
+    assert.equal(M.deployPosts, 1);
+  });
+}
+test("v1.12.0 (DEVOS-20): DEVOS_REVIEW_SOCKET read back with another value starts no deploy", async () => {
+  resetMock(); freshState({ deploy: true });
+  M.envRawAfterBulk = (out) => JSON.stringify(out.map((e) => (e.key === "DEVOS_REVIEW_SOCKET" ? { ...e, value: "/run/devos-review/review.sock" } : e)));
+  const sha = commit({ ...baseFiles(), "x112z": "1" }, "review socket read-back");
+  M.main = sha; green(sha); pass(sha);
+  const r = await runAgent();
+  assert.ok(M.bulkDone, "the upsert ran");
+  assert.equal(M.deployPosts || 0, 0, "no deploy submitted");
+  assert.match(r.out, /provisioning variables did not read back/);
+});
 
 // v1.9.0 (DEVOS-269, pre-review): on the server the agent's token has no read:sensitive, so Coolify returns no values.
 // Then the read-back can check presence, flags and one copy only; a second hidden copy of a mirror key fails.
@@ -652,7 +686,7 @@ test("M2.4-d4b: no server found but a stored uuid is kept (not upserted) and the
   const r = await runAgent();
   assert.equal(r.code, 0, r.out);
   const sent = JSON.parse(writes().find((q) => q.path.endsWith("/envs/bulk")).body).data.map((e) => e.key);
-  assert.deepEqual(sent, ["GIT_SHA", "DEVOS_GITHUB_OWNER", ...MIRROR_KEYS]);
+  assert.deepEqual(sent, ["GIT_SHA", "DEVOS_GITHUB_OWNER", ...SETTING_KEYS]);
   assert.equal(provEnv("DEVOS_COOLIFY_SERVER_UUID")[0].value, "srv-stored");
   assert.match(r.out, /keeping the stored DEVOS_COOLIFY_SERVER_UUID/);
   assert.equal(M.deployPosts, 1);
@@ -926,7 +960,7 @@ for (const [name, rt, ok] of [["is_runtime false starts no deploy", false, false
     M.envs = legacyFirst.map((e) => ({ ...e }));
     // PR214-r19: a newer flag anywhere puts the whole response in the newer shape, so the positive case returns
     // GIT_SHA with the newer flags too; the negative case may now fail first on GIT_SHA (either way, no deploy).
-    M.envRawAfterBulk = (out) => withRuntime(["DEVOS_COOLIFY_SERVER_UUID", "DEVOS_GITHUB_OWNER", ...MIRROR_KEYS], rt)(rt ? modernGit(out) : out);
+    M.envRawAfterBulk = (out) => withRuntime(["DEVOS_COOLIFY_SERVER_UUID", "DEVOS_GITHUB_OWNER", ...SETTING_KEYS], rt)(rt ? modernGit(out) : out);
     const sha = commit({ ...baseFiles(), [`x4bu-${rt}`]: "1" }, `d4b u ${rt}`);
     M.main = sha; green(sha); pass(sha);
     const r = await runAgent();
@@ -1030,7 +1064,7 @@ test("M2.4-d4b (PR214-r19): older first read; a kept stored uuid in a mixed read
   M.envs = [...legacyFirst.map((e) => ({ ...e })), { key: "DEVOS_COOLIFY_SERVER_UUID", value: "srv-stored", is_preview: false, is_build_time: false }];
   M.servers = 500;
   // Codex PR294-r2: the mirror rows get the newer flags too, so the read-back reaches the kept-uuid check.
-  M.envRawAfterBulk = (out) => JSON.stringify(modernGit(out).map((e) => (["DEVOS_GITHUB_OWNER", ...MIRROR_KEYS].includes(e.key) ? { ...e, is_runtime: true } : e)));
+  M.envRawAfterBulk = (out) => JSON.stringify(modernGit(out).map((e) => (["DEVOS_GITHUB_OWNER", ...SETTING_KEYS].includes(e.key) ? { ...e, is_runtime: true } : e)));
   const sha = commit({ ...baseFiles(), "x4cb": "1" }, "d4b cb");
   M.main = sha; green(sha); pass(sha);
   const r = await runAgent();
