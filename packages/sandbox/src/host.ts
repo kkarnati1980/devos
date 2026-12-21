@@ -2,7 +2,7 @@
 // drivers behind c1-a's injected seams. `dockerCli` is the `DockerRun` that reaches the `docker` binary; `fileKeys` is the
 // `RunKeys` that writes and removes each run's model-key copy. `sandboxd-main.ts` wires both into the `Launcher`.
 import { spawn } from "node:child_process";
-import { chmodSync, chownSync, lstatSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { chmodSync, chownSync, lstatSync, mkdtempSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Server } from "node:net";
 import type { DockerResult, DockerRun, RunKeys } from "./launcher.js";
@@ -205,8 +205,10 @@ export function listenPrivate(server: Server, socketPath: string, mode = 0o660):
 /**
  * DEVOS-290 c2-b (c1-b v4 pre-review, nit): a kill between `mkdtemp` and the rename in `listenPrivate` leaves a private
  * `.sandboxd-bind-*` directory beside the socket. At start-up, before `listenPrivate`, every such entry that is a real
- * directory (`lstat`, so a symlink is never followed) is removed; nothing else in the directory is touched. Returns the
- * number of entries it could not remove (the directory itself unreadable counts as one; a missing one is nothing to sweep).
+ * directory (`lstat`, so a symlink is never followed) is removed; nothing else in the directory is touched.
+ * Codex PR519-r3: a name alone does not make an entry the launcher's. `listenPrivate` leaves such a directory empty or
+ * with its socket `sock`, so only that is removed, by `unlink` and `rmdir`, never recursively: whatever else is in one
+ * stays, and the directory counts as not removed. Returns the number of entries it could not remove (the directory itself unreadable counts as one; a missing one is nothing to sweep).
  */
 export function sweepBindDirs(socketPath: string): number {
   const dir = dirname(socketPath);
@@ -219,7 +221,11 @@ export function sweepBindDirs(socketPath: string): number {
     const p = join(dir, n);
     try {
       if (!lstatSync(p).isDirectory()) continue;
-      rmSync(p, { recursive: true, force: true });
+      const held = readdirSync(p);
+      const sock = join(p, "sock");
+      if (held.some((h) => h !== "sock") || (held.length > 0 && !lstatSync(sock).isSocket())) { failed += 1; continue; }
+      if (held.length > 0) unlinkSync(sock);
+      rmdirSync(p); // refuses a directory that is not empty
     } catch { failed += 1; }
   }
   return failed;

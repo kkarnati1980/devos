@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
 import { mkdtempSync, writeFileSync, readFileSync, chmodSync, rmSync, mkdirSync, existsSync, statSync, symlinkSync, readdirSync } from "node:fs";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { connect } from "node:net";
 import { pathToFileURL } from "node:url";
 import { dockerCli, fileKeys, listenPrivate, SWEEP_LISTING_OUTPUT } from "../../packages/sandbox/dist/index.js";
@@ -324,6 +324,13 @@ test("AT8 (decision 5, Codex PR376-r2): the key source must be a regular file of
   }
 });
 
+/** A socket whose server was killed, as a kill during the launcher's bind leaves it. */
+const staleSocket = (p) => {
+  const r = spawnSync(process.execPath, ["-e", `require("node:net").createServer().listen(${JSON.stringify(p)}, () => process.kill(process.pid, "SIGKILL"))`]);
+  assert.equal(r.signal, "SIGKILL");
+  assert.ok(statSync(p).isSocket());
+};
+
 test("c2-b (c1-b v4 pre-review, nit): sweepBindDirs removes only leftover .sandboxd-bind-* directories, never through a symlink", async (t) => {
   const { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, readdirSync, existsSync, rmSync: rm } = await import("node:fs");
   const { tmpdir } = await import("node:os");
@@ -333,7 +340,7 @@ test("c2-b (c1-b v4 pre-review, nit): sweepBindDirs removes only leftover .sandb
   const outside = mkdtempSync(join(tmpdir(), "sbd-outside-"));
   t.after(() => { rm(dir, { recursive: true, force: true }); rm(outside, { recursive: true, force: true }); });
   mkdirSync(join(dir, ".sandboxd-bind-a1"));
-  writeFileSync(join(dir, ".sandboxd-bind-a1", "sock"), "");
+  staleSocket(join(dir, ".sandboxd-bind-a1", "sock"));
   mkdirSync(join(dir, ".sandboxd-bind-b2"));
   writeFileSync(join(dir, ".sandboxd-bind-file"), "keep");
   writeFileSync(join(outside, "precious"), "keep");
@@ -347,6 +354,21 @@ test("c2-b (c1-b v4 pre-review, nit): sweepBindDirs removes only leftover .sandb
   assert.equal(sweepBindDirs(join(dir, "missing", "sandbox.sock")), 0);
   writeFileSync(join(dir, "not-a-dir"), "");
   assert.equal(sweepBindDirs(join(dir, "not-a-dir", "sandbox.sock")), 1);
+  // Codex PR519-r3: a directory with the launcher's name and anything the launcher never makes is counted, and stays whole.
+  const mine = mkdtempSync(join(dir, "mine-"));
+  const not = {
+    ".sandboxd-bind-backup": (d) => writeFileSync(join(d, "precious"), "keep"),
+    ".sandboxd-bind-both": (d) => { staleSocket(join(d, "sock")); writeFileSync(join(d, "precious"), "keep"); },
+    ".sandboxd-bind-regular": (d) => writeFileSync(join(d, "sock"), "keep"),
+    ".sandboxd-bind-deep": (d) => { mkdirSync(join(d, "sock")); writeFileSync(join(d, "sock", "precious"), "keep"); },
+    ".sandboxd-bind-linked": (d) => symlinkSync(join(outside, "precious"), join(d, "sock")),
+  };
+  for (const [n, make] of Object.entries(not)) { mkdirSync(join(mine, n)); make(join(mine, n)); }
+  const before = readdirSync(mine, { recursive: true }).sort();
+  mkdirSync(join(mine, ".sandboxd-bind-c3"));
+  assert.equal(sweepBindDirs(join(mine, "sandbox.sock")), 5);
+  assert.deepEqual(readdirSync(mine, { recursive: true }).sort(), before);
+  assert.ok(existsSync(join(outside, "precious")));
 });
 
 test("c2-b (Codex PR391-r2, PR391-r4, design note \"Restart cleanup needs nothing and reaches everything\"): the entry point sweeps Docker, then keys, then bind directories, before the catalogue is read, and serves only after a complete sweep", () => {
@@ -438,7 +460,7 @@ const realStart = (dir, prepare = () => {}, extraEnv = {}) => {
   mkdirSync(bin, { recursive: true }); // a second start in the same directory (AT16z) finds it there
   const calls = path.join(dir, "docker-calls");
   // Codex PR427-r2 (1): one run-time trace of the whole start-up, in order. The fake docker appends its calls; a preload
-  // (`--import`) wraps the child's own `rmSync` and `readFileSync` (every import of node:fs sees the wrapper, through
+  // (`--import`) wraps the child's own `rmSync`, `rmdirSync` and `readFileSync` (every import of node:fs sees the wrapper, through
   // `syncBuiltinESMExports`) and appends each one under this directory, so the trace shows the Docker sweep, the key
   // sweep, the bind sweep and the catalogue read in the order the launcher really ran them.
   const trace = path.join(dir, "trace");
@@ -446,7 +468,7 @@ const realStart = (dir, prepare = () => {}, extraEnv = {}) => {
   writeFileSync(preload, `import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 const append = fs.appendFileSync;
-for (const name of ["rmSync", "readFileSync"]) {
+for (const name of ["rmSync", "rmdirSync", "readFileSync"]) {
   const real = fs[name];
   fs[name] = function (p, ...rest) {
     if (typeof p === "string" && p.startsWith(${JSON.stringify(dir)}) && p !== ${JSON.stringify(trace)}) append(${JSON.stringify(trace)}, name + " " + p + "\\n");
@@ -489,7 +511,7 @@ exit 0
 const assertOrder = (s) => {
   const t = s.traced();
   const key = t.indexOf(`rmSync ${s.key}`);
-  const bind = t.indexOf(`rmSync ${s.bind}`);
+  const bind = t.indexOf(`rmdirSync ${s.bind}`);
   const cat = t.indexOf(`readFileSync ${s.paths.catalogue}`);
   assert.ok(key > 0 && bind > key && cat > bind, t.join("\n"));
   // Everything before the key sweep is the Docker restart sweep (a serving launcher's later calls come after the read).
@@ -613,6 +635,7 @@ test("AT16z: the worker's socket is served from a lasting directory of its own, 
   const worker = path.join(lib, "worker");
   // As Docker leaves them when a deploy comes first (0755), plus a killed start's private directory and a stale entry.
   mkdirSync(path.join(worker, ".sandboxd-bind-x1"), { recursive: true });
+  staleSocket(path.join(worker, ".sandboxd-bind-x1", "sock"));
   chmodSync(lib, 0o755);
   chmodSync(worker, 0o777);
   writeFileSync(path.join(worker, "sandbox.sock"), "stale");
@@ -672,6 +695,7 @@ for (const [what, make] of [
   ["a directory", (p) => { mkdirSync(p); writeFileSync(path.join(p, "precious"), "precious"); }],
   ["a dangling link", (p) => symlinkSync("/nonexistent", p)],
   ["a file named like a bind directory", (p) => writeFileSync(p, "precious"), ".sandboxd-bind-file"],
+  ["a directory named like a bind directory (PR519-r3)", (p) => { mkdirSync(p); writeFileSync(path.join(p, "precious"), "precious"); }, ".sandboxd-bind-backup"],
 ].map(([w, m, n = "stray"]) => [w, (dir) => m(path.join(dir, n))])) {
   test(`AT16z (Codex PR519-r2): ${what} beside the worker's socket fails the start with worker-dir, is not deleted, and nobody is served`, { timeout: 20_000 }, async (t) => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "sbd-worker-"));
@@ -690,6 +714,7 @@ for (const [what, make] of [
     assert.equal(readdirSync(worker).length, 1, "only the killed start's own directory was removed, and no socket was made");
     if (what === "a file") assert.equal(readFileSync(path.join(worker, "stray"), "utf8"), "precious");
     if (what === "a directory") assert.equal(readFileSync(path.join(worker, "stray", "precious"), "utf8"), "precious");
+    if (what.endsWith("(PR519-r3)")) assert.equal(readFileSync(path.join(worker, ".sandboxd-bind-backup", "precious"), "utf8"), "precious");
     assert.equal(existsSync(s.key), false, "the key copy was still swept");
     assert.equal(existsSync(s.paths.socket), false);
   });
