@@ -236,6 +236,34 @@ test("a budget spent after the last git command means a normal review", async ()
   assert.match(r.out, /carry: budget spent/);
 });
 
+// A tool on PATH that runs <script> first, then the real one.
+function wrap(tool, script) {
+  const bin = fs.mkdtempSync(path.join(root, "bin-"));
+  const real = execFileSync("bash", ["-c", `command -v ${tool}`], { encoding: "utf8" }).trim();
+  fs.writeFileSync(path.join(bin, tool), `#!/usr/bin/env bash\n${script}\nexec ${real} "$@"\n`, { mode: 0o755 });
+  return { PATH: `${bin}:${process.env.PATH}` };
+}
+
+test("a verdict rewritten after it was checked is not what gets carried", async () => {
+  const h1 = await passed();
+  advanceMain();
+  const h2 = mergeMain();
+  const file = path.join(dir, "verdicts", `${h1}.json`);
+  // merge-tree runs after H1's verdict is checked and before the carried record is built.
+  const extra = wrap("git", `[[ "$*" == *merge-tree* ]] && printf '{"sha":"${h1}","verdict":"PASS","summary":"rewritten","findings":[]}' > "${file}"`);
+  const r = await tick(h2, { extra });
+  assert.deepEqual(reviewed(), [h1], r.out);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "verdicts", `${h2}.json`), "utf8")).summary, SUMMARY);
+});
+
+test("a budget spent while the carried verdict is written means a normal review", async () => {
+  const h1 = await passed();
+  advanceMain();
+  const h2 = mergeMain();
+  const extra = { ...wrap("cp", `[[ "$*" == *.json.tmp ]] && sleep 6`), CARRY_BUDGET: "5" };
+  await assertReviewed(h1, h2, { extra });
+});
+
 test("the fetch uses the runner's read-only deploy key", async () => {
   const h1 = await passed();
   advanceMain();

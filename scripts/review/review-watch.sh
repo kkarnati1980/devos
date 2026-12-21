@@ -524,12 +524,15 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
 # M; H1 has a PASS this watcher reviewed (not itself carried) and published for this PR; M is in main; merging H1 and M
 # gives exactly <sha>'s tree with no conflict; and <sha> changes no file against main that H1 did not. The PR's base is
 # checked by the caller. It runs under `if`, where errexit is off, so every step returns on failure.
-passed_here() {  # pr sha -> 0 when this watcher reviewed <sha> for this PR, passed it and published that
-  local pr="$1" sha="$2"
+passed_here() {  # pr sha [copy] -> 0 when this watcher reviewed <sha> for this PR, passed it and published that
+  # The verdict is read once, into <copy>: what is checked is what gets carried (a manual run may rewrite the
+  # stored file at any time, without the watcher's lock).
+  local pr="$1" sha="$2" v="${3:-$TMP/carry.seen.json}"
   [[ -s "$VDIR/$sha.json" && -e "$STATE/$sha.published" && "$(cat "$STATE/$sha.pr" 2>/dev/null)" == "$pr" ]] || return 1
   [[ "$(cat "$STATE/$sha.state" 2>/dev/null)" == "success Codex PASS ("* ]] || return 1
-  [[ -s "$STATE/$sha.reviewed" && "$(sha256sum < "$VDIR/$sha.json")" == "$(cat "$STATE/$sha.reviewed")" ]] || return 1
-  jq -e '.verdict == "PASS" and (has("carriedFrom") | not)' "$VDIR/$sha.json" >/dev/null 2>&1
+  cp "$VDIR/$sha.json" "$v" || return 1
+  [[ -s "$STATE/$sha.reviewed" && "$(sha256sum < "$v")" == "$(cat "$STATE/$sha.reviewed")" ]] || return 1
+  jq -e '.verdict == "PASS" and (has("carriedFrom") | not)' "$v" >/dev/null 2>&1
 }
 # One budget for all carry work in a tick (all candidates together), so carry plus the one review stays inside the
 # service's limit. The key is the runner's read-only deploy key, never whatever else root holds.
@@ -549,7 +552,7 @@ changed_files() {  # head outfile -> the files <head> changes since its merge ba
   LC_ALL=C sort -z "$TMP/carry.diff" > "$2"
 }
 carry_one() {  # pr sha contract -> 0 carried (recorded and published); 1 review normally
-  local pr="$1" sha="$2" contract="$3" line h1 m tree want f round=1 label any=0
+  local pr="$1" sha="$2" contract="$3" line h1 m tree want f round=1 label any=0 left had
   for f in "$STATE"/*.pr; do   # no PASS of this PR stored -> nothing to carry, and nothing is fetched
     (( $(carry_left) > 0 )) || return 1
     [[ -f "$f" && "$(cat "$f")" == "$pr" ]] || continue
@@ -557,14 +560,15 @@ carry_one() {  # pr sha contract -> 0 carried (recorded and published); 1 review
   done
   (( any )) || return 1
   (( $(carry_left) > 0 )) || return 1
-  [[ -d "$MIRROR" ]] || timeout "$(carry_left)" git init -q --bare "$MIRROR" >/dev/null 2>&1 || { log "PR #$pr: carry: cannot make the mirror"; return 1; }
+  left="$(carry_left)"; (( left > 0 )) || return 1   # read once: `timeout 0` means no limit
+  [[ -d "$MIRROR" ]] || timeout "$left" git init -q --bare "$MIRROR" >/dev/null 2>&1 || { log "PR #$pr: carry: cannot make the mirror"; return 1; }
   mgit fetch -q --no-tags "$CARRY_REMOTE" +refs/heads/main:refs/carry/main "+refs/pull/$pr/head:refs/carry/head" >/dev/null 2>&1 \
     || { log "PR #$pr ${sha:0:7}: carry: fetch failed; normal review"; return 1; }
   [[ "$(mgit rev-parse --verify -q refs/carry/head)" == "$sha" ]] || return 1
   line="$(mgit rev-list --parents -n 1 "$sha")" || return 1
   [[ "$line" =~ ^$sha\ ([0-9a-f]{40})\ ([0-9a-f]{40})$ ]] || return 1
   h1="${BASH_REMATCH[1]}"; m="${BASH_REMATCH[2]}"
-  passed_here "$pr" "$h1" || return 1
+  passed_here "$pr" "$h1" "$TMP/carry.h1.json" || return 1
   mgit merge-base --is-ancestor "$m" refs/carry/main || return 1
   tree="$(mgit merge-tree --write-tree "$h1" "$m")" || return 1   # exit 1 = conflict
   want="$(mgit rev-parse --verify -q "$sha^{tree}")" || return 1
@@ -578,14 +582,18 @@ carry_one() {  # pr sha contract -> 0 carried (recorded and published); 1 review
   done
   label="PR${pr}-r${round}"
   jq --arg s "$sha" --arg h "$h1" --arg m "$m" --arg at "$(date -u +%FT%TZ)" '. + {sha: $s, carriedFrom: $h, mergeParent: $m, carriedAt: $at}' \
-    "$VDIR/$h1.json" > "$TMP/carry.json" || return 1
-  # The last check before anything is recorded: a budget spent at any step means a normal review.
-  (( $(carry_left) > 0 )) || { log "PR #$pr ${sha:0:7}: carry: budget spent; normal review"; return 1; }
+    "$TMP/carry.h1.json" > "$TMP/carry.json" || return 1
+  cp "$TMP/carry.json" "$VDIR/$sha.json.tmp" || { rm -f "$VDIR/$sha.json.tmp"; return 1; }
   # Label and PR first: if the tick dies after the verdict is stored, the next one publishes it under this label.
-  echo "$label" > "$STATE/$sha.label" && echo "$pr" > "$STATE/$sha.pr" || return 1
+  had=0; [[ -e "$STATE/$sha.pr" ]] && had=1
+  echo "$label" > "$STATE/$sha.label" && echo "$pr" > "$STATE/$sha.pr" || { rm -f "$VDIR/$sha.json.tmp"; return 1; }
+  # The last step before the verdict is stored: a budget spent at any earlier one means a normal review.
+  if (( $(carry_left) <= 0 )); then
+    rm -f "$VDIR/$sha.json.tmp"; (( had )) || rm -f "$STATE/$sha.label" "$STATE/$sha.pr"
+    log "PR #$pr ${sha:0:7}: carry: budget spent; normal review"; return 1
+  fi
   # ln never replaces: a verdict a manual review stored while we were checking wins.
-  cp "$TMP/carry.json" "$VDIR/$sha.json.tmp" && ln "$VDIR/$sha.json.tmp" "$VDIR/$sha.json" 2>/dev/null \
-    || { rm -f "$VDIR/$sha.json.tmp"; return 1; }
+  ln "$VDIR/$sha.json.tmp" "$VDIR/$sha.json" 2>/dev/null || { rm -f "$VDIR/$sha.json.tmp"; return 1; }
   rm -f "$VDIR/$sha.json.tmp"
   tried[$sha]=1
   log "PR #$pr ${sha:0:7}: PASS carried from ${h1:0:7} (clean merge of main) as $label"
