@@ -1,8 +1,8 @@
 // M3.1-c1/c2-b: the host launcher's start-up (`devos-sandboxd`), run by `sandboxd-main.ts` with the host's paths. It is a
 // function of its paths only so that c2-b-ii's real entry-point start (sandbox-host.test.mjs) runs exactly this code
 // against a temporary directory and a fake `docker`; the service never takes a path from its environment.
-import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
-import { dirname } from "node:path";
+import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { basename, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Launcher, restartSweep, type LauncherLog } from "./launcher.js";
 import { dockerCli, fileKeys, listenPrivate, sweepBindDirs, sweepKeyDirs, SWEEP_LISTING_OUTPUT } from "./host.js";
@@ -50,7 +50,8 @@ export function hostPaths(mainUrl: string, realpath: (p: string) => string = rea
 //    share: a failing object never stops the ones after it). Docker objects go first, so a key or bind problem never
 //    keeps the previous process's sandboxes running;
 // 2. the previous process's per-run key copies are removed (after the containers that mounted them);
-// 3. leftover private bind directories of a killed start-up are removed (log only: they hold no secret and no slot).
+// 3. leftover private bind directories of a killed start-up are removed (log only: they hold no secret and no slot; but one left in
+//    the worker's directory fails the start, as any stray entry there does, AT16z).
 // Only then is the catalogue read. A cleanup that is not complete (any `sweep-failed`, a cut listing, a key directory
 // left) fails the start closed with a fixed line, so the launcher never serves beside an orphan. The unit restarts it,
 // and every restart tries every object again (c2-b-ii: `Restart=always`, no start limit).
@@ -112,6 +113,17 @@ export function ensureWorkerDir(workerSocket: string): boolean {
   const dir = dirname(workerSocket);
   return ensureDir(dirname(dir), 0o700) && ensureDir(dir, 0o755);
 }
+/**
+ * AT16z (Codex PR519-r2): how many entries besides a launcher's socket the worker's directory holds; the worker's
+ * container would see every one of them through its mount. Nothing here is the launcher's to delete, so the start fails
+ * instead. The socket's own name counts too when it is not a socket (a file, a link, a directory): publishing renames
+ * over it, which would destroy it. A directory that cannot be read counts as one. Asked after the bind sweep, so a killed start's leftover is gone.
+ */
+function strayWorkerEntries(workerSocket: string): number {
+  try {
+    return readdirSync(dirname(workerSocket)).filter((n) => n !== basename(workerSocket) || !lstatSync(workerSocket).isSocket()).length;
+  } catch { return 1; }
+}
 /** Runs the start-up: every cleanup, then the judged start, then the catalogue, then listen (see the notes above). */
 export async function startSandboxd(paths: SandboxdPaths): Promise<void> {
   const held: LauncherLog[] = [];
@@ -125,16 +137,18 @@ export async function startSandboxd(paths: SandboxdPaths): Promise<void> {
   const workerDirOk = ensureWorkerDir(paths.workerSocket);
   const bindFailed = sweepBindDirs(paths.socket);
   const workerBindFailed = workerDirOk ? sweepBindDirs(paths.workerSocket) : 0;
+  const stray = workerDirOk ? strayWorkerEntries(paths.workerSocket) : 0;
   for (const e of held) log(e);
   line({ event: "sandboxd-startup-sweep", removed: swept === null ? null : swept.removed.length, failed: swept === null ? null : swept.failed });
   if (bindFailed + workerBindFailed > 0) line({ event: "sandboxd-bind-sweep-failed", count: bindFailed + workerBindFailed });
+  if (stray > 0) line({ event: "sandboxd-worker-dir-stray", count: stray });
   if (swept === null || swept.failed > 0) {
     await failStart("sweep");
   }
   if (keysFailed > 0 || !keyRootOk) {
     await failStart("keys");
   }
-  if (!workerDirOk) {
+  if (!workerDirOk || stray > 0) {
     await failStart("worker-dir");
   }
   let catalogue: unknown = null;
