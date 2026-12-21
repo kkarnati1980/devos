@@ -166,6 +166,17 @@ test("AT16 a run that finishes just after a stop reports the stop; its finish ne
   assert.deepEqual(s.finished.get("r1"), { status: "cancelled", turns: 4, error: "cancelled:project-archived" });
 });
 
+test("AT16 in Postgres a finish on a cancelled row writes the turns and a new end time, never the status or error", async () => {
+  const writes = [];
+  const run = { updateMany: async () => ({ count: 0 }), update: async (a) => { writes.push(a); } };
+  const before = Date.now();
+  await new PrismaRunStore({ $transaction: (f) => f({ $queryRaw: async () => [], run }) }).finishRun("r1", "succeeded", 3, "x");
+  assert.equal(writes.length, 1);
+  const { endedAt, ...rest } = writes[0].data;
+  assert.deepEqual([writes[0].where, rest], [{ id: "r1" }, { turns: 3 }]);
+  assert.ok(endedAt.getTime() >= before, "M3.6 rule 18b: later than the error the engine wrote just before");
+});
+
 test("AT16 a run on its limit keeps that ending", async () => {
   const s = storeWith(row({ maxSeconds: 0.05 })); const a = runtime();
   const real = a.cancel;
