@@ -25,6 +25,9 @@ before(async () => {
       if (p.endsWith("/pulls")) return send(200, M.prs);
       if (p.endsWith("/actions/runs")) {
         const head_sha = new URL(req.url, "http://x").searchParams.get("head_sha");
+        if (M.guardRed) return send(200, { total_count: 2, workflow_runs: [
+          { id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", head_sha, status: "completed", conclusion: "success" },
+          { id: 402, workflow_id: 2, path: ".github/workflows/floor-guard.yml", head_sha, status: "completed", conclusion: "failure" }] });
         return send(200, { total_count: 1, workflow_runs: [{ id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", head_sha, status: "completed", conclusion: "success" }] });
       }
       if (/\/issues\/7\/comments$/.test(p)) {
@@ -70,11 +73,11 @@ const advanceMain = (file = "other.txt", text = "main\n") => { git("checkout", "
 const mergeMain = () => { git("merge", "-q", "--no-ff", "-m", "merge main", "main"); return rev("HEAD"); };
 const reviewed = () => (fs.existsSync(path.join(dir, "runner.log")) ? fs.readFileSync(path.join(dir, "runner.log"), "utf8").trim().split("\n") : []);
 const statusOf = (sha) => M.statuses.filter((s) => s.sha === sha && s.context === "codex-review").at(-1);
-async function tick(head, { base = "main", args = [] } = {}) {
+async function tick(head, { base = "main", args = [], extra = {} } = {}) {
   git("push", "-qf", remote, "main", "pr", `${head}:refs/pull/7/head`);
   M.prs = [{ number: 7, draft: false, user: { login: "kkarnati1980" }, base: { ref: base }, head: { sha: head, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S1.md" }];
   return new Promise((resolve) => execFile("bash", [WATCH, ...args], {
-    env: { ...process.env, GITHUB_API: `http://127.0.0.1:${port}`, DEVOS_DIR: dir, REVIEW_RUNNER: path.join(dir, "runner.sh"), CARRY_REMOTE: remote, HEARTBEAT_SECONDS: "3600" },
+    env: { ...process.env, GITHUB_API: `http://127.0.0.1:${port}`, DEVOS_DIR: dir, REVIEW_RUNNER: path.join(dir, "runner.sh"), CARRY_REMOTE: remote, HEARTBEAT_SECONDS: "3600", ...extra },
   }, (err, stdout, stderr) => resolve({ code: err ? err.code : 0, out: stdout + stderr })));
 }
 async function passed() {
@@ -183,6 +186,32 @@ test("a head that changes a file against main that the passed head did not is re
   const h1 = await passed();
   git("checkout", "-q", "main"); git("mv", "shared.txt", "moved.txt"); git("commit", "-qm", "rename"); git("checkout", "-q", "pr");
   await assertReviewed(h1, mergeMain());
+});
+
+test("a head with the floor guard red is reviewed, so Codex can judge the hits", async () => {
+  const h1 = await passed();
+  advanceMain();
+  const h2 = mergeMain();
+  M.guardRed = true;
+  await assertReviewed(h1, h2);
+});
+
+test("a spent carry budget means a normal review", async () => {
+  const h1 = await passed();
+  advanceMain();
+  await assertReviewed(h1, mergeMain(), { extra: { CARRY_BUDGET: "0" } });
+});
+
+test("the fetch uses the runner's read-only deploy key", async () => {
+  const h1 = await passed();
+  advanceMain();
+  const h2 = mergeMain();
+  const bin = path.join(root, "bin"), seen = path.join(dir, "ssh.log");
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, "git"), `#!/usr/bin/env bash\necho "$GIT_SSH_COMMAND" >> "${seen}"\nexec ${execFileSync("bash", ["-c", "command -v git"], { encoding: "utf8" }).trim()} "$@"\n`, { mode: 0o755 });
+  await tick(h2, { extra: { PATH: `${bin}:${process.env.PATH}` } });
+  assert.deepEqual(reviewed(), [h1]);
+  assert.match(fs.readFileSync(seen, "utf8"), /^ssh -i \/root\/\.ssh\/devos_ro -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new$/m);
 });
 
 test("a fetch that fails means a normal review", async () => {

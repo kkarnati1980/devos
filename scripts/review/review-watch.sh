@@ -530,14 +530,23 @@ passed_here() {  # pr sha -> 0 when this watcher reviewed <sha> for this PR, pas
   [[ "$(cat "$STATE/$sha.state" 2>/dev/null)" == "success Codex PASS ("* ]] || return 1
   jq -e '.verdict == "PASS" and (has("carriedFrom") | not)' "$VDIR/$sha.json" >/dev/null 2>&1
 }
-mgit() { GIT_TERMINAL_PROMPT=0 timeout -k 10 120 git --git-dir="$MIRROR" "$@" 7>&- 8>&-; }
+# One budget for all carry work in a tick (all candidates together), so carry plus the one review stays inside the
+# service's limit. The key is the runner's read-only deploy key, never whatever else root holds.
+CARRY_BUDGET="${CARRY_BUDGET:-120}"; [[ "$CARRY_BUDGET" =~ ^[0-9]{1,3}$ ]] && (( 10#$CARRY_BUDGET <= 120 )) || CARRY_BUDGET=120
+carry_spent=0
+mgit() {
+  local left=$(( 10#$CARRY_BUDGET - carry_spent - (SECONDS - carry_from) ))
+  (( left > 0 )) || return 1
+  GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -i ${DEVOS_SSH_KEY:-/root/.ssh/devos_ro} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new" \
+    timeout -k 5 "$left" git --git-dir="$MIRROR" "$@" 7>&- 8>&-
+}
 changed_files() {  # head outfile -> the files <head> changes since its merge base with main, NUL-ended and sorted
   local base
   base="$(mgit merge-base "$1" refs/carry/main)" || return 1
   mgit diff --no-renames --name-only -z "$base" "$1" > "$TMP/carry.diff" || return 1
   LC_ALL=C sort -z "$TMP/carry.diff" > "$2"
 }
-try_carry() {  # pr sha contract -> 0 carried (recorded and published); 1 review normally
+carry_one() {  # pr sha contract -> 0 carried (recorded and published); 1 review normally
   local pr="$1" sha="$2" contract="$3" line h1 m tree want f round=1 label any=0
   for f in "$STATE"/*.pr; do   # no PASS of this PR stored -> nothing to carry, and nothing is fetched
     [[ -f "$f" && "$(cat "$f")" == "$pr" ]] || continue
@@ -568,12 +577,23 @@ try_carry() {  # pr sha contract -> 0 carried (recorded and published); 1 review
     "$VDIR/$h1.json" > "$TMP/carry.json" || return 1
   # Label and PR first: if the tick dies after the verdict is stored, the next one publishes it under this label.
   echo "$label" > "$STATE/$sha.label" && echo "$pr" > "$STATE/$sha.pr" || return 1
-  cp "$TMP/carry.json" "$VDIR/$sha.json.tmp" && mv -f "$VDIR/$sha.json.tmp" "$VDIR/$sha.json" || return 1
+  # ln never replaces: a verdict a manual review stored while we were checking wins.
+  cp "$TMP/carry.json" "$VDIR/$sha.json.tmp" && ln "$VDIR/$sha.json.tmp" "$VDIR/$sha.json" 2>/dev/null \
+    || { rm -f "$VDIR/$sha.json.tmp"; return 1; }
+  rm -f "$VDIR/$sha.json.tmp"
   tried[$sha]=1
   log "PR #$pr ${sha:0:7}: PASS carried from ${h1:0:7} (clean merge of main) as $label"
   verdict_msg "$sha" "$label" "$contract"
   if publish "$pr" "$sha"; then rerun_cigate "$sha"; fi
   return 0
+}
+
+try_carry() {  # pr sha contract -> carry_one, charged against the tick's carry budget
+  local rc=0
+  carry_from=$SECONDS
+  carry_one "$@" || rc=$?
+  carry_spent=$(( carry_spent + SECONDS - carry_from ))
+  return $rc
 }
 
 waiting=0           # PRs whose CI is not green yet (heartbeat)
@@ -642,7 +662,8 @@ for i in $(seq 0 $((count - 1))); do
   elif [[ $ci -ne 0 ]]; then log "PR #$pr ${sha:0:7}: CI not green yet"; waiting=$((waiting + 1)); continue; fi
 
   # DEVOS-296: a clean merge of main over a passed head needs no review, so it never takes the tick's one review.
-  if [[ $DRY -eq 0 ]] && jq -e ".[$i].base.ref == \"main\"" <<<"$prs" >/dev/null && try_carry "$pr" "$sha" "$contract" </dev/null; then continue; fi
+  # Only a fully green head: one with the floor guard red is reviewed, so Codex can judge its hits (DEVOS-195).
+  if [[ $DRY -eq 0 && $ci -eq 0 ]] && jq -e ".[$i].base.ref == \"main\"" <<<"$prs" >/dev/null && try_carry "$pr" "$sha" "$contract" </dev/null; then continue; fi
 
   # DEVOS-172: a head whose review could not run waits for its back-off. A value further ahead than the cap
   # (clock stepped back, or a bad file) never blocks it for longer than the cap.
