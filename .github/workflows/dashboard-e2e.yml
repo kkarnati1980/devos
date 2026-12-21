@@ -2,7 +2,7 @@
 name: dashboard-e2e
 on:
   push:
-    branches: [main]
+    branches: [main, wip/ci-trial-m34-s5-top]
   pull_request:
     branches: [main]
 concurrency:
