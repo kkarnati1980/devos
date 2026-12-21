@@ -104,4 +104,6 @@ test("AT21: a slow or failing runner is reported, output is bounded, and calls r
   assert.equal(ran.truncated, true);
   assert.equal(ran.output.length, 20_000);
   assert.ok(ran.output.endsWith("END"));
+  const split = setup({ runTest: async () => ({ exitCode: 0, output: `\u{1F600}${"x".repeat(19_999)}` }) });
+  assert.equal((await split.tool({ path: "a.txt", oldText: "one", newText: "1" })).test.output, "x".repeat(19_999));
 });

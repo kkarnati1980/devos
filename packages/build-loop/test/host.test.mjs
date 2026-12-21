@@ -111,8 +111,26 @@ test("AT17: nothing written inside a checkout makes the host run a program or lo
   git(sub, "commit", "--quiet", "-m", "s");
   git(sub, "config", "core.fsmonitor", `touch ${marker}`);
   await assert.rejects(host.commit("nest", { agent: "b", message: "x" }), { code: "unsupported" });
+  // A repository the walk skips is still refused from the index, and its entry does not stay staged.
+  const late = await host.open({ moduleId: "late", agent: "b", base });
+  const dep = join(late.path, "node_modules", "dep");
+  mkdirSync(dep, { recursive: true });
+  git(dep, "init", "--quiet");
+  writeFileSync(join(dep, "f"), "f\n");
+  git(dep, "add", "-A");
+  git(dep, "commit", "--quiet", "-m", "s");
+  await assert.rejects(host.commit("late", { agent: "b", message: "x" }), { code: "unsupported" });
+  assert.equal(git(late.path, "ls-files", "--stage", "node_modules"), "");
+  await host.release("late", "b");
+  // Installed dependencies the checkout ignores are not walked, so a repository among them does not stop a commit.
+  const deps = await host.open({ moduleId: "withdeps", agent: "b", base });
+  writeFileSync(join(deps.path, ".gitignore"), "node_modules/\n");
+  mkdirSync(join(deps.path, "node_modules", "dep", ".git"), { recursive: true });
+  assert.equal((await host.commit("withdeps", { agent: "b", message: "deps" })).changed, true);
+
   await host.release("nest", "b");
-  assert.deepEqual((await host.cleanup()).kept, ["worktrees/evil", "worktrees/nest"]);
+  await host.release("withdeps", "b");
+  assert.deepEqual((await host.cleanup()).kept, ["worktrees/evil", "worktrees/late", "worktrees/nest"]);
   assert.equal(existsSync(marker), false);
 });
 

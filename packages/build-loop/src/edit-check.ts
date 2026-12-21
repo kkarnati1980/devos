@@ -189,8 +189,10 @@ export function createEditAndCheck(options: EditCheckOptions): (request: EditReq
       if (stop.signal.aborted) return { edit, test: { status: "not_run", command, reason: "timeout" } };
       if (!Number.isSafeInteger(ran.exitCode) || typeof ran.output !== "string") return { edit, test: { status: "not_run", command, reason: "runner_error" } };
       const truncated = ran.output.length > EDIT_LIMITS.output;
-      // The end of a test log holds its result.
-      return { edit, test: { status: "ran", command, exitCode: ran.exitCode, output: ran.output.slice(-EDIT_LIMITS.output), truncated } };
+      // The end of a test log holds its result. The cut never starts on the second half of a surrogate pair.
+      let output = ran.output.slice(-EDIT_LIMITS.output);
+      if (truncated) output = output.replace(/^[\udc00-\udfff]/, "");
+      return { edit, test: { status: "ran", command, exitCode: ran.exitCode, output, truncated } };
     } catch {
       return { edit, test: { status: "not_run", command, reason: stop.signal.aborted ? "timeout" : "runner_error" } };
     } finally {

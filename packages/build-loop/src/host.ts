@@ -179,6 +179,10 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   // own settings. So a checkout that holds one, or an index that already has a submodule, is never committed.
   const refuseNested = async (path: string, admin: string): Promise<void> => {
     let seen = 0;
+    // Installed dependencies git ignores as a whole are never staged, so they are not walked. A submodule entry that
+    // still reaches the index is caught by the check after `add`.
+    const listed = await inCheckout(path, admin, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]);
+    const skipped = new Set(listed.split("\0").filter((l) => /(^|\/)node_modules\/$/.test(l)).map((l) => join(path, l.slice(0, -1))));
     const pending = [path];
     while (pending.length > 0) {
       const dir = pending.pop()!;
@@ -186,7 +190,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         if (++seen > MAX_ENTRIES) throw new WorktreeHostError("unsupported", "the checkout holds too many files to check");
         if (item.name.toLowerCase() === ".git") {
           if (dir !== path || item.name !== ".git") throw new WorktreeHostError("unsupported", "the checkout holds a nested repository");
-        } else if (item.isDirectory()) pending.push(join(dir, item.name));
+        } else if (item.isDirectory() && !skipped.has(join(dir, item.name))) pending.push(join(dir, item.name));
       }
     }
     await refuseSubmodules(path, admin);
@@ -246,7 +250,11 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     await refuseNested(path, admin);
     await inCheckout(path, admin, ["add", "--all"]);
     // Again on what was staged: a repository made after the walk is refused before it is committed.
-    await refuseSubmodules(path, admin);
+    await refuseSubmodules(path, admin).catch(async (error: unknown) => {
+      // The refused entry does not stay staged. The files are untouched.
+      await inCheckout(path, admin, ["reset", "--quiet"]);
+      throw error;
+    });
     const staged = await inCheckout(path, admin, ["diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"]);
     if (staged !== "") await inCheckout(path, admin, ["commit", "--quiet", "--no-verify", "-m", message]);
     return Object.freeze({ headSha: await headOf(path, admin), changed: staged !== "" });
