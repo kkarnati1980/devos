@@ -17,8 +17,8 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
  * already queued is still read and judged (as `not_sent`, or as `timeout` carrying that usage), never dropped.
  */
 export const DRAIN_MS = 2_000;
-/** The longest answer read from the service, newline included; a longer answer is `error: too_large`. */
 /**
+ * The longest answer read from the service, newline included; a longer answer is `error: too_large`.
  * Codex PR392-r1 (medium): the cap is derived from the largest verdict M3.4 accepts, so a valid paid verdict is never
  * `too_large`. Its strings hold at most 4 000 + 100 × (300 + 2 000 + 2 000) = 434 000 characters, and JSON writes one
  * character as at most 6 bytes (`\uXXXX`), so 2 604 000 bytes; 4 MiB leaves room for the keys and the numbers (the answer is exactly `ok`, `usage` and `verdict`;

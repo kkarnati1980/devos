@@ -2,10 +2,14 @@
 // the real service, handler, run and log. Both sides are sent, at most one call is paid for, and the ruling is one log entry.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseVerdict } from "@devos/review";
+import { createServer } from "node:net";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { REVIEW_TIMEOUT_MS, parseVerdict } from "@devos/review";
 import { DISPUTE_CARD_ACTION, TIEBREAK_FAILED_ACTION } from "../dist/review-driver.js";
 import { MARKER_LEASE_MS, RESUME_LEASE_MS } from "../dist/review-run.js";
-import { NO_REASON, rulingsAsVerdict, tieBreakDeps, verdictAsRulings } from "../dist/review-tiebreak.js";
+import { NO_REASON, rulingsAsVerdict, tieBreakCall, tieBreakDeps, verdictAsRulings } from "../dist/review-tiebreak.js";
 import { PR, changes, finding, harness, keyOf, sha } from "./review-service-harness.mjs";
 
 /** Two disputed rounds, so the PR's next job is the tie-break on round 1 (head b). */
@@ -53,18 +57,51 @@ test("Opus gets both sides of exactly the disputed findings; its ruling is one l
 
 test("an answer that does not settle the disputes is paid for once, ends the run and stores no ruling", async () => {
   for (const [rule, usd] of [
-    [{ status: "error", reason: "bad_rulings", usage: { model: "claude-opus", inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 } }, 0.5],
+    [{ status: "error", reason: "bad_rulings", usage: { model: "claude-opus", inputTokens: 100, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 40 } }, (100 * 10 + 40 * 10 + 10 * 50) / 1e6],
     [{ status: "error", reason: "timeout" }, 0.5],
     [{ status: "error", reason: "service_error" }, 0.5],
     [{ status: "error", reason: "refused" }, undefined],
   ]) {
     const h = await atTieBreak();
+    h.service.deps.tieBreak.prices = { "claude-opus": { input: 10, cachedInput: 1, output: 50 } }; // no `cacheWrite`: the input price
     h.rule = () => rule;
     assert.equal((await h.queue.deliver(h.key)).state, "failed", rule.reason);
     assert.equal(h.entry(), undefined);
     assert.equal(h.costs()[0]?.usd, usd, rule.reason);
+    if (rule.usage) assert.deepEqual(h.runs.telemetry.filter((t) => t.runId === h.run().id).map((t) => [t.contextTokens, t.cacheWriteTokens]), [[140, 40]]);
     await h.service.tick();
     assert.equal(h.ruled.length, 1);
+  }
+});
+
+test("the send deadline and the send claim reach the service through the real client", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tb-"));
+  const path = join(dir, "s.sock");
+  const seen = [];
+  const server = createServer((sock) => {
+    let buf = "";
+    sock.on("error", () => {});
+    sock.on("data", (c) => {
+      buf += c;
+      if (!buf.includes("\n")) return;
+      seen.push(JSON.parse(buf));
+      sock.end(`${JSON.stringify({ ok: false, error: "refused" })}\n`);
+    });
+  });
+  await new Promise((r) => server.listen(path, r));
+  try {
+    for (const claim of [true, false]) {
+      const h = await atTieBreak();
+      h.service.deps.tieBreak.call = tieBreakCall(path);
+      if (!claim) h.runs.claimSend = async () => "stopped";
+      const from = Date.now();
+      await h.queue.deliver(h.key);
+      assert.equal(seen.length, 1, "a refused claim sends nothing");
+      if (claim) assert.ok(seen[0].deadlineAt >= from + REVIEW_TIMEOUT_MS && seen[0].deadlineAt <= Date.now() + REVIEW_TIMEOUT_MS);
+    }
+  } finally {
+    await new Promise((r) => server.close(r));
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
