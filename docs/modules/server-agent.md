@@ -2,7 +2,7 @@
 
 - **Linear:** DEVOS-74 (amended by DEVOS-83, DEVOS-82, DEVOS-87, DEVOS-90, DEVOS-114) · P1 · Lane C · critical path (blocks DEVOS-47, the G1 gate)
 - **Depends on:** M0.3 (read-only deploy key `/root/.ssh/devos_ro`), the review watcher (DEVOS-60: `codex-review` commit status and the GitHub token in `/root/.devos/github-review.env`), M0.4 (local Coolify API on `http://localhost:8000/api/v1`).
-- **Owned files:** `scripts/server/server-agent.sh` (v1.4.0), `scripts/server/install-server-agent.sh` (v1.3.0), `scripts/server/coolify-token-check.sh` (v1.0.1), `scripts/server/checks/*.sh`, `scripts/test/server-agent.test.mjs`, `scripts/test/teardown-log-check.test.mjs`, this contract.
+- **Owned files:** `scripts/server/server-agent.sh` (its version is in its header), `scripts/server/install-server-agent.sh` (v1.3.0), `scripts/server/coolify-token-check.sh` (v1.0.1), `scripts/server/checks/*.sh`, `scripts/test/server-agent.test.mjs`, `scripts/test/teardown-log-check.test.mjs`, this contract.
 - **Approved by KK:** 6 Nov 2026 (DEVOS-74). It removes the need for KK at the server terminal after one install.
 - **Applies:** ADR-0011 (timeouts on every outbound call, retries only for safe operations), D1 (merge and deploy only on green CI + Codex PASS for the exact SHA), the continuous-build runbook (no runner access to the server; one installer that KK runs once).
 
@@ -197,5 +197,5 @@ On a connection error curl prints `%{http_code}` as `000` itself, and the old `|
 - **Why the agent:** the setting must follow the host's state, not somebody's memory. `off` is always sent, so a value that was set once does not stay when the proved build is gone, and Coolify never gets a blank value, which it may drop (DEVOS-81).
 - **Why not at start-up of the api from the socket's presence:** a service that is being restarted would then decide whether the api works for days.
 - **When it takes effect:** at the first deploy after the installer ran (and after this version is the running agent). A service that stops later changes nothing here: its callers get a refused connection, which sends and costs nothing.
-- **Order:** merges after c3-c-2a, which gives the api the mount and makes it read `off`, and after the launcher's v1.11.0.
+- **Order:** merges after c3-c-2a, which gives the api the mount and makes it read `off`. There is no v1.11.0 on main: it was the launcher's own install by the agent (M3.1 c2-b-ii-c), which KK's M3.1 scope cut of 18 Dec 2026 left for after the pilot; if it comes, it takes the next free version.
 - **Tests:** `server-agent.test.mjs` "v1.12.0 (DEVOS-20)": no service, an unproved build, a link to a removed build and a `proved` that is no link send `off`; a proved build sends the path; each replaces a stored value; a read-back with another value starts no deploy.
