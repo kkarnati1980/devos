@@ -237,11 +237,16 @@ export class ReviewService {
       for (const r of open.runs) {
         // One run whose commit the forge cannot name never keeps another's job from being added.
         try {
-          const request = await this.requestOf(r.req);
-          // A run that may have called answers from its log, whatever the forge names now. One that still has its call (no
-          // event, or a pause refused its send) would be ended by the bad request with nothing reviewed, so its job waits
-          // until the forge names a commit that can be reviewed.
-          if (!usable(request) && unsent(await this.run.store.lastEvent(r.runId))) throw new ReviewServiceError("review-forge_bad_commit");
+          // A run that may have called answers from its log, whatever the forge names now, and also when the forge fails: the
+          // commit may be gone for good, and the paid answer must still be stored. One that still has its call (no event, or a
+          // pause refused its send) would be ended by a bad request with nothing reviewed, so its job waits until the forge
+          // names a commit that can be reviewed.
+          const waits = unsent(await this.run.store.lastEvent(r.runId));
+          const request = await this.requestOf(r.req).catch((e: unknown) => {
+            if (waits) throw e;
+            return { base: "", head: r.req.head, contract: "", kind: "review" as const };
+          });
+          if (waits && !usable(request)) throw new ReviewServiceError("review-forge_bad_commit");
           await this.addJob(r.req, r.jobKey, r.runId, request);
           out.jobsChecked++;
         } catch (e) {

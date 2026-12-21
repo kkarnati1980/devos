@@ -95,6 +95,9 @@ test("a run whose job was never added, or was lost, gets its job from the next t
   h.deps.forge.commit = bad;
   assert.deepEqual((await h.service.tick()).failed, [`job ${runId}:review-forge_bad_commit`]);
   assert.equal(h.queue.jobs.size, 0);
+  h.deps.forge.commit = async () => { throw new Error("down"); };
+  assert.deepEqual((await h.service.tick()).failed, [`job ${runId}:review-forge_failed`]);
+  assert.equal(h.queue.jobs.size, 0);
   h.deps.forge.commit = commit;
   await h.service.tick();
   await h.queue.deliver(key);
@@ -104,7 +107,10 @@ test("a run whose job was never added, or was lost, gets its job from the next t
   assert.equal(h.calls.length, 1);
 });
 
-test("a paid run whose end was not written gets its lost job back whatever the forge names now, and answers from its log", async () => {
+for (const [what, commit] of [
+  ["whatever the forge names now", async () => ({ base: sha("a"), contract: "" })],
+  ["when the forge cannot name the commit any more", async () => { throw new Error("gone"); }],
+]) test(`a paid run whose end was not written gets its lost job back ${what}, and answers from its log`, async () => {
   const h = harness();
   let clock = 0;
   h.service.run.now = () => Date.now() + clock;
@@ -116,7 +122,7 @@ test("a paid run whose end was not written gets its lost job back whatever the f
   assert.equal((await h.queue.deliver(key)).state, "delayed");
   h.runs.finishOpenRun = end;
   h.queue.jobs.clear();
-  h.deps.forge.commit = async () => ({ base: sha("a"), contract: "" });
+  h.deps.forge.commit = commit;
   assert.equal((await h.service.tick()).jobsChecked, 1);
   clock = MARKER_LEASE_MS + 1;
   assert.equal((await h.queue.deliver(key)).state, "done");
