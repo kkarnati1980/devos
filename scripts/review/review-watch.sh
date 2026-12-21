@@ -589,9 +589,9 @@ carry_one() {  # pr sha contract -> 0 carried (recorded and published); 1 review
   # ln never replaces: a verdict a manual review stored while we were checking wins.
   ln "$VDIR/$sha.json.tmp" "$VDIR/$sha.json" 2>/dev/null || { rm -f "$VDIR/$sha.json.tmp"; return 1; }
   rm -f "$VDIR/$sha.json.tmp"
-  # Only now, so an abandoned carry leaves no label behind for a later verdict. If the tick dies here, the next one
-  # takes the label from the record (carriedLabel).
-  echo "$label" > "$STATE/$sha.label"; echo "$pr" > "$STATE/$sha.pr"
+  # A carry writes no .label: its round label lives only in the record (carriedLabel), so none is left for a later
+  # verdict of this head.
+  echo "$pr" > "$STATE/$sha.pr"
   tried[$sha]=1
   log "PR #$pr ${sha:0:7}: PASS carried from ${h1:0:7} (clean merge of main) as $label"
   verdict_msg "$sha" "$label" "$contract" "$TMP/carry.json"   # what was checked, not the file again
