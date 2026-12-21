@@ -85,6 +85,7 @@ const TRIGGERS = [
   "milestone_gate_approved", "approval_keeps_closed_gate",
   "capability_envelope_no_delete", "capability_envelope_no_truncate",
   "review_log_no_update", "review_log_no_delete", "review_log_no_truncate",
+  "requirements_doc_content_fixed",
 ];
 
 test("AT4 every contract table exists, and no others", async () => {

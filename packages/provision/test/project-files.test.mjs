@@ -1,0 +1,361 @@
+// S5-c2-c1 (docs/modules/S5.md, rule 23; AT-c11, AT-c12): DevOS's own files on a project's main, over the fake GitHub.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readdirSync } from "node:fs";
+import { CoreRepo, GitHubClient, PROJECT_FILE, ProviderError, StepError, allowAll, MemoryStore, blobSha, commitProjectFiles, redactRequirements, REDACTED_MARK, commitMessage, coreTemplateFiles, githubCoreStep, githubRepoStep, projectFilesStep, runProvision } from "../dist/index.js";
+import { apply } from "../../../scripts/template/apply.mjs";
+import { fakeProviders } from "./fakes.mjs";
+
+const P = { id: "11111111-2222-4333-8444-555555555555", slug: "acme", name: "Acme" };
+const FULL = "kkarnati1980/devos-acme";
+const REQ = "docs/requirements.md";
+const INDEX = "docs/standards/index.md";
+const mine = async () => {};
+
+/** A repo whose main holds an app's files, some of which DevOS could not write itself. */
+async function setup({ main = true } = {}) {
+  const fake = fakeProviders();
+  const gh = new GitHubClient({ token: () => "ghp_TESTONLY_not_a_real_token_0123456789", fetchImpl: fake.fetchImpl, sleep: async () => {} });
+  await runProvision(P.id, [githubRepoStep(gh, P, "kkarnati1980")], { store: new MemoryStore(), authorize: allowAll });
+  const g = fake.gitOf(FULL);
+  const put = (head, tree, files) => {
+    const entries = files.map(([path, text, mode = "100644"]) => {
+      const content = Buffer.from(text);
+      g.blobs.set(blobSha(content), content);
+      return { path, mode, type: mode === "160000" ? "commit" : "blob", sha: blobSha(content) };
+    });
+    g.trees.set(tree, entries);
+    g.commits.set(head, { tree, parents: g.main ? [g.main] : [] });
+    g.main = head;
+  };
+  const app = [["app/(shop)/[id]/page.tsx", "x"], ["vendor/lib", "y", "160000"], ["run.sh", "z", "100755"]];
+  if (main) put("b".repeat(40), "a".repeat(40), app);
+  fake.calls.length = 0;
+  const text = (path) => { const e = g.trees.get(g.commits.get(g.main).tree).find((x) => x.path === path); return e && g.blobs.get(e.sha).toString(); };
+  return { fake, g, app, put, text, repo: new CoreRepo(gh.http, "kkarnati1980", "devos-acme") };
+}
+const patches = (s) => s.fake.calls.filter((c) => c.method === "PATCH");
+
+test("AT-c11: one commit on top of the head, every other entry kept; the same files commit nothing; another text commits again", async () => {
+  const s = await setup();
+  const files = { [REQ]: "# Requirements — café\n", [INDEX]: "index\n" };
+  const r = await commitProjectFiles(s.repo, files, "DevOS: requirements v1", mine);
+  assert.deepEqual(r, { commit: s.g.main, changed: true });
+  assert.deepEqual(s.g.commits.get(r.commit).parents, ["b".repeat(40)]);
+  assert.equal(s.g.commits.get(r.commit).message, "DevOS: requirements v1");
+  assert.deepEqual([s.text(REQ), s.text(INDEX)], Object.values(files));
+  const entries = s.g.trees.get(s.g.commits.get(r.commit).tree);
+  for (const e of s.g.trees.get("a".repeat(40))) assert.deepEqual(entries.find((x) => x.path === e.path), e);
+  assert.equal(entries.length, s.app.length + 2);
+  assert.equal(patches(s)[0].body.force, false);
+
+  assert.deepEqual(await commitProjectFiles(s.repo, files, "again", mine), { commit: r.commit, changed: false });
+  assert.equal(patches(s).length, 1);
+  const two = await commitProjectFiles(s.repo, { [REQ]: "# v2\n" }, "v2", mine);
+  assert.deepEqual([two.changed, s.text(REQ), s.text(INDEX)], [true, "# v2\n", "index\n"]);
+});
+
+test("AT-c11: a commit whose reply was lost is settled by reading main, and found again by the next call (Codex PR516-r1)", async () => {
+  const s = await setup();
+  s.fake.faults.push({ match: (m, p) => m === "PATCH" && p.endsWith("/git/refs/heads/main"), action: "timeout-after" });
+  const r = await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine);
+  assert.deepEqual([r, s.text(REQ), patches(s).length], [{ commit: s.g.main, changed: true }, "r\n", 1]);
+  assert.deepEqual(await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine), { commit: r.commit, changed: false });
+  assert.equal(patches(s).length, 1, "no second commit");
+});
+
+test("AT-c11/AT-c16: a ref write whose reply cannot be parsed is settled by main, never a final error (Codex PR516-r1)", async () => {
+  const s = await setup();
+  const fastForwardMain = s.repo.fastForwardMain.bind(s.repo);
+  // The write took effect, then the reply was malformed.
+  s.repo.fastForwardMain = async (c) => { await fastForwardMain(c); throw new ProviderError("github", "bad-response", "github PATCH returned invalid JSON", 200); };
+  const r = await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine);
+  assert.deepEqual([r, s.text(REQ)], [{ commit: s.g.main, changed: true }, "r\n"]);
+  // The write did not take effect: uncertain, so a network-kind (retryable) error, and the next call commits.
+  s.repo.fastForwardMain = async () => { throw new ProviderError("github", "bad-response", "github PATCH returned invalid JSON", 200); };
+  await assert.rejects(commitProjectFiles(s.repo, { [REQ]: "r2\n" }, "m", mine), (e) => e instanceof ProviderError && e.code === "network" && e.transient);
+  assert.equal(s.text(REQ), "r\n");
+  s.repo.fastForwardMain = fastForwardMain;
+  const two = await commitProjectFiles(s.repo, { [REQ]: "r2\n" }, "m", mine);
+  assert.deepEqual([two.changed, s.text(REQ)], [true, "r2\n"]);
+  // Codex PR516-r2: the write took effect but the read that confirms it is malformed: uncertain, never final; the next
+  // call finds the files on main.
+  const mainHead = s.repo.mainHead.bind(s.repo);
+  let reads = 0;
+  s.repo.mainHead = async () => { if (++reads === 2) throw new ProviderError("github", "bad-response", "github GET returned invalid JSON", 200); return mainHead(); };
+  await assert.rejects(commitProjectFiles(s.repo, { [REQ]: "r3\n" }, "m", mine), (e) => e instanceof ProviderError && e.code === "network" && e.transient);
+  assert.equal(s.text(REQ), "r3\n");
+  s.repo.mainHead = mainHead;
+  assert.deepEqual((await commitProjectFiles(s.repo, { [REQ]: "r3\n" }, "m", mine)).changed, false);
+});
+
+test("AT-c12: a main that moved is not overwritten: the commit is made on the new head, at most 3 times", async () => {
+  const s = await setup();
+  let moves = 1;
+  let n = 0;
+  const move = async () => { if (moves-- > 0) s.put(String(++n).repeat(40), `c${n}`.padEnd(40, "0"), [...s.app, ["new.ts", `${n}`]]); };
+  const r = await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", move);
+  assert.deepEqual(s.g.commits.get(r.commit).parents, ["1".repeat(40)]);
+  assert.deepEqual([s.text("new.ts"), s.text(REQ)], ["1", "r\n"]);
+  moves = 9;
+  await assert.rejects(commitProjectFiles(s.repo, { [REQ]: "other\n" }, "m", move), (e) => e.code === "main_moved");
+  assert.equal(patches(s).length, 2 + 3);
+  assert.equal(s.fake.calls.filter((c) => c.path.endsWith("/git/blobs")).length, 2, "each text is uploaded once per call");
+  assert.equal(s.text("new.ts"), "4", "what the others wrote stands");
+});
+
+test("AT-c12: files already on main count only while that head is still main (Codex PR514-r2)", async () => {
+  const s = await setup();
+  const first = await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine);
+  // Someone puts other requirements on main while the second call makes its blobs and tree from the old head.
+  const createTreeOn = s.repo.createTreeOn.bind(s.repo);
+  let once = true;
+  s.repo.createTreeOn = async (base, files) => {
+    const t = await createTreeOn(base, files);
+    if (once) { once = false; s.put("e".repeat(40), "f".repeat(40), [...s.app, [REQ, "theirs\n"]]); }
+    return t;
+  };
+  const r = await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine);
+  assert.notEqual(r.commit, first.commit);
+  assert.deepEqual([r.changed, s.g.main, s.text(REQ)], [true, r.commit, "r\n"]);
+  assert.deepEqual(s.g.commits.get(r.commit).parents, ["e".repeat(40)]);
+});
+
+test("AT-c12: a 2xx reply that did not move main is not a commit; the next call commits (Codex PR514-r2)", async () => {
+  const s = await setup();
+  const fastForwardMain = s.repo.fastForwardMain.bind(s.repo);
+  s.repo.fastForwardMain = async () => {};
+  await assert.rejects(commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine), (e) => e.code === "network");
+  assert.equal(s.g.main, "b".repeat(40));
+  s.repo.fastForwardMain = fastForwardMain;
+  const r = await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine);
+  assert.deepEqual([r.changed, s.g.main, s.text(REQ)], [true, r.commit, "r\n"]);
+});
+
+test("AT-c12: a refused update on a main that moved meanwhile is made again on the new head, whatever the status (Codex PR516-r3)", async () => {
+  for (const status of [409, 422, 403]) {
+    const s = await setup();
+    s.fake.faults.push({ match: (m, p) => m === "PATCH" && p.endsWith("/git/refs/heads/main"), action: { status } });
+    let moved = false;
+    const move = async () => { if (!moved) { moved = true; s.put("1".repeat(40), "c1".padEnd(40, "0"), [...s.app, ["new.ts", "1"]]); } };
+    const r = await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", move);
+    assert.deepEqual([r.changed, s.g.main, s.text(REQ), s.text("new.ts")], [true, r.commit, "r\n", "1"], `${status}`);
+    assert.deepEqual(s.g.commits.get(r.commit).parents, ["1".repeat(40)]);
+  }
+});
+
+test("AT-c12: an update GitHub refuses for another reason is that error, asked once", async () => {
+  const s = await setup();
+  for (const status of [403, 409, 422]) {
+    s.fake.faults.push({ match: (m, p) => m === "PATCH" && p.endsWith("/git/refs/heads/main"), action: { status } });
+    const before = patches(s).length;
+    await assert.rejects(commitProjectFiles(s.repo, { [REQ]: `${status}\n` }, "m", mine), (e) => e.status === status);
+    assert.equal(patches(s).length, before + 1);
+  }
+  assert.equal(s.g.main, "b".repeat(40));
+});
+
+test("AT-c12: a path that is not DevOS's, a bad text, an empty set, an unprovisioned repo or a lost lock changes nothing", async () => {
+  const s = await setup();
+  const head = s.g.main;
+  const bad = [{}, { "README.md": "x" }, { "docs/standards/modules/SM-19.md": "x" }, { "docs/standards/modules/../../x.md": "x" }, { [`${REQ}\n`]: "x" }, { [REQ]: "" }, { [REQ]: "\ud800" }, { [REQ]: "x".repeat(1_000_001) }];
+  for (const files of bad) await assert.rejects(commitProjectFiles(s.repo, files, "m", mine), (e) => e.code === "bad_files");
+  for (const message of ["", "a\nb"]) await assert.rejects(commitProjectFiles(s.repo, { [REQ]: "x" }, message, mine), (e) => e.code === "bad_files");
+  assert.equal(s.fake.calls.length, 0);
+  await assert.rejects(commitProjectFiles(s.repo, { [REQ]: "x" }, "m", async () => { throw new Error("lock lost"); }), /lock lost/);
+  assert.equal(s.g.main, head);
+  const none = await setup({ main: false });
+  await assert.rejects(commitProjectFiles(none.repo, { [REQ]: "x" }, "m", mine), (e) => e.code === "no_main");
+  none.fake.state.gitEmpty409 = false; // a repo with commits and no main answers 404
+  await assert.rejects(commitProjectFiles(none.repo, { [REQ]: "x" }, "m", mine), (e) => e.code === "no_main");
+  assert.ok(none.fake.calls.every((c) => c.method === "GET"));
+});
+
+test("every standards file of this build may be written", () => {
+  const modules = readdirSync(new URL("../../../docs/standards/modules/", import.meta.url));
+  assert.equal(modules.length, 24);
+  for (const f of modules) assert.match(`docs/standards/modules/${f}`, PROJECT_FILE);
+});
+
+/** The repo's steps as the provisioner runs them, with the project's files last. */
+function provisioned(texts, store = new MemoryStore(), fake = fakeProviders()) {
+  const gh = new GitHubClient({ token: () => "ghp_TESTONLY_not_a_real_token_0123456789", fetchImpl: fake.fetchImpl, sleep: async () => {} });
+  const lock = () => store.assertLockHeld(P.id);
+  const steps = [githubRepoStep(gh, P, "kkarnati1980"), githubCoreStep(gh, P, "kkarnati1980", coreTemplateFiles(apply, { devosSha: "0".repeat(40) }), "0.1.0", lock), projectFilesStep(gh, P, "kkarnati1980", texts, lock)];
+  const run = () => runProvision(P.id, steps, { store, authorize: allowAll });
+  const text = (path) => { const g = fake.gitOf(FULL); const e = g.trees.get(g.commits.get(g.main).tree).find((x) => x.path === path); return e && g.blobs.get(e.sha).toString(); };
+  return { fake, store, run, text };
+}
+/**
+ * Codex PR516-r1: keyword secrets the step refuses, as [key, separator, fake value], joined at run time so the repo's own
+ * secret scan (S2, gitleaks) does not take these test values for real ones. A quoted key as JSON or YAML writes it; more
+ * name characters after the keyword; a spaced `api key`; `%3D`; a flag; camelCase keys.
+ */
+const KEYED = [
+  ['{"password"', ':"', 'example1234"}'], ["'api\\_key'", ": '", "abcd1234efgh'"], ['"token"', ' = "', 'zq81Lm0pXr"'],
+  ["SECRET\\_KEY", "=", "k8s9dXq2LmPz"], ["DB\\_PASSWORD\\_PROD", ": ", "Zx81mQ2pLk"], ["client\\_secret\\_value", ": ", "9fJ2kq8Lw0"],
+  ["api key", ": ", "4f9a8b7c6d5e"], ['"api key"', ': "', '4f9a8b7c6d5e"'], ["password", "%3D", "hunter22"], ["\\--password", " ", "hunter22"],
+  ['"clientSecret"', ': "', '9fJ2kq8Lw0xx"'], ["accessToken", ": ", "abc123def456"], ["dbPassword", "=", "Hunter2024"],
+  // Codex PR516-r2: a bearer header and a JWT.
+  ["Authorization: Bearer", " ", "Zq81Lm0pXrT5vW2yB7nD"], ["Authorization: Bearer", " ", ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "s3cRtSig"].join(".")],
+].map(([k, sep, v]) => k + sep + v);
+/**
+ * Round 3 (gitleaks' default shapes): Stripe, Slack (token and webhook), Google, GitLab, npm, Twilio, HTTP Basic and a URL
+ * with a password, each built from parts at run time for the same reason as KEYED.
+ */
+const SHAPED = [
+  ["sk", "_live_", "4eC39HqLyjWDarjtT1zdp7dc"], ["rk", "_test_", "4eC39HqLyjWDarjtT1zdp7dc"], ["xox", "b-", "1234567890-abcdefghij"],
+  ["https://hooks.slack.com/services/", "T0001ABCD/B0002EFGH/", "abcdefghij0123456789wxyz"], ["AIza", "Sy", "D3x4mpl3K3y0123456789abcdefghijklm"],
+  ["glpat", "-", "abcdefghij0123456789"], ["npm", "_", "abcdefghij0123456789ABCDEFGHIJ012345"], ["S", "K", "0123456789abcdef0123456789abcdef"],
+  ["Authorization: Basic ", "dXNlcjpwYXNz", "d29yZDEyMzQ="], ["authorization: basic ", "dXNlcjpwYXNz", "d29yZDEyMzQ="], ["BASIC ", "dXNlcjpwYXNz", "d29yZDEyMzQ="], ["postgres://app:", "s3cr3tpw9", "@db.example.com:5432/app"],
+].map((parts) => parts.join(""));
+const TEXTS = { requirements: "# Approved\n", standards: { [INDEX]: "index\n", "docs/standards/modules/F1.md": "f1\n" } };
+
+test("AT-c16: the step commits the approved bytes after the core, once; a lost journal adopts both", async () => {
+  const s = provisioned(async () => TEXTS);
+  const out = await s.run();
+  assert.deepEqual(out.map((o) => o.outcome), ["created", "created", "created"]);
+  assert.equal(out[2].externalId, s.fake.gitOf(FULL).main);
+  assert.deepEqual([s.text(REQ), s.text(INDEX), s.text("docs/standards/modules/F1.md")], ["# Approved\n", "index\n", "f1\n"]);
+  assert.deepEqual((await s.run()).map((o) => o.outcome), ["recorded", "recorded", "recorded"]);
+  const fresh = new MemoryStore();
+  fresh.resources.push(...s.store.resources);
+  const again = await provisioned(async () => TEXTS, fresh, s.fake).run();
+  assert.equal(again[1].outcome, "adopted", "the core is still seen under the project's files");
+  assert.equal(again[2].externalId, out[2].externalId, "no second commit");
+});
+
+test("AT-c16: a lost reply is settled by reading main, or by the next run; no stored text stops the project with its own code and writes nothing", async () => {
+  const s = provisioned(async () => TEXTS);
+  let patched = 0;
+  // Codex PR516-r1: the write took effect and its reply was lost; main shows the commit, so the run settles it.
+  s.fake.faults.push({ match: (m, p) => m === "PATCH" && p.endsWith("/git/refs/heads/main") && ++patched === 2, action: "timeout-after" });
+  const lost = await s.run();
+  assert.deepEqual([lost[2].outcome, lost[2].externalId, s.text(REQ)], ["created", s.fake.gitOf(FULL).main, "# Approved\n"]);
+  // A write whose outcome stays unknown (main does not show it) is retryable, and the next run settles it.
+  const u = provisioned(async () => TEXTS);
+  let upatched = 0;
+  u.fake.faults.push({ match: (m, p) => m === "PATCH" && p.endsWith("/git/refs/heads/main") && ++upatched === 2, action: "timeout-before" });
+  await assert.rejects(u.run(), (e) => e instanceof StepError && e.code === "create_unconfirmed" && e.retryable);
+  assert.equal(u.text(REQ), undefined);
+  const settled = await u.run();
+  assert.deepEqual([settled[2].externalId, u.text(REQ)], [u.fake.gitOf(FULL).main, "# Approved\n"]);
+  // A text that could not be read, and a main that never stops moving, are tried again by the next run.
+  let down = true;
+  const flaky = provisioned(async () => { if (down) throw new Error("db timeout"); return TEXTS; });
+  await assert.rejects(flaky.run(), (e) => e instanceof StepError && e.code === "provider_error" && e.retryable && !e.message.includes("db timeout"));
+  down = false;
+  assert.equal((await flaky.run())[2].outcome, "created");
+  const busy = new MemoryStore();
+  let moves = 0;
+  const b = provisioned(async () => { moves = 9; return TEXTS; }, busy);
+  busy.assertLockHeld = async () => {
+    if (moves-- <= 0) return;
+    const g = b.fake.gitOf(FULL);
+    const id = `${moves}`.repeat(40);
+    g.commits.set(id, { tree: g.commits.get(g.main).tree, parents: [g.main] });
+    g.main = id;
+  };
+  await assert.rejects(b.run(), (e) => e instanceof StepError && e.code === "create_unconfirmed" && e.retryable);
+  moves = 0;
+  const none = provisioned(async () => ({ ...TEXTS, requirements: null }));
+  await assert.rejects(none.run(), (e) => e instanceof StepError && e.code === "no_stored_text" && !e.retryable);
+  assert.equal(none.text(REQ), undefined);
+});
+
+test("AT-c16 (F1, design note \"Redact, don't refuse\"): every secret-like value is redacted in the repo copy before any blob; the project goes on", async () => {
+  // Fixture values are built at run time so the repo's own secret scan (S2) finds no literal (as KEYED and SHAPED).
+  const V = (...p) => p.join("");
+  // Each case: the line as stored, and the secret part that no blob may hold. Built at run time (KEYED, SHAPED).
+  const cases = [
+    ["- Which payment provider should we pay for? Our old token: zq81Lm0pXr", "zq81Lm0pXr"], ["key ghp_abcdefgh" + "ijklmnopqrstuvwxyz0123", "abcdefgh" + "ijklmnopqrstuvwxyz0123"],
+    ["DB_PASSWORD=s3cr3tpass", "s3cr3tpass"], ["API_KEY:\n\n    abcd1234efgh", "abcd1234efgh"],
+    // Codex PR514-r2: the analyst's inert Markdown escapes `_` (and makes `&` an entity), as the stored text holds it.
+    ["### FR-1 — Pay with key ghp\\_abcdefgh" + "ijklmnopqrstuvwxyz0123", "abcdefgh" + "ijklmnopqrstuvwxyz0123"], ["github\\_pat\\_abcdefgh" + "ijklmnopqrstuvwx", "abcdefgh" + "ijklmnopqrstuvwx"],
+    ["lin\\_api\\_abcdefgh" + "ijklmnop1", "abcdefgh" + "ijklmnop1"], ["DB\\_PASSWORD=s3cr3t&amp;pass", "s3cr3t"],
+    // Codex PR517-r1: a password-only URL and a Basic credential whose base64 has no digit.
+    [["redis://", ":", V("hunt", "erpw"), "@cache.example.com:6379"].join(""), V("hunt", "erpw")], [["Authorization: Basic ", "dXNlcjpwY" + "XNzd29yZA=="].join(""), V("dXNlcjpwY", "XNzd29yZA")],
+    [["basic ", V("YWRtaW46", "c2VjcmV0")].join(""), V("YWRtaW46", "c2VjcmV0")], [["Authorization: Token ", V("abcdefgh", "ijklmnop")].join(""), V("abcdefgh", "ijklmnop")],
+    [["-----BEGIN RSA PRIVATE", " KEY-----\nMIIEowIBAAKCAQEAzq81\n-----END RSA PRIVATE KEY-----\n- FR-2 after the key"].join(""), "MIIEowIBAAKCAQEAzq81"],
+    // Pre-review of the redact design: emphasis and code marks, a digit or a second word in the name, prose, PGP.
+    ["- \\*\\*Password\\*\\*: Hunte" + "r2024!", V("Hunte", "r2024")], ["- `password`: Hunte" + "r2024!", V("Hunte", "r2024")], ["- Secret key: q8Zx7Lm2" + "Pn4Rt6Vw", V("q8Zx7Lm2", "Pn4Rt6Vw")],
+    ["- API\\_KEY\\_V2: q8Zx7Lm2" + "Pn4Rt6Vw", V("q8Zx7Lm2", "Pn4Rt6Vw")], ["- The admin password (staging): Hunte" + "r2024!", V("Hunte", "r2024")], ["- private\\_key: q8Zx7Lm2" + "Pn4Rt6Vw", V("q8Zx7Lm2", "Pn4Rt6Vw")],
+    ["- Password：Hunte" + "r2024!", V("Hunte", "r2024")], ["- password -> Hunte" + "r2024!", V("Hunte", "r2024")], ["- Admin logs in with username admin and password Hunte" + "r2024!", V("Hunte", "r2024")],
+    [["- AWS secret access key ", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"].join(""), "wJalrXUtnFEMI"], [["https://", "q8Zx7Lm2" + "Pn4Rt6VwAbCd", "@git.example.com/x.git"].join(""), V("q8Zx7Lm2", "Pn4Rt6Vw")],
+    [["postgres://admin:", "pa/ss9Xq", "@db.example.com/app"].join(""), "pa/ss9Xq"],
+    [["-----BEGIN PGP PRIVATE", " KEY BLOCK-----\nlQOYBF0abcXq\n-----END PGP PRIVATE KEY BLOCK-----"].join(""), "lQOYBF0abcXq"],
+    // Pre-review round 2: a filler word after a prose keyword or scheme, a table row, a header named in prose.
+    ["- Use bearer token abcdef" + "123456", V("abcdef", "123456")], ["- The admin password is Hunte" + "r2024!", V("Hunte", "r2024")], ["- The staging password for admin is Hunte" + "r2024!", V("Hunte", "r2024")],
+    ["- password – Hunte" + "r2024!", V("Hunte", "r2024")], ["\\| Admin password \\| Hunte" + "r2024\\! \\|", V("Hunte", "r2024")], ["- Authorization header: Token abc1" + "23xyz", V("abc1", "23xyz")],
+    ["- Set the `Authorization` header to `Token abc1" + "23xyz`", V("abc1", "23xyz")],
+    // Pre-review round 3: a `<…>` or `>` between the keyword and its separator, as read and as the analyst stores it.
+    ["- API key for <prod>: s3cr3t" + "value99", V("s3cr3t", "value99")], ["- API key for &lt;prod&gt;: s3cr3t" + "value99", V("s3cr3t", "value99")], ["- Token (length > 20): abc1" + "23def", V("abc1", "23def")],
+    ["- Authorization (see <docs>): Token abc1" + "23xyz", V("abc1", "23xyz")], ["- API key (prod) -> abc1" + "23def", V("abc1", "23def")],
+    // Pre-review round 4: a flag whose name has a prefix before the keyword.
+    ["- Run deploy --github-token Zq9Xv" + "7Lm3Kp", V("Zq9Xv", "7Lm3Kp")], ["- az login --client-secret Zq9Xv" + "7Lm3Kp", V("Zq9Xv", "7Lm3Kp")], ["- x --access-token \"Zq9Xv" + "7Lm3Kp\"", V("Zq9Xv", "7Lm3Kp")],
+    // Pre-review round 5: more gitleaks prefixes, built at run time.
+    [["- Load the model with ", "hf", "_abcdefgh" + "ijklmnopqrstuvwxyz1234"].join(""), "abcdefgh" + "ijklmnopqrstuvwxyz1234"], [["shp", "at_", "0123456789abcdef0123456789abcdef"].join(""), "0123456789abcdef0123456789abcdef"],
+    [["SG", ".", "ngeVfQFYQlKU0ufo8x5d1A", ".", "TwL2iGABf9DHoTf-09kqeF8tAmbihYzrnopKc-1s5cr"].join(""), "ngeVfQFYQlKU0ufo8x5d1A"],
+    [["- key SG", ".", "ngeVfQFYQlKU0ufo8x5d1A", ".", "TwL2iGABf9DHoTf\\-09kqeF8tAmbihYzrnopKc\\-1s5cr"].join(""), "ngeVfQFYQlKU0ufo8x5d1A"],
+    [["whsec", "\\_", "MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"].join(""), "MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"],
+    ...KEYED.map((l) => [l, l.slice(-8)]), ...SHAPED.map((l) => [l, l.slice(-10)]),
+  ];
+  for (const [leak, secretPart] of cases) {
+    const s = provisioned(async () => ({ ...TEXTS, requirements: `# Approved\n\n${leak}\n- FR-9 stays\n` }));
+    const out = await s.run();
+    assert.equal(out[2].outcome, "created", leak);
+    const repo = s.text(REQ);
+    assert.ok(repo.startsWith("# Approved\n\n") && repo.includes(REDACTED_MARK) && !repo.includes(secretPart), `${leak}: redacted in the repo copy`);
+    if (!leak.includes("BEGIN")) assert.ok(repo.endsWith("- FR-9 stays\n"), `${leak}: the rest of the text is kept`);
+    assert.ok(![...s.fake.gitOf(FULL).blobs.values()].some((b) => b.toString().includes(secretPart)), `${leak}: no blob holds the secret`);
+    const g = s.fake.gitOf(FULL);
+    const line = 3 + (leak.includes("BEGIN") ? 0 : leak.slice(0, leak.indexOf(secretPart)).split("\n").length - 1);
+    assert.match(g.commits.get(g.main).message, new RegExp(`redacted on lines ${line}(?!\\d)`), `${leak}: the commit names the line`);
+  }
+  // The keyword and its separator stay; the value goes to the end of its line. Over-detection loses only a value.
+  assert.deepEqual(redactRequirements("- DB\\_PASSWORD=s3cr3t more\n- Password: minimum 12 characters\n- next\n"), { text: `- DB\\_PASSWORD=${REDACTED_MARK}\n- Password: ${REDACTED_MARK}\n- next\n`, lines: [1, 2] });
+  // A prose keyword at a line end takes nothing from the next line (pre-review round 5).
+  assert.deepEqual(redactRequirements("- User can reset a forgotten password\n- Reset link expires in 1 hour\n"), { text: "- User can reset a forgotten password\n- Reset link expires in 1 hour\n", lines: [] });
+  // A private key ends the repo copy, whatever follows; every line from it on is reported.
+  assert.deepEqual(redactRequirements("a\n-----BEGIN PRIVATE KEY-----\nx\n"), { text: `a\n${REDACTED_MARK}\n`, lines: [2, 3] });
+  // A text with no secret-like value is committed byte for byte, and the commit says nothing was redacted.
+  const plainText = "# Approved\n\n- A risk-assessment-framework page\n- The DSN has the form postgres://host/db\n- xoxo-hugs-and-kisses-card template\n- Rotate keys every 90 days\n";
+  assert.deepEqual(redactRequirements(plainText), { text: plainText, lines: [] });
+  const plain = provisioned(async () => ({ ...TEXTS, requirements: plainText }));
+  assert.equal((await plain.run())[2].outcome, "created");
+  assert.equal(plain.text(REQ), plainText);
+  assert.equal(commitMessage([]), "DevOS: approved requirements and build standard");
+  assert.ok(commitMessage(Array.from({ length: 40 }, (_, i) => 9_999_990 + i)).length <= 200);
+});
+
+test("AT-c16: an unreadable reply to a blob, tree or commit write is uncertain, never final; the next run commits (round 3)", async () => {
+  // Only the step's own writes are broken (the core's writes carry none of these): its blob of the approved text, its
+  // tree that adds docs/requirements.md, and its commit.
+  const mark = { "/git/blobs": Buffer.from("# Approved\n").toString("base64"), "/git/trees": REQ, "/git/commits": "approved requirements" };
+  for (const [tail, needle] of Object.entries(mark)) {
+    const fake = fakeProviders();
+    const real = fake.fetchImpl;
+    let broken = 0;
+    fake.fetchImpl = async (url, init = {}) => {
+      const res = await real(url, init);
+      if ((init.method ?? "GET") === "POST" && new URL(url).pathname.endsWith(tail) && String(init.body).includes(needle) && broken++ === 0) {
+        return new Response("{not json", { status: 201, headers: { "content-type": "application/json" } });
+      }
+      return res;
+    };
+    const s = provisioned(async () => TEXTS, new MemoryStore(), fake);
+    await assert.rejects(s.run(), (e) => !(e instanceof StepError && !e.retryable) && !(e instanceof ProviderError && !e.transient), `${tail}: not final`);
+    assert.equal(broken, 1, `${tail}: the step's write was the one broken`);
+    assert.equal(s.text(REQ), undefined, `${tail}: nothing on main yet`);
+    const again = await s.run();
+    assert.deepEqual([again[2].outcome, s.text(REQ)], ["created", "# Approved\n"], `${tail}: the next run commits`);
+  }
+});
+
+test("F1: the redaction takes bounded time on a long text (Codex PR516-r3)", () => {
+  for (const run of ["a".repeat(200_000), "ab1".repeat(70_000), "sk-".repeat(70_000), "Basic ".repeat(35_000), "x://".repeat(50_000), "password=".repeat(25_000), "eyJ".repeat(66_666), `${"eyJ".repeat(66_666)}.`, "password= ".repeat(20_000), "a:".repeat(100_000), "a://b:".repeat(30_000), "\\_".repeat(100_000), "&amp;".repeat(40_000), "-----BEGIN ".repeat(18_000), "token:\n".repeat(25_000), "password ".repeat(22_000), `password${"x".repeat(199_000)}`, `secret${" a".repeat(99_000)}`, "secret access ".repeat(14_000), "--a-b-c-d-e-f-g-h ".repeat(11_000), `--${"x".repeat(199_990)}token  v`]) {
+    const t0 = performance.now();
+    redactRequirements(run);
+    assert.ok(performance.now() - t0 < 2000, `${run.slice(0, 6)}… took too long`);
+  }
+});

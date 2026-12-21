@@ -39,6 +39,9 @@ COPY packages packages
 COPY scripts/template scripts/template
 COPY templates templates
 COPY docs/standards/build-standard.yaml docs/standards/build-standard.yaml
+# S5 rule 23: the standard's index and modules, which the provisioner commits to each project's repo.
+COPY docs/standards/index.md docs/standards/index.md
+COPY docs/standards/modules docs/standards/modules
 RUN pnpm -r --workspace-concurrency=1 build
 
 FROM base AS runtime
