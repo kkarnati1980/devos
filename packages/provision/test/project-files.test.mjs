@@ -309,6 +309,9 @@ test("AT-c16 (F1, design note \"Redact, don't refuse\"): every secret-like value
     // cell, a flag with a digit, a mark or a long prefix, `is` further on.
     ...["DBPASS=", "PGPASS=", "smtppass=", "dbPass: ", "DB\\_PASS\\_2=", "- Bearer: ", "- Basic: ", "- `Bearer` ", "\\| API key (prod) \\| ", "\\| API\\_KEY\\_V2 \\| ", "\\| DB\\_PASSWORD\\_2 \\| ", "\\| Token (staging) \\| ",
       "\\| pass \\| ", "\\| Token \\| \\| ", "deploy --token2 ", "x --api-key-v2 ", "`--token` ", "x --db-pass ", "x --google-application-default-client-secret ", "deploy --api.key ", "x --vault:token[0] ", "x --auth/token ", "x -token ", "x -apikey ", "x —token ", "x `--token`, ", "x (--db.pass) ", "The API key (prod) is ", "The API key for prod is "].map((l) => [l + V("Hunte", "r2"), V("Hunte", "r2")]),
+    // Keys broken by `_` or `-`: a provider's own shape, and one of no known provider.
+    ["- Pull with dckr\\_pat\\_vYjakrOA" + "-Q0lksAannt3R3\\_V1Kq in CI", "vYjakrOA" + "-Q0lksAannt3R3"], ["- Our key vYjakrOA" + "-Q0lksAannt3R3\\_V1Kq", "vYjakrOA" + "-Q0lksAannt3R3"], ["- Use ya29.a0Af\\_abcd" + "-efgh\\_ijkl-mnop", "abcd" + "-efgh"],
+    ["run x--token Hunte" + "r2", V("Hunte", "r2")],
     ...KEYED.map((l) => [l, l.slice(-8)]), ...SHAPED.map((l) => [l, l.slice(-10)]),
   ];
   for (const [leak, secretPart] of cases) {
@@ -355,7 +358,7 @@ test("AT-c16 (F1, design note \"Redact, don't refuse\"): every secret-like value
     [`password: |2\n  ${value}\nnext\n`, `password: ${M}\n  ${M}\nnext\n`, [1, 2]],
   ]) assert.deepEqual(redactRequirements(text), { text: copy, lines }, text);
   // Ordinary requirements with the common words keep every byte: only a value, or what looks like one, is lost.
-  const words = "- The session token is refreshed on login\n- Bypass: none\n- Trespass: none, compass: north\n- Keep task-list and risk-assessment pages\n- The secret santa page\n- A deployment-configuration-overview page\n- Pass the tests\n- Token\n- well-known and state-of-the-art words - all kept\n";
+  const words = "- The session token is refreshed on login\n- Bypass: none\n- Trespass: none, compass: north\n- See docs/2024-product-requirements-overview-v2.md\n- Keep task-list and risk-assessment pages\n- The secret santa page\n- A deployment-configuration-overview page\n- Pass the tests\n- Token\n- well-known and state-of-the-art words - all kept\n";
   assert.deepEqual(redactRequirements(words), { text: words, lines: [] });
   // A private key ends the repo copy, whatever follows; every line from it on is reported.
   assert.deepEqual(redactRequirements("a\n-----BEGIN PRIVATE KEY-----\nx\n"), { text: `a\n${REDACTED_MARK}\n`, lines: [2, 3] });

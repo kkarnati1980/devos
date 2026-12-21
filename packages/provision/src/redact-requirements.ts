@@ -57,6 +57,9 @@ const VALUE_SHAPES: readonly RegExp[] = [
   /A3-[A-Z0-9]{6}-/,
   /hv[sb]\.[A-Za-z0-9_-]{16}/,
   /pat-[a-z]{2}[0-9]-[0-9a-f]{8}/,
+  /dckr_[po]at_[A-Za-z0-9_-]{16}/,
+  /glsa_[A-Za-z0-9_]{16}/,
+  /ya29\.[A-Za-z0-9_-]{16}/,
 ];
 
 /**
@@ -64,7 +67,10 @@ const VALUE_SHAPES: readonly RegExp[] = [
  * provider that no shape above names is caught too. A hash or a long id in the requirements is lost with it, which is fine.
  */
 const RUN = /[A-Za-z0-9]{20,}/g;
-const looksRandom = (t: string): boolean => (t.match(RUN) ?? []).some((run) => /[0-9]/.test(run) && /[A-Za-z]/.test(run));
+/** The same where `_` and `-` are part of the key: 24 or more, with a digit, a capital and a small letter, so a long hyphenated name in one case is kept. */
+const JOINED_RUN = /[A-Za-z0-9_-]{24,}/g;
+const looksRandom = (t: string): boolean => (t.match(RUN) ?? []).some((run) => /[0-9]/.test(run) && /[A-Za-z]/.test(run))
+  || (t.match(JOINED_RUN) ?? []).some((run) => /[0-9]/.test(run) && /[A-Z]/.test(run) && /[a-z]/.test(run));
 
 /**
  * Between the words of one name (`api key`, `API‑key`, `api__key`, `api%20key`, `apiKey`): up to 4 characters that are no
