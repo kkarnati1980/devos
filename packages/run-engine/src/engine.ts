@@ -159,7 +159,8 @@ export class RunEngine {
     a.reason = "cancelled";
     // Not stopped until a cancel has worked: one that failed, hangs or is still on its way when the run ends is not a stop,
     // and execute then sends one more (rule 15).
-    a.unstopped = a.failed = true;
+    a.unstopped = true;
+    a.failed = a.up; // only a cancel sent to a runtime that was up counts as an earlier one that failed
     const up = a.up; // one that worked while the runtime was still starting may have found nothing to stop
     await within((async () => a.adapter.cancel(runId))(), this.opts.resultTimeoutMs ?? 15_000, "cancel");
     a.unstopped = !up;
@@ -344,7 +345,7 @@ export class RunEngine {
 
     // ---- run ----
     const adapter = this.opts.adapterFor(input.provider);
-    const slot = { adapter, reason: null as "cancelled" | "limit" | null, unstopped: false, failed: false, up: false }; // `failed`: the last cancel sent has not worked
+    const slot = { adapter, reason: null as "cancelled" | "limit" | null, unstopped: false, failed: false, up: false }; // `failed`: a cancel sent to the started runtime has not worked
     this.active.set(run.id, slot);
     const endWatch = this.watchStop(run.id, slot);
     // Bounded, and never the run's own failure (M1.5 AT17): a cancel that fails must not turn a limit into a retried error.
