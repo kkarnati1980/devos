@@ -3,7 +3,7 @@
 name: security
 on:
   push:
-    branches: [main]
+    branches: [main, wip/ci-trial-519-r4]
   pull_request:
     branches: [main]
 concurrency:
