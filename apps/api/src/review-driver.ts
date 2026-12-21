@@ -13,8 +13,11 @@ export interface PrRef { projectId: string; prNumber: number }
 /** One run to enqueue. `round` is the 0-based M3.4 round (`rounds.length`), as c2-a's job and M3.4-b's `record` take it. */
 export interface ReviewRunRequest {
   projectId: string; prNumber: number; head: string; kind: "review" | "tie-break"; round: number;
-  /** tie-break only: the disputed findings of the round it rules on (0-based index into the history's rounds). */
-  tieBreak?: { round: number; findings: string[] };
+  /**
+   * tie-break only: the disputed findings of the round it rules on (0-based index into the history's rounds), and the
+   * attempt (absent = 1; attempt n >= 2 only after KK approved the `review.tiebreak-failed` card of attempt n-1).
+   */
+  tieBreak?: { round: number; findings: string[]; attempt?: number };
   /** review after an all-dismissed tie-break only: the findings Opus dismissed, passed to the reviewer as settled. */
   settled?: string[];
   /** review after an all-dismissed tie-break only: the round that tie-break ruled on (the re-review's one discriminator). */
@@ -42,6 +45,12 @@ export interface DriverDeps {
   prBusy(pr: PrRef): Promise<boolean>;
   /** Enqueues one run; the queue keys the job on `jobKey`, so a twin enqueued in a race is one job. */
   enqueue(req: ReviewRunRequest, jobKey: string): Promise<void>;
+  /**
+   * c2-b-2b-2 (pre-review r2 M2): writes KK's decision on a dispute card into the PR's log (`kk_decision`; approve =
+   * `fix`, reject = `dismiss`). The `kk-card` step calls it for every decided card it finds, so KK's answer is never lost
+   * to the sweep's window or scan bound; a repeated write is one row.
+   */
+  recordKkDecision(pr: PrRef, d: { round: number; finding: string; decision: "fix" | "dismiss" }): Promise<unknown>;
   /** M2.3: the cards with this exact action and target (any status), and the raise itself. */
   cards: { list(f: ListFilter): Promise<{ items: Card[] } | Card[]>; raiseCard(input: CardInput): Promise<Card> };
 }
@@ -51,9 +60,15 @@ export type AdvanceResult =
   | { step: "review" | "tie-break"; enqueued: boolean; jobKey: string }
   /** Another run of this PR is queued or running: nothing is enqueued until it ends (one call per PR at a time). */
   | { step: "review" | "tie-break"; enqueued: false; jobKey: string; blocked: "pr_busy" | "ruling_cannot_decide" }
+  /**
+   * KK rejected one more tie-break attempt (`kk_rejected`), or the last allowed attempt ended without a ruling
+   * (`attempts_exhausted`): the PR stays blocked until it is split or replaced, and nothing more is paid for.
+   */
+  | { step: "tie-break"; enqueued: false; jobKey: string; blocked: "kk_rejected" | "attempts_exhausted" }
   /** The tie-break's run ended without a ruling: never re-run (decision 8), so KK decides instead (D1's next step). */
   | { step: "tie-break"; enqueued: false; jobKey: string; blocked: "run_ended"; card: CardOutcome }
-  | { step: "kk-card"; raised: string[]; existing: string[]; failed: { finding: string; code: string }[] };
+  /** `decided`: KK already answered; the decision was written into the log, so the next `advance` acts on it. */
+  | { step: "kk-card"; raised: string[]; existing: string[]; decided: string[]; failed: { finding: string; code: string }[] };
 
 /** The fixed card action for an upheld finding the Builder still disputes (D1: KK decides). */
 export const DISPUTE_CARD_ACTION = "review.dispute";
@@ -62,12 +77,34 @@ export const TIEBREAK_FAILED_ACTION = "review.tiebreak-failed";
 
 export type CardOutcome = "raised" | "existing" | { failed: string };
 
+/** At most this many tie-break attempts per ruled round: the first, plus one per card KK approves (each is paid). */
+export const MAX_TIEBREAK_ATTEMPTS = 3;
+
+/** KK's answer on this project's card for (action, target): the newest card that did not expire, or null when there is none. */
+export async function cardDecision(deps: { cards: Pick<DriverDeps["cards"], "list"> }, projectId: string, action: string, target: string): Promise<"pending" | "approved" | "rejected" | null> {
+  const found = await deps.cards.list({ projectId, action, target, limit: 50 });
+  const items = (Array.isArray(found) ? found : found.items).filter((c) => c.status !== "expired");
+  if (items.length === 0) return null;
+  // Pre-review r3 L3: the newest card decides; on a tie the answer that spends nothing (rejected) wins.
+  const at = (c: Card): number => (c.decidedAt ?? c.createdAt).getTime();
+  const newest = Math.max(...items.map(at));
+  const top = items.filter((c) => at(c) === newest);
+  if (top.some((c) => c.status === "rejected")) return "rejected";
+  if (top.some((c) => c.status === "approved")) return "approved";
+  return "pending";
+}
+
+/** The `review.tiebreak-failed` card's target for one attempt; attempt 1 keeps c2-b-1's target. */
+export function tieBreakFailedTarget(pr: PrRef, roundSha: string, roundIndex: number, attempt: number): string {
+  return disputeTarget(pr, roundSha, roundIndex, attempt === 1 ? "tie-break" : `tie-break-${attempt}`);
+}
+
 /**
  * Raises one card for (action, target) unless KK already has one: a pending, approved or rejected card counts; an
  * expired card (KK never decided) does not, so the question is asked again. A refused raise is reported, never thrown.
  */
-async function ensureCard(deps: DriverDeps, input: CardInput): Promise<CardOutcome> {
-  const found = await deps.cards.list({ action: input.action, target: input.target, limit: 50 });
+async function ensureCard(deps: DriverDeps, input: CardInput & { projectId: string }): Promise<CardOutcome> {
+  const found = await deps.cards.list({ projectId: input.projectId, action: input.action, target: input.target, limit: 50 });
   const items = Array.isArray(found) ? found : found.items;
   if (items.some((c) => c.status !== "expired")) return "existing";
   try {
@@ -101,8 +138,10 @@ export function disputeTarget(pr: PrRef, roundSha: string, roundIndex: number, f
  * - a tie-break: (project, PR, the ruled round's head and index), whatever the PR's head is now.
  */
 export function jobKeyOf(req: ReviewRunRequest): string {
+  const attempt = req.tieBreak?.attempt ?? 1;
+  // Attempt 1 keeps its c2-b-1 key; a later attempt (after KK's approval) is its own decision.
   const which = req.kind === "tie-break"
-    ? ["tie-break", req.head, req.tieBreak?.round ?? -1]
+    ? ["tie-break", req.head, req.tieBreak?.round ?? -1, ...(attempt === 1 ? [] : [attempt])]
     : ["review", req.head, req.reReviewOf ?? null];
   return createHash("sha256").update(JSON.stringify([req.projectId, req.prNumber, ...which]), "utf8").digest("hex");
 }
@@ -160,15 +199,26 @@ export async function advance(deps: DriverDeps, prIn: PrRef): Promise<AdvanceRes
       req.head = (h.rounds[i] as Round).sha;
       req.tieBreak = { round: i, findings: (h.rounds[i] as Round).findings.filter((f) => f.response === "disputed").map((f) => f.id) };
     }
-    const jobKey = jobKeyOf(req);
+    let jobKey = jobKeyOf(req);
     // A decision that already has a run (in any status) is never enqueued again (decision 8: no second paid call).
-    const state = await deps.runState(jobKey);
-    if (state === "ended" && step === "tie-break") {
-      // The one tie-break ended without a ruling (and its round never changes the key): KK decides, so the PR is never
-      // left at `tie-break` with nothing running.
+    let state = await deps.runState(jobKey);
+    while (state === "ended" && step === "tie-break" && req.tieBreak) {
+      // This attempt ended without a ruling (its key never changes with later rounds): KK decides whether one more
+      // attempt is paid for, so the PR is never left at `tie-break` with nothing running (c2-b-2b-2).
+      const attempt = req.tieBreak.attempt ?? 1;
+      const target = tieBreakFailedTarget(pr, req.head, req.tieBreak.round, attempt);
+      if (attempt >= MAX_TIEBREAK_ATTEMPTS) return { step, enqueued: false, jobKey, blocked: "attempts_exhausted" };
+      const decided = await cardDecision(deps, pr.projectId, TIEBREAK_FAILED_ACTION, target);
+      if (decided === "rejected") return { step, enqueued: false, jobKey, blocked: "kk_rejected" };
+      if (decided === "approved") {
+        req.tieBreak = { ...req.tieBreak, attempt: attempt + 1 };
+        jobKey = jobKeyOf(req);
+        state = await deps.runState(jobKey);
+        continue;
+      }
       const card = await ensureCard(deps, {
-        gate: "decision", action: TIEBREAK_FAILED_ACTION, target: disputeTarget(pr, req.head, req.tieBreak?.round ?? -1, "tie-break"), projectId: pr.projectId,
-        reason: `The second reviewer could not settle the disputed review findings of pull request ${pr.prNumber}: its one attempt ended without a ruling, and it is not retried automatically because each attempt costs money. ` +
+        gate: "decision", action: TIEBREAK_FAILED_ACTION, target, projectId: pr.projectId,
+        reason: `The second reviewer could not settle the disputed review findings of pull request ${pr.prNumber}: its attempt ${attempt} of at most ${MAX_TIEBREAK_ATTEMPTS} ended without a ruling, and it is not retried automatically because each attempt costs money. ` +
           "Approve to allow one more attempt by the second reviewer; reject to keep the pull request blocked until it is split or replaced.",
         consequence: "The pull request does not merge until this is decided; other work carries on.",
       });
@@ -193,10 +243,24 @@ export async function advance(deps: DriverDeps, prIn: PrRef): Promise<AdvanceRes
     const findings = [...new Set(tb.rulings.filter((r) => r.outcome === "upheld" && r.builder === "disputing").map((r) => r.finding))];
     const raised: string[] = [];
     const existing: string[] = [];
+    const decided: string[] = [];
     const failed: { finding: string; code: string }[] = [];
     for (const finding of findings) {
+      const target = disputeTarget(pr, roundSha, tb.round, finding);
+      const answer = await cardDecision(deps, pr.projectId, DISPUTE_CARD_ACTION, target);
+      if (answer === "approved" || answer === "rejected") {
+        // KK answered but the log does not show it yet (the sweep has not run, or missed the card): write it here.
+        try {
+          await deps.recordKkDecision(pr, { round: tb.round, finding, decision: answer === "approved" ? "fix" : "dismiss" });
+          decided.push(finding);
+        } catch (e) {
+          const code = (e as { code?: unknown } | null)?.code;
+          failed.push({ finding, code: typeof code === "string" ? code : "record_failed" });
+        }
+        continue;
+      }
       const out = await ensureCard(deps, {
-        gate: "decision", action: DISPUTE_CARD_ACTION, target: disputeTarget(pr, roundSha, tb.round, finding), projectId: pr.projectId,
+        gate: "decision", action: DISPUTE_CARD_ACTION, target, projectId: pr.projectId,
         reason: `The reviewer and the builder disagree on review finding ${finding} of pull request ${pr.prNumber}. ` +
           "An independent second reviewer agreed with the finding, and the builder still disputes it. Approve to have the finding fixed; reject to accept the change as it is.",
         consequence: "The pull request does not merge until this is decided; other work carries on.",
@@ -206,7 +270,7 @@ export async function advance(deps: DriverDeps, prIn: PrRef): Promise<AdvanceRes
       else if (out === "existing") existing.push(finding);
       else failed.push({ finding, code: out.failed });
     }
-    return { step, raised, existing, failed };
+    return { step, raised, existing, decided, failed };
   }
   return { step };
 }
