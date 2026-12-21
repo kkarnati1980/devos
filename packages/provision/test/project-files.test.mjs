@@ -131,7 +131,22 @@ test("AT-c11/AT-c12: another commit on top right after the write, its reply good
     let n = 0;
     gone.repo.mainHead = async () => (++n === 3 ? null : real());
     await assert.rejects(commitProjectFiles(gone.repo, { [REQ]: "r\n" }, "m", mine), (e) => e.code === "network");
+    // main not found by the read that settles the write itself.
+    const lost = await setup();
+    const head = lost.repo.mainHead.bind(lost.repo);
+    let k = 0;
+    lost.repo.mainHead = async () => (++k === 2 ? null : head());
+    await assert.rejects(commitProjectFiles(lost.repo, { [REQ]: "r\n" }, "m", mine), (e) => e.code === "network");
   }
+  // The tries run out after a write that landed: main moves during tries 1 and 2, and again on top of the write of try 3.
+  const s = await setup();
+  let n = 0;
+  const ff = s.repo.fastForwardMain.bind(s.repo);
+  s.repo.fastForwardMain = async (c) => { await ff(c); theirs(s); };
+  const move = async () => { if (++n < 3) s.put(String(n).repeat(40), `c${n}`.padEnd(40, "0"), [...s.app, ["new.ts", `${n}`]]); };
+  await assert.rejects(commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", move), (e) => e.code === "network" && e.transient);
+  assert.deepEqual([n, s.text(REQ)], [3, "r\n"]);
+  assert.deepEqual(await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine), { commit: s.g.main, changed: false }, "the next run finds the files");
 });
 
 test("AT-c12: a main that moved is not overwritten: the commit is made on the new head, at most 3 times", async () => {

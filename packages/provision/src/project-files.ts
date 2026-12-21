@@ -6,7 +6,7 @@ import { PROJECT_FILE, REPO_LIMITS, blobSha, type RepoFile } from "./repo-conten
 
 const TRIES = 3;
 
-/** Why `main` was not changed, as a fixed code. */
+/** Why the files are not on `main`, as a fixed code; `main_moved`: every write of the call was refused, as `main` moved each time. */
 export class ProjectFilesError extends Error {
   constructor(readonly code: "bad_files" | "no_main" | "main_moved") { super(`project-files-${code}`); this.name = "ProjectFilesError"; }
 }
@@ -34,6 +34,7 @@ export async function commitProjectFiles(repo: CoreRepo, texts: Readonly<Record<
   if (files.length === 0 || !/^[^\r\n]{1,200}$/.test(message)) throw new ProjectFilesError("bad_files");
   let blobs = false;
   let wrote = false;
+  let mayHaveLanded = false;
   let refusal: unknown = null;
   try {
     for (let i = 0; i < TRIES; i++) {
@@ -56,8 +57,10 @@ export async function commitProjectFiles(repo: CoreRepo, texts: Readonly<Record<
       try { await repo.fastForwardMain(commit); } catch (e) { reply = e; }
       const now = await readMain(repo);
       if (now === commit) return { commit, changed: true };
-      if (now !== head) continue;
       const definite = reply !== null && (!(reply instanceof ProviderError) || reply.code === "http" || reply.code === "no-token");
+      if (!definite) mayHaveLanded = true;
+      if (now === null || now === "empty") throw uncertain("main not found after a write");
+      if (now !== head) continue;
       if (definite) throw (refusal = reply);
       throw uncertain("ref update not confirmed");
     }
@@ -65,7 +68,8 @@ export async function commitProjectFiles(repo: CoreRepo, texts: Readonly<Record<
     if (wrote && e !== refusal && e instanceof ProviderError && e.code !== "network") throw uncertain("call failed after a ref write");
     throw e;
   }
-  throw new ProjectFilesError("main_moved");
+  // A write of this call may be on `main` under the commits of others: only the next run's look can tell.
+  throw mayHaveLanded ? uncertain("main kept moving after a write") : new ProjectFilesError("main_moved");
 }
 
 /** A read of `main` is final only for a status GitHub gave (`http`) or a missing token; any other failure is uncertain (Codex PR516-r2). */
