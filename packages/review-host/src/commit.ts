@@ -39,8 +39,10 @@ export interface ReviewedCommit {
 export const SELECTION_PATH = "docs/standards/selection.md";
 const MAX_SELECTION_BYTES = 400_000;
 export interface CheckoutLimits { readonly bytes: number; readonly files: number; readonly path: number }
-/** The largest checkout: a few kilobytes of objects can name one large blob many times, so the sizes are added up first. */
-/** `files` counts files and directories. `path` is in bytes: git can write a path that is too long for anyone else to remove. */
+/**
+ * The largest checkout: a few kilobytes of objects can name one large blob many times, so the sizes are added up first.
+ * `files` counts files and directories. `path` is in bytes: git can write a path that is too long for anyone else to remove.
+ */
 export const MAX_CHECKOUT = Object.freeze({ bytes: 512 * 1_048_576, files: 50_000, path: 1_024 });
 const MAX_LISTING_BYTES = 20_000_000;
 const PREFIX = "review-";
