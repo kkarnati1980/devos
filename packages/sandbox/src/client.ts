@@ -4,7 +4,7 @@
 import net from "node:net";
 import { runNames } from "./plan.js";
 import { UUID, parseRequest, type StartRequest } from "./schema.js";
-import { END_REASONS, START_END_REASONS, type EndReason, type RunState } from "./launcher.js";
+import { END_REASONS, LIVE_STATES, REFUSALS, RUN_STATES, type EndReason, type RefusalShape, type RunState } from "./launcher.js";
 
 /**
  * Why a call has no usable answer. `unreachable`: no connection, so nothing was asked. `no_answer`: connected, then no
@@ -30,7 +30,7 @@ export interface LauncherClientOptions {
   askMs?: number;
   /** Whole-call limit of `start` (ms, default 10 min): the launcher answers once the sandbox is started, each of its steps has its own limit. */
   startMs?: number;
-  /** Whole limit of `cancel`, retries included (ms, default 5 min; a cleanup takes up to about 3.5 min). */
+  /** Whole limit of `cancel`, retries included (ms, default 5 min; a cleanup usually ends well inside it; one whose every Docker call runs into its own limit can take longer, and the cancel then rejects). */
   cancelMs?: number;
   /** Wait between two questions while a cancel is under way, and the shortest wait after a failed one (ms, default 2 s). */
   pollMs?: number;
@@ -38,23 +38,15 @@ export interface LauncherClientOptions {
 
 /** 256 ended runs and the live ones in a `list` take about 25 KiB. */
 const MAX_ANSWER = 64 * 1024;
-const STATES: readonly RunState[] = ["preflight", "steps", "running", "cleaning", "cleanup-failed", "ended"];
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 /** Exactly the fields of one answer: an answer to another question, or one with more to say, is outside the protocol. */
 const hasOnly = (a: Record<string, unknown>, must: readonly string[], may: readonly string[] = []): boolean =>
   must.every((k) => Object.hasOwn(a, k)) && Object.keys(a).every((k) => must.includes(k) || may.includes(k));
-type Op = "start" | "status" | "list" | "cancel";
-/** Every refusal the launcher gives to each question, with the fields it has besides `ok` and `error`. Any other is outside the protocol. */
-const REFUSALS: Record<Op, Record<string, { must?: readonly string[]; may?: readonly string[]; reasons?: readonly EndReason[] }>> = {
-  start: { bad_request: { may: ["reason"], reasons: ["bad_request"] }, busy: {}, "start-failed": { must: ["reason"], reasons: START_END_REASONS.filter((r) => r !== "bad_request") }, internal: {} },
-  status: { unknown_run: {}, internal: {} },
-  list: { internal: {} },
-  cancel: { cancel_pending: { must: ["runId"] }, "cleanup-failed": { must: ["runId"] }, internal: {} },
-};
+type Op = keyof typeof REFUSALS;
 /** ADR-0011 rule 9: the wait after the n-th failure in a row doubles from `base` up to 16 times it, plus up to as much again at random. */
 const backoff = (base: number, n: number): number => base * 2 ** Math.min(n - 1, 4) * (1 + Math.random());
 const isOne = <T extends string>(all: readonly T[], v: unknown): v is T => (all as readonly unknown[]).includes(v);
-const isState = (v: unknown): v is RunState => isOne(STATES, v);
+const isState = (v: unknown): v is RunState => isOne(RUN_STATES, v);
 const ms = (v: unknown, d: number): number => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 && v <= 3_600_000 ? v : d);
 const sleep = (t: number): Promise<void> => new Promise((r) => setTimeout(r, t));
 
@@ -109,10 +101,12 @@ export class LauncherClient {
   async list(): Promise<{ runId: string; state: RunState }[]> {
     const a = await this.#ask({ op: "list" }, this.#askMs);
     if (a.ok !== true || !hasOnly(a, ["ok", "runs"]) || !Array.isArray(a.runs)) throw new LauncherError("bad_answer");
-    return a.runs.map((r: unknown) => {
+    const runs = a.runs.map((r: unknown) => {
       if (!isObj(r) || !hasOnly(r, ["runId", "state"]) || typeof r.runId !== "string" || !UUID.test(r.runId) || !isState(r.state)) throw new LauncherError("bad_answer");
       return { runId: r.runId, state: r.state };
     });
+    if (new Set(runs.map((r) => r.runId)).size !== runs.length) throw new LauncherError("bad_answer"); // the launcher names a run once
+    return runs;
   }
 
   /**
@@ -141,10 +135,11 @@ export class LauncherClient {
     const first = await Promise.race([starting, late]);
     clearTimeout(timer);
     if (first === "late") throw new LauncherError("not_stopped");
-    await this.#cancelUntil(runId, until);
+    await this.#cancelUntil(runId, until, true); // the first one returned, so the launcher answered it
   }
 
-  async #cancelUntil(runId: string, until: number): Promise<void> {
+  /** `reached`: a question of this cancel has got through to the launcher. */
+  async #cancelUntil(runId: string, until: number, reached = false): Promise<void> {
     const left = (): number => Math.ceil(until - performance.now());
     let pending = false;
     let fails = 0; // in a row
@@ -157,6 +152,7 @@ export class LauncherClient {
           if (s === null || s.state === "ended") return;
           if (s.state === "cleanup-failed") throw new LauncherError("not_stopped");
           failed = known = new LauncherError("not_stopped");
+          pending = !isOne(LIVE_STATES, s.state); // a run that is live has no cancel under way: ask for one again
           fails = 0;
         } else {
           const a = await this.#ask({ op: "cancel", runId }, Math.max(1, left()));
@@ -165,7 +161,7 @@ export class LauncherClient {
             return;
           }
           if (a.error === "cleanup-failed") throw new LauncherError("not_stopped");
-          pending = true; // `cancel_pending`, the one refusal left
+          reached = pending = true; // `cancel_pending`, the one refusal left
           fails = 0;
           failed = known = new LauncherError("not_stopped");
         }
@@ -173,6 +169,9 @@ export class LauncherClient {
         if (!(e instanceof LauncherError) || e.code === "not_stopped" || e.code === "bad_answer") throw e;
         // The last question gets only what is left of the limit. When that cuts it off, the answer before it stands.
         failed = e.code === "no_answer" && left() <= this.#pollMs ? known ?? e : e;
+        // Once a cancel got through, "nothing was asked" would be untrue, however the last try ends.
+        if (e.code !== "unreachable") reached = true;
+        else if (reached) failed = known ?? new LauncherError("no_answer");
         pending = false; // the launcher may be a new one: ask it to cancel again
         fails += 1;
       }
@@ -187,8 +186,8 @@ export class LauncherClient {
     if (a.ok === false) return null; // `unknown_run`, the one refusal of this question
     if (a.ok !== true || !hasOnly(a, ["ok", "runId", "state", "reason"], ["exitCode"]) || a.runId !== runId || !isState(a.state)) throw new LauncherError("bad_answer");
     const reason = a.reason;
-    const live = a.state === "preflight" || a.state === "steps" || a.state === "running";
-    if ((reason === null) !== live) throw new LauncherError("bad_answer"); // a run has a reason from its end on, not before
+    // A run has a reason from its end on, not before; one refused as `bad_request` made nothing, so it ends at once.
+    if ((reason === null) !== isOne(LIVE_STATES, a.state) || (reason === "bad_request" && a.state !== "ended")) throw new LauncherError("bad_answer");
     if (reason !== null && !isOne(END_REASONS, reason)) throw new LauncherError("bad_answer");
     if (a.exitCode === undefined) return { state: a.state, reason };
     if (reason !== "exited" || typeof a.exitCode !== "number" || !Number.isInteger(a.exitCode) || a.exitCode < 0 || a.exitCode > 255) throw new LauncherError("bad_answer");
@@ -232,10 +231,16 @@ export class LauncherClient {
       sock.on("close", lost);
     });
     let v: unknown;
-    try { v = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)); } catch { throw new LauncherError("bad_answer"); }
+    try {
+      const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(raw);
+      v = JSON.parse(text);
+      // The launcher writes `JSON.stringify`'s own form, so any other form (a field named twice, `-0`, spaces) is not its.
+      if (`${JSON.stringify(v)}\n` !== text) throw new Error("form");
+    } catch { throw new LauncherError("bad_answer"); }
     if (!isObj(v) || typeof v.ok !== "boolean") throw new LauncherError("bad_answer");
     if (v.ok) return v;
-    const shape = typeof v.error === "string" && Object.hasOwn(REFUSALS[req.op], v.error) ? REFUSALS[req.op][v.error] : undefined;
+    const own: Record<string, RefusalShape> = REFUSALS[req.op];
+    const shape = typeof v.error === "string" && Object.hasOwn(own, v.error) ? own[v.error] : undefined;
     if (!shape || !hasOnly(v, ["ok", "error", ...(shape.must ?? [])], shape.may)) throw new LauncherError("bad_answer");
     if ((Object.hasOwn(v, "runId") && v.runId !== req.runId) || (Object.hasOwn(v, "reason") && !isOne(shape.reasons ?? [], v.reason))) throw new LauncherError("bad_answer");
     if (v.error === "internal") throw new LauncherError("no_answer");
