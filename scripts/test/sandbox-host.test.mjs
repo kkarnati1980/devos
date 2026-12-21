@@ -667,6 +667,34 @@ for (const [what, make] of [
   });
 }
 
+for (const [what, make] of [
+  ["a file", (p) => writeFileSync(p, "precious")],
+  ["a directory", (p) => { mkdirSync(p); writeFileSync(path.join(p, "precious"), "precious"); }],
+  ["a dangling link", (p) => symlinkSync("/nonexistent", p)],
+  ["a file named like a bind directory", (p) => writeFileSync(p, "precious"), ".sandboxd-bind-file"],
+].map(([w, m, n = "stray"]) => [w, (dir) => m(path.join(dir, n))])) {
+  test(`AT16z (Codex PR519-r2): ${what} beside the worker's socket fails the start with worker-dir, is not deleted, and nobody is served`, { timeout: 20_000 }, async (t) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "sbd-worker-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const worker = path.join(dir, "lib", "worker");
+    const s = realStart(dir, (paths, f) => {
+      mkdirSync(path.join(worker, ".sandboxd-bind-x1"), { recursive: true });
+      make(worker);
+      leftovers(f);
+      writeFileSync(f.src, goodCatalogue(dir));
+    });
+    t.after(() => s.child.kill("SIGKILL"));
+    assert.equal(await s.exited, 1);
+    assert.deepEqual(lastLine(s), { event: "sandboxd-start-failed", reason: "worker-dir" });
+    assert.ok(s.err().includes(JSON.stringify({ event: "sandboxd-worker-dir-stray", count: 1 })));
+    assert.equal(readdirSync(worker).length, 1, "only the killed start's own directory was removed, and no socket was made");
+    if (what === "a file") assert.equal(readFileSync(path.join(worker, "stray"), "utf8"), "precious");
+    if (what === "a directory") assert.equal(readFileSync(path.join(worker, "stray", "precious"), "utf8"), "precious");
+    assert.equal(existsSync(s.key), false, "the key copy was still swept");
+    assert.equal(existsSync(s.paths.socket), false);
+  });
+}
+
 test("AT16z: the launcher's own socket is published only once the worker's is, and neither serves after a failed start", { timeout: 20_000 }, async (t) => {
   for (const broken of ["workerSocket", "socket"]) {
     const dir = mkdtempSync(path.join(os.tmpdir(), "sbd-worker-"));
