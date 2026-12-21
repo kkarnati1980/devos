@@ -342,6 +342,11 @@ test("AT-c16 (F1, design note \"Redact, don't refuse\"): every secret-like value
     [`Token: run deploy --token \\\n  ${value}\nnext\n`, `Token: ${M}\n  ${M}\nnext\n`, [1, 2]],
     [`Authorization: Bearer \\\n  ${value}\nnext\n`, `Authorization: ${M}\n  ${M}\nnext\n`, [1, 2]],
     [`secrets: {password: >-\n  ${value}\nnext\n`, `secrets: ${M}\n  ${M}\nnext\n`, [1, 2]],
+    [`Password:\n\`\`\`text title=prod\n  ${value}\n\`\`\`\n`, `Password:\n${M}\n  ${M}\n\`\`\`\n`, [2, 3]],
+    [`password: \`\`\` text\n${value}\nnext\n`, `password: ${M}\n${M}\nnext\n`, [1, 2]],
+    [`password: | # prod\n  ${value}\nnext\n`, `password: ${M}\n  ${M}\nnext\n`, [1, 2]],
+    [`Authorization: Bearer\n  ${value}\nnext\n`, `Authorization: ${M}\n  ${M}\nnext\n`, [1, 2]],
+    [`Password: #${value}\nnext\n`, `Password: ${M}\nnext\n`, [1]],
     [`Token: a --token b\nnext\n`, `Token: ${M}\nnext\n`, [1]],
     [`password: |2\n  ${value}\nnext\n`, `password: ${M}\n  ${M}\nnext\n`, [1, 2]],
   ]) assert.deepEqual(redactRequirements(text), { text: copy, lines }, text);
