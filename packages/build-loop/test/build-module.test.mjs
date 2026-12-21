@@ -144,7 +144,7 @@ test("AT24: a cancel or the time limit ends the run without a handoff, after the
   await assert.rejects(createModuleBuilder({ host, runBuilder: slow, runTest: passes })(run(base, { testCommand: [] })), { code: "bad_input" });
 });
 
-test("AT22: a copy the test left read-only is still removed, and cleanup sweeps a left-over copy", async () => {
+test("AT22: a copy the test left read-only is still removed, and only a start-up call removes a copy of another process", async () => {
   const { host, base, repoDir } = setup();
   let copy;
   const locks = async ({ checkout }) => {
@@ -160,6 +160,8 @@ test("AT22: a copy the test left read-only is still removed, and cleanup sweeps 
 
   const orphan = await host.exportCommit(base);
   const later = createWorktreeHost({ repoDir, root: join(orphan.path, "..", "..", "..") });
-  await later.cleanup();
+  assert.deepEqual((await later.cleanup()).keptCopies, []);
+  assert.equal(existsSync(orphan.path), true, "cleanup never touches a copy another host object may be using");
+  assert.deepEqual(await later.removeLeftoverCopies(), { kept: [] });
   assert.equal(existsSync(orphan.path), false, "a later process removes what an earlier one left");
 });

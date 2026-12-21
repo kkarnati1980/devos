@@ -54,9 +54,11 @@ export interface WorktreeHost {
   addReader(moduleId: string, agent: string): Promise<void>;
   commit(moduleId: string, request: { agent: string; message: string }): Promise<{ headSha: string; changed: boolean }>;
   release(moduleId: string, agent: string): Promise<void>;
-  cleanup(): Promise<{ removed: readonly string[]; kept: readonly string[] }>;
+  cleanup(): Promise<{ removed: readonly string[]; kept: readonly string[]; keptCopies: readonly string[] }>;
   /** The files of one commit in a new directory with no `.git`; `remove` deletes that directory (rule 25). */
   exportCommit(headSha: string): Promise<{ path: string; remove: () => Promise<void> }>;
+  /** Removes copies an earlier process left. Only at service start: no other host object may be using this root. */
+  removeLeftoverCopies(): Promise<{ kept: readonly string[] }>;
   registry(): Worktrees;
 }
 
@@ -262,7 +264,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     return Object.freeze({ headSha: await headOf(path, admin), changed: staged !== "" });
   };
 
-  const cleanup = async (): Promise<{ removed: readonly string[]; kept: readonly string[] }> => {
+  const cleanup = async (): Promise<{ removed: readonly string[]; kept: readonly string[]; keptCopies: readonly string[] }> => {
     // First a fresh status for every unheld checkout, each tied to the lifecycle it was read in (rule 5b).
     // Every unheld one, also one already reported clean: a removal that failed earlier must not leave an old answer.
     const { remove: clean, keep: others } = cleanupPlan(registry);
@@ -294,13 +296,13 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       registry = retire(registry, worktree, epoch);
       removed.push(worktree);
     }
-    const left = await sweepExports();
+    const keptCopies = Object.freeze(await retryStuck());
     const { remove, keep } = cleanupPlan(registry);
-    return Object.freeze({ removed: Object.freeze(removed), kept: Object.freeze([...remove, ...keep, ...left].sort()) });
+    return Object.freeze({ removed: Object.freeze(removed), kept: Object.freeze([...remove, ...keep].sort()), keptCopies });
   };
 
-  // Exports in use by this process; every other directory under snapshots/ is a left-over (rule 25).
-  const exporting = new Set<string>();
+  // Copies of this object that could not be removed yet. It never touches a copy of another object (rule 25).
+  const stuck = new Set<string>();
 
   // A run can leave directories without write permission. Only real directories are walked, never a link.
   const makeWritable = async (dir: string): Promise<void> => {
@@ -318,16 +320,21 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     return gone();
   };
 
-  /** Removes what a crash or a refused removal left; returns what still cannot be removed. */
-  const sweepExports = async (): Promise<string[]> => {
+  const copyName = (dir: string): string => `snapshots/${dir.slice(dir.lastIndexOf(sep) + 1)}`;
+
+  const retryStuck = async (): Promise<string[]> => {
+    for (const dir of [...stuck]) if (await discard(dir)) stuck.delete(dir);
+    return [...stuck].map(copyName).sort();
+  };
+
+  const removeLeftoverCopies = async (): Promise<{ kept: readonly string[] }> => {
     const base = await checkoutPath("snapshots");
-    if (!(await exists(base))) return [];
-    const left: string[] = [];
+    if (!(await exists(base))) return Object.freeze({ kept: Object.freeze([]) });
     for (const name of await readdir(base)) {
       const dir = join(base, name);
-      if (name.startsWith("c-") && !exporting.has(dir) && !(await discard(dir))) left.push(`snapshots/${name}`);
+      if (name.startsWith("c-") && !(await discard(dir))) stuck.add(dir);
     }
-    return left;
+    return Object.freeze({ kept: Object.freeze([...stuck].map(copyName).sort()) });
   };
 
   const exportCommit = async (headSha: string): Promise<{ path: string; remove: () => Promise<void> }> => {
@@ -336,11 +343,9 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     const base = await checkoutPath("snapshots");
     await mkdir(base, { recursive: true });
     const scratch = await mkdtemp(join(base, "c-"));
-    exporting.add(scratch);
     // Files of another user may not be removable: `cleanup` tries again and reports them.
     const remove = async () => {
-      await discard(scratch);
-      exporting.delete(scratch);
+      if (!(await discard(scratch))) stuck.add(scratch);
     };
     const path = join(scratch, "tree");
     try {
@@ -359,6 +364,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
 
   return Object.freeze({
     exportCommit,
+    removeLeftoverCopies: () => serial(removeLeftoverCopies),
     open: (request: { moduleId: string; agent: string; base: string }) => serial(() => openWorktree(request)),
     addReader: (moduleId: string, agent: string) =>
       serial(async () => {
