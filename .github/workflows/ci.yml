@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [main]
+    branches: [main, wip/ci-trial-s6-stack]
   pull_request:
     branches: [main]
 concurrency:
