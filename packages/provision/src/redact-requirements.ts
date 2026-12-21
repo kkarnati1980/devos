@@ -21,7 +21,7 @@ export const SHORT_MARK = "█";
  * replaced whole. Each is in its shortest detecting form (a fixed count, no `+` or `{n,}`), so a long token is scanned
  * once per shape. The provider prefixes of M1.6's notices, the tester's `SECRET_SOURCES` (packages/tester/src/secrets.ts)
  * and gitleaks' default rules. No shape asks for a word start (Codex PR518-r2: `key%3Dsk-…` has a letter before it), but
- * for `sk-`: after a lower-case letter (`risk-assessment`) it counts only with a digit or a capital in what follows.
+ * for `sk-`: after a lower-case letter (`risk-assessment`) it counts only with a digit or a capital within 41 characters.
  */
 const VALUE_SHAPES: readonly RegExp[] = [
   /(?:(?<![a-z])|(?<=%[0-9A-Fa-f]{2}))sk-[A-Za-z0-9_*.-]/,
@@ -92,7 +92,7 @@ const VALUE_STARTS: readonly RegExp[] = [
 const FLAG = /--([A-Za-z0-9][A-Za-z0-9_-]{0,100})["'`*)]{0,4}\s+(?=\S)/g;
 const FLAG_NAME = new RegExp(`${KEYWORD}|${PASS}`, "i");
 /** What opens a value that is on the next line, though it may hold a letter or a digit: a code fence, YAML's `|2` or `>-`. */
-const OPENER = /^(?:`{3,}|~{3,})\S*$|^[|>][0-9+-]{0,2}$/;
+const OPENER = /^(?:`{3,}|~{3,})|^[|>][0-9+-]{0,2}$/;
 /** A letter or digit of any script. */
 const WORD = /[\p{L}\p{N}]/u;
 const isWord = (t: string): boolean => WORD.test(t) && !OPENER.test(t);
@@ -155,13 +155,26 @@ export function redactRequirements(text: string): { text: string; lines: number[
   // or an `OPENER`: a code fence, YAML's `|`, a shell's `\\`, a table's `---`) takes the line after it with it.
   const valueStarts = [...VALUE_STARTS.flatMap((re) => [...readText.matchAll(re)]), ...[...readText.matchAll(FLAG)].filter((m) => FLAG_NAME.test(m[1] as string))].map((m) => m.index + m[0].length).sort((a, b) => a - b);
   let doneTo = -1;
+  let next = 0; // the first value start not yet passed
+  /**
+   * Whether the line holds a value once token `j`, from read index `from` on, is passed. Every value start on the line asks
+   * for its own: after a later one (`Token: run deploy --token \\`), only what follows it counts.
+   */
+  const holds = (j: number, from: number, before: boolean): boolean => {
+    const { read } = reads[j] as { read: string };
+    const end = (starts[j] as number) + read.length;
+    let last = -1;
+    while (next < valueStarts.length && (valueStarts[next] as number) < end) last = valueStarts[next++] as number;
+    const at = last - (starts[j] as number);
+    return at > from ? isWord(read.slice(at)) : at >= 0 ? isWord(read.slice(from)) : before || isWord(read.slice(from));
+  };
   for (const v of valueStarts) {
     const k = tokenAt(v);
     if (k <= doneTo || k >= pemFrom) continue;
     const r = reads[k] as { read: string; at: number[] };
     const from = v - (starts[k] as number);
     cutAt(k, r.at[from] as number);
-    let some = isWord(r.read.slice(from));
+    let some = holds(k, from, false);
     let j = k + 1;
     for (; j < pemFrom; j++) {
       if (j % 2 === 1) {
@@ -169,7 +182,7 @@ export function redactRequirements(text: string): { text: string; lines: number[
         if (some || j + 1 >= pemFrom || (parts[j + 1] as string).length === 0) break;
         cutAt(j + 1, 0);
       } else if (!cut.has(j)) drop.add(j);
-      if (j % 2 === 0) some ||= isWord((reads[j] as { read: string }).read);
+      if (j % 2 === 0) some = holds(j, 0, some);
     }
     doneTo = j - 1;
   }
