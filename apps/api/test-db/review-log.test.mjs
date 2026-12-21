@@ -388,3 +388,28 @@ test("c2-b-2b-3b: endTasks ends the task of every ended decision once, by its ru
   assert.equal(await status(p.taskId), before);
   assert.equal(await store.endTasks(), 0);
 });
+
+test("c2-b-2b-3c-2: a dispute's and a ruling's reason are kept and read back by round; a reason the table could not keep is refused", async () => {
+  const p = await project();
+  const pr = { projectId: p.id, prNumber: 51 };
+  const head = sha();
+  const runId = await run(p, "queued");
+  const round = { kind: "round", round: 0, head, runId, jobKey: key() };
+  await store.append(pr, round);
+  await verdict(p, head, 0, "CHANGES_REQUESTED", 2);
+  await db.$executeRaw`UPDATE "run" SET "status" = 'succeeded' WHERE "id" = ${runId}::uuid`;
+  const dispute = { kind: "response", round: 0, finding: "F1", response: "disputed", reason: "the contract\n\u{1f600} allows it" };
+  for (const bad of [{ reason: "a\u0000b" }, { reason: "\ud800" }, { reason: " " }, { reason: "r".repeat(2001) }, { reason: 1 }, { response: "accepted" }]) {
+    await assert.rejects(store.append(pr, { ...dispute, ...bad }), { code: "review-log-invalid" });
+  }
+  assert.equal(await store.append(pr, dispute), "inserted");
+  assert.equal(await store.append(pr, { ...dispute }), "existing");
+  const ruling = { kind: "ruling", round: 0, rulings: [{ finding: "F1", outcome: "dismissed", reason: "it does" }] };
+  await store.append(pr, ruling);
+  assert.equal(await store.append(pr, ruling), "existing");
+  const got = await store.roundEntries(pr, 0);
+  assert.deepEqual(got.find((e) => e.kind === "response"), dispute);
+  assert.deepEqual(got.find((e) => e.kind === "ruling"), ruling);
+  assert.deepEqual(await store.roundEntries(pr, 1), []);
+  await assert.rejects(store.roundEntries(pr, 200), { code: "review-log-invalid" });
+});

@@ -13,10 +13,10 @@ export type LogEntry =
    * was enqueued for the disputed `findings` of round `round`, as run `runId` with decision `jobKey`.
    */
   | { kind: "tiebreak"; round: number; attempt: number; findings: string[]; runId: string; jobKey: string }
-  /** The Builder's answer to one finding of one round. */
-  | { kind: "response"; round: number; finding: string; response: "accepted" | "disputed" }
-  /** Opus's rulings on the disputed findings of round `round`. */
-  | { kind: "ruling"; round: number; rulings: { finding: string; outcome: "upheld" | "dismissed" }[] }
+  /** The Builder's answer to one finding of one round, with its reason for a dispute (D1: Opus reads both sides). */
+  | { kind: "response"; round: number; finding: string; response: "accepted" | "disputed"; reason?: string }
+  /** Opus's rulings on the disputed findings of round `round`, each with its reason. */
+  | { kind: "ruling"; round: number; rulings: { finding: string; outcome: "upheld" | "dismissed"; reason?: string }[] }
   /** The Builder's side on one upheld finding of a ruling. */
   | { kind: "ruling_response"; round: number; finding: string; builder: "fixing" | "disputing" }
   /** KK's answer on a `review.dispute` card: `fix` (the reviewer is right) or `dismiss` (the Builder is right). */
