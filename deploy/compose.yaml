@@ -166,6 +166,16 @@ services:
       <<: *db-env
       REDIS_URL: redis://redis:6379
       DEVOS_POLICY_HMAC_KEY: ${DEVOS_POLICY_HMAC_KEY:?DEVOS_POLICY_HMAC_KEY is required}
+    volumes:
+      # M3.1 c2-b-ii-b (DEVOS-290): the sandbox launcher's socket for the worker, and nothing else of the launcher's. The
+      # directory, not the socket, is mounted, so the mount follows a restarted launcher. Never /run/devos-sandbox itself:
+      # it is made anew at every launcher start, and it holds the runs' key copies. Docker may make the directory, so a
+      # deploy never depends on the launcher being installed; the launcher takes the same directory over when it starts.
+      - type: bind
+        source: /var/lib/devos-sandbox/worker
+        target: /run/devos-sandbox
+        read_only: true
+        bind: { create_host_path: true }
     depends_on:
       migrate: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
