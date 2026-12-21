@@ -681,7 +681,11 @@ const LOCKFILES_LC: ReadonlySet<string> = new Set([...LOCKFILES].map((n) => n.to
 const ROOT_MANIFESTS_LC: ReadonlySet<string> = new Set([...ROOT_MANIFESTS].map((n) => n.toLowerCase()));
 
 export function isIntegrationPath(path: string): boolean {
-  const p = normalisePath(path);
+  return isIntegrationFile(normalisePath(path));
+}
+
+/** The names of rule 6 for a path git itself listed (already repository-relative), whatever characters it holds. */
+export function isIntegrationFile(p: string): boolean {
   const lower = p.toLowerCase(); // a case-insensitive file system treats PNPM-LOCK.YAML as pnpm-lock.yaml
   const base = lower.slice(lower.lastIndexOf("/") + 1);
   return LOCKFILES_LC.has(base) || (!lower.includes("/") && ROOT_MANIFESTS_LC.has(lower));

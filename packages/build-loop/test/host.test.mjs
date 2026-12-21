@@ -169,3 +169,25 @@ test("AT15: one run per claim, and a commit holds no lockfile or shared manifest
   writeFileSync(join(owner.path, "pnpm-lock.yaml"), "x\n");
   assert.equal((await host.commit("int", { agent: "release", message: "lock" })).changed, true);
 });
+
+test("AT15: rule 6 goes by name (route folders commit, a moved or nested lockfile does not), and a stale index lock is cleared", async () => {
+  const { repoDir, host, base } = setup();
+  const one = await host.open({ moduleId: "m1", agent: "builder-1", base });
+  mkdirSync(join(one.path, "app", "[slug]"), { recursive: true });
+  writeFileSync(join(one.path, "app", "[slug]", "page.tsx"), "x\n");
+  writeFileSync(join(git(one.path, "rev-parse", "--absolute-git-dir"), "index.lock"), "");
+  const done = await host.commit("m1", { agent: "builder-1", message: "route" });
+  assert.equal(done.changed, true);
+  assert.equal(await host.hasWork(done.headSha, base), true);
+  writeFileSync(join(one.path, "app", "yarn.lock"), "x\n");
+  await assert.rejects(host.commit("m1", { agent: "builder-1", message: "nested" }), { code: "forbidden_path" });
+  rmSync(join(one.path, "app", "yarn.lock"));
+  const owner = await host.open({ moduleId: "int", agent: "release", base });
+  writeFileSync(join(owner.path, "pnpm-lock.yaml"), "x\n");
+  await host.commit("int", { agent: "release", message: "lock" });
+  await host.release("int", "release");
+  const later = await host.open({ moduleId: "int", agent: "builder-1", base });
+  git(later.path, "mv", "pnpm-lock.yaml", "kept.txt");
+  await assert.rejects(host.commit("int", { agent: "builder-1", message: "moved" }), { code: "forbidden_path" });
+  assert.throws(() => createWorktreeHost({ repoDir, root: repoDir, integrationOwner: "" }), { code: "bad_input" });
+});

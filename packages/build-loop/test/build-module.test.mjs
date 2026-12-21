@@ -91,6 +91,9 @@ test("AT23: a run that did not build ends as failed, is never a handoff, and lea
     assert.deepEqual(await attempt(async () => bad), failed("bad_result"));
   }
   assert.equal(git(repoDir, "rev-parse", "build/m1"), base, "nothing was committed");
+  // A base that moved on after the branch was made is still no work.
+  const moved = git(repoDir, "commit-tree", "-p", base, "-m", "moved", `${base}^{tree}`);
+  assert.deepEqual(await createModuleBuilder({ host, runBuilder: async () => done, runTest: passes })(run(moved)), failed("no_change"));
 
   const red = await attempt(writes("new.txt"), async () => ({ exitCode: 1, output: "1 failing" }));
   const head = git(repoDir, "rev-parse", "build/m1");

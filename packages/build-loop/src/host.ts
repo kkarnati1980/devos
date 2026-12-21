@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
-import { chmod, lstat, mkdir, mkdtemp, open, opendir, readdir, readFile, realpath, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, opendir, readdir, readFile, realpath, rm, rmdir, unlink } from "node:fs/promises";
 import { isAbsolute, join, sep } from "node:path";
 import {
   addReader,
   assignWriter,
   branchFor,
   canWritePath,
+  isIntegrationFile,
   cleanupPlan,
   describe,
   emptyRegistry,
@@ -57,6 +58,8 @@ export interface WorktreeHost {
   addReader(moduleId: string, agent: string): Promise<void>;
   commit(moduleId: string, request: { agent: string; message: string; signal?: AbortSignal }): Promise<{ headSha: string; changed: boolean }>;
   release(moduleId: string, agent: string): Promise<void>;
+  /** True when `headSha` holds a commit that `base` does not (rule 28). */
+  hasWork(headSha: string, base: string): Promise<boolean>;
   cleanup(): Promise<{ removed: readonly string[]; kept: readonly string[]; keptCopies: readonly string[] }>;
   /** The files of one commit in a new directory with no `.git`; `remove` deletes that directory (rule 25). */
   exportCommit(headSha: string): Promise<{ path: string; remove: () => Promise<void> }>;
@@ -105,6 +108,8 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         else resolve(stdout);
       });
     });
+
+  if (!canWritePath("x", integrationOwner, integrationOwner)) throw new WorktreeHostError("bad_input", "integrationOwner must be an agent id");
 
   let registry = emptyRegistry();
 
@@ -259,30 +264,40 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     const admin = await adminDir(path);
     if (admin === null) throw new WorktreeHostError("not_open", `${describe(worktree)} is not a worktree of this repository`);
     await verify(path, admin);
+    // A git call killed by its time limit leaves the index locked. Only this object runs git here, one call at a time.
+    const unlock = () => rm(join(admin, "index.lock"), { force: true });
+    await unlock();
     if ((await readFile(join(admin, "HEAD"), "utf8")) !== `ref: refs/heads/${branchFor(moduleId)}\n`) {
       throw new WorktreeHostError("tampered", "the checkout left its module branch");
     }
     await refuseNested(path, admin);
     stopIfCancelled();
-    await inCheckout(path, admin, ["add", "--all"]);
     let staged: string;
     try {
+      await inCheckout(path, admin, ["add", "--all"]);
       // Again on what was staged: a repository made after the walk is refused before it is committed.
       await refuseSubmodules(path, admin);
       // --no-renames: a lockfile moved away is listed under its own name too.
       staged = await inCheckout(path, admin, ["diff", "--cached", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"]);
       // Rule 6 on the commit itself: a run can write any file in its checkout, whatever the edit tool refuses.
-      if (!staged.split("\0").every((p) => p === "" || canWritePath(p, agent, integrationOwner))) {
+      // By name only: git lists repository-relative paths, and rule 4b's character set is not an ownership rule.
+      if (agent !== integrationOwner && staged.split("\0").some((p) => p !== "" && isIntegrationFile(p))) {
         throw new WorktreeHostError("forbidden_path", "the changes touch a file only the integration owner may write");
       }
       stopIfCancelled();
     } catch (error) {
       // Nothing refused stays staged. The files are untouched.
+      await unlock();
       await inCheckout(path, admin, ["reset", "--quiet"]);
       throw error;
     }
     if (staged !== "") await inCheckout(path, admin, ["commit", "--quiet", "--no-verify", "-m", message]);
     return Object.freeze({ headSha: await headOf(path, admin), changed: staged !== "" });
+  };
+
+  const hasWork = async (headSha: string, base: string): Promise<boolean> => {
+    if (!SHA_RE.test(headSha) || !SHA_RE.test(base)) throw new WorktreeHostError("bad_input", "a commit is a full SHA");
+    return (await run(["rev-list", "--count", `${base}..${headSha}`, "--"], repoDir)).trim() !== "0";
   };
 
   const cleanup = async (): Promise<{ removed: readonly string[]; kept: readonly string[]; keptCopies: readonly string[] }> => {
@@ -325,26 +340,43 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   // Copies of this object that could not be removed yet. It never touches a copy of another object (rule 25).
   const stuck = new Set<string>();
 
-  // A run can leave directories without write permission. Only real directories are walked, never a link.
-  const makeWritable = async (dir: string): Promise<void> => {
-    let seen = 0;
-    const pending = [dir];
-    while (pending.length > 0) {
-      const next = pending.pop()!;
-      await chmod(next, 0o700);
-      for await (const item of await opendir(next)) {
-        if (++seen > MAX_ENTRIES) return; // Too large to repair: the removal fails and the copy is reported.
-        if (item.isDirectory()) pending.push(join(next, item.name));
-      }
-    }
-  };
-
-  /** True when the directory is gone. */
+  /**
+   * True when the directory is gone. The copy was written by a run, so it is read entry by entry and only one
+   * directory is open at a time: memory grows with its depth, never with how many files it holds (rule 28). A run can
+   * leave directories without write permission, so each is made writable first. A link is removed, never followed.
+   */
   const discard = async (dir: string): Promise<boolean> => {
-    const gone = () => rm(dir, { recursive: true, force: true }).then(() => true, () => false);
-    if (await gone()) return true;
-    await makeWritable(dir).catch(() => undefined);
-    return gone();
+    const pending = [dir];
+    try {
+      while (pending.length > 0) {
+        const at = pending[pending.length - 1]!;
+        await chmod(at, 0o700);
+        let below: string | null = null;
+        let removed = 0;
+        for await (const item of await opendir(at)) {
+          if (item.isDirectory()) {
+            below = join(at, item.name);
+            break;
+          }
+          await unlink(join(at, item.name));
+          removed++;
+        }
+        if (below !== null) {
+          pending.push(below);
+          continue;
+        }
+        try {
+          await rmdir(at);
+          pending.pop();
+        } catch (error) {
+          // Entries removed while being listed can be skipped by that listing: list again, while it gets somewhere.
+          if ((error as NodeJS.ErrnoException).code !== "ENOTEMPTY" || removed === 0) throw error;
+        }
+      }
+      return true;
+    } catch {
+      return !(await exists(dir).catch(() => true));
+    }
   };
 
   const copyName = (dir: string): string => `snapshots/${dir.slice(dir.lastIndexOf(sep) + 1)}`;
@@ -391,6 +423,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
 
   return Object.freeze({
     exportCommit,
+    hasWork,
     removeLeftoverCopies: () => serial(removeLeftoverCopies),
     open: (request: { moduleId: string; agent: string; base: string }) => serial(() => openWorktree(request)),
     addReader: (moduleId: string, agent: string) =>

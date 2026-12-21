@@ -128,7 +128,14 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
       } catch {
         return stopped(null) ?? failed("checkout");
       }
-      if (headSha === base) return stopped(null) ?? failed("no_change");
+      // A reused branch can sit behind `base`, so "is there work" is a question for git, not an equality.
+      let work: boolean;
+      try {
+        work = await host.hasWork(headSha, base);
+      } catch {
+        return stopped(null) ?? failed("checkout");
+      }
+      if (!work) return stopped(null) ?? failed("no_change");
       const beforeTest = stopped(headSha);
       if (beforeTest !== null) return beforeTest;
 
