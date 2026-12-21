@@ -6,12 +6,14 @@ import { noSelectionNotice, selectedNotice, waitingNotice } from "./selection-no
 import type { SelectionOutcome } from "./selector-port.js";
 
 export interface SelectionProject { id: string; slug: string; name: string }
+/** How a run ended, and the lines of the requirements that were redacted (rule 23), for KK's notice. */
+export type SelectionRunEnd = SelectionOutcome & { redacted?: readonly number[] };
 
 export interface SelectionJobDeps<P extends SelectionProject = SelectionProject> {
   /** Rule 24's due projects, oldest first. One with a journal row, or with a selection run still open, is not due. */
   due(): Promise<P[]>;
   /** One run of the loop, with what is left of the project's cap. Reads the stage first, as the list can be many minutes old: `ProvisionSkip` when the project was archived. Rejects when a call failed. */
-  select(p: P): Promise<SelectionOutcome>;
+  select(p: P): Promise<SelectionRunEnd>;
   /** Commits `selection.md` under the project's lock and journals it; when it rejects it has left no journal row. `ProvisionSkip` when the project was archived meanwhile. */
   commit(p: P, file: string): Promise<void>;
   /** Journals that the run ended without a selection, so it is not started again by itself. */
@@ -33,7 +35,7 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
   private stopped = false;
   private readonly waits = new Map<string, { failures: number; until: number }>();
   /** Paid for, and not journalled yet. */
-  private readonly results = new Map<string, SelectionOutcome>();
+  private readonly results = new Map<string, SelectionRunEnd>();
   /** Notices M1.6 did not take yet, oldest first. */
   private owed: NoticeInput[] = [];
 
@@ -72,7 +74,7 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
       this.results.set(p.id, r);
       if (r.status === "selected") await this.d.commit(p, r.file);
       else await this.d.fail(p, r.reason);
-      notice = r.status === "selected" ? selectedNotice(p, r.selection, this.d.names) : noSelectionNotice(p, r.reason);
+      notice = r.status === "selected" ? selectedNotice(p, r.selection, this.d.names, r.redacted) : noSelectionNotice(p, r.reason, r.redacted);
       this.d.log({ level: r.status === "selected" ? "info" : "warn", msg: r.status === "selected" ? "selection-done" : `selection-none-${r.reason}`, projectId: p.id });
     } catch (e) {
       if (e instanceof ProvisionSkip) {

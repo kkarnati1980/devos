@@ -36,8 +36,15 @@ const projectName = (p: NoticeProject): string => {
 const notice = (p: NoticeProject, title: string, body: string, reasons: string[]): NoticeInput =>
   ({ kind: "standard_selection", title: line(title, TITLE_MAX), body, reasons, projectId: p.id, approvalId: null });
 
+/** Rule 23: which lines of the requirements lost a value in the project's repository, at most 10 of them, as the commit says it. */
+function redactedText(lines: readonly number[]): string[] {
+  if (lines.length === 0) return [];
+  const shown = lines.slice(0, 10).join(", ") + (lines.length > 10 ? ` and ${lines.length - 10} more` : "");
+  return [`Some text in the requirements looks like a password or a key, so DevOS left it out of the copy in the project's repository, which the app is built from (line${lines.length > 1 ? "s" : ""} ${shown}). Your approved text is unchanged.`];
+}
+
 /** AT4: every selected module with its reason. M1.6 takes 10 reasons, so more modules than that share them. */
-export function selectedNotice(p: NoticeProject, end: SelectionEnd, names: ReadonlyMap<string, string>): NoticeInput {
+export function selectedNotice(p: NoticeProject, end: SelectionEnd, names: ReadonlyMap<string, string>, redacted: readonly number[] = []): NoticeInput {
   const name = (id: string): string => names.get(id) ?? id;
   const each = Math.max(1, Math.ceil(end.selected.length / REASONS_MAX));
   const max = Math.floor((REASON_MAX - (each - 1)) / each);
@@ -56,6 +63,7 @@ export function selectedNotice(p: NoticeProject, end: SelectionEnd, names: Reado
   const body = [
     `DevOS chose ${end.selected.length} of ${total} groups of build rules for ${projectName(p)}. The safety rules every app gets are always on.`,
     "This is for your information. There is nothing to approve.",
+    ...redactedText(redacted),
     ...(out === "" ? [] : [`Left out: ${out}.`]),
     `The full list with every reason is in ${SELECTION_FILE} in the project's repository.`,
   ].join("\n");
@@ -63,12 +71,12 @@ export function selectedNotice(p: NoticeProject, end: SelectionEnd, names: Reado
 }
 
 /** Rule 15: no selection, so the app is not built. `budget`: the cap is spent; `refused`: no usable answer in 3 tries. */
-export function noSelectionNotice(p: NoticeProject, reason: "budget" | "refused"): NoticeInput {
+export function noSelectionNotice(p: NoticeProject, reason: "budget" | "refused", redacted: readonly number[] = []): NoticeInput {
   const why = reason === "budget"
     ? "The amount set aside for choosing the rules was used up before a choice was made."
     : "The AI model did not give a usable answer in three tries.";
   return notice(p, `Build rules not chosen for ${projectName(p)}`,
-    `DevOS could not choose the build rules for ${projectName(p)}, so it will not start building it. Nothing was published and nothing was lost.`, [why]);
+    [`DevOS could not choose the build rules for ${projectName(p)}, so it will not start building it. Nothing was published and nothing was lost.`, ...redactedText(redacted)].join("\n"), [why]);
 }
 
 /** Rule 24: told once when the calls keep failing, so that a project that waits is not silent. */

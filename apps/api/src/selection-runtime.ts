@@ -36,7 +36,7 @@ export interface SelectionSource { requirements: string; head: string; spentMicr
 /** The rows of rule 24. */
 export interface SelectionRows {
   due(): Promise<SelectionProject[]>;
-  /** The project's approved text, its commit and what its earlier selection runs cost; null when it is no longer `building`, or is paused or archived. */
+  /** The project's approved text as stored (rule 23: it can hold a secret, so only its redacted copy is used), its commit and what its earlier selection runs cost; null when it is no longer `building`, or is paused or archived. */
   source(projectId: string): Promise<SelectionSource | null>;
   isArchived(projectId: string): Promise<boolean>;
 }
@@ -100,6 +100,7 @@ export interface SelectionProvisionModule {
   GitHubClient: new (o: { token: () => Promise<string> }) => unknown;
   PrismaStore: new (db: unknown, o: { databaseUrl: string }) => unknown;
   CoreRepo: new (http: unknown, owner: string, repo: string) => unknown;
+  redactRequirements(text: string): { text: string; lines: number[] };
   commitProjectFiles(repo: unknown, texts: Readonly<Record<string, string>>, message: string, stillMine: () => Promise<void>): Promise<{ commit: string }>;
 }
 
@@ -171,20 +172,24 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
     due: () => rows.due(),
     async select(p) {
       const s = await live(p.id);
+      // Rule 23: from here on there is one text, the copy that DevOS committed. So no model sees a value that was redacted
+      // and none can come back in a reason, and the file records the hash of the repo's own `docs/requirements.md`.
+      const { text: requirements, lines: redacted } = mod.redactRequirements(s.requirements);
       const cap = selector.DEFAULT_CAP - s.spentMicro;
-      if (cap <= 0) return { status: "no_selection", reason: "budget" };
+      if (cap <= 0) return { status: "no_selection", reason: "budget", redacted };
       // Asked before anything is paid: Claude's answer would be lost if the rest cannot follow.
       for (const name of ["github_token", ANTHROPIC_KEY_NAME] as const) if (!(await vault.reveal(name))) throw new Error("selection-key-not-set");
       if (!(await listening(socket, w.timeoutMs))) throw new Error("selection-review-service-down");
-      const costs = selectionCosts(Buffer.byteLength(s.requirements + index), CHALLENGE_ESTIMATE_USD);
+      const costs = selectionCosts(Buffer.byteLength(requirements + index), CHALLENGE_ESTIMATE_USD);
       const engine = buildSelectionEngine(w.runEngine, w.db, w.policy, claude, { call: (req, o) => requestChallenge(socket, req, o), head: s.head, prices: CODEX_PRICES, estimateUsd: CHALLENGE_ESTIMATE_USD });
       const ask = selectionAsk({ rows: runRows, engine, projectId: p.id, codexModel: CODEX_MODEL, costs });
-      return selector.select(
-        { requirements: s.requirements, index, catalogue, head: s.head, requirementIds: requirementIds(s.requirements), previous: null, mode: "intake", kk: [], cap, costs },
+      const outcome = await selector.select(
+        { requirements, index, catalogue, head: s.head, requirementIds: requirementIds(requirements), previous: null, mode: "intake", kk: [], cap, costs },
         // A project that was archived or paused meanwhile pays for no further call.
         async (call) => { await live(p.id); return ask(call); },
         reviewReader,
       );
+      return { ...outcome, redacted };
     },
     commit: (p, file) => store.withProjectLock(p.id, async () => {
       const decision = await notArchived(rows, p.id, policyAuthorizer(w.policy, p.id))("provision.github.project_files", `project:${p.id}`);

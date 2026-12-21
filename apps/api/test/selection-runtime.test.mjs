@@ -2,7 +2,7 @@
 // and host-service client. Fakes: both models, GitHub, and the rows (their Postgres half is test-db/selection-rows.test.mjs).
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -37,10 +37,10 @@ const core = provision.coreTemplateFiles(apply, { devosSha: "0".repeat(40) });
 let n = 0;
 
 async function setup(over = {}) {
-  const s = { asked: [], notices: [], logs: [], archived: false, live: true, spentMicro: 0, decided: [], outcome: "allow", journal: new provision.MemoryStore(), fake: fakeProviders(), runs: new runEngineModule.MemoryRunStore() };
+  const s = { asked: [], prompts: [], notices: [], logs: [], archived: false, live: true, spentMicro: 0, decided: [], outcome: "allow", journal: new provision.MemoryStore(), fake: fakeProviders(), runs: new runEngineModule.MemoryRunStore() };
   const socket = join(top, `${n++}.sock`);
   const never = async () => { throw new Error("not asked"); };
-  const server = createReviewServer({ runners: { review: never, tieBreak: never, challenge: async (req) => { s.asked.push("codex"); s.head = req.head; s.onCodex?.(); return { usage: CODEX, text: JSON.stringify({ sha: req.head, items: [] }) }; } } });
+  const server = createReviewServer({ runners: { review: never, tieBreak: never, challenge: async (req) => { s.asked.push("codex"); s.prompts.push(req.prompt); s.head = req.head; s.onCodex?.(); return { usage: CODEX, text: JSON.stringify({ sha: req.head, items: [] }) }; } } });
   servers.push(server);
   if (!over.down) await new Promise((r) => server.listen(socket, r));
   s.git = () => s.fake.gitOf(REPO);
@@ -65,7 +65,7 @@ async function setup(over = {}) {
     env: { DEVOS_REVIEW_SOCKET: socket, DEVOS_GITHUB_OWNER: "kkarnati1980" },
     rows: {
       due: async () => ((await s.journal.getStep(P.id, SELECTION_STEP.key)) ? [] : [P]),
-      source: async () => (s.live ? { requirements: REQUIREMENTS, head: HEAD, spentMicro: s.spentMicro } : null),
+      source: async () => (s.live ? { requirements: over.requirements ?? REQUIREMENTS, head: HEAD, spentMicro: s.spentMicro } : null),
       isArchived: async () => s.archived,
     },
     runRows: {
@@ -78,7 +78,7 @@ async function setup(over = {}) {
       async textEvents(id) { return s.runs.events.filter((e) => e.runId === id && e.type === "text").map((e) => e.payload.text); },
       async finishTask() {},
     },
-    claude: { fetch: async () => { s.asked.push("claude"); s.onClaude?.(); return new Response(JSON.stringify({ id: "m", model: ANALYST_MODEL, stop_reason: "end_turn", usage: { input_tokens: 2_000, output_tokens: 1_000 }, content: [{ type: "text", text: JSON.stringify(evaluation) }] }), { status: 200 }); } },
+    claude: { fetch: async (_url, init) => { s.asked.push("claude"); s.prompts.push(String(init?.body)); s.onClaude?.(); return new Response(JSON.stringify({ id: "m", model: ANALYST_MODEL, stop_reason: "end_turn", usage: { input_tokens: 2_000, output_tokens: 1_000 }, content: [{ type: "text", text: JSON.stringify(over.evaluation?.(s.prompts.at(-1)) ?? evaluation) }] }), { status: 200 }); } },
     ...over.w,
   };
   s.job = buildSelectionJob(s.w);
@@ -101,6 +101,25 @@ test("AT-c20: a due project gets its selection: both models, one commit with the
   assert.deepEqual(s.runs.costs.map((c) => Math.round(c.usd * 1e6)), [14_000, 30_000], "both are priced, not estimated");
   assert.equal(await s.job.tick(), 0);
   assert.equal(s.asked.length, 2);
+});
+
+test("AT-c20: a secret in the stored text reaches no model and no file; the selection is made from the repo's copy, and KK is told the lines", async () => {
+  // Built at run time: obviously fake values in the shapes the redaction knows.
+  const token = "gh" + "p_" + "Ab1".repeat(12), pass = "hunter2" + "pass9";
+  const requirements = REQUIREMENTS.replace("sees its title", `sees its title with ${token}`).replace("The owner keeps a list", `The owner keeps a list\n\nAdmin pass${"word"}: ${pass}`);
+  // A model that repeats in its reason whatever it can see.
+  const quoting = (prompt) => ({ rows: evaluation.rows.map((r) => (r.module === "SM-15" ? { ...r, reason: `Seen: ${[token, pass].filter((v) => prompt.includes(v)).join(" ") || "nothing secret"}.` } : r)) });
+  const s = await setup({ requirements, evaluation: quoting });
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  const copy = provision.redactRequirements(requirements);
+  assert.deepEqual(copy.lines.length, 2);
+  const blobs = [...s.git().blobs.values()].map(String);
+  for (const v of [token, pass]) for (const text of [...s.prompts, ...blobs, JSON.stringify(s.notices)]) assert.ok(!text.includes(v) && !text.replaceAll("\\", "").includes(v));
+  assert.equal(s.prompts.length, 2);
+  const file = selector.parseSelection(s.text(FILE));
+  assert.equal(file.selected[0].reason, "Seen: nothing secret.");
+  assert.equal(selector.needsReselection(file, createHash("sha256").update(copy.text).digest("hex")), false, "the file names the text that is in the repo");
+  assert.ok(s.notices[0].body.includes(`(lines ${copy.lines.join(", ")})`), s.notices[0].body);
 });
 
 test("AT-c20: nothing is paid while the host service is down, a key is missing or the cap is spent; the last one ends it", async () => {

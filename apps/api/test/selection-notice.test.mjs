@@ -61,3 +61,11 @@ test("rule 15: no selection is told with its reason, and that the app is not bui
   assert.notDeepEqual(b.reasons, r.reasons);
   assert.match(b.body, /will not start building/);
 });
+
+test("AT-c18: a notice says which lines of the requirements were left out of the repo's copy, at most ten", () => {
+  const many = Array.from({ length: 12 }, (_, i) => 100_001 + i);
+  const n = valid(selectedNotice(P, split(21, "r".repeat(400)), names, many));
+  assert.ok(n.body.includes("(lines 100001, 100002, ") && n.body.includes("100010 and 2 more)"), n.body);
+  assert.ok(valid(noSelectionNotice(P, "budget", [7])).body.includes("(line 7)"));
+  assert.ok(!/password/.test(valid(selectedNotice(P, split(3), names)).body));
+});
