@@ -47,6 +47,8 @@ export function parseConfig(text: string): ReviewConfig {
 }
 
 const MAX_SECRET = 4096;
+/** The shape of a GitHub token. */
+export const isToken = (t: string): boolean => /^[A-Za-z0-9_]{20,500}$/.test(t);
 /** One secret from its file: a regular file (no link) of the service's own user, one line. Read at the moment of use, so a new key applies at once. */
 export async function readSecret(file: string): Promise<string> {
   const f = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -62,7 +64,7 @@ export async function readSecret(file: string): Promise<string> {
 export function githubRemote(o: { owner: string; token: () => Promise<string> }): (slug: string) => Promise<Remote> {
   return async (slug) => {
     const token = await o.token();
-    if (!/^[A-Za-z0-9_]{20,500}$/.test(token)) throw new Error("review-secret-refused");
+    if (!isToken(token)) throw new Error("review-secret-refused");
     return {
       url: `https://github.com/${o.owner}/devos-${slug}.git`,
       env: { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader", GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}` },

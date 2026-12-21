@@ -89,9 +89,25 @@ test("nothing was started: no key, an internal address, no Codex, a Codex that n
   assert.equal(s.calls.length, 0);
   await notStarted(review("save(await call()); process.exit(1);", { answer: (res) => { res.statusCode = 429; res.end(KEY); } }), "codex_made_no_call");
   assert.equal(saved(), 429);
+  // A provider that cannot be reached was sent nothing, also when the first call reached it and was refused.
+  const gone = (_a, headers) => http.request({ host: "127.0.0.1", port: 1, method: "POST", headers, agent: false });
+  await notStarted(review("save(await call()); process.exit(1);", { open: gone }), "codex_made_no_call");
+  assert.equal(saved(), 502);
+  let k = 0;
+  await notStarted(review("save([await call(), await call()]); process.exit(1);", { answer: (res) => { res.statusCode = 429; res.end(); }, open: (a, h) => ((k += 1) === 1 ? open(a, h) : gone(a, h)) }), "codex_made_no_call");
+  assert.deepEqual(saved(), [429, 502]);
+  // The deadline passes between the call and the open connection.
+  let asked = 0;
+  s.calls = [];
+  await notStarted(review("save(await call()); process.exit(1);", {}, { mayStart: () => (asked += 1) === 1 }), "codex_made_no_call");
+  assert.deepEqual([asked, saved(), s.calls.length], [2, 403, 0]);
 });
 
 test("after a call was sent, every failure is charged", async () => {
+  let k = 0;
+  const once = (a, h) => ((k += 1) === 1 ? open(a, h) : http.request({ host: "127.0.0.1", port: 1, method: "POST", headers: h, agent: false }));
+  await paid(review("save([await call(), await call()]); process.exit(1);", { open: once }), "codex-failed");
+  assert.deepEqual(saved(), [200, 502], "a later call that cannot be sent takes nothing back");
   await paid(review("await call(); process.exit(1);"), "codex-failed");
   await paid(review("await call(); out({ type: 'turn.failed' });"), "codex-failed");
   await paid(review("await call(); say('x');"), "codex-no-usage");

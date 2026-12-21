@@ -3,7 +3,8 @@
 // interruption there leaves the running service as it was. Run from the new build itself, by root, under the install lock.
 import { lstat, mkdir, readFile, readdir, readlink, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { parseConfig, readSecret } from "./config.js";
+import { isToken, parseConfig, readSecret } from "./config.js";
+import { isKey } from "./keys.js";
 import { runProcess } from "./process.js";
 
 /** Runs one command to its end and gives its stdout. It throws for anything but exit 0 within the time. */
@@ -149,8 +150,8 @@ export async function installReviewd(o: InstallOptions): Promise<{ socketGid: nu
   /** Everything the new build needs, made beside what runs. */
   async function prepare(): Promise<number> {
     for (const f of ["/usr/sbin/nft", "/usr/bin/flock", "/usr/bin/git"]) await step(`missing-${basename(f)}`, () => lstat(at(f)));
-    // Read as the service reads them, and nothing else is done with them.
-    for (const k of SECRETS) await step(`key-${k}`, async () => { if ((await readSecret(join(root, "keys", k))).trim() === "") throw new Error("empty"); });
+    // Read and judged as the service does, and nothing else is done with them.
+    for (const k of SECRETS) await step(`key-${k}`, async () => { if (!(k === "github" ? isToken : isKey)(await readSecret(join(root, "keys", k)))) throw new Error("no key"); });
 
     const exists = async (db: string, name: string): Promise<boolean> => (await run(["getent", db], STEP_MS)).split("\n").some((l) => l.startsWith(`${name}:`));
     const account = await step("accounts", async () => {

@@ -176,6 +176,8 @@ test("whatever fails before the switch leaves the running service as it was, and
     ["key-openai", (h) => rmSync(h.at(`${REVIEW}/keys/openai`))],
     ["key-anthropic", key("anthropic", "fake_value_0123456789", 0o644)],
     ["key-github", key("github", "\n", 0o600)],
+    ["key-github", key("github", "not a token of any kind\n", 0o600)],
+    ["key-openai", key("openai", "two words are no key\n", 0o600)],
     ["accounts", (h) => { h.users = {}; h.fail = (c) => c.startsWith("useradd"); }],
     ["accounts", (h) => { h.fail = (c) => c.startsWith("getent passwd"); }],
     ["config", (h) => { h.users["devos-reviewer"] = "devos-reviewer:x:0:0::/:/bin/sh\n"; }],
