@@ -2,7 +2,6 @@
 import { after, test } from "node:test";
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
