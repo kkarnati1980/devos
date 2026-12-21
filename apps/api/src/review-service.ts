@@ -241,11 +241,11 @@ export class ReviewService {
           // commit may be gone for good, and the paid answer must still be stored. One that still has its call (no event, or a
           // pause refused its send) would be ended by a bad request with nothing reviewed, so its job waits until the forge
           // names a commit that can be reviewed.
+          // The log is read after the forge has answered, so what it says is as fresh as it can be when the job is added.
+          const asked = await this.requestOf(r.req).then((request) => ({ request }), (error: unknown) => ({ error }));
           const waits = unsent(await this.run.store.lastEvent(r.runId));
-          const request = await this.requestOf(r.req).catch((e: unknown) => {
-            if (waits) throw e;
-            return { base: "", head: r.req.head, contract: "", kind: "review" as const };
-          });
+          if ("error" in asked && waits) throw asked.error;
+          const request = "error" in asked ? { base: "", head: r.req.head, contract: "", kind: "review" as const } : asked.request;
           if (waits && !usable(request)) throw new ReviewServiceError("review-forge_bad_commit");
           await this.addJob(r.req, r.jobKey, r.runId, request);
           out.jobsChecked++;

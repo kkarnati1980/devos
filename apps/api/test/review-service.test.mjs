@@ -129,6 +129,32 @@ for (const [what, commit] of [
   assert.deepEqual([h.calls.length, h.verdicts.size, [...h.runs.runs.values()][0].status], [1, 1, "succeeded"]);
 });
 
+test("a pause that refuses the send while the tick asks a failing forge keeps the run's one call: no job with a bad request", async () => {
+  const h = harness();
+  h.service.start();
+  await h.service.tick();
+  const key = h.reviewKey(), { runId } = h.queue.jobs.get(key).data;
+  const { commit } = h.deps.forge, claim = h.runs.claimSend.bind(h.runs);
+  let refuse, fail;
+  h.runs.claimSend = () => new Promise((res) => { refuse = () => res("paused"); });
+  const delivery = h.queue.deliver(key);
+  await until(() => refuse !== undefined);
+  h.queue.jobs.clear();
+  h.deps.forge.commit = () => new Promise((_, rej) => { fail = () => rej(new Error("down")); });
+  const tick = h.service.tick();
+  await until(() => fail !== undefined);
+  refuse();
+  await delivery.catch(() => {});
+  h.queue.jobs.clear();
+  fail();
+  assert.deepEqual([(await tick).failed, h.queue.jobs.size], [[`job ${runId}:review-forge_failed`], 0]);
+  h.runs.claimSend = claim;
+  h.deps.forge.commit = commit;
+  await h.service.tick();
+  assert.equal((await h.queue.deliver(key)).state, "done");
+  assert.deepEqual([h.calls.length, h.runs.runs.get(runId).status], [1, "succeeded"]);
+});
+
 test("a lost job whose run may no longer call is added whatever the forge names, so the open row ends uncharged", async () => {
   const h = harness();
   h.service.start();
