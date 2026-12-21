@@ -130,8 +130,8 @@ function flagValue(read: string): number | "next" | null {
   const at = sep === null ? read.length : from + sep.index + sep[0].length;
   return at < read.length ? at : "next";
 }
-/** What opens a Markdown list item or heading: a text of its own, so a line above that showed no value (`Password: ****`) does not take it. */
-const ITEM = /^(?:[-*+]|[0-9]{1,9}[.)]|#{1,6})$/;
+/** What opens a Markdown list item, a heading (`##` or deeper; one `#` is a comment) or the analyst's `Priority:` line: a text of its own, so a line above that showed no value (`Password: ****`) does not take it. */
+const ITEM = /^(?:[-*+]|[0-9]{1,9}[.)]|#{2,6}|Priority:)$/;
 /** A letter or digit of any script. */
 const WORD = /[\p{L}\p{N}]/u;
 /**

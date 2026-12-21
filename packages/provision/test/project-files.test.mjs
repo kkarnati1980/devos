@@ -368,6 +368,8 @@ test("AT-c16 (F1, design note \"Redact, don't refuse\"): every secret-like value
     [`- x --token= ${value}\n- next\n`, `- x --token= ${M}\n- next\n`, [1]],
     ["- Show the password as password: ****\n- Lock after 5 tries\n", `- Show the password ${M}\n- Lock after 5 tries\n`, [1]],
     ["- Token: ✓\n### FR-2 — Records\n", `- Token: ${M}\n### FR-2 — Records\n`, [1]],
+    ["### FR-1 — Password: ****\n\nPriority: Must\n", `### FR-1 — Password: ${M}\n\nPriority: Must\n`, [1]],
+    [`password: |\n  # prod note\n  ${value}\nnext\n`, `password: ${M}\n  ${M}\n  ${M}\nnext\n`, [1, 2, 3]],
     [`- The admin password:\n- ${value}\n- next\n`, `- The admin password:\n${M}\n- next\n`, [2]],
     [`- x --vault:token ${value}\n- next\n`, `- x --vault:token ${M}\n- next\n`, [1]],
   ]) assert.deepEqual(redactRequirements(text), { text: copy, lines }, text);
