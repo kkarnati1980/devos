@@ -105,13 +105,15 @@ function lost(fetch: string[] | null, check: string[] | null): boolean {
   // npm says nothing offline about a package whose lockfile entry has no integrity; its failed request shows here.
   if (fetch.some((l) => FAILED.test(l))) return true;
   // A lockfile entry without `resolved` needs the package's metadata first. npm notes it (`set`) only once it has read the
-  // whole answer, and goes on without an optional package whose metadata was cut off or was no JSON.
-  const read = new Set<string>();
+  // whole answer, and goes on without an optional package whose metadata was cut off or was no JSON. It may ask for the same
+  // address more than once (two versions, or the full form after a 404), so requests and answers are counted.
+  const open = new Map<string, number>();
   for (const l of fetch) {
-    const url = /^silly packumentCache (?:corgi|full):(\S+) set /.exec(l)?.[1] ?? /^http fetch GET 404 (\S+) /.exec(l)?.[1];
-    if (url !== undefined) read.add(url);
+    const asked = /^silly packumentCache (?:corgi|full):(\S+) cache-miss$/.exec(l)?.[1];
+    const url = asked ?? /^silly packumentCache (?:corgi|full):(\S+) set /.exec(l)?.[1] ?? /^http fetch GET 404 (\S+) /.exec(l)?.[1];
+    if (url !== undefined) open.set(url, (open.get(url) ?? 0) + (asked === undefined ? -1 : 1));
   }
-  if (fetch.some((l) => { const url = /^silly packumentCache (?:corgi|full):(\S+) cache-miss$/.exec(l)?.[1]; return url !== undefined && !read.has(url); })) return true;
+  if ([...open.values()].some((n) => n > 0)) return true;
   return check.some((line) => {
     const spec = /^silly tarball no local data for (.+@https?:\/\/.+)\. Extracting by manifest\.$/.exec(line)?.[1];
     if (spec !== undefined) {

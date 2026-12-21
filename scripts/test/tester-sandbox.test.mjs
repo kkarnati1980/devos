@@ -376,6 +376,14 @@ const withExtra = (r, o = {}) => (d) => {
   lock.packages[""].optionalDependencies = { extra: "1.0.0" };
   lock.packages["node_modules/extra"] = { ...at("extra"), ...(o.more ? { dependencies: { more: "1.0.0" } } : {}), ...o.extra };
   if (o.more) lock.packages["node_modules/more"] = { ...at("more"), ...o.more };
+  if (o.twice) {
+    const file2 = path.join(d, "package.json"), p = JSON.parse(readFileSync(file2, "utf8"));
+    p.optionalDependencies = { extra: "1.0.0", again: "npm:extra@1.0.0" };
+    writeFileSync(file2, JSON.stringify(p));
+    lock.packages[""].optionalDependencies = p.optionalDependencies;
+    delete lock.packages["node_modules/extra"].resolved;
+    lock.packages["node_modules/again"] = { ...lock.packages["node_modules/extra"], name: "extra" };
+  }
   if (o.v1) {
     const { hasInstallScript: _, ...dep } = lock.packages["node_modules/dep"];
     Object.assign(lock, { lockfileVersion: 1, packages: undefined, dependencies: { dep, extra: lock.packages["node_modules/extra"] } });
@@ -398,6 +406,9 @@ test("decision 16: an optional package or metadata that npm went on without, bec
     ["a version 1 lockfile", (r) => { r.answers["/dep"] = metadata("dep", r); r.answers["/extra"] = metadata("extra", r); r.answers[EXTRA] = cut(r.extra); }, { v1: true }],
     ["a version 1 lockfile's metadata", (r) => { r.answers["/dep"] = cut(r.extra); r.answers["/extra"] = metadata("extra", r); r.answers[EXTRA] = (_q, a) => a.end(r.extra); }, { v1: true }],
     ["the metadata of an entry without an address", (r) => { r.answers["/extra"] = cut(r.extra); r.answers[EXTRA] = (_q, a) => a.end(r.extra); }, { extra: { resolved: undefined }, npmrc: NPMRC }],
+    // Two versions of one package: npm asks for its metadata twice, and one good answer must not hide the cut one.
+    ["one of two answers for the same metadata", (r) => { let n = 0; const ok = metadata("extra", r); r.answers["/extra"] = (q, a) => (n++ % 2 ? ok : cut(r.extra))(q, a); r.answers[EXTRA] = (_q, a) => a.end(r.extra); }, { twice: true }],
+    ["the full form cut off after a 404", (r) => { r.answers["/extra"] = (q, a) => (/install-v1/.test(q.headers.accept) ? a.writeHead(404).end("{}") : cut(r.extra)(q, a)); }, { extra: { resolved: undefined } }],
     ["a page in place of that metadata", (r) => { r.answers["/extra"] = (_q, a) => a.end("<h1>maintenance</h1>"); r.answers[EXTRA] = (_q, a) => a.end(r.extra); }, { extra: { resolved: undefined } }],
   ], async (what, set, o) => {
     const r = await registry(t); set(r);
