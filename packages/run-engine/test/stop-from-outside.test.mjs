@@ -144,6 +144,26 @@ test("AT16 a stop while the runtime starts reaches it, however long its cancels 
   }
 });
 
+test("AT16a no ending is recorded over a runtime that may run: a failed last cancel is followed by one more, whichever path sent it", async () => {
+  // PR521-r3: the start never answers, the run's time is up, and the first cancel fails.
+  for (const how of ["rejects", "hangs"]) {
+    const s = storeWith(row({ maxSeconds: 0.05 })); const a = runtime(); let tried = 0; const real = a.cancel;
+    a.start = async () => { a.started += 1; await new Promise(() => {}); };
+    a.cancel = async () => { if (++tried === 1) { if (how === "rejects") throw new Error("launcher-down"); await new Promise(() => {}); } return real(); };
+    const out = await run(s, a, policy(), { stopPollMs: 60_000, resultTimeoutMs: 40 });
+    assert.equal(out.status, "limit_hit", how);
+    assert.deepEqual([tried, a.cancels], [2, 1], how);
+  }
+  // A cancel that worked while the runtime was still starting is no proof: the runtime then came up, and failed as a sandbox does.
+  const s = storeWith(row()); const a = runtime(); let tried = 0;
+  a.start = async () => { await s.cancelProjectRuns("p1", "x"); await until(() => tried >= 1); a.started += 1; };
+  a.cancel = async () => { tried += 1; if (a.started) a.cancels += 1; };
+  a.events = () => { throw new RunFailure("sandbox_error", "gone", false); };
+  a.result = async () => null;
+  assert.equal((await run(s, a, policy(), { stopPollMs: 20 })).status, "cancelled");
+  assert.ok(a.cancels >= 1, "cancelled once it had started");
+});
+
 test("AT16 a run stopped before it starts never starts: no reservation, no runtime", async () => {
   for (const stop of [(s) => s.cancelProjectRuns("p1", "x"), (s) => s.stages.set("p1", "archived")]) {
     const s = storeWith(row()); const a = runtime(); const p = policy();

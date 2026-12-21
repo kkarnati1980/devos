@@ -4,7 +4,7 @@
 import net from "node:net";
 import { runNames } from "./plan.js";
 import { UUID, parseRequest, type StartRequest } from "./schema.js";
-import type { RunState } from "./launcher.js";
+import { END_REASONS, START_END_REASONS, type EndReason, type RunState } from "./launcher.js";
 
 /**
  * Why a call has no usable answer. `unreachable`: no connection, so nothing was asked. `no_answer`: connected, then no
@@ -24,7 +24,7 @@ export class LauncherError extends Error {
 
 export type StartAnswer = { ok: true } | { ok: false; error: string };
 /** `exitCode`: the sandbox's own, from outside it; absent unless the run ended by itself with a code the launcher knows. */
-export interface StatusAnswer { state: RunState; reason: string | null; exitCode?: number }
+export interface StatusAnswer { state: RunState; reason: EndReason | null; exitCode?: number }
 export interface LauncherClientOptions {
   /** Whole-call limit of `status` and `list` (ms, default 10 s). */
   askMs?: number;
@@ -39,22 +39,22 @@ export interface LauncherClientOptions {
 /** 256 ended runs and the live ones in a `list` take about 25 KiB. */
 const MAX_ANSWER = 64 * 1024;
 const STATES: readonly RunState[] = ["preflight", "steps", "running", "cleaning", "cleanup-failed", "ended"];
-const CODE = /^[a-z][a-z0-9_-]{0,39}$/;
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 /** Exactly the fields of one answer: an answer to another question, or one with more to say, is outside the protocol. */
 const hasOnly = (a: Record<string, unknown>, must: readonly string[], may: readonly string[] = []): boolean =>
   must.every((k) => Object.hasOwn(a, k)) && Object.keys(a).every((k) => must.includes(k) || may.includes(k));
 type Op = "start" | "status" | "list" | "cancel";
 /** Every refusal the launcher gives to each question, with the fields it has besides `ok` and `error`. Any other is outside the protocol. */
-const REFUSALS: Record<Op, Record<string, { must?: readonly string[]; may?: readonly string[] }>> = {
-  start: { bad_request: { may: ["reason"] }, busy: {}, "start-failed": { must: ["reason"] }, internal: {} },
+const REFUSALS: Record<Op, Record<string, { must?: readonly string[]; may?: readonly string[]; reasons?: readonly EndReason[] }>> = {
+  start: { bad_request: { may: ["reason"], reasons: ["bad_request"] }, busy: {}, "start-failed": { must: ["reason"], reasons: START_END_REASONS.filter((r) => r !== "bad_request") }, internal: {} },
   status: { unknown_run: {}, internal: {} },
   list: { internal: {} },
   cancel: { cancel_pending: { must: ["runId"] }, "cleanup-failed": { must: ["runId"] }, internal: {} },
 };
 /** ADR-0011 rule 9: the wait after the n-th failure in a row doubles from `base` up to 16 times it, plus up to as much again at random. */
 const backoff = (base: number, n: number): number => base * 2 ** Math.min(n - 1, 4) * (1 + Math.random());
-const isState = (v: unknown): v is RunState => (STATES as readonly unknown[]).includes(v);
+const isOne = <T extends string>(all: readonly T[], v: unknown): v is T => (all as readonly unknown[]).includes(v);
+const isState = (v: unknown): v is RunState => isOne(STATES, v);
 const ms = (v: unknown, d: number): number => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 && v <= 3_600_000 ? v : d);
 const sleep = (t: number): Promise<void> => new Promise((r) => setTimeout(r, t));
 
@@ -189,7 +189,7 @@ export class LauncherClient {
     const reason = a.reason;
     const live = a.state === "preflight" || a.state === "steps" || a.state === "running";
     if ((reason === null) !== live) throw new LauncherError("bad_answer"); // a run has a reason from its end on, not before
-    if (reason !== null && (typeof reason !== "string" || !CODE.test(reason))) throw new LauncherError("bad_answer");
+    if (reason !== null && !isOne(END_REASONS, reason)) throw new LauncherError("bad_answer");
     if (a.exitCode === undefined) return { state: a.state, reason };
     if (reason !== "exited" || typeof a.exitCode !== "number" || !Number.isInteger(a.exitCode) || a.exitCode < 0 || a.exitCode > 255) throw new LauncherError("bad_answer");
     return { state: a.state, reason, exitCode: a.exitCode };
@@ -237,7 +237,7 @@ export class LauncherClient {
     if (v.ok) return v;
     const shape = typeof v.error === "string" && Object.hasOwn(REFUSALS[req.op], v.error) ? REFUSALS[req.op][v.error] : undefined;
     if (!shape || !hasOnly(v, ["ok", "error", ...(shape.must ?? [])], shape.may)) throw new LauncherError("bad_answer");
-    if ((Object.hasOwn(v, "runId") && v.runId !== req.runId) || (Object.hasOwn(v, "reason") && (typeof v.reason !== "string" || !CODE.test(v.reason)))) throw new LauncherError("bad_answer");
+    if ((Object.hasOwn(v, "runId") && v.runId !== req.runId) || (Object.hasOwn(v, "reason") && !isOne(shape.reasons ?? [], v.reason))) throw new LauncherError("bad_answer");
     if (v.error === "internal") throw new LauncherError("no_answer");
     return v;
   }

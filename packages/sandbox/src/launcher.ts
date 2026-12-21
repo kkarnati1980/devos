@@ -86,6 +86,10 @@ function proved(r: unknown): { stdout: string } | null {
 
 /** `cleanup-failed`: a removal was not confirmed, so the run keeps its slot (design note "An end is confirmed, not assumed"). */
 export type RunState = "preflight" | "steps" | "running" | "cleaning" | "cleanup-failed" | "ended";
+/** Every reason a run can end for: before its sandbox started (a `start` is then refused with it), and after. */
+export const START_END_REASONS = ["bad_request", "bad_image", "cancel", "internal", "key-failed", "step-failed", "timeout", "wall-clock"] as const;
+export const END_REASONS = [...START_END_REASONS, "exited", "wait-failed"] as const;
+export type EndReason = (typeof END_REASONS)[number];
 export type Answer = Record<string, unknown> & { ok: boolean };
 
 const CALL_MS = 30_000;
@@ -211,7 +215,7 @@ export async function restartSweep(deps: RestartSweepDeps): Promise<{ removed: s
  */
 class Run {
   state: RunState = "preflight";
-  reason: string | null = null;
+  reason: EndReason | null = null;
   /** The sandbox's own exit code as `docker wait` printed it, only for a run that ended as `exited` (AT15c). */
   exitCode: number | null = null;
   names: SandboxPlan["names"] | null = null;
@@ -492,7 +496,7 @@ class Run {
   }
   #reclaiming = false;
 
-  end(reason: string): Promise<void> {
+  end(reason: EndReason): Promise<void> {
     if (this.#ending) return this.#ending;
     this.reason = reason;
     this.#ending = this.#cleanup();

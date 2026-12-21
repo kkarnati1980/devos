@@ -146,7 +146,7 @@ function withinDeadline<T>(p: Promise<T>, ownMs: number, leftMs: number, label: 
 
 export class RunEngine {
   private readonly now: () => number;
-  private readonly active = new Map<string, { adapter: RunAdapter; reason: "cancelled" | "limit" | null; unstopped: boolean }>();
+  private readonly active = new Map<string, { adapter: RunAdapter; reason: "cancelled" | "limit" | null; unstopped: boolean; up: boolean }>();
 
   constructor(private readonly opts: RunEngineOptions) {
     this.now = opts.now ?? Date.now;
@@ -160,8 +160,9 @@ export class RunEngine {
     // Not stopped until a cancel has worked: one that failed, hangs or is still on its way when the run ends is not a stop,
     // and execute then sends one more (rule 15).
     a.unstopped = true;
+    const up = a.up; // one that worked while the runtime was still starting may have found nothing to stop
     await within((async () => a.adapter.cancel(runId))(), this.opts.resultTimeoutMs ?? 15_000, "cancel");
-    a.unstopped = false;
+    a.unstopped = !up;
     return true;
   }
 
@@ -352,8 +353,8 @@ export class RunEngine {
         slot.unstopped = !ok;
         return ok;
       });
-    let cancelledAgain = false;
     let startCalled = false;
+    let sentAgain = false; // the failure path's cancel followed one that had not worked
     const started = this.now();
     const deadline = started + run.maxSeconds * 1000;
     let limit: RunErrorType | null = null;
@@ -445,7 +446,7 @@ export class RunEngine {
         slot.reason ??= "limit";
       }
       if (!(e instanceof RunFailure && e.type === "sandbox_error")) {
-        cancelledAgain = true;
+        sentAgain = slot.unstopped;
         await cancelRuntime();
       }
       // An adapter that was never started has no result to wait for.
@@ -464,8 +465,8 @@ export class RunEngine {
       }
     } finally {
       endWatch();
-      // Rule 15: no cancel has worked and none was sent since, whatever the runtime then reported: one more, best effort.
-      if (slot.unstopped && !cancelledAgain) await cancelRuntime();
+      // Rule 15: no cancel has worked, whatever the runtime then reported: one more, best effort, unless that was sent above.
+      if (slot.unstopped && !sentAgain) await cancelRuntime();
       this.active.delete(run.id);
     }
     // A stop since the last tick: the outcome agrees with the row (a failed read leaves the run's own ending).

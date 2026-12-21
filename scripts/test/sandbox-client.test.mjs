@@ -274,9 +274,9 @@ test("AT15b a start's names are its run's own, and each question has its own ref
     if (op !== "cancel") await assert.rejects(call(await bent(no("internal"))), (e) => code("no_answer")(e) && e.maybeActed, `${op}: the launcher's own failure is no answer`);
   }
   for (const a of own.start) assert.deepEqual(await calls.start(await bent(a)), { ok: false, error: a.error });
-  for (const a of [no("start-failed"), no("start-failed", { reason: "Bad Reason" }), no("busy", { reason: "x" })]) await assert.rejects(calls.start(await bent(a)), code("bad_answer"));
+  for (const a of [no("start-failed"), ...["Bad Reason", "invented", "exited", "wait-failed", "bad_request", null].map((reason) => no("start-failed", { reason })), no("bad_request", { reason: "timeout" }), no("busy", { reason: "timeout" })]) await assert.rejects(calls.start(await bent(a)), code("bad_answer"));
   // A run has a reason from its end on, and none before.
-  for (const [state, reason] of [["running", "cancel"], ["ended", null], ["cleaning", null]]) await assert.rejects(calls.status(await bent({ ok: true, runId: id(1), state, reason })), code("bad_answer"));
+  for (const [state, reason] of [["running", "cancel"], ["ended", null], ["cleaning", null], ["ended", "invented"], ["ended", "start-failed"]]) await assert.rejects(calls.status(await bent({ ok: true, runId: id(1), state, reason })), code("bad_answer"));
 });
 
 test("AT15b what counts as one answer never depends on how its bytes arrive (PR521-r2)", { timeout: 30_000 }, async (t) => {
