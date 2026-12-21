@@ -10,7 +10,7 @@ import { hostPaths } from "../../packages/sandbox/dist/sandboxd-start.js";
 const compose = parse(readFileSync(new URL("../../deploy/compose.yaml", import.meta.url), "utf8"), { merge: true });
 const host = hostPaths("file:///not-installed");
 /** The services that start sandbox runs (design note, "Who mounts it"). */
-const STARTS_RUNS = ["worker"];
+const STARTS_RUNS = ["worker", "api"];
 /** A mount's host side, for the long syntax and for a short `source:target[:mode]` string. */
 const sourceOf = (v) => (typeof v === "string" ? v.split(":")[0] : v.source);
 

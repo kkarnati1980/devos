@@ -18,7 +18,7 @@ const dockerfile = readFileSync(`${root}Dockerfile`, "utf8");
 const dockerignore = readFileSync(`${root}.dockerignore`, "utf8");
 
 test("AT3 the stack has exactly the R1-b services", () => {
-  assert.deepEqual(Object.keys(compose.services).sort(), ["api", "dashboard", "migrate", "postgres", "redis", "worker"]);
+  assert.deepEqual(Object.keys(compose.services).sort(), ["api", "dashboard", "migrate", "postgres", "redis", "worker", "worktree-root"]);
 });
 
 test("AT3 only api and dashboard publish ports, each on the required DEVOS_BIND_IP", () => {

@@ -64,7 +64,11 @@ export interface AppDeps {
   reviewVerdicts?: ReviewVerdictReader | null;
   /** R3-a: certificate + key → the API listens on HTTPS (TLS 1.2+); null/absent → plain HTTP (tests, CI). */
   tls?: ApiTls | null;
+  /** M3.3-c2-b-2d: awaited when the app closes, before it stops listening. It must bound itself. */
+  onShutdown?: () => Promise<void>;
 }
+
+const SHUTDOWN = Symbol("devos:shutdown");
 
 @Module({})
 class ApiModule {
@@ -89,6 +93,8 @@ class ApiModule {
         { provide: LINEAR_LINKS, useValue: deps.linearLinks },
         { provide: PROJECT_LIST, useValue: deps.projectList },
         { provide: REVIEW_VERDICTS, useValue: deps.reviewVerdicts },
+        // Nest calls the hook of a value provider too, and waits for it.
+        { provide: SHUTDOWN, useValue: { beforeApplicationShutdown: deps.onShutdown } },
         { provide: APP_GUARD, useClass: AccessGuard },
       ],
     };
@@ -115,6 +121,7 @@ export async function createApp(deps: AppDeps): Promise<NestExpressApplication> 
       linearLinks: deps.linearLinks ?? null,
       projectList: deps.projectList ?? null,
       reviewVerdicts: deps.reviewVerdicts ?? null,
+      onShutdown: deps.onShutdown ?? (async () => {}),
       sessions,
     }),
     {

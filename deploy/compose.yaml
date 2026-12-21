@@ -54,6 +54,24 @@ services:
       postgres: { condition: service_healthy }
     mem_limit: 512m
 
+  # M3.3-c2-b-2d (DEVOS-9; docs/modules/M3.3.md, decision 20): gives the folder that the sandboxes work in to user 1000, at
+  # each deploy, then ends. Nothing waits for it: until the folder is ready only the Tester gives no result.
+  worktree-root:
+    build: { <<: *build, target: migrate }
+    restart: "no"
+    user: "0:0"
+    command: ["node", "/app/deploy/worktree-root.mjs"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, FOWNER]
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - type: bind
+        source: /srv/devos/worktrees
+        target: /srv/devos/worktrees
+        bind: { create_host_path: true }
+    mem_limit: 128m
+
   api:
     build: { <<: *build, target: api }
     restart: unless-stopped
@@ -125,10 +143,24 @@ services:
         target: /certs
         read_only: true
         bind: { create_host_path: false }
+      # M3.3-c2-b-2d (DEVOS-9): the Tester's jobs run in this process (decision 19). They start sandboxes through the same
+      # socket directory as the worker's, on its terms (M3.1 c2-b-ii-b), and make the checkouts those sandboxes mount.
+      - type: bind
+        source: /var/lib/devos-sandbox/worker
+        target: /run/devos-sandbox
+        read_only: true
+        bind: { create_host_path: true }
+      - type: bind
+        source: /srv/devos/worktrees
+        target: /srv/devos/worktrees
+        bind: { create_host_path: true }
     depends_on:
       migrate: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
-    mem_limit: 512m
+    # M3.3-c2-b-2d: a stop waits up to 30 s for the test that is running to be cancelled. Git, which the Tester runs here,
+    # needs memory beside the API's own.
+    stop_grace_period: 45s
+    mem_limit: 1g
 
   dashboard:
     build: { <<: *build, target: dashboard }
