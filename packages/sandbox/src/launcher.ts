@@ -397,7 +397,7 @@ class Run {
     if (w.timeout || this.#overdue()) return this.end("wall-clock");
     if (w.code !== 0) return this.end("wait-failed");
     // Read outside the sandbox, so nothing in it can write it. Output that is not one exit code leaves it unknown.
-    const code = /^(\d{1,3})\r?\n?$/.exec(w.stdout)?.[1];
+    const code = /^(0|[1-9]\d{0,2})\r?\n?$/.exec(w.stdout)?.[1];
     if (code !== undefined && Number(code) <= 255) this.exitCode = Number(code);
     return this.end("exited");
   }

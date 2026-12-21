@@ -374,12 +374,12 @@ test("AT15b a request outside the launcher's schema is never sent; a bad socket 
 });
 
 test("AT15c status gives the sandbox's own exit code for a run that ended by itself, and only then", { timeout: 30_000 }, async (t) => {
-  const ends = { [id(1)]: "0\n", [id(2)]: "137\n", [id(3)]: "", [id(4)]: "1\n2\n", [id(5)]: "256\n", [id(6)]: "-1\n" };
+  const ends = { [id(1)]: "0\n", [id(2)]: "137\n", [id(3)]: "", [id(4)]: "1\n2\n", [id(5)]: "256\n", [id(6)]: "-1\n", [id(7)]: "007\n" };
   const { client } = await real(t, (argv) => {
     const run = argv[0] === "wait" ? Object.keys(ends).find((k) => argv[1].includes(k)) : undefined;
     return run === undefined ? null : { code: 0, stdout: ends[run], timeout: false };
   });
-  const want = { [id(1)]: { exitCode: 0 }, [id(2)]: { exitCode: 137 }, [id(3)]: {}, [id(4)]: {}, [id(5)]: {}, [id(6)]: {} };
+  const want = { [id(1)]: { exitCode: 0 }, [id(2)]: { exitCode: 137 }, [id(3)]: {}, [id(4)]: {}, [id(5)]: {}, [id(6)]: {}, [id(7)]: {} };
   for (const [n, run] of Object.keys(ends).entries()) {
     await client.start(req(n + 1));
     await until(async () => (await client.status(run)).state === "ended");
