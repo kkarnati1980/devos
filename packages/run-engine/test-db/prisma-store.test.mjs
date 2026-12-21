@@ -551,9 +551,14 @@ test("DB: AT16 cancelProjectRuns ends only the project's open runs; a start or a
   assert.equal((await db.run.findUnique({ where: { id: other.runId } })).status, "queued", "no other project's run");
   assert.equal(await store.isRunStopped(f.runId), true);
   assert.equal(await store.markRunning(f.runId), false);
+  // As the engine ends a stopped run: its error first, then the end.
+  await store.recordErrorOnce(f.runId, "cancelled", "stopped", false, false);
+  await new Promise((r) => setTimeout(r, 5));
   await store.finishRun(f.runId, "succeeded", 3);
   const after = await db.run.findUnique({ where: { id: f.runId } });
-  assert.deepEqual([after.status, after.turns, after.error, after.endedAt.getTime()], ["cancelled", 3, "cancelled:project-archived", cut.endedAt.getTime()]);
+  assert.deepEqual([after.status, after.turns, after.error], ["cancelled", 3, "cancelled:project-archived"]);
+  const [failure] = await db.runError.findMany({ where: { runId: f.runId } });
+  assert.ok(failure.createdAt < after.endedAt && cut.endedAt < after.endedAt, "the end is later than the error, so M3.6 reads the run as settled");
   const nobody = "00000000-0000-0000-0000-000000000000";
   assert.equal(await store.isRunStopped(nobody), false);
   assert.equal(await store.markRunning(nobody), false);
