@@ -102,7 +102,7 @@ export const REFUSALS = {
   cancel: { cancel_pending: { must: ["runId"] }, "cleanup-failed": { must: ["runId"] }, internal: {} },
 } as const satisfies Record<string, Record<string, RefusalShape>>;
 type RefusalOf<T> = { [K in keyof T]: keyof T[K] }[keyof T];
-/** The launcher can refuse with a code of that table and no other: the compiler checks it. */
+/** The compiler keeps every refusal to a code of these tables; which question it belongs to, and its fields, the client and its tests check. */
 export type Answer = Record<string, unknown> & ({ ok: true } | { ok: false; error: RefusalOf<typeof REFUSALS> });
 export type { RefusalShape };
 

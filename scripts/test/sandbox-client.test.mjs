@@ -232,8 +232,19 @@ test("AT15b while a cancel is pending: an ended or unknown run is done, a failed
   for (const [first, want] of [[line({ ok: false, error: "cancel_pending", runId: id(1) }), "not_stopped"], [null, "no_answer"]]) {
     const sock = tmp(t); let stop;
     stop = await listen(t, net.createServer((c) => c.once("data", () => { if (first === null) c.destroy(); else c.end(first); void stop(); })), sock);
-    await assert.rejects(new LauncherClient(sock, { ...FAST, cancelMs: 300 }).cancel(id(1)), (e) => code(want)(e) && e.maybeActed);
+    await assert.rejects(new LauncherClient(sock, { ...FAST, cancelMs: 1_000 }).cancel(id(1)), (e) => code(want)(e) && e.maybeActed);
   }
+  // Also when it answered a cancel that overtook this client's own start, and then went away.
+  const sock = tmp(t); let drop = null; let cancels = 0;
+  const stop = await listen(t, net.createServer((c) => c.once("data", (d) => { if (d.toString().includes('"start"')) drop = () => c.destroy(); else { cancels += 1; c.end(line({ ok: true, runId: id(1) })); } })), sock);
+  const client2 = new LauncherClient(sock, { ...FAST, cancelMs: 1_000 });
+  const started = assert.rejects(client2.start(req(1)), code("no_answer"));
+  await until(() => drop !== null);
+  const cancelled = assert.rejects(client2.cancel(id(1)), (e) => code("no_answer")(e) && e.maybeActed);
+  await until(() => cancels === 1);
+  await new Promise((r) => setTimeout(r, 30));
+  await stop();
+  await Promise.all([started, cancelled]);
 });
 
 test("AT15b every call is bounded as a whole, and says whether the launcher may have acted", { timeout: 30_000 }, async (t) => {

@@ -135,15 +135,15 @@ export class LauncherClient {
     const first = await Promise.race([starting, late]);
     clearTimeout(timer);
     if (first === "late") throw new LauncherError("not_stopped");
-    await this.#cancelUntil(runId, until);
+    await this.#cancelUntil(runId, until, true); // the first one returned, so the launcher answered it
   }
 
-  async #cancelUntil(runId: string, until: number): Promise<void> {
+  /** `reached`: a question of this cancel has got through to the launcher. */
+  async #cancelUntil(runId: string, until: number, reached = false): Promise<void> {
     const left = (): number => Math.ceil(until - performance.now());
     let pending = false;
     let fails = 0; // in a row
     let known: LauncherError | undefined;
-    let reached = false; // a cancel, or a question after it, got through to the launcher
     for (;;) {
       let failed: LauncherError;
       try {
