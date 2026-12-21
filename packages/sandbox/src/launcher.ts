@@ -85,12 +85,26 @@ function proved(r: unknown): { stdout: string } | null {
 }
 
 /** `cleanup-failed`: a removal was not confirmed, so the run keeps its slot (design note "An end is confirmed, not assumed"). */
-export type RunState = "preflight" | "steps" | "running" | "cleaning" | "cleanup-failed" | "ended";
+export const LIVE_STATES = ["preflight", "steps", "running"] as const;
+/** The other states follow a run's end, so a run in one of them has a reason, and a live one has none. */
+export const RUN_STATES = [...LIVE_STATES, "cleaning", "cleanup-failed", "ended"] as const;
+export type RunState = (typeof RUN_STATES)[number];
 /** Every reason a run can end for: before its sandbox started (a `start` is then refused with it), and after. */
 export const START_END_REASONS = ["bad_request", "bad_image", "cancel", "internal", "key-failed", "step-failed", "timeout", "wall-clock"] as const;
 export const END_REASONS = [...START_END_REASONS, "exited", "wait-failed"] as const;
 export type EndReason = (typeof END_REASONS)[number];
-export type Answer = Record<string, unknown> & { ok: boolean };
+interface RefusalShape { readonly must?: readonly string[]; readonly may?: readonly string[]; readonly reasons?: readonly EndReason[] }
+/** Every refusal of each question, with the fields it has besides `ok` and `error`. The client accepts these only. */
+export const REFUSALS = {
+  start: { bad_request: { may: ["reason"], reasons: ["bad_request"] }, busy: {}, "start-failed": { must: ["reason"], reasons: START_END_REASONS.filter((r) => r !== "bad_request") }, internal: {} },
+  status: { unknown_run: {}, internal: {} },
+  list: { internal: {} },
+  cancel: { cancel_pending: { must: ["runId"] }, "cleanup-failed": { must: ["runId"] }, internal: {} },
+} as const satisfies Record<string, Record<string, RefusalShape>>;
+type RefusalOf<T> = { [K in keyof T]: keyof T[K] }[keyof T];
+/** The launcher can refuse with a code of that table and no other: the compiler checks it. */
+export type Answer = Record<string, unknown> & ({ ok: true } | { ok: false; error: RefusalOf<typeof REFUSALS> });
+export type { RefusalShape };
 
 const CALL_MS = 30_000;
 const RM_MS = 60_000;

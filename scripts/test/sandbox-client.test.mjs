@@ -224,6 +224,16 @@ test("AT15b while a cancel is pending: an ended or unknown run is done, a failed
   const { seen, client } = await fake(t, (r, _c, n) => line(n === 1 ? { ok: false, error: "cancel_pending", runId: id(1) } : n === 2 ? { ok: false, error: "internal" } : { ok: true, runId: id(1) }));
   await client.cancel(id(1));
   assert.deepEqual(seen, ["cancel", "status", "cancel"]);
+  // So is one whose run is live again: no cancel is under way for it.
+  const live = await fake(t, (r, _c, n) => line(n === 1 ? { ok: false, error: "cancel_pending", runId: id(1) } : n === 2 ? { ok: true, runId: id(1), state: "running", reason: null } : { ok: true, runId: id(1) }));
+  await live.client.cancel(id(1));
+  assert.deepEqual(live.seen, ["cancel", "status", "cancel"]);
+  // A launcher that goes away after it was reached: never "nothing was asked".
+  for (const [first, want] of [[line({ ok: false, error: "cancel_pending", runId: id(1) }), "not_stopped"], [null, "no_answer"]]) {
+    const sock = tmp(t); let stop;
+    stop = await listen(t, net.createServer((c) => c.once("data", () => { if (first === null) c.destroy(); else c.end(first); void stop(); })), sock);
+    await assert.rejects(new LauncherClient(sock, { ...FAST, cancelMs: 300 }).cancel(id(1)), (e) => code(want)(e) && e.maybeActed);
+  }
 });
 
 test("AT15b every call is bounded as a whole, and says whether the launcher may have acted", { timeout: 30_000 }, async (t) => {
@@ -253,7 +263,7 @@ test("AT15b an answer outside the protocol is refused, and no error repeats it",
   for (const a of [status, { ok: true, runId: id(1), names: {} }, { ok: true, runId: id(1), runs: [] }]) await assert.rejects((await bent(a)).cancel(id(1)), code("bad_answer"));
   for (const a of [status, { ok: true, runId: id(1) }, { ok: true, runId: id(1), names: null }]) await assert.rejects((await bent(a)).start(req(1)), code("bad_answer"));
   for (const a of [{ ok: true, runId: id(1), state: "running" }, { ...status, names: {} }, { ok: false, error: "unknown_run", runId: id(2) }, { ok: false, error: "unknown_run", state: "running" }]) await assert.rejects((await bent(a)).status(id(1)), code("bad_answer"));
-  for (const a of [{ ok: true, runs: [], runId: id(1) }, { ok: true, runs: [{ runId: id(1), state: "running", reason: null }] }]) await assert.rejects((await bent(a)).list(), code("bad_answer"));
+  for (const a of [{ ok: true, runs: [], runId: id(1) }, { ok: true, runs: [{ runId: id(1), state: "running", reason: null }] }, { ok: true, runs: [{ runId: id(1), state: "running" }, { runId: id(1), state: "running" }] }, { ok: true, runs: [{ runId: id(1), state: "running" }, { runId: id(1), state: "ended" }] }]) await assert.rejects((await bent(a)).list(), code("bad_answer"));
   await assert.rejects((await bent({ ok: true })).list(), code("bad_answer"));
   await assert.rejects((await bent({ ok: true, runs: [{ runId: id(1), state: "x" }] })).list(), code("bad_answer"));
   await assert.rejects((await bent({ ok: true, runs: [{ runId: secret, state: "running" }] })).list(), code("bad_answer"));
@@ -276,7 +286,7 @@ test("AT15b a start's names are its run's own, and each question has its own ref
   for (const a of own.start) assert.deepEqual(await calls.start(await bent(a)), { ok: false, error: a.error });
   for (const a of [no("start-failed"), ...["Bad Reason", "invented", "exited", "wait-failed", "bad_request", null].map((reason) => no("start-failed", { reason })), no("bad_request", { reason: "timeout" }), no("busy", { reason: "timeout" })]) await assert.rejects(calls.start(await bent(a)), code("bad_answer"));
   // A run has a reason from its end on, and none before.
-  for (const [state, reason] of [["running", "cancel"], ["ended", null], ["cleaning", null], ["ended", "invented"], ["ended", "start-failed"]]) await assert.rejects(calls.status(await bent({ ok: true, runId: id(1), state, reason })), code("bad_answer"));
+  for (const [state, reason] of [["running", "cancel"], ["ended", null], ["cleaning", null], ["ended", "invented"], ["ended", "start-failed"], ["cleaning", "bad_request"], ["cleanup-failed", "bad_request"]]) await assert.rejects(calls.status(await bent({ ok: true, runId: id(1), state, reason })), code("bad_answer"));
 });
 
 test("AT15b what counts as one answer never depends on how its bytes arrive (PR521-r2)", { timeout: 30_000 }, async (t) => {
@@ -291,6 +301,8 @@ test("AT15b what counts as one answer never depends on how its bytes arrive (PR5
       await assert.rejects(client.cancel(id(1)), code("bad_answer"), `${JSON.stringify(more)}, ${apart ? "apart" : "together"}`);
     }
   }
+  // Bytes that JSON reads as a confirmation, in a form the launcher never writes.
+  for (const form of [`{"ok":false,"ok":true,"runId":"${id(1)}"}\n`, yes.replace("\n", "\r\n"), ` ${yes}`, `\ufeff${yes}`]) await assert.rejects((await fake(t, () => form)).client.cancel(id(1)), code("bad_answer"), JSON.stringify(form));
   const slow = await fake(t, (_r, c) => { c.write(yes.slice(0, 9)); setTimeout(() => c.write(yes.slice(9)), 20); setTimeout(() => c.end(), 40); });
   await slow.client.cancel(id(1));
   const open = await fake(t, (_r, c) => { c.write(line({ ok: true, runs: [] })); });
