@@ -299,12 +299,14 @@ export async function floorScan(src: SourceInput, floorCheck: string, template: 
     if (r.code !== 0 || !existsSync(report)) failed("floor-check did not finish");
     const { fails } = JSON.parse(readFileSync(report, "utf8")) as { fails: string[] };
     const read = new Map([...byId.values()].flat().map((f) => [shown(f.path), f]));
+    // No name is longer, so a line's own text after it costs nothing, however often it holds ": ".
+    const longest = [...read.keys()].reduce((n, p) => Math.max(n, p.length), 0);
     // One per file, however many ways it reaches the network.
     const hits: Record<string, Map<string, Finding>> = { "F2-1": new Map(), "F1-4": new Map() };
     for (const line of fails) {
       const [, check = "", rest = ""] = /^FAIL (F2-1|F1-4) ([^]*)$/.exec(line) ?? [];
       if (check === "") continue;
-      let end = rest.lastIndexOf(": "); // a file's name may hold ": " itself, so the longest name that fits
+      let end = rest.lastIndexOf(": ", longest); // a file's name may hold ": " itself, so the longest name that fits
       while (end > 0 && !read.has(rest.slice(0, end))) end = rest.lastIndexOf(": ", end - 1);
       const f = read.get(rest.slice(0, Math.max(end, 0))) ?? failed("floor-check named a file that it was not given");
       hits[check]!.set(f.path, at(check === "F2-1" ? "raw_http_client" : "server_value_in_browser", f));

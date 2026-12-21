@@ -61,5 +61,5 @@ export async function runScan<J extends ScanJob>(job: J, { memory = MAX_MEMORY, 
     try { answer = JSON.parse(said.toString("utf8")) as typeof answer; } catch { return failed("the scan's result could not be read"); }
     if (answer.error !== undefined) throw new ReadinessError(answer.error.code, answer.error.message);
     return answer.result === undefined ? failed("the scan gave no result") : answer.result as ScanResults[J["scan"]];
-  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 3 }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => failed("the scan's folder could not be removed")); }
 }

@@ -207,6 +207,14 @@ test("what the static check finds for F1-4 is reported, and is no finding of F2-
   assert.deepEqual((await floorScan(project(), FLOOR_CHECK, TEMPLATE)).browser, { check: "F1-4", ok: true, total: 0, findings: [] });
 });
 
+test("keys full of the text that ends a file's name do not hold the scan up", async () => {
+  const keys = Array.from({ length: 2_000 }, (_, i) => JSON.stringify(`SECRET${i}${": ".repeat(4_000)}`)).join(",");
+  const p = project({ steps: [(s) => s.put("src/conf.mjs", `const CLIENT_CONFIG_KEYS = [${keys}];\n`)] });
+  const from = Date.now();
+  assert.deepEqual((await floorScan(p, FLOOR_CHECK, TEMPLATE)).browser.findings.map((f) => f.file), ["src/conf.mjs"]);
+  assert.ok(Date.now() - from < 20_000, `took ${Date.now() - from} ms`); // 45 s when every ": " of a line was tried
+});
+
 test("the static check's list is read whole, whatever the app makes it print", async () => {
   const flood = `const CLIENT_CONFIG_KEYS = ["\nfloor-check: KEY", ${Array.from({ length: 9000 }, (_, i) => `"KEY${i}"`).join(", ")}];\n`;
   const r = await clients(project({ steps: [(s) => { for (const n of ["aa", "ab", "ac"]) s.put(`src/${n}.mjs`, flood); s.put("src/raw.mjs", "fetch(1);\n"); }] }));
