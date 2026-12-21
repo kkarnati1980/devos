@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
-import { mkdtempSync, writeFileSync, readFileSync, chmodSync, rmSync, mkdirSync, existsSync, statSync, symlinkSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, chmodSync, rmSync, mkdirSync, existsSync, statSync, symlinkSync, readdirSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { connect } from "node:net";
 import { pathToFileURL } from "node:url";
@@ -92,7 +92,7 @@ test("AT8 (ADR-0011): dockerCli passes argv without a shell, kills a call at its
 test("AT8 (decision 1; AT16v): the launcher listens on /run/devos-sandbox/sandbox.sock and reads its own build's catalogue", { timeout: 20_000 }, async () => {
   const { hostPaths } = await import("../../packages/sandbox/dist/sandboxd-start.js");
   const b = "i-20261209014800-0123abcd";
-  const fixed = { socket: "/run/devos-sandbox/sandbox.sock", keyRoot: "/run/devos-sandbox/keys", docker: "docker" };
+  const fixed = { socket: "/run/devos-sandbox/sandbox.sock", workerSocket: "/var/lib/devos-sandbox/worker/sandbox.sock", keyRoot: "/run/devos-sandbox/keys", docker: "docker" };
   const real = `/root/.devos/sandbox/builds/${b}/app/dist/sandboxd-main.js`;
   const id = (p) => p;
   const good = hostPaths(`file://${real}`, id);
@@ -435,7 +435,7 @@ setTimeout(() => { clearInterval(t); process.exit(7); }, 400);`;
 // `catalogue.src`, so a catalogue read before the Docker sweep finds no file and the start fails.
 const realStart = (dir, prepare = () => {}, extraEnv = {}) => {
   const bin = path.join(dir, "bin");
-  mkdirSync(bin);
+  mkdirSync(bin, { recursive: true }); // a second start in the same directory (AT16z) finds it there
   const calls = path.join(dir, "docker-calls");
   // Codex PR427-r2 (1): one run-time trace of the whole start-up, in order. The fake docker appends its calls; a preload
   // (`--import`) wraps the child's own `rmSync` and `readFileSync` (every import of node:fs sees the wrapper, through
@@ -455,7 +455,7 @@ for (const name of ["rmSync", "readFileSync"]) {
 }
 syncBuiltinESMExports();
 `);
-  const paths = { catalogue: path.join(dir, "catalogue.json"), socket: path.join(dir, "run", "sandbox.sock"), keyRoot: path.join(dir, "run", "keys"), docker: path.join(bin, "docker") };
+  const paths = { catalogue: path.join(dir, "catalogue.json"), socket: path.join(dir, "run", "sandbox.sock"), workerSocket: path.join(dir, "lib", "worker", "sandbox.sock"), keyRoot: path.join(dir, "run", "keys"), docker: path.join(bin, "docker") };
   const src = path.join(dir, "catalogue.src");
   const key = path.join(paths.keyRoot, run(1));
   const bind = path.join(dir, "run", ".sandboxd-bind-x1");
@@ -468,7 +468,7 @@ printf 'docker %s\\n' "$*" >> '${trace}'
 [ -e '${src}' ] && [ ! -e '${paths.catalogue}' ] && cp '${src}' '${paths.catalogue}'
 exit 0
 `, { mode: 0o755 });
-  mkdirSync(path.join(dir, "run"), { mode: 0o750 });
+  mkdirSync(path.join(dir, "run"), { mode: 0o750, recursive: true });
   prepare(paths, { src, key, bind });
   const entry = path.join(dir, "start.mjs");
   const mod = new URL("../../packages/sandbox/dist/sandboxd-start.js", import.meta.url).href;
@@ -582,4 +582,101 @@ test("c2-b-ii-a-1 (Codex PR426-r1 (3)): a symlinked key root is never swept or f
   assert.deepEqual(lines.at(-1), { event: "sandboxd-start-failed", reason: "keys" });
   assert.ok(existsSync(path.join(outside, run(2), "precious")), "nothing under the link's target was removed");
   assert.equal(existsSync(s.paths.socket), false);
+});
+
+// c2-b-ii-b (AT16z), design note "The worker mounts a directory of its own": the real start-up serves the worker's socket
+// from a directory that outlives every launcher, holds nothing but that socket, and is closed to other host accounts.
+const goodCatalogue = (dir) => {
+  const D = "a".repeat(64);
+  return JSON.stringify({
+    images: { builder: `ghcr.io/devos/sandbox-builder@sha256:${D}`, tester: `ghcr.io/devos/sandbox-tester@sha256:${D}`, architect: `ghcr.io/devos/sandbox-architect@sha256:${D}` },
+    proxyImage: `ghcr.io/devos/sandbox-egress@sha256:${D}`,
+    hosts: { builder: ["registry.npmjs.org"], tester: ["registry.npmjs.org"], architect: [] },
+    caps: { wallMinutes: 45, memoryMb: 2048, cpus: 2, pids: 512, concurrent: 2 },
+    worktreeRoot: "/srv/devos/worktrees",
+    modelKeyFile: path.join(dir, "model-key"),
+  });
+};
+const ask = (socket) => new Promise((resolve, reject) => {
+  const c = connect(socket);
+  let buf = "";
+  c.on("data", (d) => { buf += d; });
+  c.on("end", () => resolve(JSON.parse(buf)));
+  c.on("error", reject);
+  c.end(`${JSON.stringify({ op: "list" })}\n`);
+});
+const lastLine = (s) => JSON.parse(s.err().trim().split("\n").at(-1));
+
+test("AT16z: the worker's socket is served from a lasting directory of its own, the same directory after a restart", { timeout: 30_000 }, async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sbd-worker-"));
+  const lib = path.join(dir, "lib");
+  const worker = path.join(lib, "worker");
+  // As Docker leaves them when a deploy comes first (0755), plus a killed start's private directory and a stale entry.
+  mkdirSync(path.join(worker, ".sandboxd-bind-x1"), { recursive: true });
+  chmodSync(lib, 0o755);
+  chmodSync(worker, 0o777);
+  writeFileSync(path.join(worker, "sandbox.sock"), "stale");
+  const ino = statSync(worker).ino;
+  const start = () => realStart(dir, (paths, f) => { rmSync(paths.socket, { force: true }); leftovers(f); writeFileSync(f.src, goodCatalogue(dir)); });
+  const one = start();
+  t.after(() => { one.child.kill("SIGKILL"); rmSync(dir, { recursive: true, force: true }); });
+  await until(() => existsSync(one.paths.socket));
+  const check = async (s) => {
+    const st = statSync(s.paths.workerSocket);
+    assert.ok(st.isSocket());
+    assert.equal(st.mode & 0o777, 0o666);
+    assert.equal(statSync(s.paths.socket).mode & 0o777, 0o660, "the launcher's own socket is unchanged");
+    assert.equal(statSync(lib).mode & 0o7777, 0o700, "no other host account reaches the directory");
+    assert.equal(statSync(worker).mode & 0o7777, 0o755);
+    assert.equal(statSync(worker).ino, ino, "the directory a container mounted is kept, never replaced");
+    assert.deepEqual(readdirSync(worker), ["sandbox.sock"], "the worker's directory holds the socket and nothing else");
+    assert.equal((await ask(s.paths.workerSocket)).ok, true);
+    assert.equal((await ask(s.paths.socket)).ok, true);
+  };
+  await check(one);
+  one.child.kill("SIGKILL");
+  await one.exited;
+  await assert.rejects(ask(one.paths.workerSocket), { code: "ECONNREFUSED" }, "a stopped launcher's socket answers nobody");
+  const two = start();
+  t.after(() => two.child.kill("SIGKILL"));
+  await until(() => existsSync(two.paths.socket));
+  await check(two);
+});
+
+for (const [what, make] of [
+  ["a symlinked worker directory", (lib, outside) => { mkdirSync(lib); symlinkSync(outside, path.join(lib, "worker")); }],
+  ["a symlinked parent", (lib, outside) => { mkdirSync(path.join(outside, "worker", ".sandboxd-bind-keep"), { recursive: true }); symlinkSync(outside, lib); }],
+  ["a file in the worker directory's place", (lib) => { mkdirSync(lib); writeFileSync(path.join(lib, "worker"), "x"); }],
+  ["a file in the parent's place", (lib) => { writeFileSync(lib, "x"); }],
+]) {
+  test(`AT16z: ${what} fails the start with worker-dir, after every cleanup, and serves nobody`, { timeout: 20_000 }, async (t) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "sbd-worker-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const outside = path.join(dir, "outside");
+    mkdirSync(path.join(outside, ".sandboxd-bind-keep"), { recursive: true });
+    chmodSync(outside, 0o750);
+    const s = realStart(dir, (paths, f) => { make(path.join(dir, "lib"), outside); leftovers(f); writeFileSync(f.src, goodCatalogue(dir)); });
+    t.after(() => s.child.kill("SIGKILL"));
+    assert.equal(await s.exited, 1);
+    assert.deepEqual(lastLine(s), { event: "sandboxd-start-failed", reason: "worker-dir" });
+    assert.ok(existsSync(path.join(outside, ".sandboxd-bind-keep")), "nothing behind a link is swept");
+    if (existsSync(path.join(outside, "worker"))) assert.ok(existsSync(path.join(outside, "worker", ".sandboxd-bind-keep")), "nothing behind a linked parent is swept");
+    assert.equal(statSync(outside).mode & 0o777, 0o750, "nothing behind a link is changed");
+    assert.equal(existsSync(s.key), false, "the key copy was still swept");
+    assert.equal(existsSync(s.paths.socket), false);
+  });
+}
+
+test("AT16z: the launcher's own socket is published only once the worker's is, and neither serves after a failed start", { timeout: 20_000 }, async (t) => {
+  for (const broken of ["workerSocket", "socket"]) {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "sbd-worker-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    // A directory at the socket's path: the rename that publishes the socket fails.
+    const s = realStart(dir, (paths, f) => { mkdirSync(paths[broken], { recursive: true }); leftovers(f); writeFileSync(f.src, goodCatalogue(dir)); });
+    t.after(() => s.child.kill("SIGKILL"));
+    assert.equal(await s.exited, 1, broken);
+    assert.deepEqual(lastLine(s), { event: "sandboxd-start-failed", reason: "listen" }, broken);
+    if (broken === "workerSocket") assert.equal(existsSync(s.paths.socket), false, "the installer and c4 never see a launcher the worker cannot reach");
+    else await assert.rejects(ask(s.paths.workerSocket), { code: "ECONNREFUSED" });
+  }
 });
