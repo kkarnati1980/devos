@@ -24,6 +24,12 @@ test("AT16z: the worker mounts the launcher's worker directory read-only, at the
   }]);
 });
 
+test("AT16z: each service that starts runs mounts that directory and nothing above it, on the worker's terms", () => {
+  for (const name of STARTS_RUNS) {
+    assert.deepEqual(compose.services[name].volumes.filter((v) => sourceOf(v).startsWith("/var/lib/devos-sandbox") || v.target === "/run/devos-sandbox"), compose.services.worker.volumes, name);
+  }
+});
+
 test("AT16z: only the services that start runs get it, and no service gets the launcher's own directory, its keys or a Docker socket", () => {
   const covers = (dir, p) => p === dir || p.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
   for (const [name, svc] of Object.entries(compose.services)) {
