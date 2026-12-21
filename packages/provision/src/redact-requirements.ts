@@ -103,7 +103,7 @@ const FENCE = /^(?:`{3,}|~{3,})/;
 const NO_VALUE = /^(?:[|>][0-9+-]{0,2}|basic|bearer)$/i;
 const see = (t: string, before: Seen, first: boolean): Seen => {
   if (before !== "none") return before;
-  if (FENCE.test(t) || (!first && t.startsWith("#"))) return "opener";
+  if (FENCE.test(t) || (first ? t === "#" : t.startsWith("#"))) return "opener";
   return WORD.test(t) && !NO_VALUE.test(t) ? "value" : "none";
 };
 /** The analyst's own line in every requirements file (`renderRequirementsMd`): its hash names the spec and is no secret. */
