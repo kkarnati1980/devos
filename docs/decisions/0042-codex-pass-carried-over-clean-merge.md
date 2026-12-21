@@ -6,7 +6,7 @@ Status: accepted by KK, 18 Dec 2026, 13:34 IST (amends D1). Design recorded by r
 A new PR head H2 keeps the stored Codex PASS of an earlier head H1 without a paid review only when git proves all five
 conditions of DEVOS-296:
 1. H2 is a merge commit with exactly two parents, H1 and M.
-2. H1 has a PASS stored by the watcher itself (`verdicts/<H1>.json` with verdict PASS and a `watch/<H1>.published` marker), never a status read back from GitHub.
+2. H1 has a PASS stored by the watcher itself (`verdicts/<H1>.json` with verdict PASS and a `watch/<H1>.published` marker), never a status read back from GitHub. "Itself" is recorded: only the watcher's own review writes `watch/<H1>.reviewed` (the verdict file's SHA-256), so a manual run's verdict or a later rewrite is never carried. A PASS from before v1.8.0 has no record, so its head's next merge of main is reviewed once (Codex PR520-r1).
 3. M is an ancestor of, or equal to, origin/main.
 4. `git merge-tree --write-tree H1 M` exits 0 and prints a tree equal to H2's tree.
 5. The PR base is main, and no file in `diff(merge-base(H2, main), H2)` is outside `diff(merge-base(H1, main), H1)`.

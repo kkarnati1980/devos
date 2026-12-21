@@ -528,14 +528,16 @@ passed_here() {  # pr sha -> 0 when this watcher reviewed <sha> for this PR, pas
   local pr="$1" sha="$2"
   [[ -s "$VDIR/$sha.json" && -e "$STATE/$sha.published" && "$(cat "$STATE/$sha.pr" 2>/dev/null)" == "$pr" ]] || return 1
   [[ "$(cat "$STATE/$sha.state" 2>/dev/null)" == "success Codex PASS ("* ]] || return 1
+  [[ -s "$STATE/$sha.reviewed" && "$(sha256sum < "$VDIR/$sha.json")" == "$(cat "$STATE/$sha.reviewed")" ]] || return 1
   jq -e '.verdict == "PASS" and (has("carriedFrom") | not)' "$VDIR/$sha.json" >/dev/null 2>&1
 }
 # One budget for all carry work in a tick (all candidates together), so carry plus the one review stays inside the
 # service's limit. The key is the runner's read-only deploy key, never whatever else root holds.
 CARRY_BUDGET="${CARRY_BUDGET:-120}"; [[ "$CARRY_BUDGET" =~ ^[0-9]{1,3}$ ]] && (( 10#$CARRY_BUDGET <= 120 )) || CARRY_BUDGET=120
 carry_spent=0
+carry_left() { echo $(( 10#$CARRY_BUDGET - carry_spent - (SECONDS - carry_from) )); }
 mgit() {
-  local left=$(( 10#$CARRY_BUDGET - carry_spent - (SECONDS - carry_from) ))
+  local left; left="$(carry_left)"
   (( left > 0 )) || return 1
   GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -i ${DEVOS_SSH_KEY:-/root/.ssh/devos_ro} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new" \
     timeout -k 5 "$left" git --git-dir="$MIRROR" "$@" 7>&- 8>&-
@@ -549,11 +551,13 @@ changed_files() {  # head outfile -> the files <head> changes since its merge ba
 carry_one() {  # pr sha contract -> 0 carried (recorded and published); 1 review normally
   local pr="$1" sha="$2" contract="$3" line h1 m tree want f round=1 label any=0
   for f in "$STATE"/*.pr; do   # no PASS of this PR stored -> nothing to carry, and nothing is fetched
+    (( $(carry_left) > 0 )) || return 1
     [[ -f "$f" && "$(cat "$f")" == "$pr" ]] || continue
     f="${f##*/}"; passed_here "$pr" "${f%.pr}" && { any=1; break; }
   done
   (( any )) || return 1
-  [[ -d "$MIRROR" ]] || timeout 30 git init -q --bare "$MIRROR" >/dev/null 2>&1 || { log "PR #$pr: carry: cannot make the mirror"; return 1; }
+  (( $(carry_left) > 0 )) || return 1
+  [[ -d "$MIRROR" ]] || timeout "$(carry_left)" git init -q --bare "$MIRROR" >/dev/null 2>&1 || { log "PR #$pr: carry: cannot make the mirror"; return 1; }
   mgit fetch -q --no-tags "$CARRY_REMOTE" +refs/heads/main:refs/carry/main "+refs/pull/$pr/head:refs/carry/head" >/dev/null 2>&1 \
     || { log "PR #$pr ${sha:0:7}: carry: fetch failed; normal review"; return 1; }
   [[ "$(mgit rev-parse --verify -q refs/carry/head)" == "$sha" ]] || return 1
@@ -573,8 +577,10 @@ carry_one() {  # pr sha contract -> 0 carried (recorded and published); 1 review
     if [[ -f "$f" && "$(cat "$f")" == "$pr" ]]; then round=$((round + 1)); fi
   done
   label="PR${pr}-r${round}"
-  jq --arg h "$h1" --arg m "$m" --arg at "$(date -u +%FT%TZ)" '. + {carriedFrom: $h, mergeParent: $m, carriedAt: $at}' \
+  jq --arg s "$sha" --arg h "$h1" --arg m "$m" --arg at "$(date -u +%FT%TZ)" '. + {sha: $s, carriedFrom: $h, mergeParent: $m, carriedAt: $at}' \
     "$VDIR/$h1.json" > "$TMP/carry.json" || return 1
+  # The last check before anything is recorded: a budget spent at any step means a normal review.
+  (( $(carry_left) > 0 )) || { log "PR #$pr ${sha:0:7}: carry: budget spent; normal review"; return 1; }
   # Label and PR first: if the tick dies after the verdict is stored, the next one publishes it under this label.
   echo "$label" > "$STATE/$sha.label" && echo "$pr" > "$STATE/$sha.pr" || return 1
   # ln never replaces: a verdict a manual review stored while we were checking wins.
@@ -728,6 +734,8 @@ review_one() {  # pr sha contract
   echo "$pr" > "$STATE/$sha.pr"
   echo "$label" > "$STATE/$sha.label"
   if (( ok )); then
+    # Only this line makes a verdict carryable (behaviour 13): a manual run's stored verdict never gets it.
+    sha256sum < "$VDIR/$sha.json" > "$STATE/$sha.reviewed"
     verdict_msg "$sha" "$label" "$contract"
     log "PR #$pr ${sha:0:7}: $(jq -r .verdict "$VDIR/$sha.json")"
   else

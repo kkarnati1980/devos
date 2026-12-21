@@ -63,7 +63,7 @@ function setup() {
   execFileSync("git", ["init", "-q", "-b", "main", work]);
   fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
   fs.writeFileSync(path.join(dir, "github-review.env"), `GITHUB_REVIEW_TOKEN=${TOKEN}\n`, { mode: 0o600 });
-  fs.writeFileSync(path.join(dir, "runner.sh"), `#!/usr/bin/env bash\necho "$2" >> "${dir}/runner.log"\nprintf '%s' '${JSON.stringify({ verdict: "PASS", summary: SUMMARY, findings: [] })}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(dir, "runner.sh"), `#!/usr/bin/env bash\necho "$2" >> "${dir}/runner.log"\nprintf '{"sha":"%s",%s' "$2" '${JSON.stringify({ verdict: "PASS", summary: SUMMARY, findings: [] }).slice(1)}' > "${dir}/verdicts/$2.json"\n`, { mode: 0o755 });
   commit("shared.txt", lines("a", "h"));
   git("checkout", "-qb", "pr");
   commit("shared.txt", lines("A-from-pr", "h"));
@@ -93,6 +93,7 @@ async function assertReviewed(h1, head, opts) {
   assert.equal(r.code, 0, r.out);
   assert.deepEqual(reviewed(), [h1, head], r.out);
   assert.doesNotMatch(r.out, /PASS carried/);
+  return r;
 }
 
 test("a clean merge of main keeps the PASS without a review, and the merge gate's readers accept it", async () => {
@@ -106,7 +107,7 @@ test("a clean merge of main keeps the PASS without a review, and the merge gate'
   assert.equal(s.state, "success");
   assert.equal(s.description, `Codex PASS (PR7-r2) carried from ${h1.slice(0, 7)} (clean merge of main)`);
   const rec = JSON.parse(fs.readFileSync(path.join(dir, "verdicts", `${h2}.json`), "utf8"));
-  assert.deepEqual([rec.verdict, rec.carriedFrom, rec.mergeParent], ["PASS", h1, m]);
+  assert.deepEqual([rec.sha, rec.verdict, rec.carriedFrom, rec.mergeParent], [h2, "PASS", h1, m]);
   const { passLabel, reasons } = codexPass([{ ...s, creator: { login: "kkarnati1980" } }], 7);
   assert.deepEqual([passLabel, reasons], ["PR7-r2", []]);
   let page = 0;
@@ -200,6 +201,39 @@ test("a spent carry budget means a normal review", async () => {
   const h1 = await passed();
   advanceMain();
   await assertReviewed(h1, mergeMain(), { extra: { CARRY_BUDGET: "0" } });
+});
+
+test("a PASS the watcher did not review itself (a manual run's stored verdict) is not carried", async () => {
+  const h1 = setup();
+  fs.writeFileSync(path.join(dir, "verdicts", `${h1}.json`), JSON.stringify({ sha: h1, verdict: "PASS", summary: "manual", findings: [] }));
+  const first = await tick(h1);
+  assert.deepEqual(reviewed(), [], first.out);
+  assert.equal(statusOf(h1).state, "success", "the manual verdict is still published");
+  advanceMain();
+  const h2 = mergeMain();
+  const r = await tick(h2);
+  assert.deepEqual(reviewed(), [h2], r.out);
+  assert.doesNotMatch(r.out, /PASS carried/);
+});
+
+test("a stored verdict changed after the watcher's review is not carried", async () => {
+  const h1 = await passed();
+  fs.writeFileSync(path.join(dir, "verdicts", `${h1}.json`), JSON.stringify({ sha: h1, verdict: "PASS", summary: "replaced", findings: [] }));
+  advanceMain();
+  await assertReviewed(h1, mergeMain());
+});
+
+test("a budget spent after the last git command means a normal review", async () => {
+  const h1 = await passed();
+  advanceMain();
+  const h2 = mergeMain();
+  const bin = path.join(root, `slow${n}`);
+  fs.mkdirSync(bin, { recursive: true });
+  const sort = execFileSync("bash", ["-c", "command -v sort"], { encoding: "utf8" }).trim();
+  // The second sort of a carry orders H1's changed files; no git command follows it.
+  fs.writeFileSync(path.join(bin, "sort"), `#!/usr/bin/env bash\nif [[ "$*" == *carry.diff ]]; then\n  echo x >> "${bin}/count"\n  [[ $(wc -l < "${bin}/count") -eq 2 ]] && sleep 6\nfi\nexec ${sort} "$@"\n`, { mode: 0o755 });
+  const r = await assertReviewed(h1, h2, { extra: { PATH: `${bin}:${process.env.PATH}`, CARRY_BUDGET: "5" } });
+  assert.match(r.out, /carry: budget spent/);
 });
 
 test("the fetch uses the runner's read-only deploy key", async () => {
