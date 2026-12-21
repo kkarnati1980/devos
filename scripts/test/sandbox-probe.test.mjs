@@ -175,6 +175,11 @@ test("AT11c: what cannot be shown fails, and a stopped or killed probe leaves no
   }
   const none = await runProbe({ ...daemon().deps, catalogue: { ...CAT, hosts: { builder: [], tester: [], architect: [] } } });
   assert.match(none.failures.join(), /listed host/);
+  const bare = daemon();
+  assert.match((await runProbe({ ...bare.deps, hostAddresses: () => [] })).failures.join(), /no address to probe/);
+  assert.deepEqual([bare.objects.size, bare.copies.size], [0, 0], "no host address");
+  const kept = daemon();
+  assert.equal(await clearProbeRun({ docker: kept.deps.docker, keys: { ...kept.deps.keys, remove: async () => { throw new Error("busy"); } } }, RUN), false, "a key copy that stays is not a cleared run");
   const stuck = daemon({ docker: (a) => (a[0] === "rm" ? { code: 1, stdout: "", timeout: false } : undefined) });
   assert.match((await runProbe(stuck.deps)).failures.join(), /is left/);
   const refused = daemon({ docker: (a) => (a[0] === "network" && a[1] === "create" ? { code: 1, stdout: "", timeout: false } : undefined) });

@@ -14,7 +14,8 @@ export const KEY_RUN_ROOT = "/run/devos-sandbox/keys";
 /**
  * M3.1-c4, design note "The host has no address on a run's network": `--internal` alone still gives the bridge an address, so a
  * sandbox reaches every host service that listens on all interfaces (SSH, Coolify). Docker's `isolated` gateway mode, allowed
- * only with `--internal`, gives the bridge none. A daemon without that mode refuses the create, so the run fails closed.
+ * only with `--internal`, gives the bridge none. Shown on Docker 29.1; an older daemon may ignore the
+ * option, and the live probe (AT11) then fails on the bridge address.
  */
 const ISOLATED = ["4", "6"].flatMap((v) => ["--opt", `com.docker.network.bridge.gateway_mode_ipv${v}=isolated`]);
 /** The proxy token: 32 random bytes, base64url (the launcher makes it; part c). */
