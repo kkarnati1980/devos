@@ -32,7 +32,7 @@ const VALUE_SHAPES: readonly RegExp[] = [
   /lin_api_[A-Za-z0-9]{16}/,
   /(?:AKIA|ASIA)[0-9A-Z]{16}/,
   /eyJ[A-Za-z0-9_-]{8}/,
-  /[rs]k_(?:live|test)_[A-Za-z0-9]{8}/,
+  /[rs]k_(?:live|test|prod)_[A-Za-z0-9]{8}/,
   /xox[abeprs]-[A-Za-z0-9-]{8}/,
   /hooks\.slack\.com\/services\/T/,
   /AIza[0-9A-Za-z_-]{30}/,
@@ -49,6 +49,14 @@ const VALUE_SHAPES: readonly RegExp[] = [
   /xapp-[0-9]-/,
   /whsec_[A-Za-z0-9+/]{16}/,
   /SG\.[A-Za-z0-9_-]{16}/,
+  // The other GitLab tokens, a Hugging Face organisation, a Slack legacy workspace, more AWS ids, 1Password, Vault, HubSpot.
+  /gl(?:rt|ft|dt|ptt|cbt|imt|agent|soat|oas|ffct)-[A-Za-z0-9_-]{16}/,
+  /api_org_[A-Za-z]{20}/,
+  /xoxo-[0-9]/,
+  /(?:ABIA|ACCA)[0-9A-Z]{16}/,
+  /A3-[A-Z0-9]{6}-/,
+  /hv[sb]\.[A-Za-z0-9_-]{16}/,
+  /pat-[a-z]{2}[0-9]-[0-9a-f]{8}/,
 ];
 
 /**
@@ -58,16 +66,21 @@ const VALUE_SHAPES: readonly RegExp[] = [
 const RUN = /[A-Za-z0-9]{20,}/g;
 const looksRandom = (t: string): boolean => (t.match(RUN) ?? []).some((run) => /[0-9]/.test(run) && /[A-Za-z]/.test(run));
 
+/**
+ * Between the words of one name (`api key`, `API‑key`, `api__key`, `api%20key`, `apiKey`): up to 4 characters that are no
+ * letter, digit or line end. Said by what it is not, as `MARKS` is, because lists of characters kept missing one.
+ */
+const JOIN = "(?:%20|[^\\p{L}\\p{N}\\n]){0,4}?";
 /** The keywords whose value is a secret (the tester's `KEYWORD_VALUE_SOURCES`, widened by pre-review). */
-const KEYWORD = "(?:password|passwd|passphrase|passcode|pwd|secret|token|credentials?|(?:api|access|private)[ _.-]?key|authorization)";
-/** `pass` in a name (`PGPASS`, `DB_PASS_2`), but not as the end of an ordinary word. */
-const PASS = "(?<!by|com|tres|sur)pass[0-9_]{0,8}";
+const KEYWORD = `(?:password|passwd|passphrase|passcode|pwd|secret|token|credentials?|(?:api|access|private)${JOIN}key|authorization)`;
+/** `pass` in a name (`PGPASS`, `DB_PASS_2`), but not in the words bypass, compass, trespass and surpass. */
+const PASS = "(?<!(?<!\\p{L})(?:by|com|tres|sur))pass[0-9_]{0,8}";
 /** What ends a name and begins its value: `:`, `=`, a full-width colon, `->`, `→`, `=` and `:` as a URL writes them, or the edge of a table cell (empty cells are passed over). */
 const SEPARATOR = "(?:[:=：→]|->|%3D|%3A|\\|(?:[^\\S\\n]*\\|)*)";
 /** Up to 40 characters of the same line that are no separator: `**Password**`, `DB_PASSWORD_2`, `The admin password (staging)`, `API key for <prod>`. */
 const BRIDGE = "[^\\n:=：→|]{0,40}?";
-/** Closing marks after a word: code, emphasis, quotes, a bracket. */
-const MARKS = "[\"'`*_)]{0,4}";
+/** Up to 6 closing marks after a word (quotes of any kind, brackets, emphasis, code): no letter, digit, blank, separator or `,.;?!`, which end a phrase. */
+const MARKS = "[^\\p{L}\\p{N}\\s:=：→|,.;?!]{0,6}";
 /**
  * Where a value starts: each match ends right before its first character, and the value runs to the end of its line.
  * Codex PR518-r2: every rule is searched on its own. In one expression a match of one rule used up the text in which
@@ -77,24 +90,24 @@ const MARKS = "[\"'`*_)]{0,4}";
 const VALUE_STARTS: readonly RegExp[] = [
   // A keyword and a separator. `authorization` is a keyword, so a header with any scheme counts. A value of any length and
   // characters counts, and may be on a later line (`API_KEY:`).
-  new RegExp(`${KEYWORD}${BRIDGE}\\s*${SEPARATOR}\\s*(?=\\S)`, "gi"),
+  new RegExp(`${KEYWORD}${BRIDGE}\\s*${SEPARATOR}\\s*(?=\\S)`, "giu"),
   // `pass`, `Basic` and `Bearer` are common words, so they count only right before the separator.
-  new RegExp(`(?:${PASS}|basic|bearer)${MARKS}\\s*${SEPARATOR}\\s*(?=\\S)`, "gi"),
+  new RegExp(`(?:${PASS}|basic|bearer)${MARKS}\\s*${SEPARATOR}\\s*(?=\\S)`, "giu"),
   // Credentials named in prose, with no separator: an HTTP `Basic` or `Bearer` scheme, `password`, `passwd`, `passphrase`,
   // `secret (access) key` and an `Authorization header`. Everything from the next token on counts, since a filler word can
   // stand before the secret (`The admin password is …`). On the same line only: `Reset password` at a line end takes nothing.
-  new RegExp(`(?:basic|bearer|password|passwd|passphrase|secret(?:[ _-]access)?[ _-]key|authorization["'\`]?\\s+header)${MARKS}(?:[^\\S\\n]|%20)+(?=\\S)`, "gi"),
+  new RegExp(`(?:basic|bearer|password|passwd|passphrase|secret(?:${JOIN}access)?${JOIN}key|authorization${JOIN}header)${MARKS}(?:[^\\S\\n]|%20)+(?=\\S)`, "giu"),
   // The other keywords are common words in requirements (`the session token is refreshed`), so in prose they count only
   // where `is`, `was`, `are` or `were` follows and the word after it has a digit (`The API key (prod) is abc123`).
-  new RegExp(`${KEYWORD}${BRIDGE}[^\\S\\n](?:is|was|are|were)[^\\S\\n]+(?=\\S{0,200}[0-9])`, "gi"),
+  new RegExp(`${KEYWORD}${BRIDGE}[^\\S\\n](?:is|was|are|were)[^\\S\\n]+(?=\\S{0,200}[0-9])`, "giu"),
 ];
 /**
  * A flag, decided on its whole token (Codex PR518-r3: a list of the characters a name may hold missed `--api.key`): a `--`
  * anywhere in it, or a dash, as typed or as a word processor writes it, that opens it. Its value is the next token when
  * whatever follows the dash holds a keyword or `pass` (`--client-secret`, `--api.key`, `-token`, `--vault:token[0]`).
  */
-const FLAG = /--|^["'`(\[{<]{0,4}[-‐-―−]/;
-const FLAG_NAME = new RegExp(`${KEYWORD}|${PASS}`, "i");
+const FLAG = /--|^[^\p{L}\p{N}‐-―−-]{0,6}[-‐-―−]/u;
+const FLAG_NAME = new RegExp(`${KEYWORD}|${PASS}`, "iu");
 /** A letter or digit of any script. */
 const WORD = /[\p{L}\p{N}]/u;
 /**
@@ -176,14 +189,15 @@ export function redactRequirements(text: string): { text: string; lines: number[
   let next = 0; // the first value start not yet passed
   /**
    * What the line has shown once token `j`, from read index `from` on, is passed. Every value start on the line asks for its
-   * own value: after a later one (`Token: run deploy --token \\`), only what follows it counts, but never after an `opener`.
+   * own value: after a later one (`Token: run deploy --token \\`), only what follows it counts, but never after an `opener`. `first`: a `#…` there may be the
+   * value itself (`--token #abc`); at the start of a line below, it is a comment.
    */
-  const pass = (j: number, from: number, before: Seen): Seen => {
+  const pass = (j: number, from: number, before: Seen, first = true): Seen => {
     const { read } = reads[j] as { read: string };
     const end = (starts[j] as number) + read.length;
     let last = -1;
     while (next < valueStarts.length && (valueStarts[next] as number) < end) last = valueStarts[next++] as number;
-    return last === -1 || before === "opener" ? see(read, before, false) : see(read.slice(Math.max(from, last - (starts[j] as number))), "none", true);
+    return last === -1 || before === "opener" ? see(read, before, false) : see(read.slice(Math.max(from, last - (starts[j] as number))), "none", first);
   };
   for (const v of valueStarts) {
     const k = tokenAt(v);
@@ -192,6 +206,7 @@ export function redactRequirements(text: string): { text: string; lines: number[
     const from = v - (starts[k] as number);
     cutAt(k, r.at[from] as number);
     let seen = pass(k, from, "none");
+    let opens = false; // token `j` is the first of a line that this value runs over
     let j = k + 1;
     for (; j < pemFrom; j++) {
       if (j % 2 === 1) {
@@ -199,8 +214,9 @@ export function redactRequirements(text: string): { text: string; lines: number[
         if (seen === "value" || j + 1 >= pemFrom || (parts[j + 1] as string).length === 0) break;
         cutAt(j + 1, 0);
         seen = "none";
+        opens = true;
       } else if (!cut.has(j)) drop.add(j);
-      if (j % 2 === 0) seen = pass(j, 0, seen);
+      if (j % 2 === 0) { seen = pass(j, 0, seen, !opens); opens = false; }
     }
     doneTo = j - 1;
   }

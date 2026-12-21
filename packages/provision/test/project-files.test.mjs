@@ -350,6 +350,7 @@ test("AT-c16 (F1, design note \"Redact, don't refuse\"): every secret-like value
     [`Password:\n\`\`\`text password file\n${value}\n\`\`\`\n`, `Password:\n${M}\n${M}\n\`\`\`\n`, [2, 3]],
     [`password: # prod\n  ${value}\nnext\n`, `password: ${M}\n  ${M}\nnext\n`, [1, 2]],
     [`Password: #${value}\nnext\n`, `Password: ${M}\nnext\n`, [1]],
+    [`password: | # set by -token\n  #c note\n  ${value}\nnext\n`, `password: ${M}\n  ${M}\n  ${M}\nnext\n`, [1, 2, 3]],
     [`Token: a --token b\nnext\n`, `Token: ${M}\nnext\n`, [1]],
     [`password: |2\n  ${value}\nnext\n`, `password: ${M}\n  ${M}\nnext\n`, [1, 2]],
   ]) assert.deepEqual(redactRequirements(text), { text: copy, lines }, text);
@@ -392,6 +393,29 @@ test("AT-c16: an unreadable reply to a blob, tree or commit write is uncertain, 
   }
 });
 
+test("AT-c16: every name, joiner, closing mark, separator and flag of rule 23 together (a generator; Codex PR518-r2, r3 and the pre-reviews found one missing character after another)", () => {
+  const joins = [" ", "", "_", ".", "-", "\u2011", "\u2013", "/", ":", "  ", "__", "--", "%20", " - "];
+  const names = ["password", "passwd", "passphrase", "passcode", "pwd", "secret", "token", "credential", "credentials", "authorization", ...["api", "access", "private"].flatMap((w) => joins.map((j) => `${w}${j}key`))];
+  const casing = [(x) => x, (x) => x.toUpperCase(), (x) => x.replace(/(?<![a-z])[a-z]/g, (c) => c.toUpperCase())];
+  const marks = [["", ""], ["`", "`"], ["**", "**"], ["_", "_"], ["~~", "~~"], ['"', '"'], ["“", "”"], ["‘", "’"], ["«", "»"], ["(", ")"], ["[", "]"], ["<", ">"], ["${", "}"], ['config["', '"]']];
+  const separators = [": ", ":", " = ", "=", "：", " -> ", "->", " → ", "%3D", "%3a", " | ", " | | "];
+  const value = ["Correct", "horse"].join("");
+  const kept = [];
+  let n = 0;
+  const gone = (text) => { n++; const r = redactRequirements(text); if (r.text.includes(value) || r.lines.join() !== "1") kept.push(text); };
+  for (const name of names) for (const c of casing) for (const [open, close] of marks) {
+    const w = `${open}${c(name)}${close}`;
+    for (const sep of separators) gone(`Set ${w}${sep}${value} now`);
+    gone(`The ${w} is ${value}1 now`);
+  }
+  for (const name of ["pass", "PGPASS", "DB_PASS_2", "RUBYPASS", "basic", "Bearer"]) for (const [open, close] of marks) for (const sep of separators) gone(`Set ${open}${name}${close}${sep}${value} now`);
+  const prose = ["basic", "Bearer", "password", "PASSWD", "passphrase", ...joins.flatMap((j) => [`secret${j}key`, `Secret${j}Access${j}Key`, `authorization${j}header`])];
+  for (const name of prose) for (const [open, close] of marks) for (const gap of [" ", "\t", "  ", "%20"]) gone(`Use ${open}${name}${close}${gap}${value} now`);
+  for (const name of [...names.filter((x) => !/\s/.test(x)), "pass", "db-pass"]) for (const dash of ["--", "-", "–", "—"]) for (const [open, close] of marks.slice(0, 13)) for (const [pre, post] of [["", ""], ["x-", ""], ["", "-v2"], ["a.b/", "[0]"]]) gone(`run ${open}${dash}${pre}${name}${post}${close} ${value} now`);
+  assert.ok(n > 40_000, `${n}`);
+  assert.deepEqual(kept.slice(0, 20), [], `${kept.length} of ${n} kept the value`);
+});
+
 test("AT-c16 (Codex PR518-r2): the repo copy of a text the store accepts is never too long for the selection", () => {
   const limit = (file) => Number(/export const MAX_REQUIREMENTS_TEXT = ([0-9_]+);/.exec(readFileSync(new URL(file, import.meta.url), "utf8"))[1].replaceAll("_", ""));
   assert.equal(limit("../../selector/src/prompts.ts"), MAX_COPY);
@@ -414,7 +438,7 @@ test("AT-c16 (Codex PR518-r2): the repo copy of a text the store accepts is neve
 });
 
 test("F1: the redaction takes bounded time on a long text (Codex PR516-r3)", () => {
-  for (const run of ["a".repeat(200_000), "a1".repeat(100_000), "token is ".repeat(22_000), "token is" + " ".repeat(190_000), "--token".repeat(28_000), "--token.".repeat(25_000), "-".repeat(200_000), `${"-a.".repeat(66_000)} x`, "-token ".repeat(28_000), "--pass ".repeat(28_000), "token |".repeat(28_000), "password:\n|\n".repeat(16_000), "password%20".repeat(18_000), `sk-${"a-".repeat(99_000)}`, "ask-".repeat(50_000), "sk-a".repeat(50_000), "token: --token \\\\\n".repeat(12_000), "secret  ".repeat(25_000), "ab1".repeat(70_000), "sk-".repeat(70_000), "Basic ".repeat(35_000), "x://".repeat(50_000), "password=".repeat(25_000), "eyJ".repeat(66_666), `${"eyJ".repeat(66_666)}.`, "password= ".repeat(20_000), "a:".repeat(100_000), "a://b:".repeat(30_000), "\\_".repeat(100_000), "&amp;".repeat(40_000), "-----BEGIN ".repeat(18_000), "token:\n".repeat(25_000), "password ".repeat(22_000), `password${"x".repeat(199_000)}`, `secret${" a".repeat(99_000)}`, "secret access ".repeat(14_000), "--a-b-c-d-e-f-g-h ".repeat(11_000), `--${"x".repeat(199_990)}token  v`]) {
+  for (const run of ["a".repeat(200_000), "a1".repeat(100_000), "token is ".repeat(22_000), "token is" + " ".repeat(190_000), "--token".repeat(28_000), "--token.".repeat(25_000), "-".repeat(200_000), `${"-a.".repeat(66_000)} x`, "-token ".repeat(28_000), "api ".repeat(50_000), "api%20".repeat(33_000), "secret access ".repeat(14_000), "authorization  ".repeat(13_000), "password]]]".repeat(18_000), "$".repeat(200_000), "$$$$$$- ".repeat(25_000), "--pass ".repeat(28_000), "token |".repeat(28_000), "password:\n|\n".repeat(16_000), "password%20".repeat(18_000), `sk-${"a-".repeat(99_000)}`, "ask-".repeat(50_000), "sk-a".repeat(50_000), "token: --token \\\\\n".repeat(12_000), "secret  ".repeat(25_000), "ab1".repeat(70_000), "sk-".repeat(70_000), "Basic ".repeat(35_000), "x://".repeat(50_000), "password=".repeat(25_000), "eyJ".repeat(66_666), `${"eyJ".repeat(66_666)}.`, "password= ".repeat(20_000), "a:".repeat(100_000), "a://b:".repeat(30_000), "\\_".repeat(100_000), "&amp;".repeat(40_000), "-----BEGIN ".repeat(18_000), "token:\n".repeat(25_000), "password ".repeat(22_000), `password${"x".repeat(199_000)}`, `secret${" a".repeat(99_000)}`, "secret access ".repeat(14_000), "--a-b-c-d-e-f-g-h ".repeat(11_000), `--${"x".repeat(199_990)}token  v`]) {
     const t0 = performance.now();
     redactRequirements(run);
     assert.ok(performance.now() - t0 < 2000, `${run.slice(0, 6)}… took too long`);
