@@ -244,8 +244,13 @@ shrunk() {  # $1 = previous block, $2 = new block -> the /24 sources (or the poo
   local re=' -s 10\.[0-9]+\.[0-9]+\.0/24 '
   [[ "$(grep -vE -- "$re" <<<"$1")" == "$(grep -vE -- "$re" <<<"$2")" ]] || { echo "$POOL"; return; }
   # One pass (pre-review: per-rule greps were O(n^2)): previous rules with a /24 source that the new block lacks.
-  comm -23 <(grep -E -- "$re" <<<"$1" | LC_ALL=C sort -u) <(LC_ALL=C sort -u <<<"$2") \
-    | grep -oE -- '-s 10\.[0-9]+\.[0-9]+\.0/24' | cut -d' ' -f2 | LC_ALL=C sort -u
+  # A step that fails is never "nothing shrank": it cuts the whole pool (grep's exit 1 is just "no match").
+  local had now gone
+  had="$(grep -E -- "$re" <<<"$1")"; (( $? <= 1 )) || { echo "$POOL"; return; }
+  had="$(LC_ALL=C sort -u <<<"$had")" && now="$(LC_ALL=C sort -u <<<"$2")" \
+    && gone="$(comm -23 <(printf '%s\n' "$had") <(printf '%s\n' "$now"))" || { echo "$POOL"; return; }
+  [[ -n "$gone" ]] || return 0
+  grep -oE -- '-s 10\.[0-9]+\.[0-9]+\.0/24' <<<"$gone" | cut -d' ' -f2 | LC_ALL=C sort -u || echo "$POOL"
 }
 private_net() {  # $1 = a.b.c.d/p -> its network address/p, only if it lies wholly inside 10/8, 172.16/12 or 192.168/16
   local re='^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])/(3[0-2]|[12][0-9]|[89])$'
@@ -268,7 +273,7 @@ build_nets() {  # the private IPv4 subnets on the build bridge, one per line; st
 }
 ct_flush() {  # the sources in $ISO/conntrack.pending -> deleted from conntrack; 0 when nothing is left pending,
   # 1 when the conntrack tool is missing, 2 when a cut failed or was not reached (DEVOS-128 v1.5.1)
-  local f="$ISO/conntrack.pending" src out rc left="" nets
+  local f="$ISO/conntrack.pending" src out rc left="" nets kept list
   [[ -s "$f" ]] || return 0
   if ! command -v conntrack >/dev/null 2>&1; then
     echo "conntrack not installed: connections opened before the change are kept until they close ($(paste -sd' ' "$f"))"; return 1
@@ -276,9 +281,13 @@ ct_flush() {  # the sources in $ISO/conntrack.pending -> deleted from conntrack;
   # S4 decision 24: a queued "docker0" (its addresses could not be read then) is resolved now, or stays pending.
   if grep -qx -- "$BUILD_IF" "$f"; then
     if nets="$(build_nets)"; then
-      { grep -vx -- "$BUILD_IF" "$f"; echo "$nets"; } | sort -u > "$f.tmp" && mv -f "$f.tmp" "$f"
+      # Codex PR522-r1: grep exits 1 when nothing else is queued; above 1 is a failed read, which keeps the list.
+      kept="$(grep -vx -- "$BUILD_IF" "$f")"
+      (( $? <= 1 )) && printf '%s\n' ${kept:+"$kept"} "$nets" | sort -u > "$f.tmp" && mv -f "$f.tmp" "$f"
     fi
   fi
+  # A list that cannot be read is never "nothing pending": the loop below would otherwise delete the file.
+  list="$(cat "$f")" || { echo "conntrack clean-up incomplete: could not read $f"; return 2; }
   while IFS= read -r src; do
     if [[ "$src" == "$BUILD_IF" ]]; then left+="$src"$'\n'; continue; fi
     [[ "$src" =~ ^10\.(20[89]|21[01])\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.0/(24|14)$ || "$(private_net "$src")" == "$src" ]] || continue
@@ -287,7 +296,7 @@ ct_flush() {  # the sources in $ISO/conntrack.pending -> deleted from conntrack;
     # conntrack exits 1 when no entry matched ("0 flow entries have been deleted"); that is a success here.
     out="$(timeout 10 conntrack -D -s "$src" 2>&1)"; rc=$?
     (( rc == 0 )) || { (( rc == 1 )) && [[ "$out" == *": 0 flow entries have been deleted"* ]]; } || left+="$src"$'\n'
-  done < "$f"
+  done <<<"$list"
   if [[ -n "$left" ]]; then
     # A failed rewrite keeps the whole previous list, so nothing is lost; it is still an incomplete cut.
     printf '%s' "$left" > "$f.tmp" && mv -f "$f.tmp" "$f"
@@ -296,7 +305,7 @@ ct_flush() {  # the sources in $ISO/conntrack.pending -> deleted from conntrack;
   rm -f "$f"; return 0
 }
 ct_queue() {  # $1 = previous block, $2 = new block, $3 = 1 when the live chains drifted -> pending list
-  local new
+  local new old=""
   new="$(shrunk "$1" "$2")"
   # Pre-review: a drift repair (a flushed chain or a lost jump, judged from the live state, whatever the new
   # block is) cuts the whole pool: flows opened while the block was missing would survive it through the
@@ -310,7 +319,8 @@ ct_queue() {  # $1 = previous block, $2 = new block, $3 = 1 when the live chains
     new+="${new:+$'\n'}$nets"
   fi
   [[ -n "$new" ]] || return 0
-  { [[ -s "$ISO/conntrack.pending" ]] && cat "$ISO/conntrack.pending"; echo "$new"; } | sort -u > "$ISO/conntrack.pending.tmp" \
+  if [[ -s "$ISO/conntrack.pending" ]]; then old="$(cat "$ISO/conntrack.pending")" || return 1; fi
+  printf '%s\n' ${old:+"$old"} "$new" | sort -u > "$ISO/conntrack.pending.tmp" \
     && mv -f "$ISO/conntrack.pending.tmp" "$ISO/conntrack.pending"
 }
 
@@ -568,7 +578,10 @@ pre_ok=1; pre_msg="$(selftest)" || pre_ok=0
 # Pre-review r2: a cut resets NATed connections (the mapping goes with the entry), so it must not happen for a
 # change that is rolled back: the list is snapshotted here and restored after a successful rollback.
 drift=0; [[ -n "$PREV" ]] && { [[ -n "$(jump_ops)" ]] || ! live_matches "$PREV"; } && drift=1
-CT_SNAP=""; [[ -s "$ISO/conntrack.pending" ]] && CT_SNAP="$(cat "$ISO/conntrack.pending")"
+CT_SNAP=""
+if [[ -s "$ISO/conntrack.pending" ]]; then  # an unreadable list could not be restored after a rollback
+  CT_SNAP="$(cat "$ISO/conntrack.pending")" || { echo "could not read $ISO/conntrack.pending: nothing changed"; fail conntrack-queue; }
+fi
 ct_restore() {  # the pending list as it was before this run's ct_queue
   if [[ -n "$CT_SNAP" ]]; then printf '%s\n' "$CT_SNAP" > "$ISO/conntrack.pending.tmp" && mv -f "$ISO/conntrack.pending.tmp" "$ISO/conntrack.pending"
   else rm -f "$ISO/conntrack.pending"; fi

@@ -1208,3 +1208,39 @@ test("DEVOS-299: an unreadable or non-private docker0 keeps the cut pending; the
     assert.equal(fs.existsSync(pending(h)), false);
   }
 });
+
+test("DEVOS-299 (Codex PR522-r1): a failed read of the pending list keeps every queued cut", () => {
+  const h = host(STATE);
+  assert.equal(run(h, [], { FAKE_D0: "" }).code, 1);
+  const queued = "10.208.3.0/24\ndocker0\n";
+  fs.writeFileSync(pending(h), queued);
+  // A grep, then a cat, that fails on the pending list only.
+  const broken = (tool, when, name = tool) => {
+    const dir = path.join(h, `broken-${name}`);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, tool), `#!/usr/bin/env bash\n[[ ${when} ]] && exit 2\nexec /usr/bin/${tool} "$@"\n`, { mode: 0o755 });
+    return { PATH: `${dir}:${bin}:/usr/bin:/bin`, FAKE_D0: "172.16.0.1/24" };
+  };
+  const g = run(h, [], broken("grep", '"$1" == -vx && "$*" == *conntrack.pending'));
+  assert.equal(g.code, 1, g.out);
+  assert.equal(reason(g), "conntrack-incomplete");
+  assert.match(fs.readFileSync(pending(h), "utf8"), /^docker0$/m, "the unresolved bridge stays queued");
+  fs.writeFileSync(pending(h), queued);
+  const n0 = ctLog(h).length;
+  const c = run(h, [], broken("cat", '"$*" == *conntrack.pending'));
+  assert.equal(c.code, 1, c.out);
+  assert.equal(ctLog(h).length, n0, "nothing was cut from a list that could not be read");
+  assert.equal(fs.existsSync(pending(h)), true);
+  assert.equal(reason(c), "conntrack-incomplete");
+  // With a change to make, an unreadable list stops the run before anything is installed.
+  setState(h, { stacks: [...STATE.stacks, { slug: "gamma", env: "live", idx: 9, egress: false, tailnet: [] }] });
+  const list = fs.readFileSync(pending(h), "utf8");
+  const before = restores(h);
+  const q = run(h, [], broken("cat", '"$*" == *conntrack.pending', "queue"));
+  assert.equal(reason(q), "conntrack-queue", q.out);
+  assert.equal(restores(h), before, "no block was installed");
+  assert.equal(fs.readFileSync(pending(h), "utf8"), list);
+  // Readable again: everything that stayed queued is cut.
+  assert.equal(run(h, [], { FAKE_D0: "172.16.0.1/24" }).code, 0);
+  for (const src of ["10.208.3.0/24", "172.16.0.0/24"]) assert.ok(ctLog(h).slice(n0).includes(`-D -s ${src}`), src);
+});
