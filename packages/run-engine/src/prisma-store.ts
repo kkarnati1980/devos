@@ -215,8 +215,9 @@ export class PrismaRunStore implements RunStore {
     return this.tx(async (tx) => {
       const r = await tx.run.updateMany({ where: { id: runId, status: { not: "cancelled" } }, data: { status, turns, endedAt: new Date(), error: error ?? null } });
       if (r.count > 1) throw new Error("conditional-update-matched-many");
-      // Already cancelled: only the turns (a missing row still rejects here).
-      if (r.count === 0) await tx.run.update({ where: { id: runId }, data: { turns } });
+      // Already cancelled: the turns, and the end time, which has to be later than the errors this run just wrote: M3.6's
+      // readers (rules 18b, 21c) take a run with a later error for one still in flight. A missing row still rejects here.
+      if (r.count === 0) await tx.run.update({ where: { id: runId }, data: { turns, endedAt: new Date() } });
     });
   }
 

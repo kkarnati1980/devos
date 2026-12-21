@@ -176,8 +176,8 @@ export interface RunStore {
    */
   markRunning(runId: string): Promise<boolean>;
   /**
-   * Ends the run. A row that is already `cancelled` keeps its status, end time and error, and takes only `turns`
-   * (M1.5 AT16: a run that ends after a stop from outside never hides the stop).
+   * Ends the run. A row that is already `cancelled` keeps its status and error, and takes `turns` and this
+   * end time, so the end stays later than the run's errors (M1.5 AT16: a run that ends after a stop never hides the stop).
    */
   finishRun(runId: string, status: RunStatus, turns: number, error?: string): Promise<void>;
   /**
