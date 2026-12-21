@@ -10,3 +10,4 @@ same<Same<Flat<Port.ModelCall>, Flat<Real.ModelCall>>>(true);
 same<Same<Flat<Port.ModelAnswer>, Flat<Real.ModelAnswer>>>(true);
 // Our calls can be given to the driver.
 export const ask = (a: Port.AskModel): Real.AskModel => a;
+export const reader = (r: Port.ReviewReader): Real.ReviewReader => r;

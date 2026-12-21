@@ -8,3 +8,10 @@ export interface ModelCall { kind: keyof CallCosts; round: number; attempt: numb
 /** `usd`: what the call cost, in micro-dollars; null when that is not known. */
 export interface ModelAnswer { text: string; usd: number | null }
 export type AskModel = (call: ModelCall) => Promise<ModelAnswer>;
+/** M3.4's readers, which the driver takes from its caller (rule 20). */
+export interface ReviewReader {
+  readJsonText(text: string, bounds: { length: number; depth: number; containers: number; separators: number }): unknown;
+  parseChallenge(raw: unknown, head: string, requirements: readonly string[]): { items: readonly { module: string; verdict: "agree" | "add" | "drop" | "raise_level" | "lower_level"; reason: string; requirement_ids: string[] }[] };
+  maxRequirements: number;
+  isRefusal(e: unknown): boolean;
+}
