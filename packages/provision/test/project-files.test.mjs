@@ -88,6 +88,24 @@ test("AT-c11: a ref write whose reply cannot be parsed is settled by main, never
   assert.deepEqual((await commitProjectFiles(s.repo, { [REQ]: "r3\n" }, "m", mine)).changed, false);
 });
 
+test("AT-c11: after a ref write any failed read of main is uncertain, never final, whatever its status; before one, a status is final", async () => {
+  const refused = [["http", 401], ["http", 403], ["no-token", null], ["bad-response", 200]];
+  for (const [code, status] of refused) for (const reply of ["ok", "lost"]) {
+    const s = await setup();
+    const mainHead = s.repo.mainHead.bind(s.repo);
+    if (reply === "lost") s.fake.faults.push({ match: (m, p) => m === "PATCH" && p.endsWith("/git/refs/heads/main"), action: "timeout-after" });
+    let reads = 0;
+    s.repo.mainHead = async () => { if (++reads === 2) throw new ProviderError("github", code, "read failed", status); return mainHead(); };
+    await assert.rejects(commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine), (e) => e instanceof ProviderError && e.code === "network" && e.transient, `${code} ${status} ${reply}`);
+    assert.equal(s.text(REQ), "r\n", "the write took effect");
+    s.repo.mainHead = mainHead;
+    assert.deepEqual(await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine), { commit: s.g.main, changed: false });
+    if (code === "bad-response") continue;
+    s.repo.mainHead = async () => { throw new ProviderError("github", code, "read failed", status); };
+    await assert.rejects(commitProjectFiles(s.repo, { [REQ]: "r2\n" }, "m", mine), (e) => e.code === code);
+  }
+});
+
 test("AT-c12: a main that moved is not overwritten: the commit is made on the new head, at most 3 times", async () => {
   const s = await setup();
   let moves = 1;
