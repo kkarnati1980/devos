@@ -308,7 +308,7 @@ test("AT-c16 (F1, design note \"Redact, don't refuse\"): every secret-like value
     // Pre-review of the PR518-r2 fix: `pass` in a name, a scheme with a separator, a cell after a longer name or an empty
     // cell, a flag with a digit, a mark or a long prefix, `is` further on.
     ...["DBPASS=", "PGPASS=", "smtppass=", "dbPass: ", "DB\\_PASS\\_2=", "- Bearer: ", "- Basic: ", "- `Bearer` ", "\\| API key (prod) \\| ", "\\| API\\_KEY\\_V2 \\| ", "\\| DB\\_PASSWORD\\_2 \\| ", "\\| Token (staging) \\| ",
-      "\\| pass \\| ", "\\| Token \\| \\| ", "deploy --token2 ", "x --api-key-v2 ", "`--token` ", "x --db-pass ", "x --google-application-default-client-secret ", "The API key (prod) is ", "The API key for prod is "].map((l) => [l + V("Hunte", "r2"), V("Hunte", "r2")]),
+      "\\| pass \\| ", "\\| Token \\| \\| ", "deploy --token2 ", "x --api-key-v2 ", "`--token` ", "x --db-pass ", "x --google-application-default-client-secret ", "deploy --api.key ", "x --vault:token[0] ", "x --auth/token ", "x -token ", "x -apikey ", "x —token ", "x `--token`, ", "x (--db.pass) ", "The API key (prod) is ", "The API key for prod is "].map((l) => [l + V("Hunte", "r2"), V("Hunte", "r2")]),
     ...KEYED.map((l) => [l, l.slice(-8)]), ...SHAPED.map((l) => [l, l.slice(-10)]),
   ];
   for (const [leak, secretPart] of cases) {
@@ -354,7 +354,7 @@ test("AT-c16 (F1, design note \"Redact, don't refuse\"): every secret-like value
     [`password: |2\n  ${value}\nnext\n`, `password: ${M}\n  ${M}\nnext\n`, [1, 2]],
   ]) assert.deepEqual(redactRequirements(text), { text: copy, lines }, text);
   // Ordinary requirements with the common words keep every byte: only a value, or what looks like one, is lost.
-  const words = "- The session token is refreshed on login\n- Bypass: none\n- Trespass: none, compass: north\n- Keep task-list and risk-assessment pages\n- The secret santa page\n- A deployment-configuration-overview page\n- Pass the tests\n";
+  const words = "- The session token is refreshed on login\n- Bypass: none\n- Trespass: none, compass: north\n- Keep task-list and risk-assessment pages\n- The secret santa page\n- A deployment-configuration-overview page\n- Pass the tests\n- Token\n- well-known and state-of-the-art words - all kept\n";
   assert.deepEqual(redactRequirements(words), { text: words, lines: [] });
   // A private key ends the repo copy, whatever follows; every line from it on is reported.
   assert.deepEqual(redactRequirements("a\n-----BEGIN PRIVATE KEY-----\nx\n"), { text: `a\n${REDACTED_MARK}\n`, lines: [2, 3] });
@@ -414,7 +414,7 @@ test("AT-c16 (Codex PR518-r2): the repo copy of a text the store accepts is neve
 });
 
 test("F1: the redaction takes bounded time on a long text (Codex PR516-r3)", () => {
-  for (const run of ["a".repeat(200_000), "a1".repeat(100_000), "token is ".repeat(22_000), "token is" + " ".repeat(190_000), "--token".repeat(28_000), "--pass ".repeat(28_000), "token |".repeat(28_000), "password:\n|\n".repeat(16_000), "password%20".repeat(18_000), `sk-${"a-".repeat(99_000)}`, "ask-".repeat(50_000), "sk-a".repeat(50_000), "token: --token \\\\\n".repeat(12_000), "secret  ".repeat(25_000), "ab1".repeat(70_000), "sk-".repeat(70_000), "Basic ".repeat(35_000), "x://".repeat(50_000), "password=".repeat(25_000), "eyJ".repeat(66_666), `${"eyJ".repeat(66_666)}.`, "password= ".repeat(20_000), "a:".repeat(100_000), "a://b:".repeat(30_000), "\\_".repeat(100_000), "&amp;".repeat(40_000), "-----BEGIN ".repeat(18_000), "token:\n".repeat(25_000), "password ".repeat(22_000), `password${"x".repeat(199_000)}`, `secret${" a".repeat(99_000)}`, "secret access ".repeat(14_000), "--a-b-c-d-e-f-g-h ".repeat(11_000), `--${"x".repeat(199_990)}token  v`]) {
+  for (const run of ["a".repeat(200_000), "a1".repeat(100_000), "token is ".repeat(22_000), "token is" + " ".repeat(190_000), "--token".repeat(28_000), "--token.".repeat(25_000), "-".repeat(200_000), `${"-a.".repeat(66_000)} x`, "-token ".repeat(28_000), "--pass ".repeat(28_000), "token |".repeat(28_000), "password:\n|\n".repeat(16_000), "password%20".repeat(18_000), `sk-${"a-".repeat(99_000)}`, "ask-".repeat(50_000), "sk-a".repeat(50_000), "token: --token \\\\\n".repeat(12_000), "secret  ".repeat(25_000), "ab1".repeat(70_000), "sk-".repeat(70_000), "Basic ".repeat(35_000), "x://".repeat(50_000), "password=".repeat(25_000), "eyJ".repeat(66_666), `${"eyJ".repeat(66_666)}.`, "password= ".repeat(20_000), "a:".repeat(100_000), "a://b:".repeat(30_000), "\\_".repeat(100_000), "&amp;".repeat(40_000), "-----BEGIN ".repeat(18_000), "token:\n".repeat(25_000), "password ".repeat(22_000), `password${"x".repeat(199_000)}`, `secret${" a".repeat(99_000)}`, "secret access ".repeat(14_000), "--a-b-c-d-e-f-g-h ".repeat(11_000), `--${"x".repeat(199_990)}token  v`]) {
     const t0 = performance.now();
     redactRequirements(run);
     assert.ok(performance.now() - t0 < 2000, `${run.slice(0, 6)}… took too long`);

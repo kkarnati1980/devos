@@ -88,8 +88,12 @@ const VALUE_STARTS: readonly RegExp[] = [
   // where `is`, `was`, `are` or `were` follows and the word after it has a digit (`The API key (prod) is abc123`).
   new RegExp(`${KEYWORD}${BRIDGE}[^\\S\\n](?:is|was|are|were)[^\\S\\n]+(?=\\S{0,200}[0-9])`, "gi"),
 ];
-/** A `--` flag and the blanks after it; its value counts when the name holds a keyword or `pass` anywhere (`--client-secret`, `--api-key-v2`). */
-const FLAG = /--([A-Za-z0-9][A-Za-z0-9_-]{0,100})["'`*)]{0,4}\s+(?=\S)/g;
+/**
+ * A flag, decided on its whole token (Codex PR518-r3: a list of the characters a name may hold missed `--api.key`): a `--`
+ * anywhere in it, or a dash, as typed or as a word processor writes it, that opens it. Its value is the next token when
+ * whatever follows the dash holds a keyword or `pass` (`--client-secret`, `--api.key`, `-token`, `--vault:token[0]`).
+ */
+const FLAG = /--|^["'`(\[{<]{0,4}[-‐-―−]/;
 const FLAG_NAME = new RegExp(`${KEYWORD}|${PASS}`, "i");
 /** A letter or digit of any script. */
 const WORD = /[\p{L}\p{N}]/u;
@@ -163,7 +167,11 @@ export function redactRequirements(text: string): { text: string; lines: number[
   // Keyword, header and prose values: from the value's first character to the end of its line. The value starts of all
   // rules are taken in order, so each token is dropped at most once. While a line has shown no value (`Seen`), the line
   // after it goes too.
-  const valueStarts = [...VALUE_STARTS.flatMap((re) => [...readText.matchAll(re)]), ...[...readText.matchAll(FLAG)].filter((m) => FLAG_NAME.test(m[1] as string))].map((m) => m.index + m[0].length).sort((a, b) => a - b);
+  const valueStarts = [...VALUE_STARTS.flatMap((re) => [...readText.matchAll(re)])].map((m) => m.index + m[0].length)
+    .concat(reads.flatMap(({ read }, k) => {
+      const dash = k % 2 === 1 || k + 2 >= reads.length || (parts[k + 2] as string).length === 0 ? null : FLAG.exec(read);
+      return dash !== null && FLAG_NAME.test(read.slice(dash.index)) ? [starts[k + 2] as number] : [];
+    })).sort((a, b) => a - b);
   let doneTo = -1;
   let next = 0; // the first value start not yet passed
   /**
