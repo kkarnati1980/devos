@@ -1,13 +1,15 @@
 // M3.4-c3-b-2a: the tie-break on the host, against a fake provider on loopback and through the real socket and client.
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import http from "node:http";
 import https from "node:https";
+import net from "node:net";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createReviewServer, requestTieBreak, reviewGuidelinesSection } from "@devos/review";
-const { MAX_ANSWER_TOKENS, askOpus, tieBreakPrompt } = await import("../dist/index.js");
+const { MAX_ANSWER_TOKENS, askOpus, tieBreakPrompt, writeOnceOpen } = await import("../dist/index.js");
 
 const KEY = "fake-provider-key-0123456789"; // not a key
 const HEAD = "a".repeat(40);
@@ -69,6 +71,36 @@ test("nothing was started: no key, an internal or unknown address, too late, sto
   await notStarted(ask(null, { open }), "provider_unreachable");
   assert.equal(s.calls.length, 0);
   for (const code of [400, 401, 429, 529]) await notStarted(ask((res) => { res.statusCode = code; res.end(KEY); }), `provider_${code}`);
+});
+
+test("a deadline that passes while the connection opens sends nothing, and an opening has a limit", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "op-"));
+  const [key, cert] = ["key.pem", "cert.pem"].map((f) => join(dir, f));
+  const servers = [];
+  const listen = async (server) => { servers.push(server); await new Promise((r) => server.listen(0, "127.0.0.1", r)); return server.address().port; };
+  let asked = 0;
+  try {
+    execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost", "-keyout", key, "-out", cert], { stdio: "ignore" });
+    const ca = readFileSync(cert);
+    const provider = await listen(https.createServer({ key: readFileSync(key), cert: ca }, (req, res) => { asked += 1; req.resume(); res.end(JSON.stringify(reply())); }));
+    // Holds the handshake back for 400 ms.
+    const slow = await listen(net.createServer((c) => {
+      c.on("error", () => {});
+      setTimeout(() => { const up = net.connect(provider, "127.0.0.1"); up.on("error", () => {}); c.pipe(up).pipe(c); }, 400);
+    }));
+    const open = (port) => (_a, headers) => https.request({ host: "127.0.0.1", servername: "localhost", port, method: "POST", headers, agent: false, ca });
+    const until = Date.now() + 200;
+    await notStarted(ask(null, { open: open(slow) }, { mayStart: () => Date.now() < until }), "too_late");
+    assert.equal(asked, 0);
+    assert.deepEqual((await ask(null, { open: open(slow) })).usage, USAGE);
+    assert.equal(asked, 1);
+    // A peer that never ends the handshake is given up on, and was sent nothing.
+    const silent = await listen(net.createServer((c) => c.on("error", () => {})));
+    const req = open(silent)(null, { "x-api-key": KEY });
+    let begun = false;
+    await new Promise((done) => { req.on("error", () => {}); req.on("close", done); writeOnceOpen(req, Buffer.from("x"), () => (begun = true), 200); });
+    assert.equal(begun, false);
+  } finally { for (const x of servers) { x.closeAllConnections?.(); x.close(); } rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("a failure after the request was sent is never 'not started', and is asked once", async () => {

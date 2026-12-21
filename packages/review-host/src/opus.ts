@@ -7,6 +7,7 @@ import https from "node:https";
 import { MAX_INPUT, NotStarted, readRulingsText, reviewGuidelinesSection, type ReviewUsage, type RunOptions, type TieBreakRequest } from "@devos/review";
 import { MODEL_HOST, resolveModelHost } from "@devos/sandbox";
 import type { ReviewedCommit } from "./commit.js";
+import { writeOnceOpen } from "./connect.js";
 import { holdsKey, isKey, noModelRan, orStop } from "./keys.js";
 
 export const ANTHROPIC_VERSION = "2023-06-01";
@@ -75,16 +76,16 @@ export async function askOpus(o: OpusOptions, prompt: string, run: RunOptions): 
   if (!isKey(key)) throw new NotStarted("no_key");
   try { address = await orStop(resolveModelHost(o.lookupAll ?? systemLookup), signal); } catch (e) { throw e instanceof NotStarted ? e : new NotStarted("no_address"); }
   const body = Buffer.from(JSON.stringify({ model: o.model, max_tokens: MAX_ANSWER_TOKENS, messages: [{ role: "user", content: prompt }] }));
-  // The last thing before the start, with no await in between.
+  // No connection for a call that is too late already; asked again when the request is written.
   if (!run.mayStart()) throw new NotStarted("too_late");
-  const text = await send(o.open ?? openRequest, address, key, body, signal);
+  const text = await send(o.open ?? openRequest, address, key, body, run);
   return readAnswer(text, key);
 }
 
-function send(open: NonNullable<OpusOptions["open"]>, address: string, key: string, body: Buffer, signal: AbortSignal): Promise<string> {
+function send(open: NonNullable<OpusOptions["open"]>, address: string, key: string, body: Buffer, { signal, mayStart }: RunOptions): Promise<string> {
   return new Promise((resolve, reject) => {
     const req = open(address, { "content-type": "application/json", "content-length": String(body.length), "x-api-key": key, "anthropic-version": ANTHROPIC_VERSION });
-    let connected = false;
+    let written = false;
     let settled = false;
     const finish = (act: () => void): void => {
       if (settled) return;
@@ -93,11 +94,9 @@ function send(open: NonNullable<OpusOptions["open"]>, address: string, key: stri
       act();
       req.destroy();
     };
-    const fail = (): void => finish(() => reject(connected ? new Error("opus-failed") : new NotStarted("provider_unreachable")));
+    const fail = (): void => finish(() => reject(written ? new Error("opus-failed") : new NotStarted("provider_unreachable")));
     const onAbort = (): void => fail();
     signal.addEventListener("abort", onAbort, { once: true });
-    // Nothing is written before the handshake has ended, so a connection that fails in it cost nothing.
-    req.on("socket", (s) => s.once("encrypted" in s ? "secureConnect" : "connect", () => { connected = true; s.setKeepAlive(true, 30_000); }));
     req.on("error", fail);
     req.on("close", fail);
     req.on("response", (res: IncomingMessage) => {
@@ -114,7 +113,11 @@ function send(open: NonNullable<OpusOptions["open"]>, address: string, key: stri
       });
       res.on("end", () => finish(() => (res.complete ? resolve(Buffer.concat(chunks, size).toString("utf8")) : reject(new Error("opus-failed")))));
     });
-    req.end(body);
+    // A connection that fails before this cost nothing.
+    writeOnceOpen(req, body, () => {
+      if (!mayStart()) { finish(() => reject(new NotStarted("too_late"))); return false; }
+      return (written = true);
+    });
   });
 }
 

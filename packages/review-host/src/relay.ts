@@ -5,6 +5,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type ClientRequest, type IncomingMessage, type ServerResponse } from "node:http";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
+import { writeOnceOpen } from "./connect.js";
 import { noModelRan } from "./keys.js";
 
 export const CODEX_HOST = "api.openai.com";
@@ -26,7 +27,7 @@ export interface RelayOptions {
   /** The checked address of `CODEX_HOST`. */
   address: string;
   signal: AbortSignal;
-  /** Asked before the first call is sent, with no await in between; false sends nothing. */
+  /** Asked when the first call is written, with no await in between; false sends nothing. */
   mayStart: () => boolean;
   /** Tests only. */
   open?: (address: string, headers: Record<string, string>) => ClientRequest;
@@ -62,6 +63,8 @@ export async function openRelay(o: RelayOptions): Promise<Relay> {
   const want = Buffer.from(`Bearer ${token}`);
   let paid = 0;
   let calls = 0;
+  /** Asked until a call is paid for: the run has then started. */
+  const mayPay = (): boolean => paid > 0 || o.mayStart();
   const server = createServer({ requestTimeout: 60_000 }, (req, res) => {
     const refuse = (status: number): void => {
       if (res.headersSent) return void res.destroy();
@@ -82,9 +85,7 @@ export async function openRelay(o: RelayOptions): Promise<Relay> {
       if (size > MAX_REQUEST_BYTES) return;
       const body = ourCall(Buffer.concat(chunks, size), o.model);
       if (body === null) return refuse(403);
-      // No await from here to the send.
-      if (o.signal.aborted || calls >= MAX_CALLS || (paid === 0 && !o.mayStart())) return refuse(403);
-      paid += 1;
+      if (o.signal.aborted || calls >= MAX_CALLS || !mayPay()) return refuse(403);
       calls += 1;
       forward(body, res, refuse);
     });
@@ -99,7 +100,7 @@ export async function openRelay(o: RelayOptions): Promise<Relay> {
       o.signal.removeEventListener("abort", stop);
       if (!res.headersSent) refuse(502); // ended with no answer we take (an upgrade, for one)
     });
-    up.on("error", () => refuse(502));
+    up.on("error", () => { if (!res.headersSent) refuse(502); }); // an answer that is cut later is ended below
     up.on("response", (r: IncomingMessage) => {
       r.on("error", () => res.destroy());
       // A cut stream must look cut to Codex, never like a finished one.
@@ -111,7 +112,12 @@ export async function openRelay(o: RelayOptions): Promise<Relay> {
       res.writeHead(200, { "content-type": r.headers["content-type"] ?? "text/event-stream" });
       r.pipe(res);
     });
-    up.end(body);
+    // Counted when it is written: a provider that cannot be reached was sent nothing.
+    writeOnceOpen(up, body, () => {
+      if (o.signal.aborted || !mayPay()) { refuse(403); return false; }
+      paid += 1;
+      return true;
+    });
   };
 
   await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
