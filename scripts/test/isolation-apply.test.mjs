@@ -1244,3 +1244,24 @@ test("DEVOS-299 (Codex PR522-r1): a failed read of the pending list keeps every 
   assert.equal(run(h, [], { FAKE_D0: "172.16.0.1/24" }).code, 0);
   for (const src of ["10.208.3.0/24", "172.16.0.0/24"]) assert.ok(ctLog(h).slice(n0).includes(`-D -s ${src}`), src);
 });
+
+test("DEVOS-299 (pre-review): comparing the old and new blocks works in any locale; a broken compare cuts the whole pool", () => {
+  const h = host(STATE);
+  assert.equal(run(h).code, 0);
+  const comm = (name, body) => {
+    const dir = path.join(h, name);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, "comm"), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+    return { PATH: `${dir}:${bin}:/usr/bin:/bin` };
+  };
+  // Like comm in a non-C locale on C-sorted input: it refuses unless it is run in the C locale.
+  const locale = comm("locale-comm", '[[ "${LC_ALL:-}" == C ]] || exit 1\nexec /usr/bin/comm "$@"');
+  const n0 = ctLog(h).length;
+  const gamma = { slug: "gamma", env: "live", idx: 9, egress: false, tailnet: [] };
+  setState(h, { stacks: [...STATE.stacks, gamma] });
+  assert.equal(run(h, [], locale).code, 0);
+  assert.deepEqual(ctLog(h).slice(n0), [], "a grant cuts nothing");
+  setState(h, STATE);
+  assert.equal(run(h, [], comm("broken-comm", "exit 2")).code, 0);
+  assert.deepEqual(ctLog(h).slice(n0), ["-D -s 10.208.0.0/14"]);
+});

@@ -248,7 +248,7 @@ shrunk() {  # $1 = previous block, $2 = new block -> the /24 sources (or the poo
   local had now gone
   had="$(grep -E -- "$re" <<<"$1")"; (( $? <= 1 )) || { echo "$POOL"; return; }
   had="$(LC_ALL=C sort -u <<<"$had")" && now="$(LC_ALL=C sort -u <<<"$2")" \
-    && gone="$(comm -23 <(printf '%s\n' "$had") <(printf '%s\n' "$now"))" || { echo "$POOL"; return; }
+    && gone="$(LC_ALL=C comm -23 <(printf '%s\n' "$had") <(printf '%s\n' "$now"))" || { echo "$POOL"; return; }
   [[ -n "$gone" ]] || return 0
   grep -oE -- '-s 10\.[0-9]+\.[0-9]+\.0/24' <<<"$gone" | cut -d' ' -f2 | LC_ALL=C sort -u || echo "$POOL"
 }
