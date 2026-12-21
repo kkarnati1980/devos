@@ -43,7 +43,7 @@ export interface CheckoutLimits { readonly bytes: number; readonly files: number
 /** `files` counts files and directories. `path` is in bytes: git can write a path that is too long for anyone else to remove. */
 export const MAX_CHECKOUT = Object.freeze({ bytes: 512 * 1_048_576, files: 50_000, path: 1_024 });
 const MAX_LISTING_BYTES = 20_000_000;
-const PREFIX = "review-";
+export const PREFIX = "review-";
 const SHA_RE = new RegExp(SHA_PATTERN);
 const CONTRACT_RE = new RegExp(CONTRACT_PATH_PATTERN);
 
@@ -57,6 +57,8 @@ const ATTRIBUTES = "* !diff !text !crlf !eol !ident !filter !working-tree-encodi
 const CONFIG: readonly string[] = [
   "core.hooksPath=/dev/null", "core.fsmonitor=false", "core.autocrlf=false", "core.attributesFile=/dev/null",
   "core.excludesFile=/dev/null", "gc.auto=0", "maintenance.auto=false", "submodule.recurse=false", "credential.helper=",
+  // A fetch is always kept as one pack, so the unit's limit on a file's size (LimitFSIZE) limits the whole fetch.
+  "fetch.unpackLimit=1",
 ].flatMap((c) => ["-c", c]);
 
 /** Strict UTF-8, with a byte order mark kept: the text is the bytes or nothing. */

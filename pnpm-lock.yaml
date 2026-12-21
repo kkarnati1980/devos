@@ -283,6 +283,9 @@ importers:
       '@devos/sandbox':
         specifier: workspace:*
         version: link:../sandbox
+      '@devos/selector':
+        specifier: workspace:*
+        version: link:../selector
     devDependencies:
       '@types/node':
         specifier: ^22.7.0

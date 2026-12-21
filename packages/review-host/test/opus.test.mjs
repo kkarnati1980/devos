@@ -1,5 +1,6 @@
 // M3.4-c3-b-2a: the tie-break on the host, against a fake provider on loopback and through the real socket and client.
 import { after, test } from "node:test";
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import http from "node:http";
 import https from "node:https";
@@ -114,4 +115,22 @@ test("through the real service and client: rulings, unreadable rulings with thei
   assert.deepEqual(await call((res) => { res.statusCode = 500; res.end(); }), { status: "error", reason: "service_error" });
   await new Promise((r) => server.close(r));
   rmSync(dir, { recursive: true });
+});
+
+test("over TLS too: a refused certificate was sent nothing, and a reply that is cut after the request is paid", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "op-"));
+  const [key, cert] = ["key.pem", "cert.pem"].map((f) => join(dir, f));
+  let asked = 0;
+  let server;
+  try {
+    execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost", "-keyout", key, "-out", cert], { stdio: "ignore" });
+    const ca = readFileSync(cert);
+    server = https.createServer({ key: readFileSync(key), cert: ca }, (req, res) => { asked += 1; req.resume(); req.on("end", () => res.destroy()); });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const open = (more) => (_a, headers) => https.request({ host: "127.0.0.1", servername: "localhost", port: server.address().port, method: "POST", headers, agent: false, ...more });
+    await notStarted(ask(null, { open: open({}) }), "provider_unreachable");
+    assert.equal(asked, 0);
+    await paid(ask(null, { open: open({ ca }) }));
+    assert.equal(asked, 1);
+  } finally { server?.closeAllConnections(); server?.close(); rmSync(dir, { recursive: true, force: true }); }
 });
