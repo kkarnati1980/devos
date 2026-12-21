@@ -18,6 +18,8 @@ type Tx = any;
 
 /** Most requirements one spec version may store: keeps `saveAnalysis` well inside its transaction timeout. */
 export const MAX_REQUIREMENTS = 2000;
+/** Longest text (characters) one version may store: what the standard selection reads (`MAX_REQUIREMENTS_TEXT` of @devos/selector, S5 rule 23). */
+export const MAX_REQUIREMENTS_TEXT = 200_000;
 
 function toDoc(r: { id: string; projectId: string; version: number; status: DocStatus; approvalId: string | null }): DocRow {
   return { id: r.id, projectId: r.projectId, version: r.version, status: r.status, approvalId: r.approvalId ?? null };
@@ -104,6 +106,9 @@ export class PrismaRequirementsStore implements RequirementsStore {
       const docMax = await tx.requirementsDoc.aggregate({ where: { projectId: pid }, _max: { version: true } });
       const specVersion = (specMax._max.version ?? 0) + 1;
       const docVersion = (docMax._max.version ?? 0) + 1;
+      // S5 rule 23: refused here, before KK reads and approves a text that no later step could use.
+      const content = input.content?.(specVersion) ?? null;
+      if (content !== null && content.length > MAX_REQUIREMENTS_TEXT) throw new PipelineError("requirements-too-long", 413);
       const spec = await tx.spec.create({
         data: {
           projectId: pid,
@@ -117,7 +122,7 @@ export class PrismaRequirementsStore implements RequirementsStore {
       });
       await tx.requirementsDoc.updateMany({ where: { projectId: pid, status: "draft" }, data: { status: "superseded" } });
       const doc = await tx.requirementsDoc.create({
-        data: { projectId: pid, version: docVersion, repoPath: input.repoPath, status: "draft", ...(input.preflight ? { preflight: input.preflight } : {}) },
+        data: { projectId: pid, version: docVersion, repoPath: input.repoPath, status: "draft", content, ...(input.preflight ? { preflight: input.preflight } : {}) },
         select: { id: true },
       });
       // ADR-0012 rule 4: a new version in continuous-run mode re-opens the pre-flight, under the same project lock.
