@@ -44,7 +44,7 @@ function run(cmd: string, args: string[], { timeoutMs = TIMEOUT_MS, input, maxBu
   return new Promise((resolve, reject) => {
     const child = execFile(cmd, args, {
       // No setting of the host, of the user or of an earlier command reaches git or the scanner.
-      env: { PATH: process.env.PATH, HOME: devNull, GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1", LC_ALL: "C" },
+      env: { PATH: process.env.PATH, HOME: devNull, GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1", LC_ALL: "C" },
       timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer, encoding: "buffer",
     }, (e, out, err) => {
       // A program that did not start, was killed or said too much has no exit code of its own.
@@ -123,14 +123,14 @@ async function notAsStored(src: SourceInput, files: Entry[]): Promise<Finding[]>
   await eachBlob(src, [...new Set(files.filter((f) => /(^|\/)\.gitattributes$/i.test(f.path) && f.mode !== "160000").map((f) => f.id))], (id, bytes) => {
     // The words anywhere, in a comment too: reading the file as git does would be a second thing to get wrong.
     if (/working-tree-encoding|filter|\bident\b/.test(bytes.toString("latin1"))) rewrites.add(id);
-  });
+  }, (_, size) => size); // read whole into memory, so they count towards the limit like what is written
   return [...files.filter((f) => f.mode === "160000").map((f) => at("submodule", f)), ...files.filter((f) => /(^|\/)\.gitattributes$/i.test(f.path) && rewrites.has(f.id)).map((f) => at("rewritten_on_checkout", f))];
 }
 
 /**
  * Private keys, by DevOS's own rule, beside gitleaks's. Gitleaks reads from a BEGIN line to the next END or BEGIN line and
  * drops what it read when the word "false" is in it, so a line of code before a key could hide the key. Here each BEGIN
- * line is judged by what follows it up to the next BEGIN or END: a run of 40 base64 characters, which every line but the
+ * line is judged by what follows it up to the next BEGIN or END, or the end of the file: a run of 40 base64 characters, which every line but the
  * last of a key has, also when the key is written as a string. The run begins within 400 characters (an encrypted or a PGP
  * key has some lines of its own first), so a library that holds both a marker and the base64 alphabet is no key.
  */
@@ -143,8 +143,8 @@ export function privateKeys(bytes: Buffer): { line: number; text: string; whole:
     const from = m.index + m[0].length;
     const next = /-----(?:BEGIN|END)/gi;
     next.lastIndex = from;
-    const end = next.exec(s)?.index;
-    if (end === undefined || !/[A-Za-z0-9+/=]{40}/.test(s.slice(from, Math.min(end, from + 440)))) continue;
+    const end = next.exec(s)?.index ?? s.length; // a key whose END line was left out is still a key
+    if (!/[A-Za-z0-9+/=]{40}/.test(s.slice(from, Math.min(end, from + 440)))) continue;
     for (; counted < m.index; counted++) if (s.charCodeAt(counted) === 10) line += 1;
     // As gitleaks gives it: with its END line. `whole`: that line is all there, and not cut off by the end of a piece.
     const foot = /^-----END[ A-Z0-9_-]{0,100}?KEY(?: BLOCK)?-----/i.exec(s.slice(end, end + 130))?.[0];
@@ -233,11 +233,16 @@ const [dir, out, check] = process.argv.slice(1);
 const { floorCheck } = await import(pathToFileURL(check).href);
 writeFileSync(out, JSON.stringify({ fails: floorCheck(dir) }));`;
 
+/** The one file that `floorCheck` does not judge, because it holds the only client allowed. */
+const SAFE_FETCH = "src/safe-fetch.mjs";
+const blobId = (bytes: Buffer): string => createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+
 /**
- * F2-1: S3's static check over the commit's files. `floorCheck` is the path of DevOS's own `scripts/template/floor-check.mjs`;
- * it runs as a program, because text of the app can keep a pattern busy for ever and only a program can be stopped.
+ * F2-1: S3's static check over the commit's files. `floorCheck` is the path of DevOS's own `scripts/template/floor-check.mjs`,
+ * `template` that of its `templates/golden-path`: the file that the check exempts must be the template's own, byte for byte.
+ * The check runs as a program, because text of the app can keep a pattern busy for ever and only a program can be stopped.
  */
-export async function rawClientScan(src: SourceInput, floorCheck: string): Promise<ScanResult> {
+export async function rawClientScan(src: SourceInput, floorCheck: string, template: string): Promise<ScanResult> {
   const files = await tree(src);
   const dir = mkdtempSync(join(tmpdir(), "s6-source-"));
   try {
@@ -253,6 +258,8 @@ export async function rawClientScan(src: SourceInput, floorCheck: string): Promi
       else if (f.mode === "120000") odd.push(at("symbolic_link", f)); // code under a second name, which the check may skip under its first
       else byId.set(f.id, [...(byId.get(f.id) ?? []), f]);
     }
+    const client = files.find((f) => f.path === SAFE_FETCH);
+    if (client && client.id !== blobId(readFileSync(join(template, "core", SAFE_FETCH)))) odd.push(at("safe_fetch_changed", client));
     // No link is written, so nothing here leads out of `work`.
     const inTime = deadline(src);
     await eachBlob(src, [...byId.keys()], (id, bytes) => {
@@ -300,7 +307,7 @@ export async function templateTests(src: SourceInput, template: string, checks: 
     const file = own?.slice("core/".length) ?? (existsSync(addon) ? (JSON.parse(readFileSync(addon, "utf8")) as { checks: Record<string, string> }).checks[c.id] : undefined);
     if (file === undefined) continue; // the app's own test (a Full check, or a module without an add-on)
     const bytes = readFileSync(join(template, own ?? join("addons", c.module, "files", file)));
-    const same = ids.get(file) === createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+    const same = ids.get(file) === blobId(bytes);
     if (c.id === "SM-11-L1" && same) out.push({ check: c.id, reason: "demo_unchanged" });
     else if (!same && !(EDITED_CHECKS.includes(c.id) && ids.has(file))) out.push({ check: c.id, reason: "test_changed" });
   }

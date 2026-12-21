@@ -40,7 +40,7 @@ function project({ select = [], steps = [] } = {}) {
   return { repo: bare, sha: git("rev-parse", "HEAD"), dir };
 }
 const secrets = (p) => secretScan(p, gitleaks);
-const clients = (p) => rawClientScan(p, FLOOR_CHECK);
+const clients = (p) => rawClientScan(p, FLOOR_CHECK, TEMPLATE);
 
 test("AT6: a project made from the template passes F1-1 and F2-1", async () => {
   const p = project({ select: ["SM-02", "SM-06", "SM-14"] });
@@ -92,7 +92,9 @@ test("AT7: a private key that two commits put together is found, since each vers
   const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const pem = privateKey.export({ type: "pkcs8", format: "pem" }).trim().split("\n");
   const r = await secrets(project({ steps: [(s) => s.put("a.txt", `${pem.slice(0, -1).join("\n")}\n`), (s) => s.put("a.txt", `${pem.join("\n")}\n`)] }));
-  assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["private-key", "a.txt"]]);
+  // Each version holds the key, the first one without its END line: two findings, one per version.
+  assert.deepEqual(r.findings.map((f) => [f.rule, f.file, f.line]), [["private-key", "a.txt", 1], ["private-key", "a.txt", 1]]);
+  assert.equal(new Set(r.findings.map((f) => f.object)).size, 2);
 });
 
 test("AT7: a rule that asks for a file's ending still holds when the same bytes also have another name", async () => {
@@ -135,6 +137,9 @@ test("AT7: no text before a private key hides it, and a key written as a string 
   // A marker inside the key, in a comment, ends nothing.
   const list = `const key = [\n  "${begin}", // false KEY-----\n${lines.slice(1).map((l) => `  "${l}",`).join("\n")}\n].join("\\n");\n`;
   assert.equal((await secrets(project({ steps: [(s) => s.put("src/k.mjs", list)] }))).ok, false);
+  // A key whose END line was left out: gitleaks needs that line, the own rule does not.
+  const cut = await secrets(project({ steps: [(s) => s.put("src/k.txt", `${lines.slice(0, -1).join("\n")}\n`)] }));
+  assert.deepEqual(cut.findings.map((f) => [f.rule, f.line]), [["private-key", 1]]);
   // Words and code between two markers are no key. (With "false" in them gitleaks says nothing, so this is the own rule.)
   const words = `${begin} is false here and then follows the base64 text of the key and it ends with -----END ${"PRIVATE"} KEY-----\nconst body = pem.replace("${begin}", false).replace(/\\s+/g, "").slice(0, -24);\n// -----END ${"PRIVATE"} KEY-----\n`;
   assert.deepEqual((await secrets(project({ steps: [(s) => s.put("README.md", words)] }))).findings, []);
@@ -158,6 +163,11 @@ test("what a scan writes is bounded before it writes: a small clone can hold far
   assert.ok(MAX_WRITTEN <= 2 * 1024 ** 3);
 });
 
+test("a git attributes file is read whole, so it counts towards the limit", async () => {
+  const big = project({ steps: [(s) => s.put("dist/.gitattributes", "# x\n".repeat(500_000))] });
+  await assert.rejects(clients({ ...big, maxWritten: 1_500_000 }), (e) => e.code === "scan_failed" && /too large/.test(e.message));
+});
+
 test("writing has a deadline of its own", async () => {
   const p = project({ steps: [(s) => s.put("big.txt", "0123456789abcde\n".repeat(4 * 1024 * 1024))] });
   await assert.rejects(secrets({ ...p, timeoutMs: 500 }), (e) => e.code === "scan_failed" && /in time/.test(e.message));
@@ -166,7 +176,11 @@ test("writing has a deadline of its own", async () => {
 test("a file that checkout would rewrite fails both scans: the bytes that were read are not the ones that are built", async () => {
   for (const rule of ["*.mjs working-tree-encoding=UTF-16LE", "\v#x.mjs working-tree-encoding=UTF-16LE", "*.mjs ident", "[attr]m ident", "*.bin filter=lfs"]) {
     const p = project({ steps: [(s) => s.put("src/.gitattributes", `${rule}\n`)] });
-    for (const r of [await secrets(p), await clients(p)]) assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["rewritten_on_checkout", "src/.gitattributes"]], rule);
+    const rewritten = ["rewritten_on_checkout", "src/.gitattributes"];
+    assert.deepEqual((await secrets(p)).findings.map((f) => [f.rule, f.file]), [rewritten], rule);
+    // This one also made git store other bytes for the template's client, which is a finding of its own.
+    const stored = rule === "*.mjs working-tree-encoding=UTF-16LE" ? [["safe_fetch_changed", "src/safe-fetch.mjs"]] : [];
+    assert.deepEqual((await clients(p)).findings.map((f) => [f.rule, f.file]), [rewritten, ...stored], rule);
   }
   const plain = project({ steps: [(s) => s.put(".gitattributes", "# line endings, for identity only\n* text=auto\n")] });
   for (const r of [await secrets(plain), await clients(plain)]) assert.equal(r.ok, true);
@@ -190,6 +204,14 @@ test("AT6: a raw HTTP client fails F2-1, also in a folder that the static check 
   assert.deepEqual(odd.findings.map((f) => [f.rule, f.file]), [["raw_http_client", "src/a: b\n.mjs"]]);
   const longer = await clients(project({ steps: [(s) => { s.put("src/a.mjs", "1;\n"); s.put("src/a.mjs: b.mjs", "fetch(1);\n"); }] }));
   assert.deepEqual(longer.findings.map((f) => f.file), ["src/a.mjs: b.mjs"]);
+});
+
+test("AT6: a changed safe-fetch fails F2-1: the static check exempts that file, so only the template's own bytes count", async () => {
+  const more = await clients(project({ steps: [({ dir, put }) => { appendFileSync(join(dir, "src/safe-fetch.mjs"), "export const raw = (u) => fetch(u);\n"); put("src/x.mjs", 'import { raw } from "./safe-fetch.mjs";\nexport const x = () => raw("http://169.254.169.254/");\n'); }] }));
+  assert.deepEqual([more.ok, more.findings.map((f) => [f.rule, f.file])], [false, [["safe_fetch_changed", "src/safe-fetch.mjs"]]]);
+  // Without the file there is no exemption, and nothing to compare.
+  const none = await clients(project({ steps: [(s) => s.drop("src/safe-fetch.mjs")] }));
+  assert.equal(none.findings.some((f) => f.rule === "safe_fetch_changed"), false);
 });
 
 test("the static check's list is read whole, whatever the app makes it print", async () => {
