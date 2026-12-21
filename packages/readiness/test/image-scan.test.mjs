@@ -11,6 +11,7 @@ import { pack } from "tar-stream";
 import { install } from "../../../scripts/security/install-gitleaks.mjs";
 import { project, root } from "./project.mjs";
 import { imageScan } from "../dist/image-scan.js";
+import { runScan } from "../dist/scan-process.js";
 
 // Built at run time, so the repo's own secret scan never meets it (decision 0024).
 const letters = (n, seed) => Array.from({ length: n }, (_, i) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[(seed * (i + 3) * 7 + i * i) % 32]).join("");
@@ -259,4 +260,15 @@ test("a scan that could not run is no result, and an image with too much text is
   for (const bad of [{ image: "app:latest" }, { image: "--help" }, { bases: ["node:22"] }, { env: ["A|B"] }]) await assert.rejects(scan(id, bad), { code: "bad_input" });
   const big = await scan(id, {}, { maxText: 1000 });
   assert.deepEqual([said(big.image), said(big.bundle)], [[["image_too_large", "(image configuration)"]], [["image_too_large", "(image configuration)"]]]);
+  // What goes to the disk is counted on its way there; a base image is DevOS's own choice, so that is no finding.
+  const heavy = await scan(id, {}, { maxImage: 2000 });
+  assert.deepEqual([said(heavy.image), said(heavy.bundle)], [said(big.image), said(big.bundle)]);
+  await assert.rejects(scan(id, { bases: [id] }, { maxImage: 2000 }), refused);
+});
+
+test("AT15: the image scans in a process of their own give the same", async () => {
+  const id = image({ "src/pay.mjs": LINE, "public/app.js": "const u = 'DATABASE_URL';\n" });
+  const r = await runScan({ scan: "image", input: { image: id, env: ENV }, tools: { gitleaks } });
+  assert.deepEqual(r, await scan(id));
+  assert.deepEqual([said(r.image), said(r.bundle)], [[[AWS, "/app/src/pay.mjs"]], [["server_env_name", "/app/public/app.js"]]]);
 });

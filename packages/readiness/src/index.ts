@@ -6,6 +6,8 @@ export class ReadinessError extends Error {
 }
 const bad = (message: string): never => { throw new ReadinessError("bad_input", message); };
 
+/** Every check of the floor. A list without one of them is refused: a check that nobody asks about is never missing. */
+export const FLOOR_CHECKS: readonly string[] = Object.freeze(["F1-1", "F1-2", "F1-3", "F1-4", "F2-1", "F2-2", "F3-1", "F3-2"]);
 /** Decision 3: checks that need a deployed stack. They cannot hold back the deploy they need; S7 asks for them before live. */
 export const LIVE_CHECKS: readonly string[] = Object.freeze(["F3-1", "F3-2", "SM-03-F1", "SM-05-F1", "SM-09-F1", "SM-C1-1", "SM-C2-1", "SM-C3-1"]);
 /** Decision 3: half of the check is the app's test, the other half is DevOS's own backup run (M4.5). */
@@ -62,7 +64,7 @@ export function readinessReport(input: ReadinessInput): ReadinessReport {
   const ids = new Set(input.checks.map((c) => c.id));
   if (ids.size !== input.checks.length) bad("a check is listed twice");
   // An empty list would be green with nothing proven.
-  for (const f of ["F1", "F2", "F3"]) if (!input.checks.some((c) => c.module === f && c.level === "floor")) bad(`the floor's ${f} is missing from the checks`);
+  for (const f of FLOOR_CHECKS) if (!input.checks.some((c) => c.id === f && c.level === "floor")) bad(`the floor's ${f} is missing from the checks`);
   const modules = new Set(input.checks.map((c) => c.module));
   if (unselected.some((u) => modules.has(u.module))) bad("a module is both selected and not selected");
 

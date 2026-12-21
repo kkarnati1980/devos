@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { test } from "node:test";
 import { parse } from "yaml";
-import { EDITED_CHECKS, HALF_LIVE_CHECKS, LIVE_CHECKS, MAX_REPORT, provenBy, readinessReport, SCAN_CHECKS, reportText, ReadinessError } from "../dist/index.js";
+import { contractTests, requireSelection } from "@devos/build-loop";
+import { EDITED_CHECKS, FLOOR_CHECKS, HALF_LIVE_CHECKS, LIVE_CHECKS, MAX_REPORT, provenBy, readinessReport, SCAN_CHECKS, reportText, ReadinessError } from "../dist/index.js";
 
 const catalogue = parse(fs.readFileSync(new URL("../../../docs/standards/build-standard.yaml", import.meta.url), "utf8"));
 const SHA = "a".repeat(40), OLD = "b".repeat(40);
@@ -112,4 +113,15 @@ test("AT5: the same facts give the same bytes, the live list is the catalogue's,
   assert.ok(reportText(big).length < MAX_REPORT);
   const long = readinessReport({ ...i, unselected: [{ module: "SM-01", reason: "x".repeat(MAX_REPORT) }] });
   assert.throws(() => reportText(long), ReadinessError);
+});
+
+test("AT16: the report joins M3.2's own list as it comes, and no check of the floor can be left out of it", () => {
+  const checks = contractTests(catalogue, requireSelection({ kind: "app", selection: [{ module: "SM-02", level: "full" }, { module: "SM-06", level: "lite" }, { module: "SM-C1", level: "lite" }] }));
+  const taken = new Set(checks.map((c) => c.module));
+  const i = { sha: SHA, standard: catalogue.version, checks, unselected: catalogue.modules.filter((m) => !taken.has(m.id)).map((m) => ({ module: m.id, reason: "not needed" })), results: [] };
+  const r = readinessReport({ ...i, results: passes(i) });
+  assert.deepEqual([r.result, r.checks.map((c) => [c.id, c.level])], ["green", checks.map((c) => [c.id, c.level])]);
+  assert.deepEqual(checks.filter((c) => c.level === "floor").map((c) => c.id), FLOOR_CHECKS);
+  assert.equal(r.notRun.length, catalogue.modules.length - taken.size);
+  for (const id of FLOOR_CHECKS) assert.throws(() => readinessReport({ ...i, checks: checks.filter((c) => c.id !== id) }), (e) => e.code === "bad_input" && e.message.includes(id), id);
 });
