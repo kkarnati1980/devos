@@ -175,7 +175,11 @@ export function createEditAndCheck(options: EditCheckOptions): (request: EditReq
     if (path.split("/").some((s) => s.toLowerCase() === ".git") || !canWritePath(path, agent, integrationOwner)) {
       throw new EditCheckError("bad_path", `this agent may not write ${describe(path)}`);
     }
-    const edit = await applyEdit(checkout, path, request);
+    // A file system error names a host path, and the result goes to a model, so only the fixed wording gets out.
+    const edit = await applyEdit(checkout, path, request).catch((error: unknown) => {
+      if (error instanceof EditCheckError) throw error;
+      throw new EditCheckError("unsafe_file", "the edit could not be written");
+    });
 
     const stop = new AbortController();
     const timer = setTimeout(() => stop.abort(), timeoutMs);

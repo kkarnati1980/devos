@@ -69,6 +69,7 @@ test("AT20: an edit never leaves the checkout or writes a protected path, and a 
     ["a.txt", "absent", "x", "no_match"],
     ["a.txt", "o", "x", "no_match"],
     ["nowhere/c.txt", "c", "d", "no_match"],
+    ["a.txt/x", "", "x", "unsafe_file"],
   ];
   for (const [path, oldText, newText, code] of refused) await assert.rejects(tool({ path, oldText, newText }), { code }, path);
   assert.equal(runs.length, 0);
