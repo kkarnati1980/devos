@@ -98,6 +98,34 @@ test("AT16a a direct cancel is bounded too, and one that does not answer is not 
   assert.equal((await out).status, "cancelled");
 });
 
+test("AT16a an adapter call that throws at once counts as one that rejects", async () => {
+  for (const call of ["events", "result"]) {
+    const s = storeWith(row()); const a = runtime();
+    const start = a.start;
+    a.start = async () => { await start(); await s.cancelProjectRuns("p1", "x"); await until(() => a.cancels >= 1); };
+    a[call] = () => { throw new Error("socket-gone"); };
+    assert.equal((await run(s, a)).status, "cancelled", call);
+    assert.deepEqual(ends(s), [["error", "cancelled"]]);
+  }
+  const s = storeWith(row({ status: "running" })); const a = runtime();
+  await s.appendEvent({ runId: "r1", seq: 1, ts: 0, type: "status", payload: { state: "started" } });
+  await s.cancelProjectRuns("p1", "x");
+  a.cancel = () => { throw new Error("socket-gone"); };
+  assert.equal((await run(s, a)).status, "cancelled", "the cancel for a runtime that a killed worker left");
+});
+
+test("AT16 a stop while the runtime starts reaches it, also when the first cancel had nothing to stop yet", async () => {
+  for (const fails of [false, true]) {
+    const s = storeWith(row()); const a = runtime(); const { start, cancel } = a;
+    let up = false; let tried = 0;
+    a.start = async () => { await s.cancelProjectRuns("p1", "x"); await until(() => tried >= 1); await start(); up = true; };
+    a.cancel = async () => { tried += 1; if (!up) return; if (fails && tried === 2) throw new Error("launcher-down"); await cancel(); };
+    assert.equal((await run(s, a, policy(), { resultTimeoutMs: 1_000 })).status, "cancelled");
+    assert.equal(a.cancels, 1, "the runtime itself was cancelled");
+    assert.equal(tried, fails ? 3 : 2);
+  }
+});
+
 test("AT16 a run stopped before it starts never starts: no reservation, no runtime", async () => {
   for (const stop of [(s) => s.cancelProjectRuns("p1", "x"), (s) => s.stages.set("p1", "archived")]) {
     const s = storeWith(row()); const a = runtime(); const p = policy();

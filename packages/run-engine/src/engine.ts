@@ -69,10 +69,13 @@ class AdapterError extends Error {
     super("adapter-error");
   }
 }
-const ofAdapter = <T>(p: Promise<T>): Promise<T> =>
-  p.catch((e: unknown) => {
+const ofAdapter = async <T>(call: () => Promise<T>): Promise<T> => {
+  try {
+    return await call(); // made in here, so a call that throws at once counts as one that rejects
+  } catch (e) {
     throw e instanceof RunFailure ? e : new AdapterError(e);
-  });
+  }
+};
 
 /** The recorded outcome of an attempt and how far its bookkeeping got (checkpointed per step). */
 interface Ending {
@@ -261,7 +264,7 @@ export class RunEngine {
     };
     // ---- stopped from outside before this execute (M1.5 AT16): never start, and end a runtime a killed worker left ----
     if (await store.isRunStopped(run.id)) {
-      if (seq > 0) await within(this.opts.adapterFor(input.provider).cancel(run.id), this.opts.resultTimeoutMs ?? 15_000, "cancel").catch(() => undefined);
+      if (seq > 0) await within((async () => this.opts.adapterFor(input.provider).cancel(run.id))(), this.opts.resultTimeoutMs ?? 15_000, "cancel").catch(() => undefined);
       return endStopped();
     }
 
@@ -372,15 +375,18 @@ export class RunEngine {
       if (slot.reason === null && (await store.isRunStopped(run.id))) slot.reason = "cancelled";
       // A cancel that came before the start ends the run here: an adapter need not remember it.
       if (slot.reason === "cancelled") throw new RunFailure("cancelled", "cancelled-before-start", false);
+      const stopSeen = (): boolean => slot.reason === "cancelled"; // the watch sets it while this waits
       startCalled = true;
-      await withinDeadline(ofAdapter(adapter.start(task, envelope)), this.opts.startTimeoutMs ?? 30_000, left(), "start");
+      await withinDeadline(ofAdapter(() => adapter.start(task, envelope)), this.opts.startTimeoutMs ?? 30_000, left(), "start");
 
-      const it = adapter.events()[Symbol.asyncIterator]();
+      // A stop that came while the runtime started: an adapter may have had nothing to stop yet, so it is asked once more.
+      if (stopSeen() && !(await cancelRuntime())) throw new RunFailure("cancelled", "cancelled-during-start", false);
+      const it = await ofAdapter(async () => { const i = adapter.events()[Symbol.asyncIterator](); return { next: () => i.next() }; });
       for (;;) {
         const wait = Math.min(this.opts.idleTimeoutMs ?? 600_000, Math.max(1, deadline - this.now()));
         let step: IteratorResult<AdapterEvent>;
         try {
-          step = await within(ofAdapter(it.next()), wait, "idle");
+          step = await within(ofAdapter(() => it.next()), wait, "idle");
         } catch (e) {
           if (!(e instanceof Timeout)) throw e;
           limit = "timeout";
@@ -418,13 +424,13 @@ export class RunEngine {
           if (!(await cancelRuntime())) break;
         }
       }
-      result = await (limit ? within(ofAdapter(adapter.result()), this.opts.resultTimeoutMs ?? 15_000, "result") : withinDeadline(ofAdapter(adapter.result()), this.opts.resultTimeoutMs ?? 15_000, left(), "result")).catch(
+      result = await (limit ? within(ofAdapter(() => adapter.result()), this.opts.resultTimeoutMs ?? 15_000, "result") : withinDeadline(ofAdapter(() => adapter.result()), this.opts.resultTimeoutMs ?? 15_000, left(), "result")).catch(
         async (e) => {
           if (!(e instanceof Timeout) || limit || !(e.deadlineCap || this.now() >= deadline)) throw e;
           limit = "timeout"; // max_seconds ran out while waiting for the result
           slot.reason ??= "limit";
           await cancelRuntime();
-          return within(ofAdapter(adapter.result()), this.opts.resultTimeoutMs ?? 15_000, "result");
+          return within(ofAdapter(() => adapter.result()), this.opts.resultTimeoutMs ?? 15_000, "result");
         },
       );
       if (this.now() > deadline && !limit) {
@@ -443,7 +449,7 @@ export class RunEngine {
         await cancelRuntime();
       }
       // An adapter that was never started has no result to wait for.
-      result = startCalled ? await within(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, "result").catch(() => null) : null;
+      result = startCalled ? await within((async () => adapter.result())(), this.opts.resultTimeoutMs ?? 15_000, "result").catch(() => null) : null;
       // Rule 15: a run already ending on a limit or a cancel keeps that ending when its runtime cannot be reached. It was
       // cancelled once more just above. Thrown on, the queue would run and pay for the whole run again.
       const known = thrown instanceof AdapterError && slot.reason !== null;
