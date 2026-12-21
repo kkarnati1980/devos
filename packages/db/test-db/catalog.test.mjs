@@ -94,7 +94,6 @@ const TRIGGERS = [
   "test_evidence_tester_immutable", "test_evidence_tester_no_delete", "test_evidence_no_truncate", "test_output_immutable",
   "release_merge_guard", "release_merge_no_delete", "release_merge_no_truncate",
   "release_plan_immutable", "release_plan_no_delete", "release_plan_no_truncate",
-  "test_evidence_tester_immutable", "test_evidence_tester_no_delete", "test_evidence_no_truncate",
   "requirements_doc_content_fixed",
 ];
 
