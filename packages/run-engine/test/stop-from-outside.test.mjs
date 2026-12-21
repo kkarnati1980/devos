@@ -162,20 +162,27 @@ test("AT16a no ending is recorded over a runtime that may run: a failed last can
   a.result = async () => null;
   assert.equal((await run(s, a, policy(), { stopPollMs: 20 })).status, "cancelled");
   assert.ok(a.cancels >= 1, "cancelled once it had started");
-  // The same early cancel, then a start that never answers or whose answer is lost: the first cancel of the runtime that is up fails once.
-  for (const how of ["never answers", "rejects"]) {
-    const s = storeWith(row()); const a = runtime(); let live = false; const sent = [];
+  // An early cancel (sent while the runtime was still starting), then a start that never answers or whose answer is lost: the
+  // first cancel of the runtime that is up fails once, and one more follows, however and whenever the early one is answered.
+  for (const how of ["never answers", "rejects"]) for (const early of ["resolved before", "resolves in flight", "rejects in flight"]) {
+    const s = storeWith(row()); const a = runtime(); let live = false; const sent = []; let late;
+    const answered = new Promise((ok, no) => { late = early === "rejects in flight" ? () => no(new Error("slow-no")) : ok; });
     a.start = async () => {
       await s.cancelProjectRuns("p1", "x"); await until(() => sent.length >= 1);
       a.started += 1; live = true;
       if (how === "rejects") throw new Error("answer-lost");
       await new Promise(() => {});
     };
-    a.cancel = async () => { sent.push(live); if (sent.filter(Boolean).length === 1 && live) throw new Error("launcher-down"); live = false; };
+    a.cancel = async () => {
+      sent.push(live);
+      if (!live) { if (early !== "resolved before") await answered; return; }
+      if (sent.filter(Boolean).length === 1) { late(); await new Promise((r) => setTimeout(r, 10)); throw new Error("launcher-down"); }
+      live = false;
+    };
     a.result = async () => null;
-    // One early cancel by the watch, and the next tick only after the start's limit, so the failure path sends the second.
-    assert.equal((await run(s, a, policy(), { stopPollMs: 100, startTimeoutMs: 180, resultTimeoutMs: 40 })).status, "cancelled", how);
-    assert.equal(live, false, `${how}: the runtime is stopped`);
+    // The watch's next tick comes only after the start's limit, so the failure path sends the second cancel.
+    assert.equal((await run(s, a, policy(), { stopPollMs: 100, startTimeoutMs: 180, resultTimeoutMs: 400 })).status, "cancelled", `${how}, ${early}`);
+    assert.equal(live, false, `${how}, ${early}: the runtime is stopped`);
   }
 });
 
