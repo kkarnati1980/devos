@@ -2,7 +2,7 @@
 name: run-engine-db
 on:
   push:
-    branches: [main]
+    branches: [main, wip/ci-trial-b-296]
   pull_request:
     branches: [main]
 concurrency:
