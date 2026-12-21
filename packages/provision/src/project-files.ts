@@ -11,24 +11,19 @@ export class ProjectFilesError extends Error {
   constructor(readonly code: "bad_files" | "no_main" | "main_moved") { super(`project-files-${code}`); this.name = "ProjectFilesError"; }
 }
 
-/**
- * Design note "Every read of main is settled or uncertain" (Codex PR516-r1/r2). Before this call wrote to `main`, a read that
- * fails for any reason but a status GitHub gave (`http`) or a missing token (`no-token`) is uncertain: a network-kind error,
- * so the next run reads `main` again. After a write (`wrote`) every failed read is: the write may have taken effect, and no
- * status of a read says that it did not. Every read of `main` in this file goes through here.
- */
-async function readMain(repo: CoreRepo, wrote = false): Promise<Awaited<ReturnType<CoreRepo["mainHead"]>>> {
-  try { return await repo.mainHead(); } catch (e) {
-    if (!wrote && e instanceof ProviderError && (e.code === "http" || e.code === "no-token")) throw e;
-    throw new ProviderError("github", "network", "github main could not be read; the next run reads it again");
-  }
-}
+const uncertain = (what: string): ProviderError => new ProviderError("github", "network", `github ${what}; the next run reads main again`);
 
 /**
  * Gives a commit of `main` that holds exactly these texts: a new one, or the present head when it holds them already, so a
  * repeat after a lost reply changes nothing. `stillMine` is asked right before the ref moves and rejects when the caller lost
  * its right to write. When `main` moves in between, GitHub refuses the fast-forward and it starts again from the new head.
  * It commits the texts as given: whoever calls it with text KK wrote redacts secret-like values first (S5 rule 23, S5-c2-c2-b).
+ *
+ * Design note "After a ref write, only a refusal on an unmoved main is final" (Codex PR514-r2, PR516-r1 to r3): what a ref
+ * write did is read from `main`, whatever its reply, 2xx or not. `main` at the commit: done. On another head: made again
+ * there, counted in TRIES. Unmoved: final only when GitHub gave a status or the write was never sent (`definite`). From the
+ * first ref write on, any other failure of GitHub is uncertain, whichever call it comes from and whatever its status: a
+ * network-kind error, so the next run reads `main` again and finds the files or commits them.
  */
 export async function commitProjectFiles(repo: CoreRepo, texts: Readonly<Record<string, string>>, message: string, stillMine: () => Promise<void>): Promise<{ commit: string; changed: boolean }> {
   const files: RepoFile[] = Object.entries(texts).map(([path, text]) => {
@@ -38,44 +33,45 @@ export async function commitProjectFiles(repo: CoreRepo, texts: Readonly<Record<
   });
   if (files.length === 0 || !/^[^\r\n]{1,200}$/.test(message)) throw new ProjectFilesError("bad_files");
   let blobs = false;
-  for (let i = 0; i < TRIES; i++) {
-    const head = await readMain(repo);
-    // A project gets its files only once it has been provisioned; nothing is bootstrapped here.
-    if (head === null || head === "empty") throw new ProjectFilesError("no_main");
-    const base = await repo.treeId(head);
-    if (!blobs) for (const f of files) await repo.createBlob(f);
-    blobs = true;
-    const tree = await repo.createTreeOn(base, files);
-    if (tree === base) {
-      // Codex PR514-r2: `main` may have moved while the blobs and the tree were made; only a head that is still `main`
-      // holds these texts. A moved one is read again, as a refused fast-forward is.
-      if ((await readMain(repo)) === head) return { commit: head, changed: false };
-      continue;
-    }
-    const commit = await repo.createCommit(message, tree, [head]);
-    await stillMine();
-    try {
-      await repo.fastForwardMain(commit);
-    } catch (e) {
-      // Design note "A ref write is settled by reading main" (Codex PR516-r1): whatever the write's error, `main` is read
-      // once. Holding the commit, the write took effect. A 422 on a head that moved is a refused fast-forward, tried again
-      // on the new head (a 422 on an unmoved head is a rule on the branch). Only a status GitHub gave (`http`), or a
-      // write never sent (`no-token`), is a definite refusal; any other error (a reply that could not be read or parsed, a timeout) leaves the write
-      // uncertain, so it is a network-kind error and the next run reads `main` again, never a final one.
-      const now = await readMain(repo, true);
+  let wrote = false;
+  let refusal: unknown = null;
+  try {
+    for (let i = 0; i < TRIES; i++) {
+      const head = await readMain(repo);
+      // A project gets its files only once it has been provisioned; nothing is bootstrapped here.
+      if (head === null || head === "empty") throw wrote ? uncertain("main not found after a write") : new ProjectFilesError("no_main");
+      const base = await repo.treeId(head);
+      if (!blobs) for (const f of files) await repo.createBlob(f);
+      blobs = true;
+      const tree = await repo.createTreeOn(base, files);
+      if (tree === base) {
+        // `main` may have moved while the blobs and the tree were made; only a head that is still `main` holds these texts.
+        if ((await readMain(repo)) === head) return { commit: head, changed: false };
+        continue;
+      }
+      const commit = await repo.createCommit(message, tree, [head]);
+      await stillMine();
+      wrote = true;
+      let reply: unknown = null;
+      try { await repo.fastForwardMain(commit); } catch (e) { reply = e; }
+      const now = await readMain(repo);
       if (now === commit) return { commit, changed: true };
-      // Design note "A refused write on a moved main is tried again" (Codex PR516-r3): main moved while the write was
-      // refused, so the refusal (422, 409 or any other) was about the old head: try again on the new one, counted in TRIES.
       if (now !== head) continue;
-      // main is unchanged: a status GitHub gave (a 422 is a rule on the branch) is a definite refusal of this write.
-      const definite = e instanceof ProviderError && (e.code === "http" || e.code === "no-token");
-      if (definite || !(e instanceof ProviderError)) throw e;
-      throw new ProviderError("github", "network", "github ref update not confirmed; the next run reads main again");
+      const definite = reply !== null && (!(reply instanceof ProviderError) || reply.code === "http" || reply.code === "no-token");
+      if (definite) throw (refusal = reply);
+      throw uncertain("ref update not confirmed");
     }
-    // Codex PR514-r2: a 2xx reply is not proof that `main` moved (the core step checks the same). Unconfirmed is a
-    // network-kind error: the next run reads `main` again and finds the files there, or commits them again.
-    if ((await readMain(repo, true)) !== commit) throw new ProviderError("github", "network", "github main not yet showing the project files");
-    return { commit, changed: true };
+  } catch (e) {
+    if (wrote && e !== refusal && e instanceof ProviderError && e.code !== "network") throw uncertain("call failed after a ref write");
+    throw e;
   }
   throw new ProjectFilesError("main_moved");
+}
+
+/** A read of `main` is final only for a status GitHub gave (`http`) or a missing token; any other failure is uncertain (Codex PR516-r2). */
+async function readMain(repo: CoreRepo): Promise<Awaited<ReturnType<CoreRepo["mainHead"]>>> {
+  try { return await repo.mainHead(); } catch (e) {
+    if (e instanceof ProviderError && (e.code === "http" || e.code === "no-token")) throw e;
+    throw uncertain("main could not be read");
+  }
 }

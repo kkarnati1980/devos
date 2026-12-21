@@ -106,6 +106,34 @@ test("AT-c11: after a ref write any failed read of main is uncertain, never fina
   }
 });
 
+test("AT-c11/AT-c12: another commit on top right after the write, its reply good or lost: the files are found there; a call that then fails is uncertain", async () => {
+  const theirs = (s) => { const c = s.g.commits.get(s.g.main); s.g.commits.set("d".repeat(40), { tree: c.tree, parents: [s.g.main] }); s.g.main = "d".repeat(40); };
+  const moving = async (reply) => {
+    const s = await setup();
+    const ff = s.repo.fastForwardMain.bind(s.repo);
+    s.repo.fastForwardMain = async (c) => { await ff(c); theirs(s); if (reply === "lost") throw new ProviderError("github", "timeout", "lost"); };
+    return s;
+  };
+  for (const reply of ["ok", "lost"]) {
+    const s = await moving(reply);
+    assert.deepEqual(await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine), { commit: "d".repeat(40), changed: false }, reply);
+    assert.equal(patches(s).length, 1);
+    // The second round's calls: the head, its tree id, the new tree.
+    for (const [name, nth] of [["mainHead", 3], ["treeId", 2], ["createTreeOn", 2]]) for (const code of ["http", "no-token", "bad-response"]) {
+      const f = await moving(reply);
+      const real = f.repo[name].bind(f.repo);
+      let n = 0;
+      f.repo[name] = async (...a) => { if (++n === nth) throw new ProviderError("github", code, "failed", 401); return real(...a); };
+      await assert.rejects(commitProjectFiles(f.repo, { [REQ]: "r\n" }, "m", mine), (e) => e.code === "network" && e.transient, `${reply} ${name} ${code}`);
+    }
+    const gone = await moving(reply);
+    const real = gone.repo.mainHead.bind(gone.repo);
+    let n = 0;
+    gone.repo.mainHead = async () => (++n === 3 ? null : real());
+    await assert.rejects(commitProjectFiles(gone.repo, { [REQ]: "r\n" }, "m", mine), (e) => e.code === "network");
+  }
+});
+
 test("AT-c12: a main that moved is not overwritten: the commit is made on the new head, at most 3 times", async () => {
   const s = await setup();
   let moves = 1;
