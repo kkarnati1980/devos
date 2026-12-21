@@ -397,6 +397,8 @@ test("decision 16: an optional package or metadata that npm went on without, bec
     ["no integrity", (r) => { r.answers[EXTRA] = (_q, a) => a.writeHead(503).end("{}"); }, { extra: { integrity: undefined } }],
     ["a version 1 lockfile", (r) => { r.answers["/dep"] = metadata("dep", r); r.answers["/extra"] = metadata("extra", r); r.answers[EXTRA] = cut(r.extra); }, { v1: true }],
     ["a version 1 lockfile's metadata", (r) => { r.answers["/dep"] = cut(r.extra); r.answers["/extra"] = metadata("extra", r); r.answers[EXTRA] = (_q, a) => a.end(r.extra); }, { v1: true }],
+    ["the metadata of an entry without an address", (r) => { r.answers["/extra"] = cut(r.extra); r.answers[EXTRA] = (_q, a) => a.end(r.extra); }, { extra: { resolved: undefined }, npmrc: NPMRC }],
+    ["a page in place of that metadata", (r) => { r.answers["/extra"] = (_q, a) => a.end("<h1>maintenance</h1>"); r.answers[EXTRA] = (_q, a) => a.end(r.extra); }, { extra: { resolved: undefined } }],
   ], async (what, set, o) => {
     const r = await registry(t); set(r);
     const w = await world(t, { registry: r.url, repo: withExtra(r, o) });
@@ -411,6 +413,9 @@ test("decision 16: an optional package that npm leaves out on every machine is n
     ["it needs one for another platform", { more: { os: ["aix"] } }],
     ["the registry does not have it", {}],
     ["the registry has other bytes", {}, (r) => { r.answers[EXTRA] = (_q, a) => a.end(r.tgz); }],
+    ["no address, and the registry does not have it", { extra: { resolved: undefined } }],
+    ["no address, and another platform", { extra: { resolved: undefined, os: ["aix"] } }, (r) => { r.answers["/extra"] = metadata("extra", r); }],
+    ["no address, and the registry has other bytes", { extra: { resolved: undefined } }, (r) => { r.answers["/extra"] = metadata("extra", r); r.answers[EXTRA] = (_q, a) => a.end(r.tgz); }],
   ], async (what, o, set) => {
     const r = await registry(t); set?.(r);
     const w = await world(t, { registry: r.url, repo: withExtra(r, o) });
@@ -424,6 +429,12 @@ test("decision 16: a download that was cut off once is fetched again", OPT, asyn
   r.answers[EXTRA] = (q, a) => { r.answers[EXTRA] = (_q, b) => b.end(r.extra); cut(r.extra)(q, a); };
   const w = await world(t, { registry: r.url, repo: withExtra(r) });
   assert.equal((await w.installed().sandbox(SHA, entry("process.exit(fs.existsSync('node_modules/extra/index.js') ? 0 : 1)"))).exitCode, 0);
+  // The same for the metadata of an entry without an address.
+  const m = await registry(t);
+  m.answers[EXTRA] = (_q, b) => b.end(m.extra);
+  m.answers["/extra"] = (q, a) => { m.answers["/extra"] = metadata("extra", m); cut(m.extra)(q, a); };
+  const v = await world(t, { registry: m.url, repo: withExtra(m, { extra: { resolved: undefined } }) });
+  assert.equal((await v.installed().sandbox(SHA, entry("process.exit(fs.existsSync('node_modules/extra/index.js') ? 0 : 1)"))).exitCode, 0);
 });
 
 test("decision 16: an app with nothing to install, like the template's core, asks no registry", OPT, async (t) => {
