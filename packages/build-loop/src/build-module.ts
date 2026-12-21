@@ -1,0 +1,150 @@
+import { describe, makeHandoff, BuildLoopError, type Handoff, type HandoffTest, HANDOFF_LIMITS } from "./index.js";
+import type { OpenedWorktree, WorktreeHost } from "./host.js";
+import type { RunDeclaredTest } from "./edit-check.js";
+
+// M3.2-c3 (docs/modules/M3.2.md, rules 25–27): one assignment, built and committed with its handoff. It reaches the
+// sandbox only through two ports (the Builder run and the declared test), so it needs no M3.1 piece. It counts no
+// attempts and marks no deadlock: its end goes to the router (M3.6 rule 11), which does.
+
+export type BuilderEnd =
+  | { readonly status: "completed"; readonly summary: string; readonly openItems: readonly string[] }
+  | { readonly status: "failed"; readonly errorType: string };
+
+export interface BuilderRequest {
+  readonly moduleId: string;
+  readonly checkout: string;
+  readonly branch: string;
+  readonly headSha: string;
+  readonly signal: AbortSignal;
+}
+
+export type RunBuilder = (request: BuilderRequest) => Promise<BuilderEnd>;
+
+export type BuildFailure = "checkout" | "builder_failed" | "bad_result" | "no_change" | "tests_failed" | "runner_error" | "timeout";
+
+export type BuildEnd =
+  | { readonly kind: "built"; readonly handoff: Handoff }
+  | { readonly kind: "cancelled" }
+  | { readonly kind: "failed"; readonly reason: BuildFailure; readonly errorType: string | null; readonly headSha: string | null; readonly tests: readonly HandoffTest[] };
+
+export interface BuildModuleOptions {
+  readonly host: WorktreeHost;
+  readonly runBuilder: RunBuilder;
+  readonly runTest: RunDeclaredTest;
+  readonly timeoutMs?: number;
+}
+
+export interface BuildModuleRequest {
+  readonly moduleId: string;
+  /** This run's own writer name. */
+  readonly agent: string;
+  /** The full commit SHA the module branch starts from. */
+  readonly base: string;
+  /** The module contract's declared test command. */
+  readonly testCommand: readonly string[];
+  /** Aborted on M3.2's `cancel_run`. */
+  readonly signal?: AbortSignal;
+}
+
+const ERROR_TYPE_RE = /^[a-z_]{1,64}$/;
+
+export function createModuleBuilder(options: BuildModuleOptions): (request: BuildModuleRequest) => Promise<BuildEnd> {
+  const { host, runBuilder, runTest, timeoutMs = 3_600_000 } = options;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2 ** 31 - 1) throw new BuildLoopError("bad_input", "timeoutMs must be a positive integer");
+
+  return async (request) => {
+    const { moduleId, agent, base, signal } = request;
+    const command = Object.freeze([...request.testCommand]);
+    const shown = command.join(" ");
+    if (command.length === 0 || !command.every((a) => typeof a === "string" && a !== "" && !a.includes("\0")) || shown.length > HANDOFF_LIMITS.command) {
+      throw new BuildLoopError("bad_input", `the declared test command of ${describe(moduleId)} is 1–${HANDOFF_LIMITS.command} characters of non-empty arguments`);
+    }
+
+    const failed = (reason: BuildFailure, headSha: string | null = null, tests: readonly HandoffTest[] = [], errorType: string | null = null): BuildEnd =>
+      Object.freeze({ kind: "failed", reason, errorType, headSha, tests: Object.freeze(tests) });
+    const cancelled: BuildEnd = Object.freeze({ kind: "cancelled" });
+    if (signal?.aborted) return cancelled;
+
+    // Error text from the host or a port can name host paths or carry run output, so none of it is passed on.
+    let opened: OpenedWorktree;
+    try {
+      opened = await host.open({ moduleId, agent, base });
+    } catch {
+      return failed("checkout");
+    }
+
+    const stop = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      stop.abort();
+    }, timeoutMs);
+    const cancel = () => stop.abort();
+    signal?.addEventListener("abort", cancel, { once: true });
+    if (signal?.aborted) stop.abort();
+    /** A cancel wins over a time limit: every `cancel_run` is answered by one cancelled end (rule 15). */
+    const stopped = (headSha: string | null, tests: readonly HandoffTest[] = []): BuildEnd | null =>
+      signal?.aborted ? cancelled : timedOut ? failed("timeout", headSha, tests) : null;
+
+    try {
+      // Both ports are awaited even after an abort: the lane is not free while a run can still write.
+      let end: BuilderEnd;
+      try {
+        end = await runBuilder({ moduleId, checkout: opened.path, branch: opened.branch, headSha: opened.headSha, signal: stop.signal });
+      } catch {
+        return stopped(null) ?? failed("builder_failed");
+      }
+      const afterBuild = stopped(null);
+      if (afterBuild !== null) return afterBuild;
+
+      let summary: string;
+      let openItems: readonly string[];
+      try {
+        if (end.status === "failed") {
+          const { errorType } = end;
+          return failed("builder_failed", null, [], typeof errorType === "string" && ERROR_TYPE_RE.test(errorType) ? errorType : null);
+        }
+        if (end.status !== "completed") return failed("bad_result");
+        // Checked before anything is committed, with placeholder evidence, by the one set of handoff bounds.
+        const probe = makeHandoff({ moduleId, branch: opened.branch, headSha: opened.headSha, tests: [{ command: shown, exitCode: 0 }], summary: end.summary, openItems: end.openItems, deadlocked: false });
+        summary = probe.summary;
+        openItems = probe.openItems;
+      } catch {
+        return failed("bad_result");
+      }
+
+      // Committed before the test, so a test run cannot add to the commit the handoff names.
+      let headSha: string;
+      try {
+        ({ headSha } = await host.commit(moduleId, { agent, message: `build(${moduleId}): Builder run` }));
+      } catch {
+        return stopped(null) ?? failed("checkout");
+      }
+      if (headSha === base) return stopped(null) ?? failed("no_change");
+      const beforeTest = stopped(headSha);
+      if (beforeTest !== null) return beforeTest;
+
+      let exitCode: number;
+      try {
+        ({ exitCode } = await runTest({ command, checkout: opened.path, signal: stop.signal }));
+      } catch {
+        return stopped(headSha) ?? failed("runner_error", headSha);
+      }
+      const afterTest = stopped(headSha);
+      if (afterTest !== null) return afterTest;
+
+      let handoff: Handoff;
+      try {
+        handoff = makeHandoff({ moduleId, branch: opened.branch, headSha, tests: [{ command: shown, exitCode }], summary, openItems, deadlocked: false });
+      } catch {
+        return failed("runner_error", headSha);
+      }
+      return exitCode === 0 ? Object.freeze({ kind: "built", handoff }) : failed("tests_failed", headSha, handoff.tests);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", cancel);
+      // Released on every end. The checkout stays until cleanup finds it clean (rule 19).
+      await host.release(moduleId, agent);
+    }
+  };
+}

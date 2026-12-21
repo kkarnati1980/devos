@@ -15,6 +15,10 @@
       "types": "./dist/host.d.ts",
       "default": "./dist/host.js"
     },
+    "./build-module": {
+      "types": "./dist/build-module.d.ts",
+      "default": "./dist/build-module.js"
+    },
     "./edit-check": {
       "types": "./dist/edit-check.d.ts",
       "default": "./dist/edit-check.js"
