@@ -12,4 +12,6 @@ export type { RunStore, RunRow, CostRow, CardRow, ClaimOwner, ClaimResult } from
 export { PrismaRunStore } from "./prisma-store.js";
 export type { PrismaLike } from "./prisma-store.js";
 export { RunQueue, backoffDelay, settleOutcome, DEFAULT_BACKOFF } from "./queue.js";
+export { KeyedQueue } from "./keyed-queue.js";
+export type { Delivered, KeyedJob, KeyedQueueOptions } from "./keyed-queue.js";
 export type { BackoffPolicy, DeadLetter, RunQueueOptions } from "./queue.js";
