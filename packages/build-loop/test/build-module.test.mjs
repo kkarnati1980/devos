@@ -107,17 +107,19 @@ test("AT24: a cancel or the time limit ends the run without a handoff, after the
   const { repoDir, host, base } = setup();
   const stop = new AbortController();
   let returned = false;
+  // The cancel comes from inside the port, so it can never land before the port has started, however loaded the machine is.
+  let onStart = () => stop.abort();
   const slow = async ({ checkout, signal }) => {
     writeFileSync(join(checkout, "half.txt"), "half\n");
-    await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+    await new Promise((resolve) => { signal.addEventListener("abort", resolve, { once: true }); onStart(); });
     returned = true;
     return done;
   };
   const running = createModuleBuilder({ host, runBuilder: slow, runTest: passes })(run(base, { signal: stop.signal }));
-  setTimeout(() => stop.abort(), 200);
   assert.deepEqual(await running, { kind: "cancelled" });
   assert.equal(returned, true);
   returned = false;
+  onStart = () => {};
   assert.equal(git(repoDir, "rev-parse", "build/m1"), base);
 
   const late = await createModuleBuilder({ host, runBuilder: slow, runTest: passes, timeoutMs: 300 })(run(base));
