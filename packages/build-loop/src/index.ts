@@ -1,7 +1,7 @@
 import { types } from "node:util";
 
 // M3.2-a build-loop core (docs/modules/M3.2.md): module planner, lane scheduler, deadlock handler (a1), worktree
-// rules and handoff format (a2); M3.2-b adds the Architect side (selection, contract tests, Builder context). No I/O; every function returns new frozen state (the only shared state is the lifecycle-token counter, rule 5b).
+// rules and handoff format (a2); M3.2-b adds the Architect side (selection, contract tests, Builder context). No I/O in this file (the host side of the worktrees is host.ts, M3.2-c1); every function returns new frozen state (the only shared state is the lifecycle-token counter, rule 5b).
 
 export type BuildLoopErrorCode =
   | "bad_input"

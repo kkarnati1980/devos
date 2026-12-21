@@ -1,0 +1,299 @@
+import { execFile } from "node:child_process";
+import { lstat, open, readdir, readFile, realpath } from "node:fs/promises";
+import { isAbsolute, join, sep } from "node:path";
+import {
+  addReader,
+  assignWriter,
+  branchFor,
+  cleanupPlan,
+  describe,
+  emptyRegistry,
+  markDirty,
+  release,
+  retire,
+  worktreeFor,
+  worktreeState,
+  type Worktrees,
+} from "./index.js";
+
+// M3.2-c1 (docs/modules/M3.2.md, rules 16–20): the host side of the worktree rules. It is the only file of this
+// package that does I/O. A sandboxed Builder run can write anything inside its checkout, so nothing read from a
+// checkout ever chooses what git runs or where git looks (rule 17).
+
+export type WorktreeHostErrorCode = "bad_input" | "exists" | "not_open" | "tampered" | "unsupported" | "git_failed";
+
+export class WorktreeHostError extends Error {
+  readonly code: WorktreeHostErrorCode;
+  constructor(code: WorktreeHostErrorCode, message: string) {
+    super(message);
+    this.name = "WorktreeHostError";
+    this.code = code;
+  }
+}
+
+export interface WorktreeHostOptions {
+  /** The host repository (a normal or bare clone). The sandbox never sees it. */
+  readonly repoDir: string;
+  /** Checkouts are made under `<root>/worktrees/<moduleId>`. Outside the repository's git directory. */
+  readonly root: string;
+  readonly git?: string;
+  readonly timeoutMs?: number;
+}
+
+export interface OpenedWorktree {
+  readonly path: string;
+  readonly worktree: string;
+  readonly branch: string;
+  readonly headSha: string;
+  /** True when the checkout or its branch already existed, so `base` was not used. */
+  readonly reused: boolean;
+}
+
+export interface WorktreeHost {
+  open(request: { moduleId: string; agent: string; base: string }): Promise<OpenedWorktree>;
+  addReader(moduleId: string, agent: string): Promise<void>;
+  commit(moduleId: string, request: { agent: string; message: string }): Promise<{ headSha: string; changed: boolean }>;
+  release(moduleId: string, agent: string): Promise<void>;
+  cleanup(): Promise<{ removed: readonly string[]; kept: readonly string[] }>;
+  registry(): Worktrees;
+}
+
+const SHA_RE = /^[0-9a-f]{40}$/;
+const MAX_ENTRIES = 200_000;
+const MAX_OUTPUT = 16 * 1024 * 1024;
+
+export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
+  const { repoDir, root, git = "git", timeoutMs = 120_000 } = options;
+  if (typeof repoDir !== "string" || !isAbsolute(repoDir) || typeof root !== "string" || !isAbsolute(root)) {
+    throw new WorktreeHostError("bad_input", "repoDir and root must be absolute paths");
+  }
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw new WorktreeHostError("bad_input", "timeoutMs must be a positive integer");
+
+  // Rule 18: a fixed environment (nothing inherited but PATH) and fixed settings on every call.
+  const env = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    HOME: "/nonexistent",
+    LANG: "C",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_OPTIONAL_LOCKS: "0",
+  };
+  const fixed = [
+    "-c", "core.fsmonitor=false",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.attributesFile=/dev/null",
+    "-c", "protocol.allow=never",
+    "-c", "commit.gpgsign=false",
+    "-c", "gc.auto=0",
+    "-c", "user.name=DevOS Builder",
+    "-c", "user.email=builder@devos.invalid",
+  ];
+
+  const run = (args: readonly string[], cwd: string): Promise<string> =>
+    new Promise((resolve, reject) => {
+      execFile(git, [...fixed, ...args], { cwd, env, timeout: timeoutMs, maxBuffer: MAX_OUTPUT, encoding: "utf8", killSignal: "SIGKILL" }, (error, stdout) => {
+        // The command line and stderr can hold file names chosen by a run, so neither is put in the error.
+        if (error) reject(new WorktreeHostError("git_failed", `git ${args.find((a) => !a.startsWith("-")) ?? ""} failed`));
+        else resolve(stdout);
+      });
+    });
+
+  let registry = emptyRegistry();
+
+  // One operation at a time, so the registry is carried forward in one line (rule 5b) and no status is read while
+  // another operation changes a checkout.
+  let tail: Promise<unknown> = Promise.resolve();
+  const serial = <T>(job: () => Promise<T>): Promise<T> => {
+    const next = tail.then(job, job);
+    tail = next.catch(() => undefined);
+    return next;
+  };
+
+  const commonDir = async (): Promise<string> => realpath((await run(["rev-parse", "--path-format=absolute", "--git-common-dir"], repoDir)).trim());
+
+  const exists = async (path: string): Promise<boolean> => {
+    try {
+      await lstat(path);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw new WorktreeHostError("git_failed", "a worktree path could not be inspected");
+    }
+  };
+
+  const checkoutPath = async (relative: string): Promise<string> => {
+    const path = join(await realpath(root), relative);
+    const common = await commonDir();
+    if (path === common || path.startsWith(`${common}${sep}`)) throw new WorktreeHostError("bad_input", "root must be outside the repository's git directory");
+    return path;
+  };
+
+  // Rule 17: the admin directory is found from the repository's own records, never from the checkout's .git file.
+  const adminDir = async (path: string): Promise<string | null> => {
+    const base = join(await commonDir(), "worktrees");
+    let names: string[];
+    try {
+      names = await readdir(base);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw new WorktreeHostError("git_failed", "the worktree records could not be read");
+    }
+    for (const name of names) {
+      const recorded = await readFile(join(base, name, "gitdir"), "utf8").catch(() => "");
+      if (recorded === `${join(path, ".git")}\n`) return join(base, name);
+    }
+    return null;
+  };
+
+  // Rule 17: the checkout is a real directory and its .git file still says what git wrote there.
+  const verify = async (path: string, admin: string): Promise<void> => {
+    const tampered = new WorktreeHostError("tampered", "a checkout's .git file or directory was changed");
+    try {
+      if (!(await lstat(path)).isDirectory()) throw tampered;
+      const pointer = join(path, ".git");
+      const info = await lstat(pointer);
+      const expected = `gitdir: ${admin}\n`;
+      if (!info.isFile() || info.size !== Buffer.byteLength(expected)) throw tampered;
+      const handle = await open(pointer, "r");
+      try {
+        if ((await handle.readFile("utf8")) !== expected) throw tampered;
+      } finally {
+        await handle.close();
+      }
+    } catch {
+      throw tampered;
+    }
+  };
+
+  const inCheckout = (path: string, admin: string, args: readonly string[]): Promise<string> =>
+    run([`--git-dir=${admin}`, `--work-tree=${path}`, ...args], path);
+
+  // Rule 19: ignored files are work too (a run can write its own ignore rules), except installed dependencies.
+  const isDirty = async (path: string, admin: string): Promise<boolean> => {
+    const out = await inCheckout(path, admin, ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=matching", "--ignore-submodules=all"]);
+    return out.split("\0").some((line) => line !== "" && !(line.startsWith("!! ") && /(^|\/)node_modules\/$/.test(line.slice(3))));
+  };
+
+  // Rule 20: a nested repository would become a submodule entry, and later git commands would run inside it with its
+  // own settings. So a checkout that holds one, or an index that already has a submodule, is never committed.
+  const refuseNested = async (path: string, admin: string): Promise<void> => {
+    let seen = 0;
+    const pending = [path];
+    while (pending.length > 0) {
+      const dir = pending.pop()!;
+      for (const item of await readdir(dir, { withFileTypes: true })) {
+        if (++seen > MAX_ENTRIES) throw new WorktreeHostError("unsupported", "the checkout holds too many files to check");
+        if (item.name.toLowerCase() === ".git") {
+          if (dir !== path || item.name !== ".git") throw new WorktreeHostError("unsupported", "the checkout holds a nested repository");
+        } else if (item.isDirectory()) pending.push(join(dir, item.name));
+      }
+    }
+    const index = await inCheckout(path, admin, ["ls-files", "--stage", "-z"]);
+    if (index.split("\0").some((line) => line.startsWith("160000 "))) throw new WorktreeHostError("unsupported", "submodules are not supported");
+  };
+
+  const headOf = async (path: string, admin: string): Promise<string> => (await inCheckout(path, admin, ["rev-parse", "--verify", "HEAD^{commit}"])).trim();
+
+  const openWorktree = async (request: { moduleId: string; agent: string; base: string }): Promise<OpenedWorktree> => {
+    const { moduleId, agent, base } = request;
+    const worktree = worktreeFor(moduleId);
+    const branch = branchFor(moduleId);
+    if (typeof base !== "string" || !SHA_RE.test(base)) throw new WorktreeHostError("bad_input", "base must be a full commit SHA");
+    // Claimed first, so a refused writer never touches the disk.
+    const claimed = assignWriter(registry, worktree, agent);
+    const path = await checkoutPath(worktree);
+    let admin = await adminDir(path);
+    let reused = true;
+    if (await exists(path)) {
+      // A checkout left by an earlier process is taken over only when the repository records it at this path.
+      if (admin === null) throw new WorktreeHostError("exists", `${describe(worktree)} exists and is not a worktree of this repository`);
+    } else {
+      if (admin !== null) throw new WorktreeHostError("exists", `${describe(worktree)} is still recorded but its directory is gone`);
+      const hasBranch = (await run(["for-each-ref", "--format=%(refname)", `refs/heads/${branch}`], repoDir)).split("\n").includes(`refs/heads/${branch}`);
+      await run(hasBranch ? ["worktree", "add", "--", path, branch] : ["worktree", "add", "-b", branch, "--", path, base], repoDir);
+      reused = hasBranch;
+      admin = await adminDir(path);
+      if (admin === null) throw new WorktreeHostError("git_failed", "git did not record the new worktree");
+    }
+    await verify(path, admin);
+    if ((await readFile(join(admin, "HEAD"), "utf8")) !== `ref: refs/heads/${branch}\n`) {
+      throw new WorktreeHostError("exists", `${describe(worktree)} is not on its module branch`);
+    }
+    const headSha = await headOf(path, admin);
+    registry = claimed;
+    return Object.freeze({ path, worktree, branch, headSha, reused });
+  };
+
+  const commit = async (moduleId: string, request: { agent: string; message: string }): Promise<{ headSha: string; changed: boolean }> => {
+    const { agent, message } = request;
+    const worktree = worktreeFor(moduleId);
+    if (worktreeState(registry, worktree)?.writer !== agent) throw new WorktreeHostError("not_open", `${describe(worktree)} is not open for that writer`);
+    if (typeof message !== "string" || message.trim() === "" || message.length > 4000 || message.includes("\0")) {
+      throw new WorktreeHostError("bad_input", "a commit message is 1–4,000 characters of text");
+    }
+    const path = await checkoutPath(worktree);
+    const admin = await adminDir(path);
+    if (admin === null) throw new WorktreeHostError("not_open", `${describe(worktree)} is not a worktree of this repository`);
+    await verify(path, admin);
+    if ((await readFile(join(admin, "HEAD"), "utf8")) !== `ref: refs/heads/${branchFor(moduleId)}\n`) {
+      throw new WorktreeHostError("tampered", "the checkout left its module branch");
+    }
+    await refuseNested(path, admin);
+    await inCheckout(path, admin, ["add", "--all"]);
+    const staged = await inCheckout(path, admin, ["diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"]);
+    if (staged !== "") await inCheckout(path, admin, ["commit", "--quiet", "--no-verify", "-m", message]);
+    return Object.freeze({ headSha: await headOf(path, admin), changed: staged !== "" });
+  };
+
+  const cleanup = async (): Promise<{ removed: readonly string[]; kept: readonly string[] }> => {
+    // First a fresh status for every unheld checkout, each tied to the lifecycle it was read in (rule 5b).
+    for (const worktree of cleanupPlan(registry).keep) {
+      const state = worktreeState(registry, worktree)!;
+      if (state.writer !== null || state.readers.length > 0) continue;
+      let dirty = true;
+      try {
+        const path = await checkoutPath(worktree);
+        const admin = await adminDir(path);
+        if (admin !== null) {
+          await verify(path, admin);
+          dirty = await isDirty(path, admin);
+        }
+      } catch {
+        dirty = true; // Unreadable or tampered: kept for recovery.
+      }
+      registry = markDirty(registry, worktree, dirty, state.epoch);
+    }
+    const removed: string[] = [];
+    for (const worktree of cleanupPlan(registry).remove) {
+      const { epoch } = worktreeState(registry, worktree)!;
+      try {
+        // No --force: git itself refuses a checkout with changed or untracked files.
+        await run(["worktree", "remove", "--", await checkoutPath(worktree)], repoDir);
+      } catch {
+        continue;
+      }
+      registry = retire(registry, worktree, epoch);
+      removed.push(worktree);
+    }
+    const { remove, keep } = cleanupPlan(registry);
+    return Object.freeze({ removed: Object.freeze(removed), kept: Object.freeze([...remove, ...keep].sort()) });
+  };
+
+  return Object.freeze({
+    open: (request: { moduleId: string; agent: string; base: string }) => serial(() => openWorktree(request)),
+    addReader: (moduleId: string, agent: string) =>
+      serial(async () => {
+        const worktree = worktreeFor(moduleId);
+        if (worktreeState(registry, worktree) === null) throw new WorktreeHostError("not_open", `${describe(worktree)} is not open`);
+        registry = addReader(registry, worktree, agent);
+      }),
+    commit: (moduleId: string, request: { agent: string; message: string }) => serial(() => commit(moduleId, request)),
+    release: (moduleId: string, agent: string) =>
+      serial(async () => {
+        registry = release(registry, worktreeFor(moduleId), agent);
+      }),
+    cleanup: () => serial(cleanup),
+    registry: () => registry,
+  });
+}
