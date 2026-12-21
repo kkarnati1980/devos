@@ -154,12 +154,10 @@ export class RunEngine {
     const a = this.active.get(runId);
     if (!a) return false;
     a.reason = "cancelled";
-    try {
-      await a.adapter.cancel(runId);
-    } catch (e) {
-      a.unstopped = true; // if the run ends before a later cancel works, execute sends one more (rule 15)
-      throw e;
-    }
+    // Not stopped until a cancel has worked: one that failed, hangs or is still on its way when the run ends is not a stop,
+    // and execute then sends one more (rule 15).
+    a.unstopped = true;
+    await a.adapter.cancel(runId);
     a.unstopped = false;
     return true;
   }
@@ -179,8 +177,7 @@ export class RunEngine {
           await within(this.cancel(runId), this.opts.resultTimeoutMs ?? 15_000, "cancel");
           return;
         }
-      } catch (e) {
-        if (e instanceof Timeout) slot.unstopped = true; // a cancel that hangs is not a stop either
+      } catch {
         // the next tick asks again
       }
       if (!over) timer = setTimeout(() => void tick(), ms);
@@ -455,7 +452,7 @@ export class RunEngine {
       }
     } finally {
       endWatch();
-      // Rule 15: the last cancel failed and none was sent since, whatever the runtime then reported: one more, best effort.
+      // Rule 15: no cancel has worked and none was sent since, whatever the runtime then reported: one more, best effort.
       if (slot.unstopped && !cancelledAgain) await cancelRuntime();
       this.active.delete(run.id);
     }
