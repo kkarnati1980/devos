@@ -16,6 +16,7 @@ const TOOLS = {
 };
 const RULES = at("templates/golden-path/addons/SM-06/files/src/migrations-check.mjs");
 const FLOOR_CHECK = at("scripts/template/floor-check.mjs");
+const TEMPLATE = at("templates/golden-path");
 
 const tgz = (name, version) => `https://registry.npmjs.org/${name}/-/${name.split("/").pop()}-${version}.tgz`;
 const REAL = {
@@ -229,9 +230,9 @@ test("F2-1: a raw client behind a lone line end, in a file without an ending, or
     "LICENSE": [["src/main.cjs", 'require("../LICENSE");\n'], ["LICENSE", CALL]],
   };
   for (const [file, puts] of Object.entries(cases)) {
-    const r = await rawClientScan(project({ steps: [(s) => { for (const [f, t] of puts) s.put(f, t); }] }), FLOOR_CHECK);
+    const r = await rawClientScan(project({ steps: [(s) => { for (const [f, t] of puts) s.put(f, t); }] }), FLOOR_CHECK, TEMPLATE);
     assert.deepEqual(rules(r), [["raw_http_client", file]], file);
   }
-  const texts = await rawClientScan(project({ steps: [(s) => { for (const f of ["LICENSE", "CONTRIBUTING", "TODO", ".husky/pre-push", "Dockerfile.dev", "justfile", "web/Dockerfile"]) s.put(f, CALL); s.put("bin/deploy", "#!/bin/sh\ngit fetch --all\n"); s.put("docs/x.txt", CALL); s.put("src/data.mjs", 'import d from "./d.json" with { type: "json" };\n'); s.put("src/d.json", '"fetch("'); }] }), FLOOR_CHECK);
+  const texts = await rawClientScan(project({ steps: [(s) => { for (const f of ["LICENSE", "CONTRIBUTING", "TODO", ".husky/pre-push", "Dockerfile.dev", "justfile", "web/Dockerfile"]) s.put(f, CALL); s.put("bin/deploy", "#!/bin/sh\ngit fetch --all\n"); s.put("docs/x.txt", CALL); s.put("src/data.mjs", 'import d from "./d.json" with { type: "json" };\n'); s.put("src/d.json", '"fetch("'); }] }), FLOOR_CHECK, TEMPLATE);
   assert.equal(texts.ok, true);
 });

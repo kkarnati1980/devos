@@ -30,10 +30,10 @@ export interface DependencyScans {
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => v !== null && typeof v === "object" && !Array.isArray(v);
-const REGISTRY = "https://registry.npmjs.org/";
+export const REGISTRY = "https://registry.npmjs.org/";
 const DEP_FIELDS = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"];
-const NAME = /^(?:@[a-z0-9~_-][a-z0-9._~-]*\/)?[a-z0-9~_-][a-z0-9._~-]*$/i;
-const VERSION = /^\d{1,16}\.\d{1,16}\.\d{1,16}(?:-[0-9a-z.-]+)?(?:\+[0-9a-z.-]+)?$/i;
+export const NAME = /^(?:@[a-z0-9~_-][a-z0-9._~-]*\/)?[a-z0-9~_-][a-z0-9._~-]*$/i;
+export const VERSION = /^\d{1,16}\.\d{1,16}\.\d{1,16}(?:-[0-9a-z.-]+)?(?:\+[0-9a-z.-]+)?$/i;
 /** Manifests and lockfiles that this scan does not read: what they install would go unseen. */
 const OTHER_MANIFEST = /^(npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|pnpm-workspace\.yaml|bun\.lockb?|deno\.(jsonc?|lock)|requirements[^/]*\.(txt|in)|setup\.(py|cfg)|pyproject\.toml|poetry\.lock|uv\.lock|pipfile(\.lock)?|go\.mod|cargo\.toml|gemfile|composer\.json|pom\.xml|build\.gradle(\.kts)?)$/i;
 
@@ -48,7 +48,7 @@ async function npm(tools: DependencyTools, dir: string, args: string[], timeoutM
   return { code: r.code, body: json(r.out) };
 }
 
-interface Locked { key: string; name: string; version: string; id: string; entry: Obj }
+export interface Locked { key: string; name: string; version: string; id: string; entry: Obj }
 /** The packages of a lockfile, and what in it does not say plainly which package of the registry is installed. */
 function lockedPackages(lock: Obj): { packages: Locked[]; odd: { rule: string; key: string }[] } {
   const packages: Locked[] = [], odd: { rule: string; key: string }[] = [];
@@ -64,8 +64,8 @@ function lockedPackages(lock: Obj): { packages: Locked[]; odd: { rule: string; k
 }
 
 const strings = (v: unknown): Record<string, string> => Object.fromEntries(Object.entries(isObj(v) ? v : {}).filter((e): e is [string, string] => typeof e[1] === "string"));
-interface Published { resolved: string; integrity: string; licence: string; bundled: readonly string[]; needs: Need[] }
-interface Need { name: string; spec: string; peer: boolean }
+export interface Published { resolved: string; integrity: string; licence: string; bundled: readonly string[]; needs: Need[] }
+export interface Need { name: string; spec: string; peer: boolean }
 /** What a manifest says must be installed beside it. An optional package counts too, also one for another platform: a fresh lockfile holds them all. */
 function needs(m: Obj): Need[] {
   const meta = isObj(m.peerDependenciesMeta) ? m.peerDependenciesMeta : {};
@@ -88,9 +88,9 @@ const MAX_DOCUMENT = 4 * 1024 * 1024;
  * `npm install`: that also resolves what those packages depend on, and so clones git repos, runs their `prepare` scripts
  * and fetches any address that a published package names. Here only DevOS's registry is asked.
  */
-async function fromRegistry(tools: DependencyTools, packages: ReadonlyMap<string, Locked>, timeoutMs = 5 * 60_000): Promise<Map<string, Published | null>> {
+export async function fromRegistry(tools: Pick<DependencyTools, "fetch">, packages: ReadonlyMap<string, Pick<Locked, "id" | "name" | "version">>, timeoutMs = 5 * 60_000): Promise<Map<string, Published | null>> {
   const get = tools.fetch ?? fetch, deadline = AbortSignal.timeout(timeoutMs), found = new Map<string, Published | null>();
-  const one = async ({ id, name, version }: Locked): Promise<void> => {
+  const one = async ({ id, name, version }: Pick<Locked, "id" | "name" | "version">): Promise<void> => {
     for (let n = 1; ; n += 1) {
       try {
         const res = await get(`${REGISTRY}${name.replace("/", "%2f")}/${encodeURIComponent(version)}`, { redirect: "error", signal: AbortSignal.any([deadline, AbortSignal.timeout(30_000)]) });
