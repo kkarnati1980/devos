@@ -357,6 +357,13 @@ test("AT-c16 (F1, design note \"Redact, don't refuse\"): every secret-like value
     [`Token: a --token b\nnext\n`, `Token: ${M}\nnext\n`, [1]],
     [`password: |2\n  ${value}\nnext\n`, `password: ${M}\n  ${M}\nnext\n`, [1, 2]],
   ]) assert.deepEqual(redactRequirements(text), { text: copy, lines }, text);
+  // Codex PR518-r4: a flag that holds its value, or that ends its line, takes nothing from the next requirement.
+  for (const [text, copy, lines] of [
+    [`- Run deploy --token=${value}\n- Preserve existing records\n`, `- Run deploy --token=${M}\n- Preserve existing records\n`, [1]],
+    [`- Run deploy --api.key:${value}\n### FR-2 — Records\n`, `- Run deploy --api.key:${M}\n### FR-2 — Records\n`, [1]],
+    ["- Support --token\n- Preserve existing records\n", "- Support --token\n- Preserve existing records\n", []],
+    [`- x --vault:token ${value}\n- next\n`, `- x --vault:token ${M}\n- next\n`, [1]],
+  ]) assert.deepEqual(redactRequirements(text), { text: copy, lines }, text);
   // Ordinary requirements with the common words keep every byte: only a value, or what looks like one, is lost.
   const words = "- The session token is refreshed on login\n- Bypass: none\n- Trespass: none, compass: north\n- See docs/2024-product-requirements-overview-v2.md\n- Keep task-list and risk-assessment pages\n- The secret santa page\n- A deployment-configuration-overview page\n- Pass the tests\n- Token\n- well-known and state-of-the-art words - all kept\n";
   assert.deepEqual(redactRequirements(words), { text: words, lines: [] });

@@ -114,6 +114,8 @@ const VALUE_STARTS: readonly RegExp[] = [
  */
 const FLAG = /--|^[^\p{L}\p{N}‐-―−-]{0,6}[-‐-―−]/u;
 const FLAG_NAME = new RegExp(`${KEYWORD}|${PASS}`, "iu");
+/** A flag that holds its own value (`--token=abc`): the separator rules find it, and the next word is not its value (Codex PR518-r4). */
+const FLAG_VALUE = new RegExp(`(?:${KEYWORD}|${PASS})[^:=：]*(?:[:=：]|%3D|%3A)[^\\s]`, "iu");
 /** A letter or digit of any script. */
 const WORD = /[\p{L}\p{N}]/u;
 /**
@@ -188,8 +190,9 @@ export function redactRequirements(text: string): { text: string; lines: number[
   // after it goes too.
   const valueStarts = [...VALUE_STARTS.flatMap((re) => [...readText.matchAll(re)])].map((m) => m.index + m[0].length)
     .concat(reads.flatMap(({ read }, k) => {
-      const dash = k % 2 === 1 || k + 2 >= reads.length || (parts[k + 2] as string).length === 0 ? null : FLAG.exec(read);
-      return dash !== null && FLAG_NAME.test(read.slice(dash.index)) ? [starts[k + 2] as number] : [];
+      const dash = k % 2 === 1 || k + 2 >= reads.length || (parts[k + 2] as string).length === 0 || (parts[k + 1] as string).includes("\n") ? null : FLAG.exec(read);
+      const name = dash === null ? "" : read.slice(dash.index);
+      return FLAG_NAME.test(name) && !FLAG_VALUE.test(name) ? [starts[k + 2] as number] : [];
     })).sort((a, b) => a - b);
   let doneTo = -1;
   let next = 0; // the first value start not yet passed
