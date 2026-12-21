@@ -170,7 +170,7 @@ export class RunEngine {
    * `stopPollMs` and then cancels itself. A failed read or a failed cancel is tried again, less and less often (ADR-0011 rule 9); a run that is
    * already ending on a limit is left to it. The returned function ends the watch.
    */
-  private watchStop(runId: string, slot: { reason: "cancelled" | "limit" | null; unstopped: boolean }): () => void {
+  private watchStop(runId: string, slot: { reason: "cancelled" | "limit" | null; unstopped: boolean; up: boolean }): () => void {
     const ms = this.opts.stopPollMs ?? 2_000;
     let over = false;
     let fails = 0; // in a row
@@ -178,8 +178,10 @@ export class RunEngine {
     const tick = async (): Promise<void> => {
       try {
         if ((await this.opts.store.isRunStopped(runId)) && !over && slot.reason !== "limit") {
+          // One sent while the runtime was still starting may have found nothing to stop, so it is not the last one.
+          const up = slot.up;
           await this.cancel(runId);
-          return;
+          if (up) return;
         }
         fails = 0;
       } catch {
@@ -340,7 +342,7 @@ export class RunEngine {
 
     // ---- run ----
     const adapter = this.opts.adapterFor(input.provider);
-    const slot = { adapter, reason: null as "cancelled" | "limit" | null, unstopped: false };
+    const slot = { adapter, reason: null as "cancelled" | "limit" | null, unstopped: false, up: false };
     this.active.set(run.id, slot);
     const endWatch = this.watchStop(run.id, slot);
     // Bounded, and never the run's own failure (M1.5 AT17): a cancel that fails must not turn a limit into a retried error.
@@ -375,12 +377,10 @@ export class RunEngine {
       if (slot.reason === null && (await store.isRunStopped(run.id))) slot.reason = "cancelled";
       // A cancel that came before the start ends the run here: an adapter need not remember it.
       if (slot.reason === "cancelled") throw new RunFailure("cancelled", "cancelled-before-start", false);
-      const stopSeen = (): boolean => slot.reason === "cancelled"; // the watch sets it while this waits
       startCalled = true;
       await withinDeadline(ofAdapter(() => adapter.start(task, envelope)), this.opts.startTimeoutMs ?? 30_000, left(), "start");
+      slot.up = true;
 
-      // A stop that came while the runtime started: an adapter may have had nothing to stop yet, so it is asked once more.
-      if (stopSeen() && !(await cancelRuntime())) throw new RunFailure("cancelled", "cancelled-during-start", false);
       const it = await ofAdapter(async () => { const i = adapter.events()[Symbol.asyncIterator](); return { next: () => i.next() }; });
       for (;;) {
         const wait = Math.min(this.opts.idleTimeoutMs ?? 600_000, Math.max(1, deadline - this.now()));

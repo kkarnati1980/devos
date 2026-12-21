@@ -114,15 +114,33 @@ test("AT16a an adapter call that throws at once counts as one that rejects", asy
   assert.equal((await run(s, a)).status, "cancelled", "the cancel for a runtime that a killed worker left");
 });
 
-test("AT16 a stop while the runtime starts reaches it, also when the first cancel had nothing to stop yet", async () => {
-  for (const fails of [false, true]) {
-    const s = storeWith(row()); const a = runtime(); const { start, cancel } = a;
-    let up = false; let tried = 0;
-    a.start = async () => { await s.cancelProjectRuns("p1", "x"); await until(() => tried >= 1); await start(); up = true; };
-    a.cancel = async () => { tried += 1; if (!up) return; if (fails && tried === 2) throw new Error("launcher-down"); await cancel(); };
-    assert.equal((await run(s, a, policy(), { resultTimeoutMs: 1_000 })).status, "cancelled");
-    assert.equal(a.cancels, 1, "the runtime itself was cancelled");
-    assert.equal(tried, fails ? 3 : 2);
+test("AT16 a stop while the runtime starts reaches it, however long its cancels fail, and what it used is charged", async () => {
+  for (const early of ["works", "fails"]) {
+    for (const outage of ["none", "rejects", "hangs"]) {
+      const s = storeWith(row()); const spent = [];
+      const p = { ...policy(), async reconcile(_id, usd) { spent.push(usd); }, async release() { spent.push("released"); } };
+      let up = false; let stopped = false; let tried = 0; let after = 0; let turn = 0;
+      const a = {
+        name: "claude-agent-sdk",
+        async start() { await s.cancelProjectRuns("p1", "x"); await until(() => tried >= 1); up = true; },
+        async cancel() {
+          tried += 1;
+          if (!up) { if (early === "fails") throw new Error("launcher-down"); return; }
+          after += 1;
+          if (outage !== "none" && after <= 3) { if (outage === "rejects") throw new Error("launcher-down"); await new Promise(() => {}); }
+          stopped = true;
+        },
+        async *events() { while (!stopped) { await new Promise((r) => setTimeout(r, 5)); turn += 1; yield { type: "usage", payload: { turn, inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 } }; } },
+        async result() { return { status: "cancelled", costUsd: 0.3, costEstimated: false, usage: { ...ZERO, inputTokens: turn } }; },
+      };
+      s.runs.get("r1").maxTurns = 100_000;
+      const out = await run(s, a, p, { resultTimeoutMs: 40 });
+      const what = `early cancel ${early}, then ${outage}`;
+      assert.equal(out.status, "cancelled", what);
+      assert.ok(stopped, `the runtime is stopped: ${what}`);
+      assert.deepEqual(spent, [0.3], what);
+      assert.ok(turn > 0 && out.turns > 0, `its turns are read: ${what}`);
+    }
   }
 });
 
