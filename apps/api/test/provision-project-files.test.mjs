@@ -3,6 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -83,6 +84,20 @@ test("AT-c16 (F1, Codex PR514-r2, design note \"Redact, don't refuse\"): the ana
   assert.ok(s.text(REQ).includes("[redacted by DevOS]") && !s.text(REQ).includes("abcdefghijklmnopqrstuvwxyz0123"), "the repo copy has the token redacted");
   const blobs = [...s.fake.gitOf("kkarnati1980/devos-acme").blobs.values()].map((b) => b.toString());
   assert.ok(!blobs.some((b) => b.includes("abcdefghijklmnopqrstuvwxyz0123")), "no blob holds the token");
+});
+
+test("AT-c16: the analyst's rendered text with no secret is committed byte for byte, its spec's hash included; only that line's hash is spared", async () => {
+  const analysis = { requirements: [{ key: "FR-1", title: "Show the session token's expiry", priority: "must", acceptance: ["The list shows 10 tasks", "Rotate keys every 90 days"] }], milestones: [{ ordinal: 1, name: "First" }], stack: [], openQuestions: [], outOfScope: [] };
+  const hash = createHash("sha256").update("the spec").digest("hex");
+  const text = renderRequirementsMd(analysis, { projectName: "Acme", specVersion: 12, specSha256: hash, date: "2026-12-21" });
+  assert.ok(text.includes(hash) && /[0-9]/.test(hash) && /[a-f]/.test(hash));
+  assert.deepEqual(real.redactRequirements(text), { text, lines: [] });
+  const s = wire({ approvedText: async () => text });
+  assert.equal(await s.sweep.tick(), 1);
+  assert.equal(s.text(REQ), text);
+  // The same hash anywhere else is a long random run like any other.
+  const other = real.redactRequirements(`${text}- Use ${hash}\n`);
+  assert.deepEqual(other, { text: `${text}- Use ${real.REDACTED_MARK}\n`, lines: [text.split("\n").length] });
 });
 
 test("rule 23: the AT13 probe's list is the sweep's without the project's files", () => {

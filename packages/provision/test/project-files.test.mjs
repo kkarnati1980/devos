@@ -1,8 +1,8 @@
 // S5-c2-c1 (docs/modules/S5.md, rule 23; AT-c11, AT-c12): DevOS's own files on a project's main, over the fake GitHub.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readdirSync } from "node:fs";
-import { CoreRepo, GitHubClient, PROJECT_FILE, ProviderError, StepError, allowAll, MemoryStore, blobSha, commitProjectFiles, redactRequirements, REDACTED_MARK, commitMessage, coreTemplateFiles, githubCoreStep, githubRepoStep, projectFilesStep, runProvision } from "../dist/index.js";
+import { readFileSync, readdirSync } from "node:fs";
+import { CoreRepo, GitHubClient, PROJECT_FILE, ProviderError, StepError, allowAll, MemoryStore, blobSha, commitProjectFiles, redactRequirements, MAX_COPY, REDACTED_MARK, SHORT_MARK, commitMessage, coreTemplateFiles, githubCoreStep, githubRepoStep, projectFilesStep, runProvision } from "../dist/index.js";
 import { apply } from "../../../scripts/template/apply.mjs";
 import { fakeProviders } from "./fakes.mjs";
 
@@ -64,7 +64,7 @@ test("AT-c11: a commit whose reply was lost is settled by reading main, and foun
   assert.equal(patches(s).length, 1, "no second commit");
 });
 
-test("AT-c11/AT-c16: a ref write whose reply cannot be parsed is settled by main, never a final error (Codex PR516-r1)", async () => {
+test("AT-c11: a ref write whose reply cannot be parsed is settled by main, never a final error (Codex PR516-r1)", async () => {
   const s = await setup();
   const fastForwardMain = s.repo.fastForwardMain.bind(s.repo);
   // The write took effect, then the reply was malformed.
@@ -87,6 +87,70 @@ test("AT-c11/AT-c16: a ref write whose reply cannot be parsed is settled by main
   assert.equal(s.text(REQ), "r3\n");
   s.repo.mainHead = mainHead;
   assert.deepEqual((await commitProjectFiles(s.repo, { [REQ]: "r3\n" }, "m", mine)).changed, false);
+});
+
+test("AT-c11: after a ref write any failed read of main is uncertain, never final, whatever its status; before one, a status is final", async () => {
+  const refused = [["http", 401], ["http", 403], ["no-token", null], ["bad-response", 200]];
+  for (const [code, status] of refused) for (const reply of ["ok", "lost"]) {
+    const s = await setup();
+    const mainHead = s.repo.mainHead.bind(s.repo);
+    if (reply === "lost") s.fake.faults.push({ match: (m, p) => m === "PATCH" && p.endsWith("/git/refs/heads/main"), action: "timeout-after" });
+    let reads = 0;
+    s.repo.mainHead = async () => { if (++reads === 2) throw new ProviderError("github", code, "read failed", status); return mainHead(); };
+    await assert.rejects(commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine), (e) => e instanceof ProviderError && e.code === "network" && e.transient, `${code} ${status} ${reply}`);
+    assert.equal(s.text(REQ), "r\n", "the write took effect");
+    s.repo.mainHead = mainHead;
+    assert.deepEqual(await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine), { commit: s.g.main, changed: false });
+    if (code === "bad-response") continue;
+    s.repo.mainHead = async () => { throw new ProviderError("github", code, "read failed", status); };
+    await assert.rejects(commitProjectFiles(s.repo, { [REQ]: "r2\n" }, "m", mine), (e) => e.code === code);
+  }
+});
+
+test("AT-c11/AT-c12: another commit on top right after the write, its reply good or lost: the files are found there; a call that then fails is uncertain", async () => {
+  const theirs = (s) => { const c = s.g.commits.get(s.g.main); s.g.commits.set("d".repeat(40), { tree: c.tree, parents: [s.g.main] }); s.g.main = "d".repeat(40); };
+  const moving = async (reply) => {
+    const s = await setup();
+    const ff = s.repo.fastForwardMain.bind(s.repo);
+    s.repo.fastForwardMain = async (c) => { await ff(c); theirs(s); if (reply === "lost") throw new ProviderError("github", "timeout", "lost"); };
+    return s;
+  };
+  for (const reply of ["ok", "lost"]) {
+    const s = await moving(reply);
+    assert.deepEqual(await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine), { commit: "d".repeat(40), changed: false }, reply);
+    assert.equal(patches(s).length, 1);
+    // The second round's calls: the head, its tree id, the new tree.
+    for (const [name, nth] of [["mainHead", 3], ["treeId", 2], ["createTreeOn", 2]]) for (const code of ["http", "no-token", "bad-response"]) {
+      const f = await moving(reply);
+      const real = f.repo[name].bind(f.repo);
+      let n = 0;
+      f.repo[name] = async (...a) => { if (++n === nth) throw new ProviderError("github", code, "failed", 401); return real(...a); };
+      await assert.rejects(commitProjectFiles(f.repo, { [REQ]: "r\n" }, "m", mine), (e) => e.code === "network" && e.transient, `${reply} ${name} ${code}`);
+    }
+    const gone = await moving(reply);
+    const real = gone.repo.mainHead.bind(gone.repo);
+    let n = 0;
+    gone.repo.mainHead = async () => (++n === 3 ? null : real());
+    await assert.rejects(commitProjectFiles(gone.repo, { [REQ]: "r\n" }, "m", mine), (e) => e.code === "network");
+    // main not found by the read that settles the write itself.
+    const lost = await setup();
+    const head = lost.repo.mainHead.bind(lost.repo);
+    let k = 0;
+    lost.repo.mainHead = async () => (++k === 2 ? null : head());
+    await assert.rejects(commitProjectFiles(lost.repo, { [REQ]: "r\n" }, "m", mine), (e) => e.code === "network");
+  }
+  // The tries run out after a write that landed: main moves during tries 1 and 2, and again on top of the write of try 3.
+  // Its reply is good, or a 502, which does not say that the write was refused.
+  for (const status of [null, 502]) {
+  const s = await setup();
+  let n = 0;
+  const ff = s.repo.fastForwardMain.bind(s.repo);
+  s.repo.fastForwardMain = async (c) => { await ff(c); theirs(s); if (status) throw new ProviderError("github", "http", "bad gateway", status); };
+  const move = async () => { if (++n < 3) s.put(String(n).repeat(40), `c${n}`.padEnd(40, "0"), [...s.app, ["new.ts", `${n}`]]); };
+  await assert.rejects(commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", move), (e) => e.code === "network" && e.transient);
+  assert.deepEqual([n, s.text(REQ)], [3, "r\n"]);
+  assert.deepEqual(await commitProjectFiles(s.repo, { [REQ]: "r\n" }, "m", mine), { commit: s.g.main, changed: false }, "the next run finds the files");
+  }
 });
 
 test("AT-c12: a main that moved is not overwritten: the commit is made on the new head, at most 3 times", async () => {
@@ -177,6 +241,8 @@ test("every standards file of this build may be written", () => {
   for (const f of modules) assert.match(`docs/standards/modules/${f}`, PROJECT_FILE);
 });
 
+/** Built at run time, so the repo's own secret scan does not take a test value for a key. */
+const PEM = ["-----BEGIN PRIVATE", " KEY-----"].join("");
 /** The repo's steps as the provisioner runs them, with the project's files last. */
 function provisioned(texts, store = new MemoryStore(), fake = fakeProviders()) {
   const gh = new GitHubClient({ token: () => "ghp_TESTONLY_not_a_real_token_0123456789", fetchImpl: fake.fetchImpl, sleep: async () => {} });
@@ -298,6 +364,20 @@ test("AT-c16 (F1, design note \"Redact, don't refuse\"): every secret-like value
     [["SG", ".", "ngeVfQFYQlKU0ufo8x5d1A", ".", "TwL2iGABf9DHoTf-09kqeF8tAmbihYzrnopKc-1s5cr"].join(""), "ngeVfQFYQlKU0ufo8x5d1A"],
     [["- key SG", ".", "ngeVfQFYQlKU0ufo8x5d1A", ".", "TwL2iGABf9DHoTf\\-09kqeF8tAmbihYzrnopKc\\-1s5cr"].join(""), "ngeVfQFYQlKU0ufo8x5d1A"],
     [["whsec", "\\_", "MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"].join(""), "MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"],
+    // Codex PR518-r2: a key right after an encoded `=`, and a flag that an earlier keyword of the line used to hide.
+    ["key%3Dsk" + "-abcdefgh" + "ijklmnopqrstuvwxyz012345", "abcdefgh" + "ijklmnopqrstuvwxyz012345"], ["key%3dsk" + "-proj", "-proj"], ["Xsk" + "-abcdefgh1", "-abcdefgh1"], ["tasksk" + "-abcdefgh1", "-abcdefgh1"],
+    ["Pass the token via --token exampl" + "e123 --region=us", V("exampl", "e123")], ["The secret goes in --password Hunte" + "r2 and --user: x", V("Hunte", "r2")], ["Token docs: Reset password Hunte" + "r2 now", V("Hunte", "r2")],
+    ["The token, see bearer abc" + "defgh then x=1", V("abc", "defgh")], ["x%20Bearer%20abc" + "defgh", V("abc", "defgh")], ["auth%3A%20password%3A%20Hunte" + "r2", V("Hunte", "r2")],
+    // The misses known until then (DEVOS-66), closed with it: a short name, a table cell, `is`, and a key of no known shape.
+    ["DB\\_PASS=Hunte" + "r2", V("Hunte", "r2")], ["- pass: Hunte" + "r2", V("Hunte", "r2")], ["api.key=zq7" + "wx1", V("zq7", "wx1")], ["- Access key: abc" + "defgh", V("abc", "defgh")], ["\\| API key \\| abc" + "defgh \\|", V("abc", "defgh")],
+    ["\\| **Token** \\| abc" + "defgh \\|", V("abc", "defgh")], ["- The API key is zq7" + "wx123", V("zq7", "wx123")], ["- Our vendor gave us q8Zx7Lm2" + "Pn4Rt6VwAbCd to use", V("q8Zx7Lm2", "Pn4Rt6VwAbCd")],
+    // Pre-review of the PR518-r2 fix: `pass` in a name, a scheme with a separator, a cell after a longer name or an empty
+    // cell, a flag with a digit, a mark or a long prefix, `is` further on.
+    ...["DBPASS=", "PGPASS=", "smtppass=", "dbPass: ", "DB\\_PASS\\_2=", "- Bearer: ", "- Basic: ", "- `Bearer` ", "\\| API key (prod) \\| ", "\\| API\\_KEY\\_V2 \\| ", "\\| DB\\_PASSWORD\\_2 \\| ", "\\| Token (staging) \\| ",
+      "\\| pass \\| ", "\\| Token \\| \\| ", "deploy --token2 ", "x --api-key-v2 ", "`--token` ", "x --db-pass ", "x --google-application-default-client-secret ", "deploy --api.key ", "x --vault:token[0] ", "x --auth/token ", "x -token ", "x -apikey ", "x —token ", "x `--token`, ", "x (--db.pass) ", "The API key (prod) is ", "The API key for prod is "].map((l) => [l + V("Hunte", "r2"), V("Hunte", "r2")]),
+    // Keys broken by `_` or `-`: a provider's own shape, and one of no known provider.
+    ["- Pull with dckr\\_pat\\_vYjakrOA" + "-Q0lksAannt3R3\\_V1Kq in CI", "vYjakrOA" + "-Q0lksAannt3R3"], ["- Our key vYjakrOA" + "-Q0lksAannt3R3\\_V1Kq", "vYjakrOA" + "-Q0lksAannt3R3"], ["- Use ya29.a0Af\\_abcd" + "-efgh\\_ijkl-mnop", "abcd" + "-efgh"],
+    ["run x--token Hunte" + "r2", V("Hunte", "r2")],
     ...KEYED.map((l) => [l, l.slice(-8)]), ...SHAPED.map((l) => [l, l.slice(-10)]),
   ];
   for (const [leak, secretPart] of cases) {
@@ -316,8 +396,58 @@ test("AT-c16 (F1, design note \"Redact, don't refuse\"): every secret-like value
   assert.deepEqual(redactRequirements("- DB\\_PASSWORD=s3cr3t more\n- Password: minimum 12 characters\n- next\n"), { text: `- DB\\_PASSWORD=${REDACTED_MARK}\n- Password: ${REDACTED_MARK}\n- next\n`, lines: [1, 2] });
   // A prose keyword at a line end takes nothing from the next line (pre-review round 5).
   assert.deepEqual(redactRequirements("- User can reset a forgotten password\n- Reset link expires in 1 hour\n"), { text: "- User can reset a forgotten password\n- Reset link expires in 1 hour\n", lines: [] });
+  // A line with no letter or digit holds no value yet (a code fence, YAML's block, a shell's continuation, a table's rule),
+  // so the next line goes too; a blank line between them stays.
+  const M = REDACTED_MARK;
+  const value = V("Hunte", "r2");
+  for (const [text, copy, lines] of [
+    [`Password:\n\`\`\`\n${value}\n\`\`\`\nnext\n`, `Password:\n${M}\n${M}\n\`\`\`\nnext\n`, [2, 3]],
+    [`password: |\n\n  ${value} x\nnext\n`, `password: ${M}\n\n  ${M}\nnext\n`, [1, 3]],
+    [`run --token \\\n  ${value}\nnext`, `run --token ${M}\n  ${M}\nnext`, [1, 2]],
+    [`| Password |\n| --- |\n| ${value} |\nnext\n`, `| Password ${M}\n${M}\n${M}\nnext\n`, [1, 2, 3]],
+    ["password: |", `password: ${M}`, [1]],
+    [`Password:\n\`\`\`text\n${value}\n\`\`\`\n`, `Password:\n${M}\n${M}\n\`\`\`\n`, [2, 3]],
+    // Pre-review: an earlier value start on the line must not hide that a later one has no value yet.
+    [`Token: run deploy --token \\\n  ${value}\nnext\n`, `Token: ${M}\n  ${M}\nnext\n`, [1, 2]],
+    [`Authorization: Bearer \\\n  ${value}\nnext\n`, `Authorization: ${M}\n  ${M}\nnext\n`, [1, 2]],
+    [`secrets: {password: >-\n  ${value}\nnext\n`, `secrets: ${M}\n  ${M}\nnext\n`, [1, 2]],
+    [`Password:\n\`\`\`text title=prod\n  ${value}\n\`\`\`\n`, `Password:\n${M}\n  ${M}\n\`\`\`\n`, [2, 3]],
+    [`password: \`\`\` text\n${value}\nnext\n`, `password: ${M}\n${M}\nnext\n`, [1, 2]],
+    [`password: | # prod\n  ${value}\nnext\n`, `password: ${M}\n  ${M}\nnext\n`, [1, 2]],
+    [`Authorization: Bearer\n  ${value}\nnext\n`, `Authorization: ${M}\n  ${M}\nnext\n`, [1, 2]],
+    [`password: | # the admin password for prod\n  ${value}\nnext\n`, `password: ${M}\n  ${M}\nnext\n`, [1, 2]],
+    [`Password:\n\`\`\`text password file\n${value}\n\`\`\`\n`, `Password:\n${M}\n${M}\n\`\`\`\n`, [2, 3]],
+    [`password: # prod\n  ${value}\nnext\n`, `password: ${M}\n  ${M}\nnext\n`, [1, 2]],
+    [`Password: #${value}\nnext\n`, `Password: ${M}\nnext\n`, [1]],
+    [`password: | # set by -token\n  #c note\n  ${value}\nnext\n`, `password: ${M}\n  ${M}\n  ${M}\nnext\n`, [1, 2, 3]],
+    [`Token: a --token b\nnext\n`, `Token: ${M}\nnext\n`, [1]],
+    [`password: |2\n  ${value}\nnext\n`, `password: ${M}\n  ${M}\nnext\n`, [1, 2]],
+  ]) assert.deepEqual(redactRequirements(text), { text: copy, lines }, text);
+  // Codex PR518-r4: a flag that holds its value, or that ends its line, takes nothing from the next requirement.
+  for (const [text, copy, lines] of [
+    [`- Run deploy --token=${value}\n- Preserve existing records\n`, `- Run deploy --token=${M}\n- Preserve existing records\n`, [1]],
+    [`- Run deploy --api.key:${value}\n### FR-2 — Records\n`, `- Run deploy --api.key:${M}\n### FR-2 — Records\n`, [1]],
+    ["- Support --token\n- Preserve existing records\n", "- Support --token\n- Preserve existing records\n", []],
+    [`- x --db.pass.prod=${value}\n- next\n`, `- x --db.pass.prod=${M}\n- next\n`, [1]],
+    [`- x --pass-env:prod ${value}\n- next\n`, `- x --pass-env:${M}\n- next\n`, [1]],
+    [`- x --passkey=${value} y\n- next\n`, `- x --passkey=${M}\n- next\n`, [1]],
+    [`- x --token= ${value}\n- next\n`, `- x --token= ${M}\n- next\n`, [1]],
+    ["- Show the password as password: ****\n- Lock after 5 tries\n", `- Show the password ${M}\n- Lock after 5 tries\n`, [1]],
+    ["- Token: ✓\n### FR-2 — Records\n", `- Token: ${M}\n### FR-2 — Records\n`, [1]],
+    ["### FR-1 — Password: ****\n\nPriority: Must\n", `### FR-1 — Password: ${M}\n\nPriority: Must\n`, [1]],
+    ["- Ask for an API key:\n\n### R-3 — Delete an account\n\nPriority: Must\n", "- Ask for an API key:\n\n### R-3 — Delete an account\n\nPriority: Must\n", []],
+    ["### R-1 — Reset password:\n\nPriority: Must · Milestone: M1\n", "### R-1 — Reset password:\n\nPriority: Must · Milestone: M1\n", []],
+    [`- Auth token:\n\n## Password: ${value}\n\n- Q1\n`, `- Auth token:\n\n## Password: ${M}\n\n- Q1\n`, [3]],
+    [`- {"url":"https:\\\\/\\\\/u:${value}@h"} x\n`, `- ${M} x\n`, [1]],
+    [`password: |\n  # prod note\n  ${value}\nnext\n`, `password: ${M}\n  ${M}\n  ${M}\nnext\n`, [1, 2, 3]],
+    [`- The admin password:\n- ${value}\n- next\n`, `- The admin password:\n${M}\n- next\n`, [2]],
+    [`- x --vault:token ${value}\n- next\n`, `- x --vault:token ${M}\n- next\n`, [1]],
+  ]) assert.deepEqual(redactRequirements(text), { text: copy, lines }, text);
+  // Ordinary requirements with the common words keep every byte: only a value, or what looks like one, is lost.
+  const words = "- The session token is refreshed on login\n- Bypass: none\n- Trespass: none, compass: north\n- See docs/2024-product-requirements-overview-v2.md\n- Keep task-list and risk-assessment pages\n- The secret santa page\n- A deployment-configuration-overview page\n- Pass the tests\n- Token\n- well-known and state-of-the-art words - all kept\n";
+  assert.deepEqual(redactRequirements(words), { text: words, lines: [] });
   // A private key ends the repo copy, whatever follows; every line from it on is reported.
-  assert.deepEqual(redactRequirements("a\n-----BEGIN PRIVATE KEY-----\nx\n"), { text: `a\n${REDACTED_MARK}\n`, lines: [2, 3] });
+  assert.deepEqual(redactRequirements(`a\n${PEM}\nx\n`), { text: `a\n${REDACTED_MARK}\n`, lines: [2, 3] });
   // A text with no secret-like value is committed byte for byte, and the commit says nothing was redacted.
   const plainText = "# Approved\n\n- A risk-assessment-framework page\n- The DSN has the form postgres://host/db\n- xoxo-hugs-and-kisses-card template\n- Rotate keys every 90 days\n";
   assert.deepEqual(redactRequirements(plainText), { text: plainText, lines: [] });
@@ -352,8 +482,73 @@ test("AT-c16: an unreadable reply to a blob, tree or commit write is uncertain, 
   }
 });
 
+test("AT-c16: every name, joiner, closing mark, separator and flag of rule 23 together (a generator; Codex PR518-r2, r3 and the pre-reviews found one missing character after another)", () => {
+  const joins = [" ", "", "_", ".", "-", "\u2011", "\u2013", "/", ":", "  ", "__", "--", "%20", " - "];
+  const names = ["password", "passwd", "passphrase", "passcode", "pwd", "secret", "token", "credential", "credentials", "authorization", ...["api", "access", "private"].flatMap((w) => joins.map((j) => `${w}${j}key`))];
+  const casing = [(x) => x, (x) => x.toUpperCase(), (x) => x.replace(/(?<![a-z])[a-z]/g, (c) => c.toUpperCase())];
+  const marks = [["", ""], ["`", "`"], ["**", "**"], ["_", "_"], ["~~", "~~"], ['"', '"'], ["“", "”"], ["‘", "’"], ["«", "»"], ["(", ")"], ["[", "]"], ["<", ">"], ["${", "}"], ['config["', '"]']];
+  const separators = [": ", ":", " = ", "=", "：", " -> ", "->", " → ", "%3D", "%3a", " | ", " | | "];
+  const value = ["Correct", "horse"].join("");
+  const kept = [];
+  let n = 0;
+  const gone = (text) => { n++; const r = redactRequirements(text); if (r.text.includes(value) || r.lines.join() !== "1") kept.push(text); };
+  for (const name of names) for (const c of casing) for (const [open, close] of marks) {
+    const w = `${open}${c(name)}${close}`;
+    for (const sep of separators) gone(`Set ${w}${sep}${value} now`);
+    gone(`The ${w} is ${value}1 now`);
+  }
+  for (const name of ["pass", "PGPASS", "DB_PASS_2", "RUBYPASS", "basic", "Bearer"]) for (const [open, close] of marks) for (const sep of separators) gone(`Set ${open}${name}${close}${sep}${value} now`);
+  const prose = ["basic", "Bearer", "password", "PASSWD", "passphrase", ...joins.flatMap((j) => [`secret${j}key`, `Secret${j}Access${j}Key`, `authorization${j}header`])];
+  for (const name of prose) for (const [open, close] of marks) for (const gap of [" ", "\t", "  ", "%20"]) gone(`Use ${open}${name}${close}${gap}${value} now`);
+  for (const name of [...names.filter((x) => !/\s/.test(x)), "pass", "db-pass"]) for (const dash of ["--", "-", "–", "—"]) for (const [open, close] of marks.slice(0, 13)) for (const [pre, post] of [["", ""], ["x-", ""], ["", "-v2"], ["a.b/", "[0]"]]) gone(`run ${open}${dash}${pre}${name}${post}${close} ${value} now`);
+  assert.ok(n > 40_000, `${n}`);
+  assert.deepEqual(kept.slice(0, 20), [], `${kept.length} of ${n} kept the value`);
+});
+
+test("AT-c16: a value that code names without a separator is redacted (an XML element, a call, a quoted list); a placeholder is kept", () => {
+  const V = ["hun", "ter2"].join("");
+  for (const [a, b] of [
+    ["<password>", "</password>"], ["&lt;password&gt;", "&lt;/password&gt;"], ["<db.password>", "</db.password>"], ["<clientSecret>", "</clientSecret>"], ["<dbPass>", "</dbPass>"], ["<tokenForTheStagingEnvironmentAndMore>", "</x>"],
+    ["<token> ", " </token>"], ["&lt;client\\_secret&gt; ", " &lt;/client\\_secret&gt;"], ["<dbPass>  ", " </dbPass>"],
+    ['setPassword("', '")'], ["setPassword\\('", "'\\)"], ["withToken( `", "`)"], ['setToken(user, "', '")'], ['setToken(  "', '")'],
+    ['CMD ["deploy","--token","', '"]'], ['headers.set("Authorization", "', '")'], ["headers.set('X-API-Key','", "')"],
+    ['<property name="password">', "</property>"], ['&lt;entry key="db.password"&gt;', "&lt;/entry&gt;"], ["<string name='client_secret'> ", "</string>"], ["<token id>", "</token>"],
+    ['setPassword(getUser(), "', '")'], ["addSecret(env('X'), '", "')"], ["setPassword\\(user\\(1\\), \"", '\"\\)'], ["setPassword(user, «", "»)"],
+  ]) {
+    const r = redactRequirements(`- Use ${a}${V}${b} here\n- Keep this\n`);
+    assert.equal(r.text, `- Use ${a}${REDACTED_MARK}\n- Keep this\n`, a);
+    assert.deepEqual(r.lines, [1]);
+  }
+  // In other code a value may hold blanks or open with a mark; its digit is what tells it from quoted prose.
+  for (const v of ["correct horse battery 9", ["!Hun", "ter2"].join(""), ["(/Hun", "ter2"].join(""), "9 lives"]) for (const [a, b] of [['<property name="password">', "</property>"], ['&lt;entry key="passphrase"&gt;', "&lt;/entry&gt;"], ['setPassword(getUser(), "', '")']]) {
+    assert.equal(redactRequirements(`- Use ${a}${v}${b} here\n- Keep this\n`).text, `- Use ${a}${REDACTED_MARK}\n- Keep this\n`, a + v);
+  }
+  for (const kept of ["- Open /reset/<token>/confirm within 1 hour", "- The link holds &lt;token&gt;, valid for 1 hour", "- Send <token>.", "- Call resetToken() twice", "- An empty <token></token> is refused", "- See (token) and <token> below", "- A token (one per user) expires", "- <token>\n- Next item </b>", '- The token uses the "JWT" format', "- The token page shows “Expired” in red", '- The "token" expires after 1 hour', '- The token uses "JWT", valid for 15 minutes']) assert.equal(redactRequirements(`${kept}\n`).text, `${kept}\n`);
+});
+
+test("AT-c16 (Codex PR518-r2): the repo copy of a text the store accepts is never too long for the selection", () => {
+  const limit = (file) => Number(/export const MAX_REQUIREMENTS_TEXT = ([0-9_]+);/.exec(readFileSync(new URL(file, import.meta.url), "utf8"))[1].replaceAll("_", ""));
+  assert.equal(limit("../../selector/src/prompts.ts"), MAX_COPY);
+  assert.equal(limit("../../../apps/api/src/requirements-store.ts"), MAX_COPY);
+  const tail = "\nPassword: x\n";
+  const full = redactRequirements("a ".repeat((MAX_COPY - tail.length) / 2).padEnd(MAX_COPY - tail.length, "a") + tail);
+  assert.equal(full.text.length, MAX_COPY);
+  assert.ok(full.text.endsWith(`\nPassword: ${SHORT_MARK}\n`));
+  // Every line or every word a value, a private key at the end, no line end: never longer than the approved text.
+  for (const unit of ["pwd:x\n", "sk-a ", "sk-a\n", "pwd=\n|\nx\n", "a://@ "]) {
+    for (const end of ["", "\n", PEM]) {
+      const text = (unit.repeat(MAX_COPY / 4).slice(0, MAX_COPY - end.length - 1) + (end.startsWith("-") ? "\n" : "x") + end);
+      assert.equal(text.length, MAX_COPY);
+      const r = redactRequirements(text);
+      assert.ok(r.text.length <= MAX_COPY && r.lines.length > 0 && !r.text.includes("sk-a"), JSON.stringify([unit, end, r.text.length]));
+    }
+  }
+  // Below the limit the mark is the long one, also when the copy grows.
+  assert.equal(redactRequirements("Password: x\n").text, `Password: ${REDACTED_MARK}\n`);
+});
+
 test("F1: the redaction takes bounded time on a long text (Codex PR516-r3)", () => {
-  for (const run of ["a".repeat(200_000), "ab1".repeat(70_000), "sk-".repeat(70_000), "Basic ".repeat(35_000), "x://".repeat(50_000), "password=".repeat(25_000), "eyJ".repeat(66_666), `${"eyJ".repeat(66_666)}.`, "password= ".repeat(20_000), "a:".repeat(100_000), "a://b:".repeat(30_000), "\\_".repeat(100_000), "&amp;".repeat(40_000), "-----BEGIN ".repeat(18_000), "token:\n".repeat(25_000), "password ".repeat(22_000), `password${"x".repeat(199_000)}`, `secret${" a".repeat(99_000)}`, "secret access ".repeat(14_000), "--a-b-c-d-e-f-g-h ".repeat(11_000), `--${"x".repeat(199_990)}token  v`]) {
+  for (const run of ["a".repeat(200_000), "a1".repeat(100_000), "token is ".repeat(22_000), "token is" + " ".repeat(190_000), "--token".repeat(28_000), "--token.".repeat(25_000), "-".repeat(200_000), `${"-a.".repeat(66_000)} x`, "-token ".repeat(28_000), ...["-pass", "--token", "--api-key", "--token=", "--pass:"].map((u) => `${u.repeat(180_000 / u.length)} x`), "api ".repeat(50_000), "api%20".repeat(33_000), "secret access ".repeat(14_000), "authorization  ".repeat(13_000), "password]]]".repeat(18_000), "$".repeat(200_000), "$$$$$$- ".repeat(25_000), "--pass ".repeat(28_000), "token |".repeat(28_000), "password:\n|\n".repeat(16_000), "password%20".repeat(18_000), `sk-${"a-".repeat(99_000)}`, "ask-".repeat(50_000), "sk-a".repeat(50_000), "token: --token \\\\\n".repeat(12_000), "secret  ".repeat(25_000), "ab1".repeat(70_000), "sk-".repeat(70_000), "Basic ".repeat(35_000), "x://".repeat(50_000), "password=".repeat(25_000), "eyJ".repeat(66_666), `${"eyJ".repeat(66_666)}.`, "password= ".repeat(20_000), "<password>a".repeat(18_000), "token('a ".repeat(22_000), "<token".repeat(33_000), "<token> ".repeat(25_000), "token(".repeat(33_000), "token(a".repeat(28_000), "\"token\",".repeat(22_000), "token\"a".repeat(28_000), "token>>>>".repeat(22_000), `${"token>".repeat(100)}${"a".repeat(199_000)}`, "a:".repeat(100_000), "a://b:".repeat(30_000), "\\_".repeat(100_000), "&amp;".repeat(40_000), "-----BEGIN ".repeat(18_000), "token:\n".repeat(25_000), "password ".repeat(22_000), `password${"x".repeat(199_000)}`, `secret${" a".repeat(99_000)}`, "secret access ".repeat(14_000), "--a-b-c-d-e-f-g-h ".repeat(11_000), `--${"x".repeat(199_990)}token  v`]) {
     const t0 = performance.now();
     redactRequirements(run);
     assert.ok(performance.now() - t0 < 2000, `${run.slice(0, 6)}… took too long`);
