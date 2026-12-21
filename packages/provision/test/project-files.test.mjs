@@ -362,6 +362,13 @@ test("AT-c16 (F1, design note \"Redact, don't refuse\"): every secret-like value
     [`- Run deploy --token=${value}\n- Preserve existing records\n`, `- Run deploy --token=${M}\n- Preserve existing records\n`, [1]],
     [`- Run deploy --api.key:${value}\n### FR-2 — Records\n`, `- Run deploy --api.key:${M}\n### FR-2 — Records\n`, [1]],
     ["- Support --token\n- Preserve existing records\n", "- Support --token\n- Preserve existing records\n", []],
+    [`- x --db.pass.prod=${value}\n- next\n`, `- x --db.pass.prod=${M}\n- next\n`, [1]],
+    [`- x --pass-env:prod ${value}\n- next\n`, `- x --pass-env:${M}\n- next\n`, [1]],
+    [`- x --passkey=${value} y\n- next\n`, `- x --passkey=${M}\n- next\n`, [1]],
+    [`- x --token= ${value}\n- next\n`, `- x --token= ${M}\n- next\n`, [1]],
+    ["- Show the password as password: ****\n- Lock after 5 tries\n", `- Show the password ${M}\n- Lock after 5 tries\n`, [1]],
+    ["- Token: ✓\n### FR-2 — Records\n", `- Token: ${M}\n### FR-2 — Records\n`, [1]],
+    [`- The admin password:\n- ${value}\n- next\n`, `- The admin password:\n${M}\n- next\n`, [2]],
     [`- x --vault:token ${value}\n- next\n`, `- x --vault:token ${M}\n- next\n`, [1]],
   ]) assert.deepEqual(redactRequirements(text), { text: copy, lines }, text);
   // Ordinary requirements with the common words keep every byte: only a value, or what looks like one, is lost.
@@ -448,7 +455,7 @@ test("AT-c16 (Codex PR518-r2): the repo copy of a text the store accepts is neve
 });
 
 test("F1: the redaction takes bounded time on a long text (Codex PR516-r3)", () => {
-  for (const run of ["a".repeat(200_000), "a1".repeat(100_000), "token is ".repeat(22_000), "token is" + " ".repeat(190_000), "--token".repeat(28_000), "--token.".repeat(25_000), "-".repeat(200_000), `${"-a.".repeat(66_000)} x`, "-token ".repeat(28_000), "api ".repeat(50_000), "api%20".repeat(33_000), "secret access ".repeat(14_000), "authorization  ".repeat(13_000), "password]]]".repeat(18_000), "$".repeat(200_000), "$$$$$$- ".repeat(25_000), "--pass ".repeat(28_000), "token |".repeat(28_000), "password:\n|\n".repeat(16_000), "password%20".repeat(18_000), `sk-${"a-".repeat(99_000)}`, "ask-".repeat(50_000), "sk-a".repeat(50_000), "token: --token \\\\\n".repeat(12_000), "secret  ".repeat(25_000), "ab1".repeat(70_000), "sk-".repeat(70_000), "Basic ".repeat(35_000), "x://".repeat(50_000), "password=".repeat(25_000), "eyJ".repeat(66_666), `${"eyJ".repeat(66_666)}.`, "password= ".repeat(20_000), "a:".repeat(100_000), "a://b:".repeat(30_000), "\\_".repeat(100_000), "&amp;".repeat(40_000), "-----BEGIN ".repeat(18_000), "token:\n".repeat(25_000), "password ".repeat(22_000), `password${"x".repeat(199_000)}`, `secret${" a".repeat(99_000)}`, "secret access ".repeat(14_000), "--a-b-c-d-e-f-g-h ".repeat(11_000), `--${"x".repeat(199_990)}token  v`]) {
+  for (const run of ["a".repeat(200_000), "a1".repeat(100_000), "token is ".repeat(22_000), "token is" + " ".repeat(190_000), "--token".repeat(28_000), "--token.".repeat(25_000), "-".repeat(200_000), `${"-a.".repeat(66_000)} x`, "-token ".repeat(28_000), ...["-pass", "--token", "--api-key", "--token=", "--pass:"].map((u) => `${u.repeat(180_000 / u.length)} x`), "api ".repeat(50_000), "api%20".repeat(33_000), "secret access ".repeat(14_000), "authorization  ".repeat(13_000), "password]]]".repeat(18_000), "$".repeat(200_000), "$$$$$$- ".repeat(25_000), "--pass ".repeat(28_000), "token |".repeat(28_000), "password:\n|\n".repeat(16_000), "password%20".repeat(18_000), `sk-${"a-".repeat(99_000)}`, "ask-".repeat(50_000), "sk-a".repeat(50_000), "token: --token \\\\\n".repeat(12_000), "secret  ".repeat(25_000), "ab1".repeat(70_000), "sk-".repeat(70_000), "Basic ".repeat(35_000), "x://".repeat(50_000), "password=".repeat(25_000), "eyJ".repeat(66_666), `${"eyJ".repeat(66_666)}.`, "password= ".repeat(20_000), "a:".repeat(100_000), "a://b:".repeat(30_000), "\\_".repeat(100_000), "&amp;".repeat(40_000), "-----BEGIN ".repeat(18_000), "token:\n".repeat(25_000), "password ".repeat(22_000), `password${"x".repeat(199_000)}`, `secret${" a".repeat(99_000)}`, "secret access ".repeat(14_000), "--a-b-c-d-e-f-g-h ".repeat(11_000), `--${"x".repeat(199_990)}token  v`]) {
     const t0 = performance.now();
     redactRequirements(run);
     assert.ok(performance.now() - t0 < 2000, `${run.slice(0, 6)}… took too long`);

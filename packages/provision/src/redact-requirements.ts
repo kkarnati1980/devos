@@ -114,8 +114,24 @@ const VALUE_STARTS: readonly RegExp[] = [
  */
 const FLAG = /--|^[^\p{L}\p{N}‐-―−-]{0,6}[-‐-―−]/u;
 const FLAG_NAME = new RegExp(`${KEYWORD}|${PASS}`, "iu");
-/** A flag that holds its own value (`--token=abc`): the separator rules find it, and the next word is not its value (Codex PR518-r4). */
-const FLAG_VALUE = new RegExp(`(?:${KEYWORD}|${PASS})[^:=：]*(?:[:=：]|%3D|%3A)[^\\s]`, "iu");
+const FLAG_SEPARATOR = /[:=：]|%3D|%3A/i;
+/**
+ * Where the value of the flag in token `read` starts: right after the first separator behind its keyword when it holds the
+ * value itself (`--token=abc`, `--pass-env:prod`; Codex PR518-r4: the next word is then not its value), `"next"` when the
+ * next word is the value, or null when the token is no such flag. Three plain searches, so it is linear.
+ */
+function flagValue(read: string): number | "next" | null {
+  const dash = FLAG.exec(read);
+  if (dash === null) return null;
+  const name = FLAG_NAME.exec(read.slice(dash.index));
+  if (name === null) return null;
+  const from = dash.index + name.index + name[0].length;
+  const sep = FLAG_SEPARATOR.exec(read.slice(from));
+  const at = sep === null ? read.length : from + sep.index + sep[0].length;
+  return at < read.length ? at : "next";
+}
+/** What opens a Markdown list item or heading: a text of its own, so a line above that showed no value (`Password: ****`) does not take it. */
+const ITEM = /^(?:[-*+]|[0-9]{1,9}[.)]|#{1,6})$/;
 /** A letter or digit of any script. */
 const WORD = /[\p{L}\p{N}]/u;
 /**
@@ -190,9 +206,11 @@ export function redactRequirements(text: string): { text: string; lines: number[
   // after it goes too.
   const valueStarts = [...VALUE_STARTS.flatMap((re) => [...readText.matchAll(re)])].map((m) => m.index + m[0].length)
     .concat(reads.flatMap(({ read }, k) => {
-      const dash = k % 2 === 1 || k + 2 >= reads.length || (parts[k + 2] as string).length === 0 || (parts[k + 1] as string).includes("\n") ? null : FLAG.exec(read);
-      const name = dash === null ? "" : read.slice(dash.index);
-      return FLAG_NAME.test(name) && !FLAG_VALUE.test(name) ? [starts[k + 2] as number] : [];
+      if (k % 2 === 1) return [];
+      const v = flagValue(read);
+      if (typeof v === "number") return [(starts[k] as number) + v];
+      const onLine = k + 2 < reads.length && (parts[k + 2] as string).length > 0 && !(parts[k + 1] as string).includes("\n");
+      return v === "next" && onLine ? [starts[k + 2] as number] : [];
     })).sort((a, b) => a - b);
   let doneTo = -1;
   let next = 0; // the first value start not yet passed
@@ -220,7 +238,7 @@ export function redactRequirements(text: string): { text: string; lines: number[
     for (; j < pemFrom; j++) {
       if (j % 2 === 1) {
         if (!(parts[j] as string).includes("\n")) { drop.add(j); continue; }
-        if (seen === "value" || j + 1 >= pemFrom || (parts[j + 1] as string).length === 0) break;
+        if (seen === "value" || j + 1 >= pemFrom || (parts[j + 1] as string).length === 0 || ITEM.test(parts[j + 1] as string)) break;
         cutAt(j + 1, 0);
         seen = "none";
         opens = true;
