@@ -31,6 +31,8 @@ import { ANTHROPIC_KEY_NAME } from "./analyst-adapter.js";
 import { buildProvisionSweep, PrismaProvisioningRows, type ProvisionModule, type ProvisionWiring } from "./provision-runtime.js";
 import type { ProvisionSweepJob } from "./provision-sweep.js";
 import type { SelectionJob } from "./selection-job.js";
+import { PrismaSelectionOverrides, type SelectionServices } from "./selection-routes.js";
+import { moduleNames } from "./selection-notice.js";
 import { REVIEW_SOCKET, buildSelectionJob, type SelectionProvisionModule, type SelectionWiring } from "./selection-runtime.js";
 import { PrismaProvisionReader, type ProvisionServices } from "./provision-routes.js";
 import type { TeardownServices } from "./teardown-routes.js";
@@ -102,6 +104,8 @@ export interface Runtime {
   provisionSweep: ProvisionSweepJob | null;
   /** S5-c2-c3-c: makes each project's first selection; null when off (logged `selection-off`). main.ts starts it. */
   selection: SelectionJob | null;
+  /** S5-c3-a: KK's override route; no store while the job is off. */
+  selectionRoute: SelectionServices;
   /** DEVOS-225 (M2.4-d2): the status and retry routes; null parts → 503 `provision-not-configured`. */
   provision: ProvisionServices;
   /** DEVOS-244 (M2.5-b1): archive/restore routes; null parts → 503 `teardown-not-configured`. */
@@ -171,7 +175,7 @@ export async function buildRuntime(
   const noDead: DeadLetterServices = { queue: null, audit: null };
   const noApprovals: ApprovalRouteServices = { approvals: null, grantsFor: null, revokeGrant: null };
   const noRequirements: RequirementsServices = { pipeline: null, store: null, cards: null };
-  const off = { setup: noSetup, notify: noNotify, deadLetters: noDead, approvals: noApprovals, requirements: noRequirements, requirementsSync: null, analystSweep: null, cardBatch: null, cardBatchQueue: null, isolation: null, runnerWatchdog: null, provisionSweep: null, selection: null, provision: { reader: null, sweep: null }, teardown: { reader: null, actions: null } as TeardownServices, teardownSweep: null, linearSync: null, linearLinks: null, projectList: null, reviewVerdicts: null };
+  const off = { setup: noSetup, notify: noNotify, deadLetters: noDead, approvals: noApprovals, requirements: noRequirements, requirementsSync: null, analystSweep: null, cardBatch: null, cardBatchQueue: null, isolation: null, runnerWatchdog: null, provisionSweep: null, selection: null, selectionRoute: { store: null, modules: new Map() } as SelectionServices, provision: { reader: null, sweep: null }, teardown: { reader: null, actions: null } as TeardownServices, teardownSweep: null, linearSync: null, linearLinks: null, projectList: null, reviewVerdicts: null };
   if (!databaseUrl) return { grants: null, readiness: notReady("database-not-configured"), ...off };
   if (!hmac) return { grants: null, readiness: notReady("policy-not-configured"), ...off };
   const db = await opts.loadDb(databaseUrl);
@@ -292,6 +296,10 @@ export async function buildRuntime(
     : buildSelectionJob({ ...selecting, mod: loaded.mod as unknown as SelectionProvisionModule, db, databaseUrl, timeoutMs: t, vault, policy: engine as unknown as ProvisionWiring["policy"], standards: loaded.standards, notify: (n) => notifier.notify(n), log, env });
   if ("off" in sj) log({ level: selecting === undefined ? "info" : "warn", msg: "selection-off", code: sj.off });
   const selection = "off" in sj ? null : sj;
+  const selectionRoute: SelectionServices = {
+    store: selection ? new PrismaSelectionOverrides(db, t) : null,
+    modules: new Map([...moduleNames(loaded?.standards?.["docs/standards/index.md"] ?? "")].filter(([id]) => id.startsWith("SM-"))),
+  };
   // DEVOS-163/247 (M2.6-b2b): @devos/linear-sync, used by the sync job and by every teardown (AT7).
   const lsMod = opts.loadLinearSync ? await opts.loadLinearSync().catch(() => null) : null;
   // DEVOS-97 follow-up: one LinearClient for the sync, the teardown parts and the links, so a rate-limit pause is shared.
@@ -326,7 +334,7 @@ export async function buildRuntime(
   const ll = buildLinearLinks({ mod: lsMod as Partial<LinearLinksModule> | null, db, vault, env, client: linearClient });
   if ("off" in ll && ll.off !== "linear-sync-disabled") log({ level: "warn", msg: "linear-links-off", code: ll.off });
   const linearLinks = "off" in ll ? null : ll;
-  return { grants, readiness: dbReadiness(db, opts.outboundTimeoutMs), setup, notify: { notifier }, deadLetters, approvals, requirements, requirementsSync, analystSweep, cardBatch, cardBatchQueue, isolation, runnerWatchdog, provisionSweep, selection,
+  return { grants, readiness: dbReadiness(db, opts.outboundTimeoutMs), setup, notify: { notifier }, deadLetters, approvals, requirements, requirementsSync, analystSweep, cardBatch, cardBatchQueue, isolation, runnerWatchdog, provisionSweep, selection, selectionRoute,
     provision: { reader: provisionSweep ? new PrismaProvisionReader(db, t) : null, sweep: provisionSweep }, teardown: teardownRoutes, teardownSweep, linearSync, linearLinks,
     projectList: new PrismaProjectListStore(db as unknown as PrismaListTxLike, t),
     reviewVerdicts: new PrismaReviewVerdictStore(db as unknown as PrismaVerdictTxLike, t) };

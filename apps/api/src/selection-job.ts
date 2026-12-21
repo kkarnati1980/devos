@@ -5,7 +5,8 @@ import { ProvisionSkip } from "./provision-sweep.js";
 import { noSelectionNotice, selectedNotice, waitingNotice } from "./selection-notice.js";
 import type { SelectionOutcome } from "./selector-port.js";
 
-export interface SelectionProject { id: string; slug: string; name: string }
+/** `again`: it has a selection already, and KK asked for a new one (rule 26). */
+export interface SelectionProject { id: string; slug: string; name: string; again?: boolean }
 /** How a run ended, and the lines of the requirements that were redacted (rule 23), for KK's notice. */
 export type SelectionRunEnd = SelectionOutcome & { redacted?: readonly number[] };
 

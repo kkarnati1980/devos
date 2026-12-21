@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { SELECTABLE, OPT_IN } from "@devos/selector";
 import { parseNotice } from "../dist/notify.js";
-import { moduleNames, noSelectionNotice, selectedNotice } from "../dist/selection-notice.js";
+import { moduleNames, noSelectionNotice, waitingNotice, selectedNotice } from "../dist/selection-notice.js";
 
 const names = moduleNames(readFileSync(new URL("../../../docs/standards/index.md", import.meta.url), "utf8"));
 const P = { id: "11111111-2222-4333-8444-555555555555", name: "Shop" };
@@ -68,4 +68,12 @@ test("AT-c18: a notice says which lines of the requirements were left out of the
   assert.ok(n.body.includes("(lines 100001, 100002, ") && n.body.includes("100010 and 2 more)"), n.body);
   assert.ok(valid(noSelectionNotice(P, "budget", [7])).body.includes("(line 7)"));
   assert.ok(!/password/.test(valid(selectedNotice(P, split(3), names)).body));
+});
+
+test("AT-c22: when KK asked for a new choice, the notice says that the earlier one stays in force", () => {
+  const again = { ...P, again: true };
+  for (const n of [noSelectionNotice(again, "budget"), noSelectionNotice(again, "refused"), waitingNotice(again)]) {
+    assert.match(valid(n).body, /stays in force/);
+    assert.doesNotMatch(n.body, /not start/);
+  }
 });

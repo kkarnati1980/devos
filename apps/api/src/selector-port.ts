@@ -18,17 +18,29 @@ export type SelectionOutcome =
   | { status: "selected"; selection: { selected: SelectedRow[]; unselected: UnselectedRow[] }; file: string }
   | { status: "no_selection"; reason: "budget" | "refused" };
 
-/** The driver's input for a project's first selection. */
-export interface FirstSelection {
+/** KK's word on one module. */
+export type KkInstruction = { module: string; do: "add"; level: "lite" | "full"; reason: string } | { module: string; do: "drop"; reason: string };
+/** The driver's input. `previous` is what `parseSelection` gave; nothing here looks into it. */
+export interface SelectionInput {
   requirements: string; index: string; catalogue: string; head: string; requirementIds: readonly string[];
-  previous: null; mode: "intake"; kk: readonly never[]; cap: number; costs: CallCosts;
+  previous: any; mode: "intake" | "override"; kk: readonly KkInstruction[]; cap: number; costs: CallCosts;
 }
 /** The parts of the package the job's wiring loads at run time. */
-export interface SelectorModule { DEFAULT_CAP: number; select(input: FirstSelection, ask: AskModel, review: ReviewReader): Promise<SelectionOutcome> }
+export interface SelectorModule { DEFAULT_CAP: number; parseSelection(text: string): unknown; select(input: SelectionInput, ask: AskModel, review: ReviewReader): Promise<SelectionOutcome> }
 /** M3.4's readers, which the driver takes from its caller (rule 20). */
 export interface ReviewReader {
   readJsonText(text: string, bounds: { length: number; depth: number; containers: number; separators: number }): unknown;
   parseChallenge(raw: unknown, head: string, requirements: readonly string[]): { items: readonly { module: string; verdict: "agree" | "add" | "drop" | "raise_level" | "lower_level"; reason: string; requirement_ids: string[] }[] };
   maxRequirements: number;
   isRefusal(e: unknown): boolean;
+}
+
+/** S5-a's detector: one pull request's head and added lines, and what was found in them. */
+export interface PrChange { sha: string; files: readonly { path: string; added: readonly string[] }[] }
+export interface SignalHit { module: string; signal: string; file: string; sha: string; dropped: boolean }
+/** The parts of the package the PR hook uses. `selection` and `signals` are the package's own values, handed back as they are. */
+export interface DetectorModule {
+  detect(signals: any, selection: any, change: PrChange): SignalHit[];
+  autoAdd(selection: any, hits: readonly SignalHit[]): { selection: any; added: string[] };
+  renderSelection(selection: any): string;
 }

@@ -25,6 +25,7 @@ import { NotificationsController, type NotifyServices } from "./notify-routes.js
 import { NOTIFY } from "./notify.js";
 import { DEAD_LETTERS, DeadLettersController, type DeadLetterServices } from "./dead-letters.js";
 import { REQUIREMENTS, RequirementsController, type RequirementsServices } from "./requirements.js";
+import { SELECTION, SelectionController, type SelectionServices } from "./selection-routes.js";
 import { PROVISION, ProvisionController, type ProvisionServices } from "./provision-routes.js";
 import { TEARDOWN, TeardownController, type TeardownServices } from "./teardown-routes.js";
 import { LINEAR_LINKS, LinearLinksController, type LinearLinksService } from "./linear-links.js";
@@ -54,6 +55,8 @@ export interface AppDeps {
   approvals?: ApprovalRouteServices;
   /** DEVOS-225 (M2.4-d2): provisioning status and retry (null parts → 503 `provision-not-configured`). */
   provision?: ProvisionServices;
+  /** S5-c3-a: KK's override of the build-rule selection (no store → 503 `selection-not-configured`). */
+  selection?: SelectionServices;
   /** DEVOS-244 (M2.5-b1): archive, restore and the teardown state (null parts → 503 `teardown-not-configured`). */
   teardown?: TeardownServices;
   /** DEVOS-248 (M2.6-b2b3): the "Open in Linear" links (null → `enabled: false`, no Linear call). */
@@ -71,7 +74,7 @@ class ApiModule {
   static register(deps: Required<Omit<AppDeps, "now" | "log" | "tls">> & { sessions: SessionService }): DynamicModule {
     return {
       module: ApiModule,
-      controllers: [HealthController, AuthController, GrantsController, SetupController, SettingsController, ProjectSettingsController, VaultController, NotificationsController, DeadLettersController, RequirementsController, ApprovalsController, ProvisionController, TeardownController, LinearLinksController, ProjectListController, ReviewVerdictController],
+      controllers: [HealthController, AuthController, GrantsController, SetupController, SettingsController, ProjectSettingsController, VaultController, NotificationsController, DeadLettersController, RequirementsController, ApprovalsController, ProvisionController, SelectionController, TeardownController, LinearLinksController, ProjectListController, ReviewVerdictController],
       providers: [
         { provide: CONFIG, useValue: deps.config },
         { provide: IDENTITY, useValue: deps.identity },
@@ -85,6 +88,7 @@ class ApiModule {
         { provide: REQUIREMENTS, useValue: deps.requirements },
         { provide: APPROVALS, useValue: deps.approvals },
         { provide: PROVISION, useValue: deps.provision },
+        { provide: SELECTION, useValue: deps.selection },
         { provide: TEARDOWN, useValue: deps.teardown },
         { provide: LINEAR_LINKS, useValue: deps.linearLinks },
         { provide: PROJECT_LIST, useValue: deps.projectList },
@@ -111,6 +115,7 @@ export async function createApp(deps: AppDeps): Promise<NestExpressApplication> 
       requirements: deps.requirements ?? { pipeline: null, store: null, cards: null },
       approvals: deps.approvals ?? { approvals: null, grantsFor: null, revokeGrant: null },
       provision: deps.provision ?? { reader: null, sweep: null },
+      selection: deps.selection ?? { store: null, modules: new Map() },
       teardown: deps.teardown ?? { reader: null, actions: null },
       linearLinks: deps.linearLinks ?? null,
       projectList: deps.projectList ?? null,

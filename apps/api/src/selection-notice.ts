@@ -1,7 +1,7 @@
 // S5-c2-c3-a (docs/modules/S5.md, rules 19 and 24): what KK is told when a selection run ends. Plain words, a reason for
 // every module chosen, nothing to approve. Pure: the sender is M1.6's notifier, whose limits every notice here keeps.
 import { BODY_MAX, REASONS_MAX, REASON_MAX, TITLE_MAX, looksSecret, type NoticeInput } from "./notify.js";
-import type { SelectedRow, UnselectedRow } from "./selector-port.js";
+import type { SelectedRow, SignalHit, UnselectedRow } from "./selector-port.js";
 
 export const SELECTION_FILE = "docs/standards/selection.md";
 const ELSEWHERE = `the reason is in ${SELECTION_FILE}`;
@@ -24,7 +24,8 @@ function line(text: string, max: number): string {
   return `${out}…`;
 }
 
-export interface NoticeProject { id: string; name: string }
+/** `again`: the project has a selection already, which stays in force until a new one is made. */
+export interface NoticeProject { id: string; name: string; again?: boolean }
 /** A finished selection. `selected` and `unselected` are its rows, as the file has them. */
 export interface SelectionEnd { selected: readonly SelectedRow[]; unselected: readonly UnselectedRow[] }
 
@@ -75,13 +76,37 @@ export function noSelectionNotice(p: NoticeProject, reason: "budget" | "refused"
   const why = reason === "budget"
     ? "The amount set aside for choosing the rules was used up before a choice was made."
     : "The AI model did not give a usable answer in three tries.";
+  if (p.again) return notice(p, `Build rules unchanged for ${projectName(p)}`, `DevOS could not make the new choice of build rules you asked for, so the earlier choice for ${projectName(p)} stays in force. Nothing was lost.`, [why]);
   return notice(p, `Build rules not chosen for ${projectName(p)}`,
     [`DevOS could not choose the build rules for ${projectName(p)}, so it will not start building it. Nothing was published and nothing was lost.`, ...redactedText(redacted)].join("\n"), [why]);
 }
 
 /** Rule 24: told once when the calls keep failing, so that a project that waits is not silent. */
 export function waitingNotice(p: NoticeProject): NoticeInput {
+  if (p.again) return notice(p, `Choosing build rules is delayed for ${projectName(p)}`, `DevOS cannot make the new choice of build rules for ${projectName(p)} yet, so the earlier choice stays in force. It keeps trying by itself. There is nothing to approve.`, ["The last five tries failed before a choice was finished."]);
   return notice(p, `Choosing build rules is delayed for ${projectName(p)}`,
     `DevOS cannot choose the build rules for ${projectName(p)} yet, so building it has not started. It keeps trying by itself. There is nothing to approve.`,
     ["The last five tries failed before a choice was finished."]);
+}
+
+/** One line for each group found in a pull request, as many as M1.6 takes; the rest are counted. */
+function found(hits: readonly SignalHit[], names: ReadonlyMap<string, string>, elsewhere: string, more: string): string[] {
+  const told = hits.length > REASONS_MAX ? hits.slice(0, REASONS_MAX - 1) : hits;
+  const lines = told.map((h) => {
+    const t = line(`${names.get(h.module) ?? h.module}: found in ${h.file} (${h.signal})`, REASON_MAX);
+    return looksSecret(t) ? line(`${names.get(h.module) ?? h.module}: ${elsewhere}`, REASON_MAX) : t;
+  });
+  return told.length < hits.length ? [...lines, `${hits.length - told.length} more${more}`] : lines;
+}
+
+/** AT5: a pull request brought in something the spec did not foresee, so its rules are added. */
+export function autoAddedNotice(p: NoticeProject, hits: readonly SignalHit[], names: ReadonlyMap<string, string>): NoticeInput {
+  return notice(p, `Build rules added for ${projectName(p)}`,
+    `The code of ${projectName(p)} now does something the requirements did not mention, so DevOS added the basic build rules for it. This is for your information. There is nothing to approve.`, found(hits, names, ELSEWHERE, `: see ${SELECTION_FILE}`));
+}
+
+/** Rule 10: KK dropped the group, so it stays out, and he is told that the code now shows it. */
+export function droppedSignalNotice(p: NoticeProject, hits: readonly SignalHit[], names: ReadonlyMap<string, string>): NoticeInput {
+  return notice(p, `Build rules you left out for ${projectName(p)}`,
+    `You left out build rules that the code of ${projectName(p)} now seems to need. Your choice stands, and nothing was changed. To add them, open the project's page, go to Build rules and choose Add.`, found(hits, names, "found in the app's code", ""));
 }
