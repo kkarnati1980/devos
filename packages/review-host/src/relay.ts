@@ -63,6 +63,7 @@ export async function openRelay(o: RelayOptions): Promise<Relay> {
   const want = Buffer.from(`Bearer ${token}`);
   let paid = 0;
   let calls = 0;
+  let closed = false;
   /** Asked until a call is paid for: the run has then started. */
   const mayPay = (): boolean => paid > 0 || o.mayStart();
   const server = createServer({ requestTimeout: 60_000 }, (req, res) => {
@@ -114,7 +115,7 @@ export async function openRelay(o: RelayOptions): Promise<Relay> {
     });
     // Counted when it is written: a provider that cannot be reached was sent nothing.
     writeOnceOpen(up, body, () => {
-      if (o.signal.aborted || !mayPay()) { refuse(403); return false; }
+      if (closed || o.signal.aborted || !mayPay()) { refuse(403); return false; }
       paid += 1;
       return true;
     });
@@ -125,6 +126,7 @@ export async function openRelay(o: RelayOptions): Promise<Relay> {
     baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
     token,
     started: () => paid > 0,
-    close: () => new Promise((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }),
+    // `closed` at once: a connection that stands only now must not be written to after `started` was read.
+    close: () => new Promise((resolve) => { closed = true; server.close(() => resolve()); server.closeAllConnections(); }),
   };
 }
