@@ -498,20 +498,20 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
   return 1
 }
 
-verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from the stored verdict
-  local sha="$1" label="$2" contract="$3" v from
-  v="$(jq -r .verdict "$VDIR/$sha.json")"
-  from="$(jq -r '.carriedFrom // ""' "$VDIR/$sha.json")"
+verdict_msg() {  # sha label contract [file] -> writes <sha>.msg and <sha>.state from the stored verdict (or <file>)
+  local sha="$1" label="$2" contract="$3" v from file="${4:-$VDIR/$1.json}"
+  v="$(jq -r .verdict "$file")"
+  from="$(jq -r '.carriedFrom // ""' "$file")"
   {
     printf '### Codex review %s — **%s**\n\n' "$label" "$v"
-    printf -- '- **Commit:** `%s`\n- **Contract:** `%s`\n- **Summary:** %s\n\n' "$sha" "$contract" "$(jq -r .summary "$VDIR/$sha.json")"
-    if [[ "$(jq '.findings | length' "$VDIR/$sha.json")" -gt 0 ]]; then
+    printf -- '- **Commit:** `%s`\n- **Contract:** `%s`\n- **Summary:** %s\n\n' "$sha" "$contract" "$(jq -r .summary "$file")"
+    if [[ "$(jq '.findings | length' "$file")" -gt 0 ]]; then
       printf '| Severity | File:line | Evidence | Consequence |\n|---|---|---|---|\n'
-      jq -r '.findings[] | "| \(.severity) | `\(.file):\(.line)` | \(.evidence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) | \(.consequence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) |"' "$VDIR/$sha.json"
+      jq -r '.findings[] | "| \(.severity) | `\(.file):\(.line)` | \(.evidence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) | \(.consequence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) |"' "$file"
       printf '\n'
     fi
     if [[ -n "$from" ]]; then
-      printf 'No new Codex review ran (decision 0042): this head only merges main (`%s`) into `%s`, which passed. Summary and findings are copied from that review.\n\n' "$(jq -r .mergeParent "$VDIR/$sha.json")" "$from"
+      printf 'No new Codex review ran (decision 0042): this head only merges main (`%s`) into `%s`, which passed. Summary and findings are copied from that review.\n\n' "$(jq -r .mergeParent "$file")" "$from"
     fi
     printf 'Merge gate (D1): green CI **and** a PASS on this exact SHA. Verdict stored on the server as `verdicts/%s.json`.\n' "$sha"
   } | redact > "$STATE/$sha.msg"
@@ -552,7 +552,7 @@ changed_files() {  # head outfile -> the files <head> changes since its merge ba
   LC_ALL=C sort -z "$TMP/carry.diff" > "$2"
 }
 carry_one() {  # pr sha contract -> 0 carried (recorded and published); 1 review normally
-  local pr="$1" sha="$2" contract="$3" line h1 m tree want f round=1 label any=0 left had
+  local pr="$1" sha="$2" contract="$3" line h1 m tree want f round=1 label any=0 left
   for f in "$STATE"/*.pr; do   # no PASS of this PR stored -> nothing to carry, and nothing is fetched
     (( $(carry_left) > 0 )) || return 1
     [[ -f "$f" && "$(cat "$f")" == "$pr" ]] || continue
@@ -581,23 +581,20 @@ carry_one() {  # pr sha contract -> 0 carried (recorded and published); 1 review
     if [[ -f "$f" && "$(cat "$f")" == "$pr" ]]; then round=$((round + 1)); fi
   done
   label="PR${pr}-r${round}"
-  jq --arg s "$sha" --arg h "$h1" --arg m "$m" --arg at "$(date -u +%FT%TZ)" '. + {sha: $s, carriedFrom: $h, mergeParent: $m, carriedAt: $at}' \
-    "$TMP/carry.h1.json" > "$TMP/carry.json" || return 1
+  jq --arg s "$sha" --arg h "$h1" --arg m "$m" --arg l "$label" --arg at "$(date -u +%FT%TZ)" \
+    '. + {sha: $s, carriedFrom: $h, mergeParent: $m, carriedLabel: $l, carriedAt: $at}' "$TMP/carry.h1.json" > "$TMP/carry.json" || return 1
   cp "$TMP/carry.json" "$VDIR/$sha.json.tmp" || { rm -f "$VDIR/$sha.json.tmp"; return 1; }
-  # Label and PR first: if the tick dies after the verdict is stored, the next one publishes it under this label.
-  had=0; [[ -e "$STATE/$sha.pr" ]] && had=1
-  echo "$label" > "$STATE/$sha.label" && echo "$pr" > "$STATE/$sha.pr" || { rm -f "$VDIR/$sha.json.tmp"; return 1; }
   # The last step before the verdict is stored: a budget spent at any earlier one means a normal review.
-  if (( $(carry_left) <= 0 )); then
-    rm -f "$VDIR/$sha.json.tmp"; (( had )) || rm -f "$STATE/$sha.label" "$STATE/$sha.pr"
-    log "PR #$pr ${sha:0:7}: carry: budget spent; normal review"; return 1
-  fi
+  (( $(carry_left) > 0 )) || { rm -f "$VDIR/$sha.json.tmp"; log "PR #$pr ${sha:0:7}: carry: budget spent; normal review"; return 1; }
   # ln never replaces: a verdict a manual review stored while we were checking wins.
   ln "$VDIR/$sha.json.tmp" "$VDIR/$sha.json" 2>/dev/null || { rm -f "$VDIR/$sha.json.tmp"; return 1; }
   rm -f "$VDIR/$sha.json.tmp"
+  # Only now, so an abandoned carry leaves no label behind for a later verdict. If the tick dies here, the next one
+  # takes the label from the record (carriedLabel).
+  echo "$label" > "$STATE/$sha.label"; echo "$pr" > "$STATE/$sha.pr"
   tried[$sha]=1
   log "PR #$pr ${sha:0:7}: PASS carried from ${h1:0:7} (clean merge of main) as $label"
-  verdict_msg "$sha" "$label" "$contract"
+  verdict_msg "$sha" "$label" "$contract" "$TMP/carry.json"   # what was checked, not the file again
   if publish "$pr" "$sha"; then rerun_cigate "$sha"; fi
   return 0
 }
@@ -649,9 +646,11 @@ for i in $(seq 0 $((count - 1))); do
   if [[ -s "$VDIR/$sha.json" ]]; then
     tried[$sha]=1
     if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD publish the stored verdict"; continue; fi
-    label="$(cat "$STATE/$sha.label" 2>/dev/null || echo "PR${pr}-manual")"
+    cp "$VDIR/$sha.json" "$TMP/stored.json" || continue   # one read: the label and the text come from it
+    label="$(jq -r '.carriedLabel // ""' "$TMP/stored.json" 2>/dev/null || true)"
+    [[ -n "$label" ]] || label="$(cat "$STATE/$sha.label" 2>/dev/null || echo "PR${pr}-manual")"
     echo "$pr" > "$STATE/$sha.pr"   # recorded before publishing, so the drain can finish it later
-    verdict_msg "$sha" "$label" "${contract:-unknown}"
+    verdict_msg "$sha" "$label" "${contract:-unknown}" "$TMP/stored.json"
     publish "$pr" "$sha" && log "PR #$pr ${sha:0:7}: stored verdict published"
     continue
   fi

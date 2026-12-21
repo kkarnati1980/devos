@@ -264,6 +264,32 @@ test("a budget spent while the carried verdict is written means a normal review"
   await assertReviewed(h1, h2, { extra });
 });
 
+// An `ln` that runs <before> or <after> around the real one, only when it stores <head>'s verdict.
+function aroundStore(head, { before = ":", after = ":" }) {
+  const file = path.join(dir, "verdicts", `${head}.json`);
+  return wrap("ln", `if [[ "\${!#}" == "${file}" ]]; then ${before}; /usr/bin/ln "$@"; rc=$?; ${after}; exit $rc; fi`);
+}
+const manual = (head, verdict) => `printf '{"sha":"${head}","verdict":"${verdict}","summary":"manual","findings":[]}' > "${path.join(dir, "verdicts", `${head}.json`)}"`;
+
+test("a carry that loses to a manual run's verdict leaves no label or round behind", async () => {
+  const h1 = await passed();
+  advanceMain();
+  const h2 = mergeMain();
+  const r = await tick(h2, { extra: aroundStore(h2, { before: manual(h2, "PASS") }) });
+  assert.deepEqual(reviewed(), [h1, h2], r.out);
+  assert.equal(statusOf(h2).description, "Codex PASS (PR7-r2)");
+});
+
+test("a stored file rewritten after the carry does not change what is published", async () => {
+  const h1 = await passed();
+  advanceMain();
+  const h2 = mergeMain();
+  const r = await tick(h2, { extra: aroundStore(h2, { after: manual(h2, "CHANGES_REQUESTED") }) });
+  assert.deepEqual(reviewed(), [h1], r.out);
+  assert.equal(statusOf(h2).description, `Codex PASS (PR7-r2) carried from ${h1.slice(0, 7)} (clean merge of main)`);
+  assert.ok(M.comments.at(-1).includes("FLOOR-GUARD CHANGE") && !M.comments.at(-1).includes("manual"), M.comments.at(-1));
+});
+
 test("the fetch uses the runner's read-only deploy key", async () => {
   const h1 = await passed();
   advanceMain();
