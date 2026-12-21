@@ -8,12 +8,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as runEngineModule from "@devos/run-engine";
 import { MemoryPolicyStore, PolicyEngine } from "@devos/policy";
-import { NotStarted, createReviewServer, requestChallenge, MAX_REQUIREMENTS, ReviewError, parseChallenge, readJsonText } from "@devos/review";
+import { NotStarted, createReviewServer, requestChallenge } from "@devos/review";
 import { DEFAULT_CAP, OPT_IN, SELECTABLE, parseSelection, select } from "@devos/selector";
 import { ANALYST_MODEL } from "../dist/analyst-runner.js";
-import { HostChallengeAdapter, SELECTION_TAG, buildSelectionEngine, selectionAsk, selectionCosts } from "../dist/selection-calls.js";
-/** M3.4's real readers, as the driver takes them (S5-c1). */
-const reader = { readJsonText, parseChallenge, maxRequirements: MAX_REQUIREMENTS, isRefusal: (e) => e instanceof ReviewError && e.code === "bad_challenge" };
+import { HostChallengeAdapter, SELECTION_TAG, buildSelectionEngine, reviewReader, selectionAsk, selectionCosts } from "../dist/selection-calls.js";
 
 const { MemoryRunStore } = runEngineModule;
 const P1 = "4b7d1c1e-2f6a-4a8e-9d55-0c1f2a3b4c5d";
@@ -67,7 +65,7 @@ async function setup({ claude, codex, ...over }) {
   s.reserved = [];
   const engine = { execute: (i) => { s.reserved.push(i.reserveUsd); return real.execute(i); } };
   const costs = s.costs = selectionCosts(Buffer.byteLength(requirements + index), estimateUsd);
-  s.run = () => select({ requirements, index, catalogue, head: HEAD, requirementIds: ["FR-1", "FR-2", "FR-3"], previous: null, mode: "intake", kk: [], cap: DEFAULT_CAP, costs }, selectionAsk({ rows, engine, projectId: P1, codexModel: "gpt-x", costs }), reader);
+  s.run = () => select({ requirements, index, catalogue, head: HEAD, requirementIds: ["FR-1", "FR-2", "FR-3"], previous: null, mode: "intake", kk: [], cap: DEFAULT_CAP, costs }, selectionAsk({ rows, engine, projectId: P1, codexModel: "gpt-x", costs }), reviewReader);
   return s;
 }
 const CLAUDE_USD = 2_000 * 2 + 1_000 * 10;

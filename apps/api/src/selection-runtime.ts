@@ -9,7 +9,7 @@ import type { NoticeInput } from "./notify.js";
 import { GITHUB_OWNER, notArchived, policyAuthorizer, vaultToken, type ProvisionPolicy, type ProvisionVault } from "./provision-runtime.js";
 import { ProvisionSkip } from "./provision-sweep.js";
 import type { ReviewPrice } from "./review-run.js";
-import { SELECTION_TITLE, buildSelectionEngine, selectionAsk, selectionCosts } from "./selection-calls.js";
+import { SELECTION_TITLE, buildSelectionEngine, reviewReader, selectionAsk, selectionCosts } from "./selection-calls.js";
 import { SelectionJob, type SelectionProject } from "./selection-job.js";
 import { SELECTION_FILE, moduleNames } from "./selection-notice.js";
 import type { SelectorModule } from "./selector-port.js";
@@ -183,6 +183,7 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
         { requirements: s.requirements, index, catalogue, head: s.head, requirementIds: requirementIds(s.requirements), previous: null, mode: "intake", kk: [], cap, costs },
         // A project that was archived or paused meanwhile pays for no further call.
         async (call) => { await live(p.id); return ask(call); },
+        reviewReader,
       );
     },
     commit: (p, file) => store.withProjectLock(p.id, async () => {

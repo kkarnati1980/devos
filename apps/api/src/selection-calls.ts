@@ -2,11 +2,14 @@
 // `standard_selection`: the run engine reserves the budget, writes the telemetry and the cost, and ends the run. Claude is
 // asked as the analyst asks it; Codex through the host review service, so no OpenAI key is ever here (M3.4 decision 8).
 import type { CapabilityEnvelope } from "@devos/policy";
-import { ReviewError, type CallOptions, type ChallengeCallResult, type ChallengeRequest, type ReviewUsage } from "@devos/review";
+import { MAX_REQUIREMENTS, ReviewError, parseChallenge, readJsonText, type CallOptions, type ChallengeCallResult, type ChallengeRequest, type ReviewUsage } from "@devos/review";
 import { ANALYST_ANSWER_MAX_TOKENS, ANTHROPIC_PRICES, buildAnalystEngine, type MessagesQueryOptions, type RunEngineModule } from "./analyst-adapter.js";
 import { ANALYST_MAX_COST_USD, ANALYST_MAX_SECONDS, ANALYST_MODEL, modelRun, type AnalystRunRows, type RunExecutor } from "./analyst-runner.js";
 import { costOf, type ReviewPrice } from "./review-run.js";
-import type { AskModel, CallCosts } from "./selector-port.js";
+import type { AskModel, CallCosts, ReviewReader } from "./selector-port.js";
+
+/** M3.4's readers for the selection's driver (rule 20): the caller gives them, because `@devos/selector` never imports `@devos/review`. */
+export const reviewReader: ReviewReader = Object.freeze({ readJsonText, parseChallenge, maxRequirements: MAX_REQUIREMENTS, isRefusal: (e: unknown) => e instanceof ReviewError && e.code === "bad_challenge" });
 
 export const SELECTION_TAG = "standard_selection";
 /** The first words of every call's task, by which the cost of earlier runs is found (rule 24). */
