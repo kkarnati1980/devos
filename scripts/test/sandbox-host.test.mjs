@@ -638,7 +638,7 @@ test("AT16z: the worker's socket is served from a lasting directory of its own, 
   staleSocket(path.join(worker, ".sandboxd-bind-x1", "sock"));
   chmodSync(lib, 0o755);
   chmodSync(worker, 0o777);
-  writeFileSync(path.join(worker, "sandbox.sock"), "stale");
+  staleSocket(path.join(worker, "sandbox.sock")); // a killed launcher's
   const ino = statSync(worker).ino;
   const start = () => realStart(dir, (paths, f) => { rmSync(paths.socket, { force: true }); leftovers(f); writeFileSync(f.src, goodCatalogue(dir)); });
   const one = start();
@@ -694,10 +694,13 @@ for (const [what, make] of [
   ["a file", (p) => writeFileSync(p, "precious")],
   ["a directory", (p) => { mkdirSync(p); writeFileSync(path.join(p, "precious"), "precious"); }],
   ["a dangling link", (p) => symlinkSync("/nonexistent", p)],
+  ["a file in the socket's place", (p) => writeFileSync(p, "precious"), "sandbox.sock"],
+  ["a link in the socket's place", (p) => symlinkSync("/nonexistent", p), "sandbox.sock"],
+  ["a directory in the socket's place", (p) => mkdirSync(p), "sandbox.sock"],
   ["a file named like a bind directory", (p) => writeFileSync(p, "precious"), ".sandboxd-bind-file"],
   ["a directory named like a bind directory (PR519-r3)", (p) => { mkdirSync(p); writeFileSync(path.join(p, "precious"), "precious"); }, ".sandboxd-bind-backup"],
 ].map(([w, m, n = "stray"]) => [w, (dir) => m(path.join(dir, n))])) {
-  test(`AT16z (Codex PR519-r2): ${what} beside the worker's socket fails the start with worker-dir, is not deleted, and nobody is served`, { timeout: 20_000 }, async (t) => {
+  test(`AT16z (Codex PR519-r2): ${what} in the worker's directory fails the start with worker-dir, is not deleted, and nobody is served`, { timeout: 20_000 }, async (t) => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "sbd-worker-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const worker = path.join(dir, "lib", "worker");
@@ -712,6 +715,7 @@ for (const [what, make] of [
     assert.deepEqual(lastLine(s), { event: "sandboxd-start-failed", reason: "worker-dir" });
     assert.ok(s.err().includes(JSON.stringify({ event: "sandboxd-worker-dir-stray", count: 1 })));
     assert.equal(readdirSync(worker).length, 1, "only the killed start's own directory was removed, and no socket was made");
+    if (what === "a file in the socket's place") assert.equal(readFileSync(path.join(worker, "sandbox.sock"), "utf8"), "precious");
     if (what === "a file") assert.equal(readFileSync(path.join(worker, "stray"), "utf8"), "precious");
     if (what === "a directory") assert.equal(readFileSync(path.join(worker, "stray", "precious"), "utf8"), "precious");
     if (what.endsWith("(PR519-r3)")) assert.equal(readFileSync(path.join(worker, ".sandboxd-bind-backup", "precious"), "utf8"), "precious");
@@ -724,8 +728,13 @@ test("AT16z: the launcher's own socket is published only once the worker's is, a
   for (const broken of ["workerSocket", "socket"]) {
     const dir = mkdtempSync(path.join(os.tmpdir(), "sbd-worker-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
-    // A directory at the socket's path: the rename that publishes the socket fails.
-    const s = realStart(dir, (paths, f) => { mkdirSync(paths[broken], { recursive: true }); leftovers(f); writeFileSync(f.src, goodCatalogue(dir)); });
+    const s = realStart(dir, (paths, f) => {
+      // The worker's: a path no socket can be bound at (over the 107 bytes of `sun_path`), since anything in the socket's
+      // place already fails `worker-dir`. The launcher's own: a directory in its place, so the rename that publishes fails.
+      if (broken === "workerSocket") paths.workerSocket = path.join(dir, "lib", "w".repeat(120), "sandbox.sock");
+      else mkdirSync(paths.socket, { recursive: true });
+      leftovers(f); writeFileSync(f.src, goodCatalogue(dir));
+    });
     t.after(() => s.child.kill("SIGKILL"));
     assert.equal(await s.exited, 1, broken);
     assert.deepEqual(lastLine(s), { event: "sandboxd-start-failed", reason: "listen" }, broken);

@@ -114,12 +114,15 @@ export function ensureWorkerDir(workerSocket: string): boolean {
   return ensureDir(dirname(dir), 0o700) && ensureDir(dir, 0o755);
 }
 /**
- * AT16z (Codex PR519-r2): how many entries besides the socket's own name the worker's directory holds; the worker's
+ * AT16z (Codex PR519-r2): how many entries besides a launcher's socket the worker's directory holds; the worker's
  * container would see every one of them through its mount. Nothing here is the launcher's to delete, so the start fails
- * instead. A directory that cannot be read counts as one. Asked after the bind sweep, so a killed start's leftover is gone.
+ * instead. The socket's own name counts too when it is not a socket (a file, a link, a directory): publishing renames
+ * over it, which would destroy it. A directory that cannot be read counts as one. Asked after the bind sweep, so a killed start's leftover is gone.
  */
 function strayWorkerEntries(workerSocket: string): number {
-  try { return readdirSync(dirname(workerSocket)).filter((n) => n !== basename(workerSocket)).length; } catch { return 1; }
+  try {
+    return readdirSync(dirname(workerSocket)).filter((n) => n !== basename(workerSocket) || !lstatSync(workerSocket).isSocket()).length;
+  } catch { return 1; }
 }
 /** Runs the start-up: every cleanup, then the judged start, then the catalogue, then listen (see the notes above). */
 export async function startSandboxd(paths: SandboxdPaths): Promise<void> {
