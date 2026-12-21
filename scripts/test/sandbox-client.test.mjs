@@ -135,43 +135,62 @@ test("AT15b one client: repeated cancels share one connection, a repeated start 
   let go; const gate = new Promise((r) => (go = r));
   const { seen, client } = await fake(t, (r, c) => {
     if (r.op === "cancel" && seen.length === 1) { void gate.then(() => c.end(line({ ok: true, runId: id(1) }))); return undefined; }
-    return line({ ok: true, runId: id(1) });
+    return line({ ok: true, runId: id(1), ...(r.op === "start" ? { names: {} } : {}) });
   });
   const all = Promise.all([client.cancel(id(1)), client.cancel(id(1)), client.cancel(id(1))]);
   await until(() => seen.length === 1);
-  const started = client.start(req(1));
-  assert.deepEqual(await client.start(req(1)), { ok: false, error: "bad_request" });
   go();
   await all;
-  assert.deepEqual(await started, { ok: true });
-  assert.deepEqual(seen.filter((x) => x === "start").length, 1);
-  assert.ok(seen.filter((x) => x === "cancel").length <= 2, "three cancels, one at a time");
-  const before = seen.length;
+  assert.deepEqual(seen, ["cancel"], "three cancels, one question");
   await client.cancel(id(1));
-  assert.equal(seen.length, before + 1, "a finished cancel is not remembered");
+  assert.deepEqual(seen, ["cancel", "cancel"], "a finished cancel is not remembered");
+  const started = client.start(req(2));
+  assert.deepEqual(await client.start(req(2)), { ok: false, error: "bad_request" });
+  await assert.rejects(started, code("bad_answer"), "the fake answers with another run's id");
+  assert.equal(seen.filter((x) => x === "start").length, 1);
 });
 
-test("AT15b a start made during a cancel, which reaches the launcher after it, is ended too", { timeout: 30_000 }, async (t) => {
+test("AT15b a start made while a cancel of its run is under way is refused and never sent, so the cancel's answer stands", { timeout: 30_000 }, async (t) => {
+  // PR521-r1: the launcher has handled the cancel, and its answer is still on the way when the start is made.
   const { l, sock } = await real(t);
-  const front = tmp(t); const held = { start: null, cancel: null }; let cancels = 0;
+  const front = tmp(t); let release = null; let starts = 0;
   await listen(t, net.createServer({ allowHalfOpen: true }, (c) => c.once("data", (d) => {
-    const go = () => { const up = net.connect(sock); up.on("error", () => {}); up.on("data", (x) => c.write(x)); up.on("end", () => c.end()); up.write(d); };
-    if (d.toString().includes('"start"')) held.start = go;
-    else if (++cancels === 1) held.cancel = go;
-    else go();
+    const hold = release === null && d.toString().includes('"cancel"');
+    if (d.toString().includes('"start"')) starts += 1;
+    const up = net.connect(sock); let got = "";
+    up.on("error", () => {});
+    up.on("data", (x) => { got += x; });
+    up.on("end", () => { if (hold) release = () => c.end(got); else c.end(got); });
+    up.write(d);
   })), front);
   const client = new LauncherClient(front, FAST);
   const cancelled = client.cancel(id(1));
-  await until(() => held.cancel !== null);
-  const started = client.start(req(1));
-  await until(() => held.start !== null);
-  held.cancel();
-  await new Promise((r) => setTimeout(r, 50));
-  held.start();
-  assert.deepEqual(await started, { ok: true });
+  await until(() => release !== null);
+  assert.deepEqual(await client.start(req(1)), { ok: false, error: "cancelled" });
+  assert.deepEqual(await client.start(req(2)), { ok: true }, "another run is not held up");
+  release();
   await cancelled;
-  assert.equal(cancels, 2);
-  assert.equal(l.runs.get(id(1)).state, "ended");
+  assert.equal(starts, 1);
+  assert.equal(l.runs.has(id(1)), false);
+  assert.deepEqual(await client.start(req(1)), { ok: true }, "a finished cancel holds nothing back");
+});
+
+test("AT15b a launcher that fails is asked again less and less often, with jitter (ADR-0011 rule 9)", { timeout: 30_000 }, async (t) => {
+  for (const [random, bad] of [[0, "drop"], [0.99, "drop"], [0, "internal"]]) {
+    const at = [];
+    const { client } = await fake(t, (_r, c) => {
+      at.push(performance.now());
+      if (at.length === 5) return line({ ok: true, runId: id(1) });
+      if (bad === "internal") return line({ ok: false, error: "internal" });
+      c.destroy();
+      return undefined;
+    });
+    const m = t.mock.method(Math, "random", () => random);
+    await client.cancel(id(1));
+    m.mock.restore();
+    const gaps = at.slice(1).map((x, i) => x - at[i]);
+    for (const [i, g] of gaps.entries()) assert.ok(g >= 10 * 2 ** i * (1 + random) - 2, `wait ${i + 1} after ${bad} with random ${random}: ${g}`);
+  }
 });
 
 test("AT15b a cancel survives a launcher that is away for a while, and gives up at its limit", { timeout: 30_000 }, async (t) => {
@@ -226,6 +245,11 @@ test("AT15b an answer outside the protocol is refused, and no error repeats it",
   await assert.rejects((await bent({ ok: true, runId: id(2) })).start(req(1)), code("bad_answer"));
   await assert.rejects((await bent({ ok: true, runId: id(2) })).cancel(id(1)), code("bad_answer"));
   await assert.rejects((await bent({ ok: false, error: "bad_request" })).cancel(id(1)), code("bad_answer"));
+  // The answer to another question is no answer to this one (PR521-r1): a run that still runs is never taken for a stopped one.
+  for (const a of [status, { ok: true, runId: id(1), names: {} }, { ok: true, runId: id(1), runs: [] }]) await assert.rejects((await bent(a)).cancel(id(1)), code("bad_answer"));
+  for (const a of [status, { ok: true, runId: id(1) }, { ok: true, runId: id(1), names: null }]) await assert.rejects((await bent(a)).start(req(1)), code("bad_answer"));
+  for (const a of [{ ok: true, runId: id(1), state: "running" }, { ...status, names: {} }, { ok: false, error: "unknown_run", runId: id(2) }, { ok: false, error: "unknown_run", state: "running" }]) await assert.rejects((await bent(a)).status(id(1)), code("bad_answer"));
+  for (const a of [{ ok: true, runs: [], runId: id(1) }, { ok: true, runs: [{ runId: id(1), state: "running", reason: null }] }]) await assert.rejects((await bent(a)).list(), code("bad_answer"));
   await assert.rejects((await bent({ ok: true })).list(), code("bad_answer"));
   await assert.rejects((await bent({ ok: true, runs: [{ runId: id(1), state: "x" }] })).list(), code("bad_answer"));
   await assert.rejects((await bent({ ok: true, runs: [{ runId: secret, state: "running" }] })).list(), code("bad_answer"));

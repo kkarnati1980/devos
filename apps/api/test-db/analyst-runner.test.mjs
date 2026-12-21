@@ -149,13 +149,26 @@ test("AT-MR9 (M1.5 AT16) a run that Archive cancelled is settled by the runner, 
   const sweeper = new PrismaAnalystRunSweeper(db, 5_000);
   const task = await db.task.create({ data: { projectId: p.id, kind: "analysis", assignee: "agent", title: "Analyst assist", status: "running" } });
   const dead = (await db.run.create({ data: { taskId: task.id, projectId: p.id, role: "analyst", model: ANALYST_MODEL, maxTurns: 2, maxSeconds: 90, maxCostUsd: "0.500000", createdAt: new Date(Date.now() - 3_600_000), ...cancelled } })).id;
+  await db.task.update({ where: { id: task.id }, data: { status: "failed" } });
   assert.ok(!(await sweeper.staleRunIds(10_000)).includes(dead), "nothing is open: not listed");
+  await db.task.update({ where: { id: task.id }, data: { status: "running" } });
   await reserve(dead);
   assert.ok((await sweeper.staleRunIds(10_000)).includes(dead));
   assert.equal(await sweeper.closeStale(dead), true);
   assert.equal(await sweeper.closeStale(dead), false);
   assert.ok(!(await sweeper.staleRunIds(10_000)).includes(dead));
   await check(dead);
+  // It died before the run reserved anything: only the task is still open (PR521-r1).
+  const early = await db.task.create({ data: { projectId: p.id, kind: "analysis", assignee: "agent", title: "Analyst assist", status: "running" } });
+  const bare = (await db.run.create({ data: { taskId: early.id, projectId: p.id, role: "analyst", model: ANALYST_MODEL, maxTurns: 2, maxSeconds: 90, maxCostUsd: "0.500000", createdAt: new Date(Date.now() - 3_600_000), ...cancelled } })).id;
+  assert.ok((await sweeper.staleRunIds(10_000)).includes(bare));
+  assert.equal(await sweeper.closeStale(bare), true);
+  assert.equal(await sweeper.closeStale(bare), false);
+  assert.ok(!(await sweeper.staleRunIds(10_000)).includes(bare));
+  const after = await db.run.findUnique({ where: { id: bare } });
+  assert.deepEqual([after.status, after.error, after.endedAt.getTime()], [cancelled.status, cancelled.error, cancelled.endedAt.getTime()]);
+  assert.equal((await db.task.findUnique({ where: { id: early.id } })).status, "failed");
+  assert.equal(await db.costEntry.count({ where: { runId: bare } }), 0, "nothing was reserved, so nothing is charged");
 });
 
 test("AT-MR8 (DEVOS-171) a run left open past max_seconds + grace is closed stale, its task failed and its reservation settled fail-closed; fresh, closed and non-analyst runs are left alone", async () => {

@@ -61,8 +61,8 @@ test("AT16 a running run stops its runtime when its row is cancelled, or its pro
 test("AT16 a failed read or a failed cancel is tried again", async () => {
   const s = storeWith(row()); const a = runtime({ failCancels: 2 });
   const real = s.isRunStopped.bind(s);
-  let reads = 0;
-  s.isRunStopped = async (id) => { reads += 1; if (reads === 2 || reads === 3) throw new Error("store-down"); return real(id); };
+  let reads = 0; // of the watch, once the runtime runs
+  s.isRunStopped = async (id) => { if (a.started && ++reads <= 2) throw new Error("store-down"); return real(id); };
   const out = run(s, a);
   await until(() => a.started === 1);
   await s.cancelProjectRuns("p1", "x");
@@ -94,6 +94,27 @@ test("AT16 a stop between the check and the start wins: the row stays cancelled,
   assert.deepEqual(p.released, ["res-1"]);
   assert.equal(s.runs.get("r1").status, "cancelled");
   assert.equal(s.finished.get("r1").error, "cancelled:project-archived", "the stop's own reason is kept");
+});
+
+test("AT16 a stop that commits while the started event is written, before the next tick of the watch, starts no runtime", async () => {
+  for (const stop of [(s) => s.cancelProjectRuns("p1", "project-archived"), (s) => s.stages.set("p1", "archived")]) {
+    const s = storeWith(row()); const a = runtime(); const p = policy();
+    const append = s.appendEvent.bind(s);
+    s.appendEvent = async (e) => { await append(e); if (e.payload.state === "started") await stop(s); };
+    assert.equal((await run(s, a, p, { stopPollMs: 60_000 })).status, "cancelled");
+    assert.equal(a.started, 0);
+    assert.deepEqual(p.released, ["res-1"]);
+    assert.equal(s.runs.get("r1").status, "cancelled");
+    assert.deepEqual(ends(s), [["error", "cancelled"]]);
+  }
+  // When that last read fails, nothing starts either, and the error reaches the queue.
+  const s = storeWith(row()); const a = runtime(); let began = false;
+  const append = s.appendEvent.bind(s);
+  s.appendEvent = async (e) => { await append(e); if (e.payload.state === "started") began = true; };
+  const real = s.isRunStopped.bind(s);
+  s.isRunStopped = async (id) => { if (began) throw new Error("store-down"); return real(id); };
+  await assert.rejects(run(s, a, policy(), { stopPollMs: 60_000 }), /store-down/);
+  assert.equal(a.started, 0);
 });
 
 test("AT16 a run whose worker was killed is ended, and the runtime it left is cancelled", async () => {

@@ -364,6 +364,9 @@ export class RunEngine {
       await emit("status", { state: cp ? "resumed" : "started", fromTurn: state.turn, adapter: adapter.name });
       // Every wait is bounded by the run's max_seconds deadline as well as its own timeout.
       const left = () => Math.max(1, deadline - this.now());
+      // The last read before the runtime starts: the started event can take as long as a stop needs to commit, and the next
+      // tick of the watch may be seconds away (PR521-r1). A read that fails starts nothing: the queue tries the run again.
+      if (slot.reason === null && (await store.isRunStopped(run.id))) slot.reason = "cancelled";
       // A cancel that came before the start ends the run here: an adapter need not remember it.
       if (slot.reason === "cancelled") throw new RunFailure("cancelled", "cancelled-before-start", false);
       startCalled = true;
