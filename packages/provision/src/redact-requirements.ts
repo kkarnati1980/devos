@@ -69,8 +69,11 @@ const VALUE_SHAPES: readonly RegExp[] = [
 const RUN = /[A-Za-z0-9]{20,}/g;
 /** The same where `_` and `-` are part of the key: 24 or more, with a digit, a capital and a small letter, so a long hyphenated name in one case is kept. */
 const JOINED_RUN = /[A-Za-z0-9_-]{24,}/g;
+/** Base64 of 20 or more, where `+` and `/` break the runs above: with a digit, a capital and a small letter, and a `+` in it or a `=` right after, so a path is kept. */
+const BASE64_RUN = /[A-Za-z0-9+/]{20,}={0,2}/g;
 const looksRandom = (t: string): boolean => (t.match(RUN) ?? []).some((run) => /[0-9]/.test(run) && /[A-Za-z]/.test(run))
-  || (t.match(JOINED_RUN) ?? []).some((run) => /[0-9]/.test(run) && /[A-Z]/.test(run) && /[a-z]/.test(run));
+  || (t.match(JOINED_RUN) ?? []).some((run) => /[0-9]/.test(run) && /[A-Z]/.test(run) && /[a-z]/.test(run))
+  || (t.match(BASE64_RUN) ?? []).some((run) => /[+=]/.test(run) && /[0-9]/.test(run) && /[A-Z]/.test(run) && /[a-z]/.test(run));
 
 /**
  * Between the words of one name (`api key`, `API‑key`, `api__key`, `api%20key`, `apiKey`): up to 4 characters that are no
@@ -81,6 +84,12 @@ const JOIN = "(?:%20|[^\\p{L}\\p{N}\\n]){0,4}?";
 const KEYWORD = `(?:password|passwd|passphrase|passcode|pwd|secret|token|credentials?|(?:api|access|private)${JOIN}key|authorization)`;
 /** `pass` in a name (`PGPASS`, `DB_PASS_2`), but not in the words bypass, compass, trespass and surpass. */
 const PASS = "(?<!(?<!\\p{L})(?:by|com|tres|sur))pass[0-9_]{0,8}";
+/**
+ * `pass`, or a name that ends in `key` or `pw`, whatever stands before it (`ENCRYPTION_KEY`, `JWT signing key`, `AccountKey`,
+ * `DB_PW`): said by its last word, because a list of the kinds of key kept missing one. Common words too, so they count
+ * only where a rule below says so.
+ */
+const SHORT = `(?:${PASS}|(?:key|pw)[0-9_]{0,8}(?!\\p{L}))`;
 /** What ends a name and begins its value: `:`, `=`, a full-width colon, `->`, `→`, `=` and `:` as a URL writes them, or the edge of a table cell (empty cells are passed over). */
 const SEPARATOR = "(?:[:=：→]|->|%3D|%3A|\\|(?:[^\\S\\n]*\\|)*)";
 /** Up to 40 characters of the same line that are no separator: `**Password**`, `DB_PASSWORD_2`, `The admin password (staging)`, `API key for <prod>`. */
@@ -88,7 +97,7 @@ const BRIDGE = "[^\\n:=：→|]{0,40}?";
 /** Up to 6 closing marks after a word (quotes of any kind, brackets, emphasis, code): no letter, digit, blank, separator or `,.;?!`, which end a phrase. */
 const MARKS = "[^\\p{L}\\p{N}\\s:=：→|,.;?!]{0,6}";
 /** A name in code that holds a keyword or `pass`, up to 40 characters after it. */
-const NAMED = `(?:${KEYWORD}|${PASS})[^\\s:=：→|<>()"'\`“‘”’,]{0,40}`;
+const NAMED = `(?:${KEYWORD}|${SHORT})[^\\s:=：→|<>()"'\`“‘”’,]{0,40}`;
 /** A value in code follows. A placeholder ends its name with a mark (`/reset/<token>/confirm`, `<token>, valid for 1 hour`), so not one of those. */
 const CODE_VALUE = "(?=[^\\s<>,.;:?!/()\"'`\\]}])";
 /**
@@ -101,8 +110,8 @@ const VALUE_STARTS: readonly RegExp[] = [
   // A keyword and a separator. `authorization` is a keyword, so a header with any scheme counts. A value of any length and
   // characters counts, and may be on a later line (`API_KEY:`).
   new RegExp(`${KEYWORD}${BRIDGE}\\s*${SEPARATOR}\\s*(?=\\S)`, "giu"),
-  // `pass`, `Basic` and `Bearer` are common words, so they count only right before the separator.
-  new RegExp(`(?:${PASS}|basic|bearer)${MARKS}\\s*${SEPARATOR}\\s*(?=\\S)`, "giu"),
+  // `pass`, `key`, `pw`, `Basic` and `Bearer` are common words, so they count only right before the separator.
+  new RegExp(`(?:${SHORT}|basic|bearer)${MARKS}\\s*${SEPARATOR}\\s*(?=\\S)`, "giu"),
   // Credentials named in prose, with no separator: an HTTP `Basic` or `Bearer` scheme, `password`, `passwd`, `passphrase`,
   // `secret (access) key` and an `Authorization header`. Everything from the next token on counts, since a filler word can
   // stand before the secret (`The admin password is …`). On the same line only: `Reset password` at a line end takes nothing.
@@ -120,7 +129,7 @@ const VALUE_STARTS: readonly RegExp[] = [
   new RegExp(`(?:${KEYWORD}|${PASS})[^\\n]{0,80}?[>"'\`“‘«„][^\\S\\n]{0,4}${CODE_VALUE}(?=[^\\s<>"'\`”’»]{0,60}[0-9])`, "giu"),
   // The other keywords are common words in requirements (`the session token is refreshed`), so in prose they count only
   // where `is`, `was`, `are` or `were` follows and the word after it has a digit (`The API key (prod) is abc123`).
-  new RegExp(`${KEYWORD}${BRIDGE}[^\\S\\n](?:is|was|are|were)[^\\S\\n]+(?=\\S{0,200}[0-9])`, "giu"),
+  new RegExp(`(?:${KEYWORD}|${SHORT})${BRIDGE}[^\\S\\n](?:is|was|are|were)[^\\S\\n]+(?=\\S{0,200}[0-9])`, "giu"),
 ];
 /**
  * A flag, decided on its whole token (Codex PR518-r3: a list of the characters a name may hold missed `--api.key`): a `--`
@@ -128,7 +137,7 @@ const VALUE_STARTS: readonly RegExp[] = [
  * whatever follows the dash holds a keyword or `pass` (`--client-secret`, `--api.key`, `-token`, `--vault:token[0]`).
  */
 const FLAG = /--|^[^\p{L}\p{N}‐-―−-]{0,6}[-‐-―−]/u;
-const FLAG_NAME = new RegExp(`${KEYWORD}|${PASS}`, "iu");
+const FLAG_NAME = new RegExp(`${KEYWORD}|${SHORT}`, "iu");
 const FLAG_SEPARATOR = /[:=：]|%3D|%3A/i;
 /**
  * Where the value of the flag in token `read` starts: right after the first separator behind its keyword when it holds the

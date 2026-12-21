@@ -1,6 +1,7 @@
 // S5-c2-c1 (docs/modules/S5.md, rule 23; AT-c11, AT-c12): DevOS's own files on a project's main, over the fake GitHub.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { CoreRepo, GitHubClient, PROJECT_FILE, ProviderError, StepError, allowAll, MemoryStore, blobSha, commitProjectFiles, redactRequirements, MAX_COPY, REDACTED_MARK, SHORT_MARK, commitMessage, coreTemplateFiles, githubCoreStep, githubRepoStep, projectFilesStep, runProvision } from "../dist/index.js";
 import { apply } from "../../../scripts/template/apply.mjs";
@@ -485,6 +486,8 @@ test("AT-c16: an unreadable reply to a blob, tree or commit write is uncertain, 
 test("AT-c16: every name, joiner, closing mark, separator and flag of rule 23 together (a generator; Codex PR518-r2, r3 and the pre-reviews found one missing character after another)", () => {
   const joins = [" ", "", "_", ".", "-", "\u2011", "\u2013", "/", ":", "  ", "__", "--", "%20", " - "];
   const names = ["password", "passwd", "passphrase", "passcode", "pwd", "secret", "token", "credential", "credentials", "authorization", ...["api", "access", "private"].flatMap((w) => joins.map((j) => `${w}${j}key`))];
+  // Whatever stands before `key` or `pw`: by its last word, never by a list of the kinds of key.
+  const short = ["key", "pw", "JWT signing key", "ENCRYPTION_KEY", "session-key", "AccountKey", "master.key", "KEY_2", "DB_PW", "adminpw"];
   const casing = [(x) => x, (x) => x.toUpperCase(), (x) => x.replace(/(?<![a-z])[a-z]/g, (c) => c.toUpperCase())];
   const marks = [["", ""], ["`", "`"], ["**", "**"], ["_", "_"], ["~~", "~~"], ['"', '"'], ["“", "”"], ["‘", "’"], ["«", "»"], ["(", ")"], ["[", "]"], ["<", ">"], ["${", "}"], ['config["', '"]']];
   const separators = [": ", ":", " = ", "=", "：", " -> ", "->", " → ", "%3D", "%3a", " | ", " | | "];
@@ -498,11 +501,26 @@ test("AT-c16: every name, joiner, closing mark, separator and flag of rule 23 to
     gone(`The ${w} is ${value}1 now`);
   }
   for (const name of ["pass", "PGPASS", "DB_PASS_2", "RUBYPASS", "basic", "Bearer"]) for (const [open, close] of marks) for (const sep of separators) gone(`Set ${open}${name}${close}${sep}${value} now`);
+  for (const name of short) for (const [open, close] of marks) {
+    for (const sep of separators) gone(`Set ${open}${name}${close}${sep}${value} now`);
+    gone(`The ${open}${name}${close} is ${value}1 now`);
+    if (!/\s/.test(name)) for (const dash of ["--", "-", "–"]) gone(`run ${dash}${name} ${value} now`);
+  }
   const prose = ["basic", "Bearer", "password", "PASSWD", "passphrase", ...joins.flatMap((j) => [`secret${j}key`, `Secret${j}Access${j}Key`, `authorization${j}header`])];
   for (const name of prose) for (const [open, close] of marks) for (const gap of [" ", "\t", "  ", "%20"]) gone(`Use ${open}${name}${close}${gap}${value} now`);
   for (const name of [...names.filter((x) => !/\s/.test(x)), "pass", "db-pass"]) for (const dash of ["--", "-", "–", "—"]) for (const [open, close] of marks.slice(0, 13)) for (const [pre, post] of [["", ""], ["x-", ""], ["", "-v2"], ["a.b/", "[0]"]]) gone(`run ${open}${dash}${pre}${name}${post}${close} ${value} now`);
   assert.ok(n > 40_000, `${n}`);
   assert.deepEqual(kept.slice(0, 20), [], `${kept.length} of ${n} kept the value`);
+});
+
+test("AT-c16: a generated base64 key is redacted: always after its name, and without one when it has a digit, both cases and a `+` or `=`", () => {
+  for (let i = 0; i < 400; i++) for (const size of [16, 24, 32, 48]) {
+    const v = createHash("sha512").update(`fixture ${size} ${i}`).digest().subarray(0, size).toString("base64");
+    for (const label of ["ENCRYPTION_KEY=", "JWT signing key: ", "- DB\\_PW=", "| Storage key | "]) assert.ok(!redactRequirements(`${label}${v}\n`).text.includes(v), `${label} ${size}/${i}`);
+    if (/[+=]/.test(v) && /[0-9]/.test(v) && /[A-Z]/.test(v) && /[a-z]/.test(v) && /^[A-Za-z0-9+/]{20}/.test(v)) assert.ok(redactRequirements(`use ${v} here\n`).text.startsWith(`use ${REDACTED_MARK}`), `alone ${size}/${i}`); // a key that ends in `pw=` takes the line's rest too
+  }
+  const words = "- Press the Enter key to save\n- Keyboard shortcuts: none\n- See src/app/Settings/Page2/index and docs/Api/v2/Users/list\n- The primary key is a UUID\n- Monkeys: allowed\n";
+  assert.deepEqual(redactRequirements(words), { text: words, lines: [] });
 });
 
 test("AT-c16: a value that code names without a separator is redacted (an XML element, a call, a quoted list); a placeholder is kept", () => {
@@ -512,15 +530,17 @@ test("AT-c16: a value that code names without a separator is redacted (an XML el
     ["<token> ", " </token>"], ["&lt;client\\_secret&gt; ", " &lt;/client\\_secret&gt;"], ["<dbPass>  ", " </dbPass>"],
     ['setPassword("', '")'], ["setPassword\\('", "'\\)"], ["withToken( `", "`)"], ['setToken(user, "', '")'], ['setToken(  "', '")'],
     ['CMD ["deploy","--token","', '"]'], ['headers.set("Authorization", "', '")'], ["headers.set('X-API-Key','", "')"],
-    ['<property name="password">', "</property>"], ['&lt;entry key="db.password"&gt;', "&lt;/entry&gt;"], ["<string name='client_secret'> ", "</string>"], ["<token id>", "</token>"],
+    ['<property name="password">', "</property>"], ['&lt;entry id="db.password"&gt;', "&lt;/entry&gt;"], ["<string name='client_secret'> ", "</string>"], ["<token id>", "</token>"],
     ['setPassword(getUser(), "', '")'], ["addSecret(env('X'), '", "')"], ["setPassword\\(user\\(1\\), \"", '\"\\)'], ["setPassword(user, «", "»)"],
   ]) {
     const r = redactRequirements(`- Use ${a}${V}${b} here\n- Keep this\n`);
     assert.equal(r.text, `- Use ${a}${REDACTED_MARK}\n- Keep this\n`, a);
     assert.deepEqual(r.lines, [1]);
   }
+  // `key=` is a separator after a name in `key`, so what it holds is lost too, and the value with it.
+  assert.equal(redactRequirements(`- Use <entry key="db.password">${V}</entry> here\n- Keep this\n`).text, `- Use <entry key=${REDACTED_MARK}\n- Keep this\n`);
   // In other code a value may hold blanks or open with a mark; its digit is what tells it from quoted prose.
-  for (const v of ["correct horse battery 9", ["!Hun", "ter2"].join(""), ["(/Hun", "ter2"].join(""), "9 lives"]) for (const [a, b] of [['<property name="password">', "</property>"], ['&lt;entry key="passphrase"&gt;', "&lt;/entry&gt;"], ['setPassword(getUser(), "', '")']]) {
+  for (const v of ["correct horse battery 9", ["!Hun", "ter2"].join(""), ["(/Hun", "ter2"].join(""), "9 lives"]) for (const [a, b] of [['<property name="password">', "</property>"], ['&lt;entry id="passphrase"&gt;', "&lt;/entry&gt;"], ['setPassword(getUser(), "', '")']]) {
     assert.equal(redactRequirements(`- Use ${a}${v}${b} here\n- Keep this\n`).text, `- Use ${a}${REDACTED_MARK}\n- Keep this\n`, a + v);
   }
   for (const kept of ["- Open /reset/<token>/confirm within 1 hour", "- The link holds &lt;token&gt;, valid for 1 hour", "- Send <token>.", "- Call resetToken() twice", "- An empty <token></token> is refused", "- See (token) and <token> below", "- A token (one per user) expires", "- <token>\n- Next item </b>", '- The token uses the "JWT" format', "- The token page shows “Expired” in red", '- The "token" expires after 1 hour', '- The token uses "JWT", valid for 15 minutes']) assert.equal(redactRequirements(`${kept}\n`).text, `${kept}\n`);
@@ -548,7 +568,7 @@ test("AT-c16 (Codex PR518-r2): the repo copy of a text the store accepts is neve
 });
 
 test("F1: the redaction takes bounded time on a long text (Codex PR516-r3)", () => {
-  for (const run of ["a".repeat(200_000), "a1".repeat(100_000), "token is ".repeat(22_000), "token is" + " ".repeat(190_000), "--token".repeat(28_000), "--token.".repeat(25_000), "-".repeat(200_000), `${"-a.".repeat(66_000)} x`, "-token ".repeat(28_000), ...["-pass", "--token", "--api-key", "--token=", "--pass:"].map((u) => `${u.repeat(180_000 / u.length)} x`), "api ".repeat(50_000), "api%20".repeat(33_000), "secret access ".repeat(14_000), "authorization  ".repeat(13_000), "password]]]".repeat(18_000), "$".repeat(200_000), "$$$$$$- ".repeat(25_000), "--pass ".repeat(28_000), "token |".repeat(28_000), "password:\n|\n".repeat(16_000), "password%20".repeat(18_000), `sk-${"a-".repeat(99_000)}`, "ask-".repeat(50_000), "sk-a".repeat(50_000), "token: --token \\\\\n".repeat(12_000), "secret  ".repeat(25_000), "ab1".repeat(70_000), "sk-".repeat(70_000), "Basic ".repeat(35_000), "x://".repeat(50_000), "password=".repeat(25_000), "eyJ".repeat(66_666), `${"eyJ".repeat(66_666)}.`, "password= ".repeat(20_000), "<password>a".repeat(18_000), "token('a ".repeat(22_000), "<token".repeat(33_000), "<token> ".repeat(25_000), "token(".repeat(33_000), "token(a".repeat(28_000), "\"token\",".repeat(22_000), "token\"a".repeat(28_000), "token>>>>".repeat(22_000), `${"token>".repeat(100)}${"a".repeat(199_000)}`, "a:".repeat(100_000), "a://b:".repeat(30_000), "\\_".repeat(100_000), "&amp;".repeat(40_000), "-----BEGIN ".repeat(18_000), "token:\n".repeat(25_000), "password ".repeat(22_000), `password${"x".repeat(199_000)}`, `secret${" a".repeat(99_000)}`, "secret access ".repeat(14_000), "--a-b-c-d-e-f-g-h ".repeat(11_000), `--${"x".repeat(199_990)}token  v`]) {
+  for (const run of ["a".repeat(200_000), "a1".repeat(100_000), "token is ".repeat(22_000), "token is" + " ".repeat(190_000), "--token".repeat(28_000), "--token.".repeat(25_000), "-".repeat(200_000), `${"-a.".repeat(66_000)} x`, "-token ".repeat(28_000), ...["-pass", "--key", "--pw=", "--token", "--api-key", "--token=", "--pass:"].map((u) => `${u.repeat(180_000 / u.length)} x`), "api ".repeat(50_000), "api%20".repeat(33_000), "secret access ".repeat(14_000), "authorization  ".repeat(13_000), "password]]]".repeat(18_000), "$".repeat(200_000), "$$$$$$- ".repeat(25_000), "--pass ".repeat(28_000), "token |".repeat(28_000), "password:\n|\n".repeat(16_000), "password%20".repeat(18_000), `sk-${"a-".repeat(99_000)}`, "ask-".repeat(50_000), "sk-a".repeat(50_000), "token: --token \\\\\n".repeat(12_000), "secret  ".repeat(25_000), "ab1".repeat(70_000), "sk-".repeat(70_000), "Basic ".repeat(35_000), "x://".repeat(50_000), "password=".repeat(25_000), "eyJ".repeat(66_666), `${"eyJ".repeat(66_666)}.`, "password= ".repeat(20_000), "<password>a".repeat(18_000), "token('a ".repeat(22_000), "<token".repeat(33_000), "<token> ".repeat(25_000), "token(".repeat(33_000), "token(a".repeat(28_000), "\"token\",".repeat(22_000), "token\"a".repeat(28_000), "token>>>>".repeat(22_000), `${"token>".repeat(100)}${"a".repeat(199_000)}`, "a:".repeat(100_000), "key ".repeat(50_000), "key is ".repeat(28_000), "key=".repeat(50_000), "pw_1".repeat(50_000), "aB1/".repeat(50_000), "a+".repeat(100_000), "a://b:".repeat(30_000), "\\_".repeat(100_000), "&amp;".repeat(40_000), "-----BEGIN ".repeat(18_000), "token:\n".repeat(25_000), "password ".repeat(22_000), `password${"x".repeat(199_000)}`, `secret${" a".repeat(99_000)}`, "secret access ".repeat(14_000), "--a-b-c-d-e-f-g-h ".repeat(11_000), `--${"x".repeat(199_990)}token  v`]) {
     const t0 = performance.now();
     redactRequirements(run);
     assert.ok(performance.now() - t0 < 2000, `${run.slice(0, 6)}… took too long`);
