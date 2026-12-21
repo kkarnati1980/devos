@@ -56,8 +56,6 @@ export class LauncherClient {
   readonly #startMs: number;
   readonly #cancelMs: number;
   readonly #pollMs: number;
-  /** Starts of this client that have no answer yet, by run id. */
-  readonly #starting = new Map<string, Promise<unknown>>();
   /** Cancels of this client that are under way, by run id: a repeated cancel joins the first, so it holds one connection. */
   readonly #cancelling = new Map<string, Promise<void>>();
 
@@ -72,21 +70,17 @@ export class LauncherClient {
   }
 
   /**
-   * Starts a run. A refusal (`busy`, `bad_request`, `start-failed`) is an answer; a lost answer rejects, and the caller then
-   * cancels the run. While this client is cancelling the run, a start of it is refused here (`cancelled`) and never sent.
+   * Starts a run. A refusal (`busy`, `bad_request`, `cancelled`, `start-failed`) is an answer; a lost answer rejects, and the
+   * caller then cancels the run. The launcher refuses a run id that was cancelled before its start arrived; while this
+   * client is cancelling the run, a start of it is refused here (`cancelled`) and never sent.
    */
   async start(req: Omit<StartRequest, "op">): Promise<StartAnswer> {
-    if (this.#cancelling.has(req.runId)) return { ok: false, error: "cancelled" };
-    // The launcher would refuse it too; refused here, the first start stays the one a cancel waits for.
-    if (this.#starting.has(req.runId)) return { ok: false, error: "bad_request" };
-    const asked = this.#ask({ ...req, op: "start" }, this.#startMs);
-    const settled = asked.then(() => undefined, () => undefined);
-    this.#starting.set(req.runId, settled);
-    let a: Record<string, unknown>;
-    try { a = await asked; } finally { this.#starting.delete(req.runId); }
+    const { runId } = req; // read once: the caller may reuse its object while the answer is on its way
+    if (this.#cancelling.has(runId)) return { ok: false, error: "cancelled" };
+    const a = await this.#ask({ ...req, runId, op: "start" }, this.#startMs);
     if (a.ok === true) {
-      if (a.runId !== req.runId || !hasOnly(a, ["ok", "runId", "names"]) || !isObj(a.names)) throw new LauncherError("bad_answer");
-      const names = runNames(req.runId);
+      if (a.runId !== runId || !hasOnly(a, ["ok", "runId", "names"]) || !isObj(a.names)) throw new LauncherError("bad_answer");
+      const names = runNames(runId);
       if (!hasOnly(a.names, Object.keys(names)) || Object.entries(names).some(([k, v]) => (a.names as Record<string, unknown>)[k] !== v)) throw new LauncherError("bad_answer");
       return { ok: true };
     }
@@ -114,8 +108,8 @@ export class LauncherClient {
    * `cancel_pending` means another cancel of the run is under way, so the state is asked until that one is done. A
    * launcher that does not answer is asked again, less and less often, until the limit: a cancel is safe to repeat, and a
    * launcher that restarts removes every run before it serves. Rejects `not_stopped` when a removal was not confirmed.
-   * A `start` of this client that has no answer yet may reach the launcher after the cancel did, so the cancel waits for
-   * that start to settle and then asks once more. No start can begin while the cancel is under way (`start` refuses it).
+   * A `start` that is still on its way, also one whose answer was lost, needs no wait: the launcher never starts a run id
+   * after it has confirmed its cancel (contract, design note "A cancelled id never starts").
    */
   cancel(runId: string): Promise<void> {
     const under = this.#cancelling.get(runId);
@@ -127,19 +121,7 @@ export class LauncherClient {
 
   async #cancel(runId: string): Promise<void> {
     const until = performance.now() + this.#cancelMs;
-    const starting = this.#starting.get(runId); // read before anything is awaited; later starts are refused
-    await this.#cancelUntil(runId, until);
-    if (starting === undefined) return;
-    let timer: NodeJS.Timeout | undefined;
-    const late = new Promise<"late">((r) => { timer = setTimeout(() => r("late"), Math.max(1, until - performance.now())); });
-    const first = await Promise.race([starting, late]);
-    clearTimeout(timer);
-    if (first === "late") throw new LauncherError("not_stopped");
-    await this.#cancelUntil(runId, until, true); // the first one returned, so the launcher answered it
-  }
-
-  /** `reached`: a question of this cancel has got through to the launcher. */
-  async #cancelUntil(runId: string, until: number, reached = false): Promise<void> {
+    let reached = false; // a question of this cancel has got through to the launcher
     const left = (): number => Math.ceil(until - performance.now());
     let pending = false;
     let fails = 0; // in a row

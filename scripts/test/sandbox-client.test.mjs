@@ -112,30 +112,89 @@ test("AT15b a second cancel waits for the one under way; a removal that fails is
   }
 });
 
-test("AT15b a cancel that overtakes this client's own start still ends the run", { timeout: 30_000 }, async (t) => {
-  // The start's request is held back on its way, so the launcher sees the cancel first.
-  const { l, sock } = await real(t);
-  const front = tmp(t); let held = null; let cancels = 0;
+/** A front that passes each request on to the real launcher, but holds a start back on its way until `held()`. */
+async function holding(t, sock) {
+  const front = tmp(t); const s = { front, held: null };
   await listen(t, net.createServer({ allowHalfOpen: true }, (c) => c.once("data", (d) => {
-    const go = () => { const up = net.connect(sock); up.on("error", () => {}); up.on("data", (x) => c.write(x)); up.on("end", () => c.end()); up.write(d); };
-    if (d.toString().includes('"start"')) held = go; else { cancels += 1; go(); }
+    const go = () => new Promise((done) => {
+      const up = net.connect(sock); let got = "";
+      up.on("error", done); up.on("data", (x) => { got += x; });
+      up.on("end", () => { if (!c.destroyed) c.end(got); up.end(); done(got); });
+      up.write(d);
+    });
+    if (d.toString().includes('"start"')) s.held = go; else void go();
   })), front);
-  const client = new LauncherClient(front, FAST);
+  return s;
+}
+
+test("AT15b a cancel that overtakes this client's own start resolves, and that start never runs", { timeout: 30_000 }, async (t) => {
+  const { l, sock, calls } = await real(t);
+  const way = await holding(t, sock);
+  const client = new LauncherClient(way.front, FAST);
   const started = client.start(req(1));
-  await until(() => held !== null);
-  const cancelled = client.cancel(id(1));
-  await until(() => cancels === 1);
-  held();
-  assert.deepEqual(await started, { ok: true });
-  await cancelled;
-  assert.equal(l.runs.get(id(1)).state, "ended");
+  await until(() => way.held !== null);
+  await client.cancel(id(1));
+  void way.held();
+  assert.deepEqual(await started, { ok: false, error: "cancelled" });
+  assert.equal(l.runs.has(id(1)), false);
+  assert.deepEqual(calls, [], "no Docker call for it");
 });
 
-test("AT15b one client: repeated cancels share one connection, a repeated start is refused", { timeout: 30_000 }, async (t) => {
+test("AT15b a start whose answer was lost never runs after its cancel, however late the launcher gets it (PR525-r1)", { timeout: 30_000 }, async (t) => {
+  const { l, sock, calls } = await real(t);
+  const way = await holding(t, sock);
+  const client = new LauncherClient(way.front, { ...FAST, startMs: 100 });
+  await assert.rejects(client.start(req(1)), code("no_answer"));
+  await client.cancel(id(1));
+  await client.cancel(id(1));
+  assert.deepEqual(JSON.parse(await way.held()), { ok: false, error: "cancelled" });
+  assert.equal(l.runs.has(id(1)), false);
+  assert.deepEqual(calls, []);
+  assert.equal(l.held, 0, "it holds no slot");
+  // The other order: the launcher got the start, only its answer was lost. The cancel ends that run.
   let go; const gate = new Promise((r) => (go = r));
-  const { seen, client } = await fake(t, (r, c) => {
-    if (r.op === "cancel" && seen.length === 1) { void gate.then(() => c.end(line({ ok: true, runId: id(1) }))); return undefined; }
-    return line({ ok: true, runId: id(1), ...(r.op === "start" ? { names: {} } : {}) });
+  const slow = await real(t, async (a) => { if (a[0] === "network") await gate; return null; });
+  const c2 = new LauncherClient(slow.sock, { ...FAST, startMs: 50 });
+  await assert.rejects(c2.start(req(1)), code("no_answer"));
+  const cancelled = c2.cancel(id(1));
+  go();
+  await cancelled;
+  assert.equal(slow.l.runs.get(id(1)).state, "ended");
+});
+
+test("AT15b the launcher's memory of cancelled ids is bounded, and never forgets one whose start may still come", { timeout: 30_000 }, async (t) => {
+  let shift = 0;
+  const clock = { now: () => performance.now() + shift, setTimer: (fn, ms) => setTimeout(fn, ms).unref(), clearTimer: (h) => clearTimeout(h) };
+  const { l } = await real(t, () => null, { clock, maxCancelled: 2 });
+  const cancel = (n) => l.handle({ op: "cancel", runId: id(n) });
+  const start = (n) => l.handle({ op: "start", ...req(n) });
+  assert.equal((await cancel(1)).ok, true);
+  assert.equal((await cancel(2)).ok, true);
+  assert.deepEqual(await cancel(3), { ok: false, error: "internal" }, "full of ids whose start may still come: no promise");
+  assert.equal((await cancel(1)).ok, true, "a repeated cancel takes no second place");
+  assert.deepEqual(await start(1), { ok: false, error: "cancelled" });
+  shift = l.requestTotalMs + 1_000;
+  assert.equal((await cancel(3)).ok, true, "the oldest makes room once no start of it can come");
+  assert.deepEqual((await start(1)).error, "cancelled", "id 1 was cancelled after id 2");
+  assert.deepEqual((await start(3)).error, "cancelled");
+  assert.equal((await start(2)).ok, true, "id 2 was the oldest");
+  assert.equal((await cancel(2)).ok, true);
+});
+
+test("AT15b a start reads its request once, so a caller may reuse the object (PR525-r1)", { timeout: 30_000 }, async (t) => {
+  const { client } = await real(t);
+  const mine = req(1);
+  const started = client.start(mine);
+  mine.runId = id(2);
+  assert.deepEqual(await started, { ok: true });
+  await client.cancel(id(1));
+});
+
+test("AT15b one client: repeated cancels share one connection", { timeout: 30_000 }, async (t) => {
+  let go; const gate = new Promise((r) => (go = r));
+  const { seen, client } = await fake(t, (_r, c) => {
+    if (seen.length === 1) { void gate.then(() => c.end(line({ ok: true, runId: id(1) }))); return undefined; }
+    return line({ ok: true, runId: id(1) });
   });
   const all = Promise.all([client.cancel(id(1)), client.cancel(id(1)), client.cancel(id(1))]);
   await until(() => seen.length === 1);
@@ -144,10 +203,6 @@ test("AT15b one client: repeated cancels share one connection, a repeated start 
   assert.deepEqual(seen, ["cancel"], "three cancels, one question");
   await client.cancel(id(1));
   assert.deepEqual(seen, ["cancel", "cancel"], "a finished cancel is not remembered");
-  const started = client.start(req(2));
-  assert.deepEqual(await client.start(req(2)), { ok: false, error: "bad_request" });
-  await assert.rejects(started, code("bad_answer"), "the fake answers with another run's id");
-  assert.equal(seen.filter((x) => x === "start").length, 1);
 });
 
 test("AT15b a start made while a cancel of its run is under way is refused and never sent, so the cancel's answer stands", { timeout: 30_000 }, async (t) => {
@@ -172,7 +227,7 @@ test("AT15b a start made while a cancel of its run is under way is refused and n
   await cancelled;
   assert.equal(starts, 1);
   assert.equal(l.runs.has(id(1)), false);
-  assert.deepEqual(await client.start(req(1)), { ok: true }, "a finished cancel holds nothing back");
+  assert.deepEqual(await client.start(req(1)), { ok: false, error: "cancelled" }, "a cancelled run id is never started later");
 });
 
 test("AT15b a launcher that fails is asked again less and less often, with jitter (ADR-0011 rule 9)", { timeout: 30_000 }, async (t) => {
@@ -234,17 +289,6 @@ test("AT15b while a cancel is pending: an ended or unknown run is done, a failed
     stop = await listen(t, net.createServer((c) => c.once("data", () => { if (first === null) c.destroy(); else c.end(first); void stop(); })), sock);
     await assert.rejects(new LauncherClient(sock, { ...FAST, cancelMs: 1_000 }).cancel(id(1)), (e) => code(want)(e) && e.maybeActed);
   }
-  // Also when it answered a cancel that overtook this client's own start, and then went away.
-  const sock = tmp(t); let drop = null; let cancels = 0;
-  const stop = await listen(t, net.createServer((c) => c.once("data", (d) => { if (d.toString().includes('"start"')) drop = () => c.destroy(); else { cancels += 1; c.end(line({ ok: true, runId: id(1) })); } })), sock);
-  const client2 = new LauncherClient(sock, { ...FAST, cancelMs: 1_000 });
-  const started = assert.rejects(client2.start(req(1)), code("no_answer"));
-  await until(() => drop !== null);
-  const cancelled = assert.rejects(client2.cancel(id(1)), (e) => code("no_answer")(e) && e.maybeActed);
-  await until(() => cancels === 1);
-  await new Promise((r) => setTimeout(r, 30));
-  await stop();
-  await Promise.all([started, cancelled]);
 });
 
 test("AT15b every call is bounded as a whole, and says whether the launcher may have acted", { timeout: 30_000 }, async (t) => {
@@ -288,14 +332,14 @@ test("AT15b a start's names are its run's own, and each question has its own ref
   for (const n of [{}, [], { ...names, sandbox: undefined }, { ...names, sandbox: `devos-sb-${id(2)}-run` }, { ...names, proxy: 1 }, { ...names, more: "x" }]) await assert.rejects((await bent({ ...ok, names: n })).start(req(1)), code("bad_answer"), JSON.stringify(n));
   const no = (error, o = {}) => ({ ok: false, error, ...o });
   const calls = { start: (c) => c.start(req(1)), status: (c) => c.status(id(1)), list: (c) => c.list(), cancel: (c) => c.cancel(id(1)) };
-  const all = [no("busy"), no("bad_request"), no("bad_request", { reason: "bad_request" }), no("start-failed", { reason: "bad_image" }), no("unknown_run"), no("cancel_pending", { runId: id(1) }), no("cleanup-failed", { runId: id(1) })];
-  const own = { start: all.slice(0, 4), status: [all[4]], list: [], cancel: all.slice(5) };
+  const all = [no("cancelled"), no("busy"), no("bad_request"), no("bad_request", { reason: "bad_request" }), no("start-failed", { reason: "bad_image" }), no("unknown_run"), no("cancel_pending", { runId: id(1) }), no("cleanup-failed", { runId: id(1) })];
+  const own = { start: all.slice(0, 5), status: [all[5]], list: [], cancel: all.slice(6) };
   for (const [op, call] of Object.entries(calls)) {
     for (const a of all.filter((x) => !own[op].includes(x))) await assert.rejects(call(await bent(a)), code("bad_answer"), `${op}: ${JSON.stringify(a)}`);
     if (op !== "cancel") await assert.rejects(call(await bent(no("internal"))), (e) => code("no_answer")(e) && e.maybeActed, `${op}: the launcher's own failure is no answer`);
   }
   for (const a of own.start) assert.deepEqual(await calls.start(await bent(a)), { ok: false, error: a.error });
-  for (const a of [no("start-failed"), ...["Bad Reason", "invented", "exited", "wait-failed", "bad_request", null].map((reason) => no("start-failed", { reason })), no("bad_request", { reason: "timeout" }), no("busy", { reason: "timeout" })]) await assert.rejects(calls.start(await bent(a)), code("bad_answer"));
+  for (const a of [no("start-failed"), ...["Bad Reason", "invented", "exited", "wait-failed", "bad_request", null].map((reason) => no("start-failed", { reason })), no("bad_request", { reason: "timeout" }), no("busy", { reason: "timeout" }), no("cancelled", { runId: id(1) })]) await assert.rejects(calls.start(await bent(a)), code("bad_answer"));
   // A run has a reason from its end on, and none before.
   for (const [state, reason] of [["running", "cancel"], ["ended", null], ["cleaning", null], ["ended", "invented"], ["ended", "start-failed"], ["cleaning", "bad_request"], ["cleanup-failed", "bad_request"]]) await assert.rejects(calls.status(await bent({ ok: true, runId: id(1), state, reason })), code("bad_answer"));
 });
