@@ -197,6 +197,19 @@ test("AT14: very many links, or copies of a file full of findings, neither hold 
     await put({ name: "public/a", type: "symlink", linkname: "/c/0/1" });
     await put({ name: "src/a.js" }, "1;\n");
   });
+  // A later layer makes a folder of a link on the way, and only a link is in it. (One layer here: the scan reads them as one list.)
+  const mixed = await made("mixed", async (put) => {
+    for (const [name, linkname] of [["public", "current/out"], ["current", "r/1"], ["current/out", "../real"]]) await put({ name, type: "symlink", linkname });
+    await put({ name: "real/a.js" }, "DATABASE_URL;\n");
+  });
+  assert.deepEqual(said((await scan(ANY, {}, mixed)).bundle), [["server_env_name", "/real/a.js"]]);
+  // One link in very many versions.
+  const versions = await made("versions", async (put) => {
+    for (let i = 0; i < 200_000; i += 1) await put({ name: "c", type: "symlink", linkname: `/v/${i}` });
+    await put({ name: "public/a", type: "symlink", linkname: "/c/x" });
+    await put({ name: "v/7/x/a.js" }, "DATABASE_URL;\n");
+  });
+  assert.deepEqual(said((await scan(ANY, {}, versions)).bundle), [["server_env_name", "/v/7/x/a.js"]]);
   const inMaze = Date.now();
   await scan(ANY, {}, maze);
   assert.ok(Date.now() - inMaze < 20_000, `${Date.now() - inMaze} ms`);

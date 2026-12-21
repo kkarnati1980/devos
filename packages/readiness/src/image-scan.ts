@@ -329,10 +329,10 @@ function bundleOf(files: readonly Seen[], links: readonly Link[]): (path: string
   const search = (size: number, name: (i: number) => string, path: string): number => { let lo = 0, hi = size; while (lo < hi) { const m = (lo + hi) >> 1; if (name(m) < path) lo = m + 1; else hi = m; } return lo; };
   const first = (path: string): number => search(sorted.length, (i) => sorted[i]!.path, path);
   const names = [...all].sort();
-  const folder = (path: string): boolean => names[search(names.length, (i) => names[i]!, `${path}/`)]?.startsWith(`${path}/`) === true;
+  const folder = (path: string): boolean => names[search(names.length, (i) => names[i]!, `${path}/`)]?.startsWith(`${path}/`) === true || sorted[first(`${path}/`)]?.path.startsWith(`${path}/`) === true;
   const queue: string[] = [];
   let steps = 0;
-  /** Where a link leads, name by name as the kernel goes: a folder on the way can be a link too. Each layer's version of such a link counts, and so does a folder with files that a layer has in its place. */
+  /** Where a link leads, name by name as the kernel goes: a folder on the way can be a link too. Each layer's version of such a link counts, and so does a folder that a layer has in its place, when something is in it. */
   const leads = ({ base, to }: Link): Set<string> => {
     const parts = (s: string): string[] => s.split("/").filter((n) => n !== "" && n !== ".");
     const found = new Set<string>(), start = to.startsWith("/") ? "/" : base;
@@ -362,7 +362,7 @@ function bundleOf(files: readonly Seen[], links: readonly Link[]): (path: string
     }
     return steps > MAX_STEPS ? new Set(["/"]) : found;
   };
-  const take = (i: number): void => { next[i] = i + 1; queue.push(...leads(sorted[i]!)); };
+  const take = (i: number): void => { next[i] = i + 1; for (const to of leads(sorted[i]!)) queue.push(to); };
   sorted.forEach((l, i) => { if (inside(l.path) || inside(`${l.path}/x`)) take(i); });
   for (let to = queue.pop(); to !== undefined; to = queue.pop()) {
     if (linked.has(to)) continue;
