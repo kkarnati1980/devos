@@ -27,6 +27,8 @@ const TABLES = [
   "runner_watchdog_state",
   // M3.3-c2-b-2b (docs/modules/M3.3.md)
   "test_output",
+  // M3.5-c2 (docs/modules/M3.5.md)
+  "release_merge", "release_plan",
 ];
 
 // Unique keys the contract names (table -> column lists).
@@ -56,6 +58,9 @@ const UNIQUES = {
   project_decision: [["approval_id", "item_id"], ["comment_id", "item_id"]],
   card_batch: [["project_id", "ist_day"]],
   runner_watchdog_state: [["name"]],
+  release_merge: [["project_id"]], // partial: the open one
+  release_plan: [["commit_id"]],
+  deploy: [["project_id", "environment"]], // partial: the running one
   mechanism_flag: [["role", "mechanism"]],
 };
 
@@ -74,6 +79,7 @@ const CHECKS = [
   "queued_question_values_valid", "card_batch_ist_day_valid", "card_batch_state_valid", "card_batch_steps_valid",
   // M3.3-c1 (docs/modules/M3.3.md)
   "test_evidence_exit_code_known", "test_evidence_tester_row", "test_output_body_bounded",
+  "release_merge_status_valid", "release_merge_closed_with_status", "release_merge_from_sha_valid", "release_plan_plan_size",
 ];
 const TRIGGERS = [
   "requirements_doc_one_approved", "vault_secret_global_unique", "deploy_requires_pass",
@@ -86,6 +92,8 @@ const TRIGGERS = [
   "capability_envelope_no_delete", "capability_envelope_no_truncate",
   // M3.3-c1 (docs/modules/M3.3.md)
   "test_evidence_tester_immutable", "test_evidence_tester_no_delete", "test_evidence_no_truncate", "test_output_immutable",
+  "release_merge_guard", "release_merge_no_delete", "release_merge_no_truncate",
+  "release_plan_immutable", "release_plan_no_delete", "release_plan_no_truncate",
 ];
 
 test("AT4 every contract table exists, and no others", async () => {
