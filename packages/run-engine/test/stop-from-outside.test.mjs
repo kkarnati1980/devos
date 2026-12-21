@@ -86,6 +86,18 @@ test("AT16 a cancel that keeps failing is sent less and less often, with jitter 
   }
 });
 
+test("AT16a a direct cancel is bounded too, and one that does not answer is not a stop (PR521-r2)", async () => {
+  const s = storeWith(row()); const a = runtime();
+  let asked = 0; const real = a.cancel;
+  a.cancel = () => (++asked === 1 ? new Promise(() => {}) : real());
+  const engine = new RunEngine({ store: s, policy: policy(), adapterFor: () => a, stopPollMs: 60_000, resultTimeoutMs: 50 });
+  const out = engine.execute({ runId: "r1", provider: "anthropic", prompt: "x", cwd: "." });
+  await until(() => a.started === 1);
+  await assert.rejects(engine.cancel("r1"), /cancel/);
+  assert.equal(await engine.cancel("r1"), true, "safe to repeat");
+  assert.equal((await out).status, "cancelled");
+});
+
 test("AT16 a run stopped before it starts never starts: no reservation, no runtime", async () => {
   for (const stop of [(s) => s.cancelProjectRuns("p1", "x"), (s) => s.stages.set("p1", "archived")]) {
     const s = storeWith(row()); const a = runtime(); const p = policy();

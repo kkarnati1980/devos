@@ -149,7 +149,7 @@ export class RunEngine {
     this.now = opts.now ?? Date.now;
   }
 
-  /** Cancel a running run. The adapter stops its runtime within 10 s; the run ends `cancelled`. */
+  /** Cancel a running run. The adapter stops its runtime within 10 s; the run ends `cancelled`. Rejects within `resultTimeoutMs` when the adapter does not answer. */
   async cancel(runId: string): Promise<boolean> {
     const a = this.active.get(runId);
     if (!a) return false;
@@ -157,7 +157,7 @@ export class RunEngine {
     // Not stopped until a cancel has worked: one that failed, hangs or is still on its way when the run ends is not a stop,
     // and execute then sends one more (rule 15).
     a.unstopped = true;
-    await a.adapter.cancel(runId);
+    await within((async () => a.adapter.cancel(runId))(), this.opts.resultTimeoutMs ?? 15_000, "cancel");
     a.unstopped = false;
     return true;
   }
@@ -175,7 +175,7 @@ export class RunEngine {
     const tick = async (): Promise<void> => {
       try {
         if ((await this.opts.store.isRunStopped(runId)) && !over && slot.reason !== "limit") {
-          await within(this.cancel(runId), this.opts.resultTimeoutMs ?? 15_000, "cancel");
+          await this.cancel(runId);
           return;
         }
         fails = 0;

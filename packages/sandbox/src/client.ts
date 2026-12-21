@@ -2,12 +2,14 @@
 // request per connection, one answer, every call bounded as a whole. What the launcher answers is checked before it is
 // returned, and no error carries a byte of it.
 import net from "node:net";
+import { runNames } from "./plan.js";
 import { UUID, parseRequest, type StartRequest } from "./schema.js";
 import type { RunState } from "./launcher.js";
 
 /**
  * Why a call has no usable answer. `unreachable`: no connection, so nothing was asked. `no_answer`: connected, then no
- * whole answer in time. `bad_answer`: an answer outside the protocol. After the last two the launcher may have acted.
+ * whole answer in time, or the launcher's own `internal` failure. `bad_answer`: an answer outside the protocol. After the
+ * last two the launcher may have acted.
  * `not_stopped`: the launcher could not confirm that the run's objects are gone.
  */
 export type LauncherErrorCode = "unreachable" | "no_answer" | "bad_answer" | "not_stopped";
@@ -42,6 +44,14 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object
 /** Exactly the fields of one answer: an answer to another question, or one with more to say, is outside the protocol. */
 const hasOnly = (a: Record<string, unknown>, must: readonly string[], may: readonly string[] = []): boolean =>
   must.every((k) => Object.hasOwn(a, k)) && Object.keys(a).every((k) => must.includes(k) || may.includes(k));
+type Op = "start" | "status" | "list" | "cancel";
+/** Every refusal the launcher gives to each question, with the fields it has besides `ok` and `error`. Any other is outside the protocol. */
+const REFUSALS: Record<Op, Record<string, { must?: readonly string[]; may?: readonly string[] }>> = {
+  start: { bad_request: { may: ["reason"] }, busy: {}, "start-failed": { must: ["reason"] }, internal: {} },
+  status: { unknown_run: {}, internal: {} },
+  list: { internal: {} },
+  cancel: { cancel_pending: { must: ["runId"] }, "cleanup-failed": { must: ["runId"] }, internal: {} },
+};
 /** ADR-0011 rule 9: the wait after the n-th failure in a row doubles from `base` up to 16 times it, plus up to as much again at random. */
 const backoff = (base: number, n: number): number => base * 2 ** Math.min(n - 1, 4) * (1 + Math.random());
 const isState = (v: unknown): v is RunState => (STATES as readonly unknown[]).includes(v);
@@ -70,7 +80,7 @@ export class LauncherClient {
   }
 
   /**
-   * Starts a run. A refusal (`busy`, `bad_request`, `step-failed`, …) is an answer; a lost answer rejects, and the caller then
+   * Starts a run. A refusal (`busy`, `bad_request`, `start-failed`) is an answer; a lost answer rejects, and the caller then
    * cancels the run. While this client is cancelling the run, a start of it is refused here (`cancelled`) and never sent.
    */
   async start(req: Omit<StartRequest, "op">): Promise<StartAnswer> {
@@ -84,6 +94,8 @@ export class LauncherClient {
     try { a = await asked; } finally { this.#starting.delete(req.runId); }
     if (a.ok === true) {
       if (a.runId !== req.runId || !hasOnly(a, ["ok", "runId", "names"]) || !isObj(a.names)) throw new LauncherError("bad_answer");
+      const names = runNames(req.runId);
+      if (!hasOnly(a.names, Object.keys(names)) || Object.entries(names).some(([k, v]) => (a.names as Record<string, unknown>)[k] !== v)) throw new LauncherError("bad_answer");
       return { ok: true };
     }
     return { ok: false, error: a.error as string };
@@ -153,9 +165,8 @@ export class LauncherClient {
             return;
           }
           if (a.error === "cleanup-failed") throw new LauncherError("not_stopped");
-          if (a.error !== "cancel_pending" && a.error !== "internal") throw new LauncherError("bad_answer");
-          pending = a.error === "cancel_pending";
-          fails = pending ? 0 : fails + 1;
+          pending = true; // `cancel_pending`, the one refusal left
+          fails = 0;
           failed = known = new LauncherError("not_stopped");
         }
       } catch (e) {
@@ -173,30 +184,31 @@ export class LauncherClient {
 
   async #status(runId: string, limitMs: number): Promise<StatusAnswer | null> {
     const a = await this.#ask({ op: "status", runId }, limitMs);
-    if (a.ok === false && a.error === "unknown_run") return null;
-    // The launcher failed on the question itself: a pending cancel asks again, as it does when its `cancel` is answered so.
-    if (a.ok === false && a.error === "internal") throw new LauncherError("no_answer");
+    if (a.ok === false) return null; // `unknown_run`, the one refusal of this question
     if (a.ok !== true || !hasOnly(a, ["ok", "runId", "state", "reason"], ["exitCode"]) || a.runId !== runId || !isState(a.state)) throw new LauncherError("bad_answer");
     const reason = a.reason;
+    const live = a.state === "preflight" || a.state === "steps" || a.state === "running";
+    if ((reason === null) !== live) throw new LauncherError("bad_answer"); // a run has a reason from its end on, not before
     if (reason !== null && (typeof reason !== "string" || !CODE.test(reason))) throw new LauncherError("bad_answer");
     if (a.exitCode === undefined) return { state: a.state, reason };
-    const over = a.state === "cleaning" || a.state === "cleanup-failed" || a.state === "ended";
-    if (!over || reason !== "exited" || typeof a.exitCode !== "number" || !Number.isInteger(a.exitCode) || a.exitCode < 0 || a.exitCode > 255) throw new LauncherError("bad_answer");
+    if (reason !== "exited" || typeof a.exitCode !== "number" || !Number.isInteger(a.exitCode) || a.exitCode < 0 || a.exitCode > 255) throw new LauncherError("bad_answer");
     return { state: a.state, reason, exitCode: a.exitCode };
   }
 
   /**
    * One request on its own connection. The request passes the launcher's own schema first (a `SandboxError` sends
-   * nothing). Resolves the answer object: `ok` is a boolean, and a refusal has an `error` in the form of a code, no field
-   * that a refusal does not have, and no other run's id. The caller checks the fields of a success.
+   * nothing). Resolves the answer object once the launcher has ended the connection, so what counts as one whole
+   * answer never depends on how its bytes were cut. `ok` is a boolean, and a refusal is one of `REFUSALS` for this question,
+   * `internal` excepted: that is no answer to it. The caller checks the fields of a success.
    */
-  async #ask(req: unknown, limitMs: number): Promise<Record<string, unknown>> {
+  async #ask(req: { op: Op; runId?: string }, limitMs: number): Promise<Record<string, unknown>> {
     const line = `${JSON.stringify(parseRequest(JSON.parse(JSON.stringify(req)) as unknown))}\n`;
     const raw = await new Promise<Buffer>((resolve, reject) => {
       const sock = net.connect(this.#path);
       let connected = false;
       const chunks: Buffer[] = [];
       let bytes = 0;
+      let over = false; // the answer's newline has arrived
       const settle = (r: Buffer | LauncherErrorCode): void => {
         clearTimeout(timer);
         sock.destroy();
@@ -210,19 +222,23 @@ export class LauncherClient {
         bytes += d.length;
         if (bytes > MAX_ANSWER) { settle("bad_answer"); return; }
         chunks.push(d);
-        if (!d.includes(0x0a)) return;
-        const all = Buffer.concat(chunks);
-        // One answer, ended by its newline: anything after it is not the protocol.
-        settle(all.indexOf(0x0a) === all.length - 1 ? all : "bad_answer");
+        // One answer, ended by its newline: anything after it is not the protocol, in this chunk or a later one.
+        if (over || (d.includes(0x0a) && d.indexOf(0x0a) !== d.length - 1)) { settle("bad_answer"); return; }
+        over = d.includes(0x0a);
       });
+      // The launcher ends the connection after its answer.
+      sock.on("end", () => { if (over) settle(Buffer.concat(chunks)); else lost(); });
       sock.on("error", lost);
       sock.on("close", lost);
     });
     let v: unknown;
     try { v = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)); } catch { throw new LauncherError("bad_answer"); }
     if (!isObj(v) || typeof v.ok !== "boolean") throw new LauncherError("bad_answer");
-    if (!v.ok && (typeof v.error !== "string" || !CODE.test(v.error) || !hasOnly(v, ["ok", "error"], ["runId", "reason"])
-      || (Object.hasOwn(v, "runId") && v.runId !== (req as { runId?: unknown }).runId))) throw new LauncherError("bad_answer");
+    if (v.ok) return v;
+    const shape = typeof v.error === "string" && Object.hasOwn(REFUSALS[req.op], v.error) ? REFUSALS[req.op][v.error] : undefined;
+    if (!shape || !hasOnly(v, ["ok", "error", ...(shape.must ?? [])], shape.may)) throw new LauncherError("bad_answer");
+    if ((Object.hasOwn(v, "runId") && v.runId !== req.runId) || (Object.hasOwn(v, "reason") && (typeof v.reason !== "string" || !CODE.test(v.reason)))) throw new LauncherError("bad_answer");
+    if (v.error === "internal") throw new LauncherError("no_answer");
     return v;
   }
 }

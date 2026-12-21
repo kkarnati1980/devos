@@ -259,6 +259,44 @@ test("AT15b an answer outside the protocol is refused, and no error repeats it",
   await assert.rejects((await bent({ ok: true, runs: [{ runId: secret, state: "running" }] })).list(), code("bad_answer"));
 });
 
+test("AT15b a start's names are its run's own, and each question has its own refusals (PR521-r2)", { timeout: 30_000 }, async (t) => {
+  const bent = async (a) => (await fake(t, () => line(a))).client;
+  const names = { network: `devos-sb-${id(1)}`, proxy: `devos-sb-${id(1)}-egress`, sandbox: `devos-sb-${id(1)}-run` };
+  const ok = { ok: true, runId: id(1), names };
+  assert.deepEqual(await (await bent(ok)).start(req(1)), { ok: true });
+  for (const n of [{}, [], { ...names, sandbox: undefined }, { ...names, sandbox: `devos-sb-${id(2)}-run` }, { ...names, proxy: 1 }, { ...names, more: "x" }]) await assert.rejects((await bent({ ...ok, names: n })).start(req(1)), code("bad_answer"), JSON.stringify(n));
+  const no = (error, o = {}) => ({ ok: false, error, ...o });
+  const calls = { start: (c) => c.start(req(1)), status: (c) => c.status(id(1)), list: (c) => c.list(), cancel: (c) => c.cancel(id(1)) };
+  const all = [no("busy"), no("bad_request"), no("bad_request", { reason: "bad_request" }), no("start-failed", { reason: "bad_image" }), no("unknown_run"), no("cancel_pending", { runId: id(1) }), no("cleanup-failed", { runId: id(1) })];
+  const own = { start: all.slice(0, 4), status: [all[4]], list: [], cancel: all.slice(5) };
+  for (const [op, call] of Object.entries(calls)) {
+    for (const a of all.filter((x) => !own[op].includes(x))) await assert.rejects(call(await bent(a)), code("bad_answer"), `${op}: ${JSON.stringify(a)}`);
+    if (op !== "cancel") await assert.rejects(call(await bent(no("internal"))), (e) => code("no_answer")(e) && e.maybeActed, `${op}: the launcher's own failure is no answer`);
+  }
+  for (const a of own.start) assert.deepEqual(await calls.start(await bent(a)), { ok: false, error: a.error });
+  for (const a of [no("start-failed"), no("start-failed", { reason: "Bad Reason" }), no("busy", { reason: "x" })]) await assert.rejects(calls.start(await bent(a)), code("bad_answer"));
+  // A run has a reason from its end on, and none before.
+  for (const [state, reason] of [["running", "cancel"], ["ended", null], ["cleaning", null]]) await assert.rejects(calls.status(await bent({ ok: true, runId: id(1), state, reason })), code("bad_answer"));
+});
+
+test("AT15b what counts as one answer never depends on how its bytes arrive (PR521-r2)", { timeout: 30_000 }, async (t) => {
+  const yes = line({ ok: true, runId: id(1) });
+  for (const more of [yes, "x", "\n"]) {
+    for (const apart of [false, true]) {
+      const { client } = await fake(t, (_r, c) => {
+        if (!apart) return yes + more;
+        c.write(yes); setTimeout(() => c.end(more), 40);
+        return undefined;
+      });
+      await assert.rejects(client.cancel(id(1)), code("bad_answer"), `${JSON.stringify(more)}, ${apart ? "apart" : "together"}`);
+    }
+  }
+  const slow = await fake(t, (_r, c) => { c.write(yes.slice(0, 9)); setTimeout(() => c.write(yes.slice(9)), 20); setTimeout(() => c.end(), 40); });
+  await slow.client.cancel(id(1));
+  const open = await fake(t, (_r, c) => { c.write(line({ ok: true, runs: [] })); });
+  await assert.rejects(open.client.list(), code("no_answer"), "an answer whose connection never ends is not whole");
+});
+
 test("AT15b a request outside the launcher's schema is never sent; a bad socket path is refused", async (t) => {
   const { seen, client } = await fake(t, () => line({ ok: true }));
   for (const p of [() => client.status("nope"), () => client.cancel("../x"), () => client.start(req(1, { image: "x" })), () => client.start(req(1, { worktree: "../x" }))]) {
