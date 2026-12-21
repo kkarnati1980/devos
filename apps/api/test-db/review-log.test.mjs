@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { createDb } from "@devos/db";
 import { nextStep } from "@devos/review";
+import { jobKeyOf } from "../dist/review-driver.js";
 import { PrismaReviewLogStore } from "../dist/review-log-store.js";
 
 const url = process.env.DATABASE_URL;
@@ -285,4 +286,83 @@ test("c2-b-2b-2: a dispute and the next review round logged at the same time nev
     ]);
     assert.deepEqual(out.map((o) => o.status).sort(), ["fulfilled", "rejected"]);
   }
+});
+
+const LIMITS = { model: "gpt-5-codex", maxTurns: 1, maxSeconds: 900, maxCostUsd: 2.5 };
+const counts = async (p) => (await db.$queryRaw`
+  SELECT (SELECT count(*)::int FROM "run" WHERE "project_id" = ${p.id}::uuid) AS runs, (SELECT count(*)::int FROM "task" WHERE "project_id" = ${p.id}::uuid) AS tasks`)[0];
+
+test("c2-b-2b-3a: startRun writes the task, the queued run and the entry as one; a twin gets the same run; a refused one leaves nothing", async () => {
+  const p = await project();
+  const pr = { projectId: p.id, prNumber: 31 };
+  const req = { ...pr, head: sha(), kind: "review", round: 0 };
+  const k = jobKeyOf(req);
+  const before = await counts(p);
+  // Two callers at once: one run.
+  const both = await Promise.all([store.startRun(req, k, LIMITS), store.startRun(req, k, LIMITS)]);
+  assert.equal(both[0].runId, both[1].runId);
+  assert.deepEqual(both.map((b) => b.started).sort(), [false, true]);
+  assert.deepEqual(await counts(p), { runs: before.runs + 1, tasks: before.tasks + 1 });
+  const [row] = await db.$queryRaw`
+    SELECT r."status"::text AS status, r."role"::text AS role, r."model", r."max_cost_usd"::text AS usd, t."kind"::text AS kind, t."title"
+    FROM "run" r JOIN "task" t ON t."id" = r."task_id" WHERE r."id" = ${both[0].runId}::uuid`;
+  assert.deepEqual(row, { status: "queued", role: "reviewer", model: "gpt-5-codex", usd: "2.500000", kind: "review", title: "Review of pull request 31" });
+  assert.equal(await store.runState(k), "active");
+  assert.equal(await store.prBusy(pr), true);
+  // The round before it is still running: refused, with no run or task left behind.
+  const next = { ...req, head: sha(), round: 1 };
+  await assert.rejects(store.startRun(next, jobKeyOf(next), LIMITS), { code: "review-log-conflict" });
+  // Bad input is refused before any query.
+  await assert.rejects(store.startRun(next, k, LIMITS), { code: "review-log-invalid" });
+  for (const bad of [{ model: "" }, { maxTurns: 0 }, { maxSeconds: 1.5 }, { maxCostUsd: 0 }, { maxCostUsd: 1e-8 }, { maxCostUsd: NaN }]) {
+    await assert.rejects(store.startRun(next, jobKeyOf(next), { ...LIMITS, ...bad }), { code: "review-log-invalid" });
+  }
+  // A request the log could not give back (a re-review with no ruling behind it) is refused, with nothing left behind.
+  const lone = { ...pr, prNumber: 35, head: sha(), kind: "review", round: 0, settled: ["F1"], reReviewOf: 0 };
+  await assert.rejects(store.startRun(lone, jobKeyOf(lone), LIMITS), { code: "review-log-conflict" });
+  assert.deepEqual(await counts(p), { runs: before.runs + 1, tasks: before.tasks + 1 });
+});
+
+test("c2-b-2b-3a: openRuns rebuilds each open decision's request from the log, the same one the driver asked for", async () => {
+  const p = await project();
+  const mine = async () => (await store.openRuns(1000)).runs.filter((r) => r.req.projectId === p.id);
+  const end = async (runId, s = "succeeded") => db.$executeRaw`UPDATE "run" SET "status" = ${s}::run_status WHERE "id" = ${runId}::uuid`;
+  const pr = { projectId: p.id, prNumber: 32 };
+  const start = async (req) => {
+    const k = jobKeyOf(req);
+    const { runId } = await store.startRun(req, k, LIMITS);
+    assert.deepEqual(await mine(), [{ runId, jobKey: k, req }]);
+    return runId;
+  };
+  const [h0, h1] = [sha(), sha()];
+  for (const [round, head] of [[0, h0], [1, h1]]) {
+    const runId = await start({ ...pr, head, kind: "review", round });
+    await verdict(p, head, round, "CHANGES_REQUESTED", 2);
+    await end(runId);
+    await store.appendMany(pr, ["F1", "F2"].map((finding) => ({ kind: "response", round, finding, response: "disputed" })));
+  }
+  const tb = { ...pr, head: h1, kind: "tie-break", round: 2, tieBreak: { round: 1, findings: ["F1", "F2"] } };
+  await end(await start(tb), "failed");
+  await end(await start({ ...tb, tieBreak: { ...tb.tieBreak, attempt: 2 } }));
+  await store.append(pr, { kind: "ruling", round: 1, rulings: [{ finding: "F1", outcome: "dismissed" }, { finding: "F2", outcome: "upheld" }] });
+  await store.append(pr, { kind: "ruling_response", round: 1, finding: "F2", builder: "disputing" });
+  await store.append(pr, { kind: "kk_decision", round: 1, finding: "F2", decision: "dismiss" });
+  // The re-review of the same head after everything was dismissed, by Opus or by KK.
+  await end(await start({ ...pr, head: h1, kind: "review", round: 2, settled: ["F1", "F2"], reReviewOf: 1 }));
+  assert.deepEqual(await mine(), []);
+});
+
+test("c2-b-2b-3a: a log that cannot be trusted is reported and never hides another PR's open run", async () => {
+  const p = await project();
+  const good = { projectId: p.id, prNumber: 33, head: sha(), kind: "review", round: 0 };
+  await store.startRun(good, jobKeyOf(good), LIMITS);
+  // Entries written under a key that is not their decision's.
+  await store.append({ projectId: p.id, prNumber: 34 }, { kind: "round", round: 0, head: sha(), runId: await run(p, "queued"), jobKey: key() });
+  const out = await store.openRuns(1000);
+  assert.equal(out.truncated, false);
+  const one = await store.openRuns(1);
+  assert.deepEqual([one.truncated, one.runs.length + one.failed.length], [true, 1]);
+  assert.ok(out.runs.some((r) => r.req.prNumber === 33 && r.req.projectId === p.id));
+  assert.ok(out.failed.some((f) => f.prNumber === 34 && f.projectId === p.id));
+  assert.ok(!out.runs.some((r) => r.req.prNumber === 34 && r.req.projectId === p.id));
 });
