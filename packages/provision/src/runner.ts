@@ -41,6 +41,7 @@ export interface StepSpec {
 export const JOURNAL_ONLY_KINDS: ReadonlyArray<readonly [string, string]> = [
   ["github", "core_commit"],
   ["github", "deploy_compose"],
+  ["github", "project_files"],
   ["vault", "app_secret"],
 ];
 export function isJournalOnlyKind(provider: string, kind: string): boolean {
@@ -94,6 +95,8 @@ export type StepErrorCode =
   | "port_range_exhausted"
   /** M2.4-c2c2: a DevOS-owned deploy file on `main` differs from what DevOS generates; never overwritten. */
   | "compose_drift"
+  /** S5-c2-c2-b: the approved requirements version has no stored text, so there is nothing KK approved to commit. */
+  | "no_stored_text"
   /** DEVOS-21 part 8: a journal-only spec (`inventory: false`) whose kind is not in `JOURNAL_ONLY_KINDS`. */
   | "journal_only_kind_unlisted";
 

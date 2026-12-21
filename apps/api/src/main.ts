@@ -10,6 +10,7 @@ import type { DeadLetterQueue } from "./dead-letters.js";
 import { analystModelPass, buildAnalystEngine, type RunEngineModule } from "./analyst-adapter.js";
 import { ANALYST_MAX_SECONDS } from "./analyst-runner.js";
 import { readFileSync } from "node:fs";
+import { readStandardFiles } from "./standard-files.js";
 import { isolationStateConfig, readDefaultGateway, startIsolationStateServer } from "./isolation-state.js";
 
 async function main(): Promise<void> {
@@ -36,7 +37,9 @@ async function main(): Promise<void> {
       const isolationModuleName = "@devos/isolation";
       const applyUrl = new URL("../../../scripts/template/apply.mjs", import.meta.url).href;
       const [mod, iso, tpl] = await Promise.all([import(provisionModuleName), import(isolationModuleName), import(applyUrl)]);
-      return { mod, apply: tpl.apply, isolationHook: iso.isolationHook };
+      let standards: Record<string, string> | null;
+      try { standards = readStandardFiles(new URL("../../../", import.meta.url)); } catch { standards = null; }
+      return { mod, apply: tpl.apply, isolationHook: iso.isolationHook, standards };
     },
     loadLinearSync: async () => {
       // DEVOS-163: @devos/linear-sync's client, API and schedule, imported at runtime like @devos/teardown.
