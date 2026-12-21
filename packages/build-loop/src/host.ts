@@ -189,6 +189,10 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         } else if (item.isDirectory()) pending.push(join(dir, item.name));
       }
     }
+    await refuseSubmodules(path, admin);
+  };
+
+  const refuseSubmodules = async (path: string, admin: string): Promise<void> => {
     const index = await inCheckout(path, admin, ["ls-files", "--stage", "-z"]);
     if (index.split("\0").some((line) => line.startsWith("160000 "))) throw new WorktreeHostError("unsupported", "submodules are not supported");
   };
@@ -241,6 +245,8 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     }
     await refuseNested(path, admin);
     await inCheckout(path, admin, ["add", "--all"]);
+    // Again on what was staged: a repository made after the walk is refused before it is committed.
+    await refuseSubmodules(path, admin);
     const staged = await inCheckout(path, admin, ["diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"]);
     if (staged !== "") await inCheckout(path, admin, ["commit", "--quiet", "--no-verify", "-m", message]);
     return Object.freeze({ headSha: await headOf(path, admin), changed: staged !== "" });
@@ -248,7 +254,9 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
 
   const cleanup = async (): Promise<{ removed: readonly string[]; kept: readonly string[] }> => {
     // First a fresh status for every unheld checkout, each tied to the lifecycle it was read in (rule 5b).
-    for (const worktree of cleanupPlan(registry).keep) {
+    // Every unheld one, also one already reported clean: a removal that failed earlier must not leave an old answer.
+    const { remove: clean, keep: others } = cleanupPlan(registry);
+    for (const worktree of [...clean, ...others]) {
       const state = worktreeState(registry, worktree)!;
       if (state.writer !== null || state.readers.length > 0) continue;
       let dirty = true;

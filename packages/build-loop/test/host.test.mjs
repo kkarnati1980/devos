@@ -47,7 +47,7 @@ test("AT15: each module gets its own checkout and branch at the base, one writer
 });
 
 test("AT16: cleanup removes only clean, released checkouts; changed, untracked and ignored work is kept", async () => {
-  const { host, base } = setup();
+  const { repoDir, host, base } = setup();
   const paths = {};
   for (const id of ["clean", "changed", "untracked", "ignored", "deps", "held", "read"]) {
     paths[id] = (await host.open({ moduleId: id, agent: "b", base })).path;
@@ -69,6 +69,17 @@ test("AT16: cleanup removes only clean, released checkouts; changed, untracked a
   assert.equal(existsSync(paths.clean), false);
   assert.equal(readFileSync(join(paths.ignored, "work.txt"), "utf8"), "w\n");
   assert.equal(host.registry().entries["worktrees/clean"], undefined);
+
+  // A removal that fails leaves no old answer behind: the next cleanup reads the checkout again.
+  const locked = await host.open({ moduleId: "locked", agent: "b", base });
+  await host.release("locked", "b");
+  git(repoDir, "worktree", "lock", locked.path);
+  assert.ok((await host.cleanup()).kept.includes("worktrees/locked"));
+  git(repoDir, "worktree", "unlock", locked.path);
+  writeFileSync(join(locked.path, ".gitignore"), "*\n");
+  writeFileSync(join(locked.path, "late.txt"), "l\n");
+  assert.ok((await host.cleanup()).kept.includes("worktrees/locked"));
+  assert.equal(readFileSync(join(locked.path, "late.txt"), "utf8"), "l\n");
 
   // The branch survives, so rework continues from it.
   const again = await host.open({ moduleId: "deps", agent: "b", base });
