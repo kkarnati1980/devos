@@ -143,6 +143,24 @@ test("a provider that answers with an upgrade is a failed call, at once", async 
   assert.equal(saved(), 502);
 });
 
+test("a connection that stands once the relay is closed is not written to", async () => {
+  s.calls = [];
+  let held;
+  // Holds back what the relay does when its connection stands.
+  const taken = new Promise((r) => { held = r; });
+  const holds = (a, h) => { const up = open(a, h); up.once("socket", (c) => process.nextTick(() => { const all = c.listeners("connect"); c.removeAllListeners("connect"); held(() => all.forEach((f) => f.call(c))); })); return up; };
+  const relay = await openRelay({ key: KEY, model: "m", address: "203.0.114.9", signal: new AbortController().signal, mayStart: () => true, open: holds });
+  const asked = fetch(`${relay.baseUrl}/responses`, { method: "POST", headers: { authorization: `Bearer ${relay.token}` }, body: JSON.stringify({ model: "m", store: false }) }).then((r) => r.text(), () => "cut");
+  const stands = await taken;
+  // In one turn: the run reads `started`, the relay closes, and only then the connection stands.
+  assert.equal(relay.started(), false);
+  const done = relay.close();
+  stands();
+  assert.equal(relay.started(), false);
+  await Promise.all([done, asked]);
+  assert.equal(s.calls.length, 0);
+});
+
 test("a closed relay takes no call, and a stop ends the one in flight", async () => {
   const c = new AbortController();
   s.answer = (res) => { res.write("data: 1\n\n"); };
