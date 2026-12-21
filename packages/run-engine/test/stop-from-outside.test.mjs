@@ -70,6 +70,22 @@ test("AT16 a failed read or a failed cancel is tried again", async () => {
   assert.equal(a.cancels, 3);
 });
 
+test("AT16 a cancel that keeps failing is sent less and less often, with jitter (ADR-0011 rule 9)", async (t) => {
+  for (const random of [0, 0.99]) {
+    const s = storeWith(row()); const a = runtime({ failCancels: 4 }); const at = [];
+    const cancel = a.cancel;
+    a.cancel = async () => { at.push(performance.now()); return cancel(); };
+    const m = t.mock.method(Math, "random", () => random);
+    const out = run(s, a, policy(), { stopPollMs: 10 });
+    await until(() => a.started === 1);
+    await s.cancelProjectRuns("p1", "x");
+    assert.equal((await out).status, "cancelled");
+    m.mock.restore();
+    assert.equal(at.length, 5);
+    for (let i = 1; i < 5; i++) assert.ok(at[i] - at[i - 1] >= 10 * 2 ** (i - 1) * (1 + random) - 2, `wait ${i} with random ${random}: ${at[i] - at[i - 1]}`);
+  }
+});
+
 test("AT16 a run stopped before it starts never starts: no reservation, no runtime", async () => {
   for (const stop of [(s) => s.cancelProjectRuns("p1", "x"), (s) => s.stages.set("p1", "archived")]) {
     const s = storeWith(row()); const a = runtime(); const p = policy();

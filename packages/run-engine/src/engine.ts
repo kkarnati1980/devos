@@ -164,12 +164,13 @@ export class RunEngine {
 
   /**
    * M1.5 AT16: another process (Archive, in the API) stops a run by ending its row, so a running run asks the store every
-   * `stopPollMs` and then cancels itself. A failed read or a failed cancel is tried again at the next tick; a run that is
+   * `stopPollMs` and then cancels itself. A failed read or a failed cancel is tried again, less and less often (ADR-0011 rule 9); a run that is
    * already ending on a limit is left to it. The returned function ends the watch.
    */
   private watchStop(runId: string, slot: { reason: "cancelled" | "limit" | null; unstopped: boolean }): () => void {
     const ms = this.opts.stopPollMs ?? 2_000;
     let over = false;
+    let fails = 0; // in a row
     let timer: NodeJS.Timeout;
     const tick = async (): Promise<void> => {
       try {
@@ -177,10 +178,12 @@ export class RunEngine {
           await within(this.cancel(runId), this.opts.resultTimeoutMs ?? 15_000, "cancel");
           return;
         }
+        fails = 0;
       } catch {
-        // the next tick asks again
+        fails += 1; // the next tick asks again
       }
-      if (!over) timer = setTimeout(() => void tick(), ms);
+      // After the n-th failure in a row the wait doubles from `ms` up to 16 times it, plus up to as much again at random.
+      if (!over) timer = setTimeout(() => void tick(), fails === 0 ? ms : ms * 2 ** Math.min(fails - 1, 4) * (1 + Math.random()));
     };
     timer = setTimeout(() => void tick(), ms);
     return () => {

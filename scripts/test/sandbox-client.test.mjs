@@ -220,6 +220,10 @@ test("AT15b while a cancel is pending: an ended or unknown run is done, a failed
   await state({ ok: true, runId: id(1), state: "ended", reason: "cancel" });
   await state({ ok: false, error: "unknown_run" });
   await assert.rejects(state({ ok: true, runId: id(1), state: "cleanup-failed", reason: "cancel" }), code("not_stopped"));
+  // A launcher that fails on that question is asked to cancel again.
+  const { seen, client } = await fake(t, (r, _c, n) => line(n === 1 ? { ok: false, error: "cancel_pending", runId: id(1) } : n === 2 ? { ok: false, error: "internal" } : { ok: true, runId: id(1) }));
+  await client.cancel(id(1));
+  assert.deepEqual(seen, ["cancel", "status", "cancel"]);
 });
 
 test("AT15b every call is bounded as a whole, and says whether the launcher may have acted", { timeout: 30_000 }, async (t) => {

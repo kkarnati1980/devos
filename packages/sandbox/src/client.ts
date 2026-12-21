@@ -174,6 +174,8 @@ export class LauncherClient {
   async #status(runId: string, limitMs: number): Promise<StatusAnswer | null> {
     const a = await this.#ask({ op: "status", runId }, limitMs);
     if (a.ok === false && a.error === "unknown_run") return null;
+    // The launcher failed on the question itself: a pending cancel asks again, as it does when its `cancel` is answered so.
+    if (a.ok === false && a.error === "internal") throw new LauncherError("no_answer");
     if (a.ok !== true || !hasOnly(a, ["ok", "runId", "state", "reason"], ["exitCode"]) || a.runId !== runId || !isState(a.state)) throw new LauncherError("bad_answer");
     const reason = a.reason;
     if (reason !== null && (typeof reason !== "string" || !CODE.test(reason))) throw new LauncherError("bad_answer");
