@@ -2,7 +2,7 @@
 name: api-db
 on:
   push:
-    branches: [main]
+    branches: [main, wip/ci-trial-m33-wiring]
   pull_request:
     branches: [main]
 concurrency:

@@ -3,7 +3,7 @@
 name: release-images
 on:
   push:
-    branches: [main]
+    branches: [main, wip/ci-trial-m33-wiring]
   pull_request:
     branches: [main]
 concurrency:
