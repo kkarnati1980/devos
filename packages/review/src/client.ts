@@ -6,6 +6,7 @@ import { ReviewError } from "./errors.js";
 import { SHA_PATTERN, parseVerdict, type Verdict } from "./verdict.js";
 import { CONTRACT_PATH_PATTERN } from "./prompt.js";
 import { readJsonText } from "./json-text.js";
+import { readDisputes, type Dispute } from "./disputes.js";
 import { readExact, readFields } from "./strict-read.js";
 import { MAX_REPLY_BYTES, callService, checkDeadline, readCallOptions, type CallOptions } from "./transport.js";
 
@@ -41,7 +42,11 @@ const MAX_ROUND = 1000;
  * `deadlineAt` (epoch ms) travels on the wire, so the host service, the last actor before the paid Codex call, refuses a
  * request that arrives after it (`requestExpired`), whatever stalled the client between its own check and its write.
  */
-export interface ReviewRequest { projectSlug: string; base: string; head: string; contract: string; kind: "review"; deadlineAt?: number }
+/**
+ * `settled` (c3-b-3a): on the re-review after a tie-break that dismissed everything, the findings of the earlier review of
+ * this same head that were dismissed, each with its text and the reason (an id alone names nothing to a new reviewer).
+ */
+export interface ReviewRequest { projectSlug: string; base: string; head: string; contract: string; kind: "review"; settled?: Dispute[]; deadlineAt?: number }
 /** The one answer the host service gives to an expired request; it started nothing, so the client reports `not_sent`. */
 export const DEADLINE_PASSED = "deadline_passed";
 /** `not_sent`: the call ended before its request was written (a deadline passed, or the socket closed first): nothing was sent. */
@@ -99,10 +104,11 @@ export function parseReviewRequest(raw: unknown): ReviewRequest {
 const REQUEST_KEYS = ["projectSlug", "base", "head", "contract", "kind"] as const;
 
 function readRequest(raw: unknown): ReviewRequest {
-  const f = readFields(raw, REQUEST_KEYS, "request", ["deadlineAt"]);
+  const f = readFields(raw, REQUEST_KEYS, "request", ["settled", "deadlineAt"]);
   const [projectSlug, base, head, contract, kind] = REQUEST_KEYS.map((k) => f.get(k));
   if (!isSlug(projectSlug)) throw new ReviewError("bad_input", "bad projectSlug");
   const req: ReviewRequest = { projectSlug, ...checkCommit(base, head, contract, kind) };
+  if (f.has("settled")) req.settled = readDisputes(f.get("settled"), "settled finding");
   // Presence is an own key: a present `deadlineAt` is a safe-integer epoch ms (never -0); `undefined` or null is refused.
   if (f.has("deadlineAt")) req.deadlineAt = checkDeadline(f.get("deadlineAt"));
   return req;
@@ -120,7 +126,7 @@ export function requestExpired(req: ReviewRequest, now: number): boolean {
 const isSlug = (s: unknown): s is string => typeof s === "string" && SLUG_RE.test(s);
 
 /** The request's fields other than the project: which commit is reviewed, against which contract, for which kind. */
-function checkCommit(base: unknown, head: unknown, contract: unknown, kind: unknown): Omit<ReviewRequest, "projectSlug"> {
+function checkCommit(base: unknown, head: unknown, contract: unknown, kind: unknown): ReviewJobCommit {
   if (typeof base !== "string" || !SHA_RE.test(base)) throw new ReviewError("bad_input", "base must be 40 lower-case hex");
   if (typeof head !== "string" || !SHA_RE.test(head)) throw new ReviewError("bad_input", "head must be 40 lower-case hex");
   if (base === head) throw new ReviewError("bad_input", "base and head are the same commit");
@@ -171,8 +177,11 @@ export interface ReviewJobDeps {
   record: (row: { projectId: string; headSha: string; round: number; verdict: Verdict }) => Promise<unknown>;
 }
 /** The job's commit: the request without a project, which the job names once, by `projectId`. */
-/** No `deadlineAt`: a job's deadline travels only through `deps.call`'s opts (v6-1 pre-review, low). */
-export type ReviewJobCommit = Omit<ReviewRequest, "projectSlug" | "deadlineAt">;
+/**
+ * No `deadlineAt`: a job's deadline travels only through `deps.call`'s opts (v6-1 pre-review, low). No `settled` either:
+ * its text is read when the call is about to be made (`reReviewDeps` in apps/api), never kept in a queue job.
+ */
+export type ReviewJobCommit = Omit<ReviewRequest, "projectSlug" | "settled" | "deadlineAt">;
 /**
  * `store_failed` carries the paid verdict and its key, so the dead-letter path (part c2) retries the store, never the
  * review: a lost verdict would leave the head unreviewed and `nextStep` would ask for a second paid review.

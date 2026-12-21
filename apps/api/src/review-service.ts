@@ -8,7 +8,7 @@ import { recordBuilderResponses, syncReviewCards, type BuilderResponse, type Syn
 import type { LogEntry, RunState } from "./review-log.js";
 import type { OpenRun, RunLimits } from "./review-log-store.js";
 import { NOT_CALLED } from "./review-run.js";
-import { tieBreakDeps, type TieBreakPorts } from "./review-tiebreak.js";
+import { reReviewDeps, tieBreakDeps, type TieBreakPorts } from "./review-tiebreak.js";
 import type { NoticeInput } from "./notify.js";
 import type { DeadLetter, Delivered, KeyedJob, RunEvent } from "./run-engine-port.js";
 import { advanceAndNotify, handleReviewJob, type Advanced, type ReviewWorkerDeps, type ReviewWorkerJob } from "./review-worker.js";
@@ -277,7 +277,7 @@ export class ReviewService {
     const out = await this.inTurn(key, this.waitMs, async (): Promise<Delivered> => {
       let deferred = false;
       try {
-        const r = await handleReviewJob({ run: this.run, driver: this.driver, tieBreak: (r) => tieBreakDeps({ ...this.deps.tieBreak, run: this.run, log: this.deps.log }, r), settle: this.deps.settle, save: (f) => job.save(f), feed: async (n) => { await this.say(n); this.remember(key, n); } }, job.data, job.delivery);
+        const r = await handleReviewJob({ run: this.run, driver: this.driver, tieBreak: (r) => tieBreakDeps({ ...this.deps.tieBreak, run: this.run, log: this.deps.log }, r), reReview: (r) => reReviewDeps({ run: this.run, log: this.deps.log }, r), settle: this.deps.settle, save: (f) => job.save(f), feed: async (n) => { await this.say(n); this.remember(key, n); } }, job.data, job.delivery);
         deferred = r.status === "deferred";
         return r.status === "deferred" ? { deferMs: r.afterMs } : { done: true };
       } finally {

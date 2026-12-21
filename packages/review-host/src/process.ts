@@ -2,7 +2,7 @@
 // way the host service starts a program. Fixed argv, an environment given whole, a time limit, an output cap, and an end
 // that covers everything the program started.
 import { spawn, type ChildProcessByStdio } from "node:child_process";
-import type { Readable } from "node:stream";
+import type { Readable, Writable } from "node:stream";
 
 export interface ProcessOptions {
   /** The whole environment; the service's own is never passed on. */
@@ -12,6 +12,10 @@ export interface ProcessOptions {
   timeoutMs: number;
   /** More output than this ends the program. */
   maxBytes: number;
+  /** Given on stdin, which is then closed; without it the program reads nothing. */
+  input?: string;
+  /** The user to run as. The service is root, and a model's process never is. */
+  user?: { readonly uid: number; readonly gid: number };
   /** SIGTERM to SIGKILL, in ms. */
   graceMs?: number;
 }
@@ -28,9 +32,9 @@ export function runProcess(bin: string, args: readonly string[], o: ProcessOptio
   const none = (end: ProcessEnd): ProcessResult => ({ end, code: null, stdout: Buffer.alloc(0) });
   if (o.signal.aborted) return Promise.resolve(none("aborted"));
   return new Promise((resolve) => {
-    let child: ChildProcessByStdio<null, Readable, null>;
+    let child: ChildProcessByStdio<Writable | null, Readable, null>;
     // An argument list that is too long, or holds a NUL, is thrown rather than reported as an event.
-    try { child = spawn(bin, [...args], { cwd: o.cwd, env: o.env, detached: true, stdio: ["ignore", "pipe", "ignore"] }); } catch { return resolve(none("spawn_failed")); }
+    try { child = spawn(bin, [...args], { cwd: o.cwd, env: o.env, detached: true, stdio: [o.input === undefined ? "ignore" : "pipe", "pipe", "ignore"], ...(o.user ?? {}) }) as typeof child; } catch { return resolve(none("spawn_failed")); }
     const chunks: Buffer[] = [];
     let size = 0;
     let end: ProcessEnd = "exit";
@@ -56,6 +60,9 @@ export function runProcess(bin: string, args: readonly string[], o: ProcessOptio
       resolve(r);
     };
     o.signal.addEventListener("abort", onAbort, { once: true });
+    // A program that ends before it has read its input is judged by its exit, not by the broken pipe.
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(o.input);
     child.stdout.on("data", (c: Buffer) => {
       if (end !== "exit") return;
       size += c.length;

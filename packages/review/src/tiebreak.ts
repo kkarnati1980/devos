@@ -2,28 +2,21 @@
 // side of D1's Opus tie-break call. It goes to the same host review service as a review (decision 8: `kind: tie-break`),
 // over the same one exchange (`callService`), and its answer is checked as strictly as a verdict: exactly one ruling per
 // disputed finding, each once, for exactly the requested head. Never retried (an Opus call costs money).
-import { types } from "node:util";
 import { ReviewError } from "./errors.js";
-import { CAPS, SHA_PATTERN, type Severity } from "./verdict.js";
+import { SHA_PATTERN } from "./verdict.js";
 import { CONTRACT_PATH_PATTERN, DEADLINE_PASSED, SLUG_PATTERN, parseUsage, type ReviewUsage } from "./client.js";
 import { readJsonText } from "./json-text.js";
-import { own, readExact, readFields, storable } from "./strict-read.js";
+import { readExact, readFields } from "./strict-read.js";
+import { MAX_DISPUTES, REASON_CAP, readDisputes, readList, text, type Dispute } from "./disputes.js";
 import { MAX_REPLY_BYTES, callService, checkDeadline, readCallOptions, type CallFailure, type CallOptions } from "./transport.js";
 
-/** A finding id as the review log numbers them (`F1` is the stored verdict's first finding; at most 100 findings). */
-export const FINDING_ID_PATTERN = "^F(?:[1-9][0-9]?|100)$";
-/** The Builder's reason for a dispute, and Opus's reason for a ruling. */
-export const REASON_CAP = 2000;
-/** At most as many disputes as a verdict has findings (decision 2). */
-export const MAX_DISPUTES = 100;
+export { FINDING_ID_PATTERN, MAX_DISPUTES, REASON_CAP } from "./disputes.js";
+export type { Dispute } from "./disputes.js";
+
 const SLUG_RE = new RegExp(SLUG_PATTERN);
 const CONTRACT_RE = new RegExp(CONTRACT_PATH_PATTERN);
 const SHA_RE = new RegExp(SHA_PATTERN);
-const FINDING_RE = new RegExp(FINDING_ID_PATTERN);
-const SEVERITIES: readonly string[] = ["high", "medium", "low"];
 
-/** Both sides of one disputed finding (decision 5: Opus reads the contract, the diff and both sides). */
-export interface Dispute { finding: string; severity: Severity; file: string; line: number; evidence: string; consequence: string; reason: string }
 /** The fixed tie-break request. `round` is the 0-based M3.4 round whose disputed findings are ruled on. */
 export interface TieBreakRequest { projectSlug: string; base: string; head: string; contract: string; kind: "tie-break"; round: number; disputes: Dispute[]; deadlineAt?: number }
 /** Opus's ruling on one disputed finding, with its reason (decision 5). */
@@ -34,33 +27,6 @@ export type TieBreakCallResult =
   | { status: "error"; reason: "bad_rulings"; usage: ReviewUsage }
   | CallFailure
   | { status: "error"; reason: "service_error" };
-
-/** The text rules of a verdict (`parseVerdict`), so whatever a stored verdict holds can be disputed, and whatever Opus says can be stored. */
-const text = (v: unknown, cap: number): v is string => typeof v === "string" && v.trim() !== "" && v.length <= cap && storable(v);
-
-function readDispute(raw: unknown, i: number): Dispute {
-  const [finding, severity, file, line, evidence, consequence, reason] = readExact(raw, ["finding", "severity", "file", "line", "evidence", "consequence", "reason"], `dispute ${i + 1}`);
-  if (typeof finding !== "string" || !FINDING_RE.test(finding)) throw new ReviewError("bad_input", `dispute ${i + 1}: bad finding id`);
-  if (typeof severity !== "string" || !SEVERITIES.includes(severity)) throw new ReviewError("bad_input", `dispute ${i + 1}: bad severity`);
-  if (!text(file, CAPS.file)) throw new ReviewError("bad_input", `dispute ${i + 1}: bad file`);
-  if (typeof line !== "number" || !Number.isSafeInteger(line) || line < 0 || Object.is(line, -0)) throw new ReviewError("bad_input", `dispute ${i + 1}: bad line`);
-  if (!text(evidence, CAPS.evidence) || !text(consequence, CAPS.consequence)) throw new ReviewError("bad_input", `dispute ${i + 1}: bad evidence or consequence`);
-  if (!text(reason, REASON_CAP)) throw new ReviewError("bad_input", `dispute ${i + 1}: the Builder's reason must be 1..${REASON_CAP} characters`);
-  return { finding, severity: severity as Severity, file, line, evidence, consequence, reason };
-}
-
-/** A plain array (not a Proxy), read once by index from own data properties. */
-function readList(raw: unknown, max: number, what: string): unknown[] {
-  if (types.isProxy(raw) || !Array.isArray(raw) || Object.getPrototypeOf(raw) !== Array.prototype) throw new ReviewError("bad_input", `${what} must be a plain array`);
-  const len = own(raw, "length", what) as number;
-  if (len === 0 || len > max) throw new ReviewError("bad_input", `${what} must hold 1..${max} entries`);
-  if (Reflect.ownKeys(raw).length !== len + 1) throw new ReviewError("bad_input", `${what} must have no holes or extra keys`);
-  const out: unknown[] = [];
-  for (let i = 0; i < len; i += 1) {
-    out.push(own(raw, String(i), what));
-  }
-  return out;
-}
 
 const KEYS = ["projectSlug", "base", "head", "contract", "kind", "round", "disputes"] as const;
 
@@ -76,9 +42,7 @@ export function parseTieBreakRequest(raw: unknown): TieBreakRequest {
     if (typeof contract !== "string" || !CONTRACT_RE.test(contract)) throw new ReviewError("bad_input", "contract must be docs/modules/<id>.md");
     if (kind !== "tie-break") throw new ReviewError("bad_input", "kind must be tie-break");
     if (typeof round !== "number" || !Number.isSafeInteger(round) || round < 0 || Object.is(round, -0) || round > 199) throw new ReviewError("bad_input", "round must be an integer in 0..199");
-    const list = readList(disputes, MAX_DISPUTES, "disputes").map(readDispute);
-    if (new Set(list.map((d) => d.finding)).size !== list.length) throw new ReviewError("bad_input", "a finding is disputed twice");
-    const req: TieBreakRequest = { projectSlug, base, head, contract, kind, round, disputes: list };
+    const req: TieBreakRequest = { projectSlug, base, head, contract, kind, round, disputes: readDisputes(disputes, "dispute") };
     if (f.has("deadlineAt")) req.deadlineAt = checkDeadline(f.get("deadlineAt"));
     return req;
   } catch (e) {

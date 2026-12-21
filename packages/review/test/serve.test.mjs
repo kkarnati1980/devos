@@ -6,7 +6,7 @@ import { createConnection } from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-const { NotStarted, createReviewServer, requestReview, requestTieBreak, MAX_REQUEST_BYTES } = await import("../dist/index.js");
+const { CAPS, NotStarted, createReviewServer, requestReview, requestTieBreak, MAX_REQUEST_BYTES } = await import("../dist/index.js");
 
 const HEAD = "a".repeat(40);
 const REQ = { projectSlug: "demo-app", base: "b".repeat(40), head: HEAD, contract: "docs/modules/M1.md", kind: "review" };
@@ -189,5 +189,23 @@ test("why nothing was started goes to the log as a fixed code, never to the clie
   const s = await service({ review: async (req) => { throw new NotStarted(req.contract.endsWith("M1.md") ? "fetch_failed" : "Bad text: sk-x"); } }); // not a key
   for (const contract of [REQ.contract, "docs/modules/M2.md"]) assert.deepEqual(await requestReview(s.path, { ...REQ, contract }, { deadlineAt: later() }), error("not_sent"));
   assert.deepEqual(s.logs.map(({ ms, ...l }) => l), ["fetch_failed", "not_started"].map((why) => ({ kind: "review", head: HEAD, outcome: "deadline_passed", why })));
+  await s.close();
+});
+
+test("c3-b-3a: a re-review's settled findings reach the runner as they were sent, up to the most a verdict can hold", async () => {
+  const s = await service();
+  const settled = [D("F1"), D("F3")];
+  assert.equal((await requestReview(s.path, { ...REQ, settled }, { deadlineAt: later() })).status, "verdict");
+  assert.deepEqual(s.runs[0].settled, settled);
+  // The largest request: every text at its cap, in characters that JSON writes with 6 bytes.
+  const wide = (n) => "\u0001".repeat(n);
+  const most = Array.from({ length: 100 }, (_, i) => ({ finding: `F${i + 1}`, severity: "high", file: wide(CAPS.file), line: 1, evidence: wide(CAPS.evidence), consequence: wide(CAPS.consequence), reason: wide(2000) }));
+  assert.equal((await requestReview(s.path, { ...REQ, settled: most }, { deadlineAt: later() })).status, "verdict");
+  assert.deepEqual(s.runs[1].settled, most);
+  for (const bad of [[], null, undefined, [D("F1"), D("F1")], [D("F101")], [{ ...D("F1"), reason: "" }], [{ ...D("F1"), extra: 1 }], Array.from({ length: 101 }, () => D("F1"))]) {
+    assert.throws(() => requestReview(s.path, { ...REQ, settled: bad }), { code: "bad_input" });
+  }
+  assert.equal(await raw(s.path, `${JSON.stringify({ ...REQ, settled: [] })}\n`), '{"ok":false,"error":"bad_request"}\n');
+  assert.equal(s.runs.length, 2);
   await s.close();
 });

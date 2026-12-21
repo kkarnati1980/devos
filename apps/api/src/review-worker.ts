@@ -34,6 +34,8 @@ export interface ReviewWorkerDeps {
   driver: DriverDeps;
   /** `runReview`'s ports for one tie-break (c2-b-2b-3c-2's `tieBreakDeps`), so both kinds run on the same ledger. */
   tieBreak(req: ReviewRunRequest): ReviewRunDeps;
+  /** `runReview`'s ports for the re-review after a tie-break that dismissed everything (c3-b-3a's `reReviewDeps`). */
+  reReview(req: ReviewRunRequest): ReviewRunDeps;
   /** Merges these fields into this job's data (BullMQ `job.updateData`), so the next delivery carries them. */
   save(fields: Pick<ReviewWorkerJob, "saved" | "pauseSaid" | "deferrals" | "driverFailures">): Promise<void>;
   /** M1.5's `settleOutcome`, given by the wiring (it is loaded at run time): it throws `UnrecoverableError` for a failed outcome. */
@@ -184,7 +186,7 @@ async function defer(deps: ReviewWorkerDeps, job: ReviewWorkerJob, delivery: num
 /**
  * Handles delivery number `delivery` (1 for the first) of a review or tie-break job.
  * 1. A job whose data contradicts itself is refused before any call, and its own unstarted run is ended.
- * 2. The run goes through `runReview`, with the review's ports or the tie-break's. It answers every later delivery from the run's log.
+ * 2. The run goes through `runReview`, with the review's ports, the re-review's or the tie-break's. It answers every later delivery from the run's log.
  * 3. A paid verdict no store confirmed is written into the job, so it outlives an outage of both stores.
  * 4. One exit rule: while the run's row is open the job is deferred, never completed or failed. A completed job is never
  *    delivered again, and an open row keeps the PR busy for good.
@@ -204,7 +206,7 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown, deli
   let run: ReviewRunDeps;
   let result: ReviewRunResult;
   try {
-    run = req.kind === "tie-break" ? deps.tieBreak(req) : deps.run;
+    run = req.kind === "tie-break" ? deps.tieBreak(req) : req.reReviewOf === undefined ? deps.run : deps.reReview(req);
     result = await runReview(run, runJob);
   } catch {
     // c2-a throws only before its marker; the next delivery asks the log.

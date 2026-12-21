@@ -6,26 +6,26 @@ import { createServer } from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { REVIEW_TIMEOUT_MS, parseVerdict } from "@devos/review";
+import { REVIEW_TIMEOUT_MS, parseReviewRequest, parseVerdict } from "@devos/review";
 import { DISPUTE_CARD_ACTION, TIEBREAK_FAILED_ACTION } from "../dist/review-driver.js";
 import { MARKER_LEASE_MS, RESUME_LEASE_MS } from "../dist/review-run.js";
-import { NO_REASON, rulingsAsVerdict, tieBreakCall, tieBreakDeps, verdictAsRulings } from "../dist/review-tiebreak.js";
-import { PR, changes, finding, harness, keyOf, sha } from "./review-service-harness.mjs";
+import { KK_DISMISSED, NO_REASON, NO_RULING_REASON, reReviewDeps, rulingsAsVerdict, tieBreakCall, tieBreakDeps, verdictAsRulings } from "../dist/review-tiebreak.js";
+import { PR, changes, finding, harness, keyOf, pass, sha } from "./review-service-harness.mjs";
 
 /** Two disputed rounds, so the PR's next job is the tie-break on round 1 (head b). */
-async function atTieBreak(over) {
+async function atTieBreak({ findings = 3, ...over } = {}) {
   const h = harness(over);
   h.clock = 0;
   h.deps.run.now = h.service.run.now = () => Date.now() + h.clock;
   h.service.start();
   await h.service.tick();
-  h.answer = (r) => changes(r.head, 3);
+  h.answer = (r) => changes(r.head, findings);
   for (const [round, c] of [[0, "a"], [1, "b"]]) {
     h.forge.head = sha(c);
     await h.service.prChanged(PR);
     await h.queue.deliver(h.keys().at(-1));
-    const out = await h.service.answers(PR, [{ kind: "response", round, finding: "F1", response: "disputed", reason: `${c}: the contract allows it` }, { kind: "response", round, finding: "F3", response: "disputed" }]);
-    assert.deepEqual(out, { recorded: ["inserted", "inserted"] });
+    const answers = [{ kind: "response", round, finding: "F1", response: "disputed", reason: `${c}: the contract allows it` }, ...(findings === 3 ? [{ kind: "response", round, finding: "F3", response: "disputed" }] : [])];
+    assert.deepEqual(await h.service.answers(PR, answers), { recorded: answers.map(() => "inserted") });
   }
   h.key = h.keys().at(-1);
   assert.equal(h.queue.jobs.get(h.key).data.req.kind, "tie-break");
@@ -185,4 +185,50 @@ test("rulings survive the trip through a verdict value, which obeys parseVerdict
     assert.throws(() => verdictAsRulings(v), { code: "bad_verdict" });
   }
   assert.throws(() => tieBreakDeps({}, { ...PR, kind: "review", head: sha("a"), round: 0 }), { code: "bad_input" });
+});
+
+test("c3-b-3a: the re-review after a tie-break that dismissed everything is told each settled finding and why", async () => {
+  // Opus dismisses F1 and upholds F3; the Builder disputes again and KK dismisses F3 on its card.
+  const h = await atTieBreak();
+  h.rule = () => ({ status: "rulings", usage: { model: "claude-opus", inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 }, rulings: [{ finding: "F1", outcome: "dismissed", reason: "the contract allows it" }, { finding: "F3", outcome: "upheld", reason: "a real bug" }] });
+  await h.queue.deliver(h.key);
+  assert.equal(h.calls.length, 2);
+  const { verdictAt } = h.deps.run;
+  const entries = [h.entry(), { kind: "kk_decision", round: 1, finding: "F3", decision: "dismiss" }];
+  const run = { ...h.deps.run, verdictAt, call: async (r) => r };
+  const log = { roundEntries: async () => entries };
+  const req = { ...PR, kind: "review", head: sha("b"), round: 2, settled: ["F1", "F3"], reReviewOf: 1 };
+  const wire = { projectSlug: "acme", base: sha("0"), head: sha("b"), contract: "docs/modules/M1.md", kind: "review" };
+  const deps = reReviewDeps({ run, log }, req);
+  assert.equal(await deps.slugOf(PR.projectId), "acme");
+  const sent = await deps.call(wire, {});
+  assert.deepEqual(sent, { ...wire, settled: [{ finding: "F1", ...finding, reason: "the contract allows it" }, { finding: "F3", ...finding, reason: KK_DISMISSED }] });
+  assert.deepEqual(parseReviewRequest(sent), sent, "c1 sends it as it is");
+  // A ruling with no reason still says who dismissed it.
+  entries[0] = { kind: "ruling", round: 1, rulings: [{ finding: "F1", outcome: "dismissed" }, { finding: "F3", outcome: "upheld" }] };
+  await deps.slugOf(PR.projectId);
+  assert.equal((await deps.call(wire, {})).settled[0].reason, NO_RULING_REASON);
+  // Nothing is called settled that the log does not show as dismissed, and no finding is made up.
+  entries.pop();
+  await assert.rejects(deps.slugOf(PR.projectId), /not_settled/);
+  await assert.rejects(reReviewDeps({ run: { ...run, verdictAt: async () => null }, log: { roundEntries: async () => [h.entry()] } }, { ...req, settled: ["F1"] }).slugOf(PR.projectId), /no_finding/);
+  for (const bad of [{ reReviewOf: undefined }, { settled: [] }, { settled: undefined }, { kind: "tie-break" }]) assert.throws(() => reReviewDeps({ run, log }, { ...req, ...bad }), { code: "bad_input" });
+});
+
+test("c3-b-3a: through the whole service, one re-review of the same head carries the settled findings; a log that cannot be read costs nothing", async () => {
+  const h = await atTieBreak({ findings: 1 });
+  h.rule = (r) => ({ status: "rulings", usage: { model: "claude-opus", inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 }, rulings: r.disputes.map((d) => ({ finding: d.finding, outcome: "dismissed", reason: `no: ${d.finding}` })) });
+  assert.equal((await h.queue.deliver(h.key)).state, "done");
+  const key = h.keys().at(-1);
+  assert.deepEqual(h.queue.jobs.get(key).data.req, { ...PR, head: sha("b"), kind: "review", round: 2, settled: ["F1"], reReviewOf: 1 });
+  const { roundEntries } = h.log;
+  h.log.roundEntries = async () => { throw new Error("down"); };
+  assert.equal((await h.queue.deliver(key)).state, "delayed");
+  assert.equal(h.calls.length, 2);
+  h.log.roundEntries = roundEntries;
+  h.answer = (r) => pass(r.head);
+  assert.equal((await h.queue.deliver(key)).state, "done");
+  assert.equal(h.calls.length, 3);
+  assert.deepEqual(h.calls[2].settled, [{ finding: "F1", ...finding, reason: "no: F1" }]);
+  assert.ok(h.calls.slice(0, 2).every((c) => !("settled" in c)), "a first review has none");
 });
