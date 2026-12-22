@@ -302,6 +302,25 @@ test("AT15b every call is bounded as a whole, and says whether the launcher may 
   await assert.rejects(cut.client.start(req(1)), code("no_answer"));
 });
 
+test("AT15b a deadline is checked, not only timed: a socket event that comes after the limit sends and takes nothing (PR525-r2)", { timeout: 30_000 }, async (t) => {
+  // Node can run a socket callback before an overdue timer. A clock moved past the limit stands in for that: the timer is
+  // still far off, so only the deadline check can stop the request (and, below, the answer).
+  const real = performance.now.bind(performance);
+  let skew = 0;
+  performance.now = () => real() + skew;
+  t.after(() => { performance.now = real; });
+  const f = await fake(t, (r) => line({ ok: true, runId: r.runId }));
+  const p = f.client.start(req(1));
+  skew = 10_000;
+  await assert.rejects(p, (e) => code("unreachable")(e) && e.maybeActed === false);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(f.seen, [], "no request is written after its limit");
+  skew = 0;
+  const slow = await fake(t, (r, c) => { skew = 10_000; c.end(line({ ok: true, runId: r.runId })); });
+  await assert.rejects(slow.client.start(req(2)), (e) => code("no_answer")(e) && e.maybeActed === true);
+  assert.deepEqual(slow.seen, ["start"], "an answer that comes after the limit is not taken");
+});
+
 test("AT15b an answer outside the protocol is refused, and no error repeats it", { timeout: 30_000 }, async (t) => {
   const secret = "SECRET-sk-1";
   const status = { ok: true, runId: id(1), state: "running", reason: null };
