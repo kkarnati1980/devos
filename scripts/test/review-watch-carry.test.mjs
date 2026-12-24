@@ -526,6 +526,21 @@ test("AT11: a runner that fails while a verdict is stored publishes that verdict
   await publishedOnceAfter(h1, "closes", "PR7-manual");
 });
 
+// Codex PR530-r3 (medium): a partial verdict left by a failed runner does not pin the head as pending for ever.
+test("AT11: a runner that fails and leaves a partial verdict is reported as a failed run, not left pending (Codex PR530-r3)", async () => {
+  const h1 = setup();
+  fs.writeFileSync(path.join(dir, "runner.sh"), `#!/usr/bin/env bash\necho "$2" >> "${dir}/runner.log"\nprintf '{"sha":"%s","verdict":"PA' "$2" > "${dir}/verdicts/$2.json"\nexit 1\n`, { mode: 0o755 });
+  const r = await tick(h1, { extra: { REVIEW_RETRY_MAX: "1" } });
+  assert.equal(r.code, 0, r.out);
+  assert.ok(!fs.existsSync(path.join(dir, "verdicts", `${h1}.json`)), "the partial verdict is moved aside");
+  assert.ok(fs.existsSync(path.join(dir, "verdicts", `${h1}.json.partial`)), "and kept as .partial");
+  assert.equal(finals(h1).length, 1, "one final status: " + r.out);
+  assert.equal(finals(h1)[0].state, "error", r.out);
+  await tick(h1, { extra: { REVIEW_RETRY_MAX: "1" } });
+  assert.equal(finals(h1).length, 1, "not re-reported");
+  assert.deepEqual(reviewed(), [h1], "not re-reviewed");
+});
+
 test("the fetch uses the runner's read-only deploy key", async () => {
   const h1 = await passed();
   advanceMain();

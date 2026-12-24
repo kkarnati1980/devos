@@ -794,6 +794,14 @@ review_one() {  # pr sha contract
     set_status "$sha" pending "Codex review queued (runner busy)" || true
     return 0
   fi
+  # Codex PR530-r3 (medium): a failed runner can leave a partial verdict (its cp stopped midway). The runner lock was ours (the
+  # "another review is running" exit above covers a manual review), so a file that is not a whole verdict is this run's own debris:
+  # it is moved aside (never deleted, so a verdict caught mid-write by a manual review is not lost) and the failure takes the retry / final-report
+  # path below, instead of pinning the SHA as pending for ever.
+  if (( ! ok )) && [[ -s "$VDIR/$sha.json" ]] && ! jq -e '.verdict == "PASS" or .verdict == "CHANGES_REQUESTED"' "$VDIR/$sha.json" >/dev/null 2>&1; then
+    log "PR #$pr ${sha:0:7}: runner failed (exit $rc) and left a partial verdict; it is moved aside, the failure is handled as a failed run"
+    mv -f "$VDIR/$sha.json" "$VDIR/$sha.json.partial" || rm -f "$VDIR/$sha.json"
+  fi
   if (( ! ok )) && [[ -s "$VDIR/$sha.json" ]]; then
     # The runner failed, but a verdict is stored: it is published (as manual), not hidden behind a could-not-run report.
     tried[$sha]=1; log "PR #$pr ${sha:0:7}: runner failed (exit $rc), but a verdict is stored; it is published"
