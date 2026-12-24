@@ -153,3 +153,44 @@ test("AT18: a later process takes over only a recorded checkout, and settings an
   assert.equal(second.registry().entries["worktrees/m2"], undefined);
   assert.equal(existsSync(marker), false);
 });
+
+test("AT15 (Codex PR523-r1): the same agent cannot open a held checkout twice, and a non-owner cannot commit a lockfile or root manifest", async () => {
+  const { repoDir, host, base, root } = setup();
+  const one = await host.open({ moduleId: "m1", agent: "builder-1", base });
+  await assert.rejects(host.open({ moduleId: "m1", agent: "builder-1", base }), { code: "busy" });
+  // The first run's claim is still its own: a refused second open changed nothing.
+  assert.equal(host.registry().entries["worktrees/m1"].writer, "builder-1");
+  writeFileSync(join(one.path, "pnpm-lock.yaml"), "x\n");
+  writeFileSync(join(one.path, "b.txt"), "two\n");
+  await assert.rejects(host.commit("m1", { agent: "builder-1", message: "lock" }), { code: "refused" });
+  assert.equal(git(repoDir, "rev-parse", "build/m1"), base); // nothing committed
+  assert.equal(git(one.path, "diff", "--cached", "--name-only"), ""); // nothing left staged
+  // Ordinary names outside rule 4b's character set are not integration files (Opus pre-review).
+  const { rmSync: rm } = await import("node:fs");
+  rm(join(one.path, "pnpm-lock.yaml"));
+  mkdirSync(join(one.path, "app", "[id]"), { recursive: true });
+  writeFileSync(join(one.path, "app", "[id]", "page tsx.md"), "p\n");
+  writeFileSync(join(one.path, "Package.JSON."), "{}\n"); // a look-alike root manifest
+  await assert.rejects(host.commit("m1", { agent: "builder-1", message: "lookalike" }), { code: "refused" });
+  rm(join(one.path, "Package.JSON."));
+  assert.equal((await host.commit("m1", { agent: "builder-1", message: "route" })).changed, true);
+  // The integration owner may commit it.
+  const owner = createWorktreeHost({ repoDir, root: join(root, "..", "root-owner"), integrationOwner: "release" });
+  mkdirSync(join(root, "..", "root-owner"), { recursive: true });
+  const o = await owner.open({ moduleId: "m9", agent: "release", base });
+  writeFileSync(join(o.path, "package.json"), "{}\n");
+  assert.equal((await owner.commit("m9", { agent: "release", message: "manifest" })).changed, true);
+});
+
+test("AT24 (Codex PR523-r1): a commit whose signal is aborted, before or while it waits, stages and commits nothing", async () => {
+  const { repoDir, host, base } = setup();
+  const one = await host.open({ moduleId: "m1", agent: "b", base });
+  writeFileSync(join(one.path, "b.txt"), "two\n");
+  const stop = new AbortController();
+  stop.abort();
+  await assert.rejects(host.commit("m1", { agent: "b", message: "x", signal: stop.signal }), { code: "cancelled" });
+  assert.equal(git(repoDir, "rev-parse", "build/m1"), base);
+  assert.equal(git(one.path, "diff", "--cached", "--name-only"), "");
+  await assert.rejects(host.open({ moduleId: "m2", agent: "b", base, signal: stop.signal }), { code: "cancelled" });
+  assert.equal(host.registry().entries["worktrees/m2"], undefined);
+});

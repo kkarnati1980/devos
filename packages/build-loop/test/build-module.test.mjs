@@ -137,6 +137,15 @@ test("AT24: a cancel or the time limit ends the run without a handoff, after the
   const builds = async () => { started = true; return done; };
   assert.deepEqual(await createModuleBuilder({ host: slowOpen, runBuilder: builds, runTest: passes })(run(base, { signal: during.signal })), { kind: "cancelled" });
   assert.equal(started, false);
+  // Codex PR523-r1: a cancel seen while the checkout opens is a cancelled end even when that open then fails.
+  const failing = new AbortController();
+  const failOpen = { ...host, open: async () => { failing.abort(); throw new Error("open failed"); } };
+  assert.deepEqual(await createModuleBuilder({ host: failOpen, runBuilder: builds, runTest: passes })(run(base, { signal: failing.signal })), { kind: "cancelled" });
+  // The host gets the run's signal on commit, so a cancel while commit waits stages and commits nothing.
+  let commitSignal;
+  const spy = { ...host, commit: async (id, r) => { commitSignal = r.signal; return host.commit(id, r); } };
+  await createModuleBuilder({ host: spy, runBuilder: writes("w.txt"), runTest: passes })(run(base));
+  assert.ok(commitSignal instanceof AbortSignal);
 
   // A cancel during the test: the commit stays, and there is no handoff.
   const testing = new AbortController();

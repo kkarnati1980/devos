@@ -71,9 +71,10 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
     // Error text from the host or a port can name host paths or carry run output, so none of it is passed on.
     let opened: OpenedWorktree;
     try {
-      opened = await host.open({ moduleId, agent, base });
+      opened = await host.open({ moduleId, agent, base, signal });
     } catch {
-      return failed("checkout");
+      // A cancel seen while the checkout was opening is answered by a cancelled end, whatever the open reported (rule 27).
+      return signal?.aborted ? cancelled : failed("checkout");
     }
 
     const stop = new AbortController();
@@ -123,7 +124,7 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
       // Committed before the test, so the test runs on exactly the commit the handoff names.
       let headSha: string;
       try {
-        ({ headSha } = await host.commit(moduleId, { agent, message: `build(${moduleId}): Builder run` }));
+        ({ headSha } = await host.commit(moduleId, { agent, message: `build(${moduleId}): Builder run`, signal: stop.signal }));
       } catch {
         return stopped(null) ?? failed("checkout");
       }

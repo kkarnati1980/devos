@@ -687,6 +687,18 @@ export function isIntegrationPath(path: string): boolean {
   return LOCKFILES_LC.has(base) || (!lower.includes("/") && ROOT_MANIFESTS_LC.has(lower));
 }
 
+/**
+ * Rule 28b: the same lockfile and root-manifest test as `isIntegrationPath`, for a path git reported. It never throws and
+ * does not apply rule 4b's character set (a Next.js `[id]` route is an ordinary file); names that only look like an
+ * integration file (trailing dots or spaces, any case) count as one.
+ */
+export function isIntegrationFile(gitPath: string): boolean {
+  const lower = String(gitPath).toLowerCase();
+  const trim = (n: string) => n.replace(/[. ]+$/, "");
+  const base = trim(lower.slice(lower.lastIndexOf("/") + 1));
+  return LOCKFILES_LC.has(base) || (!lower.includes("/") && ROOT_MANIFESTS_LC.has(trim(lower)));
+}
+
 export function canWritePath(path: unknown, actor: unknown, integrationOwner: unknown): boolean {
   // Rule 6: the owner is a checked id (rule 4a), as createSchedule stores it; any other value lets no one write.
   if (!validId(integrationOwner)) return false;
