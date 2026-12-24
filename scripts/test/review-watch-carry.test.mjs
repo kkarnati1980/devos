@@ -275,17 +275,64 @@ test("a budget spent while the carried verdict is written stores no verdict and 
   assert.equal(statusOf(h2).description.split(" ")[2], "(PR7-r2)", "the later review is labelled from a clean round count");
 });
 
-test("a manual verdict that lands just before the carried one is stored leaves no label or PR record behind (Codex PR520-r2 review, medium)", async () => {
+test("a manual verdict that lands just before the carried one is stored is published as it is, never reviewed over (Codex PR520-r3, medium)", async () => {
   const h1 = await passed();
   advanceMain();
   const h2 = mergeMain();
-  const manual = JSON.stringify({ sha: h2, verdict: "PASS", summary: "manual", findings: [] });
+  const manual = JSON.stringify({ sha: h2, verdict: "CHANGES_REQUESTED", summary: "manual", findings: [] });
   const PATH = cpShim(`if [[ "$dest" == *.json.tmp ]]; then printf '%s' '${manual}' > "\${dest%.tmp}"; fi`);
   const r = await tick(h2, { extra: { PATH } });
   assert.equal(r.code, 0, r.out);
   assert.doesNotMatch(r.out, /PASS carried/);
-  assert.deepEqual(reviewed(), [h1, h2], "the head gets its normal review");
-  assert.equal(statusOf(h2).description.split(" ")[2], "(PR7-r2)", "no stale PR record inflates the round count");
+  assert.deepEqual(reviewed(), [h1], "no review runs over the manual verdict");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "verdicts", `${h2}.json`), "utf8")).verdict, "CHANGES_REQUESTED", "the manual verdict stays");
+  const next = await tick(h2);
+  assert.equal(next.code, 0, next.out);
+  assert.deepEqual(reviewed(), [h1], "still no review");
+  const s = statusOf(h2);
+  assert.equal(s.state, "failure");
+  assert.match(s.description, /PR7-manual/, "published under its own label, with no stale round count");
+});
+
+test("the message and the status come from one copy of the verdict, even if a manual review rewrites it meanwhile (Codex PR520-r3, high)", async () => {
+  const h1 = await passed();
+  advanceMain();
+  const h2 = mergeMain();
+  const file = path.join(dir, "verdicts", `${h2}.json`);
+  const replaced = JSON.stringify({ sha: h2, verdict: "CHANGES_REQUESTED", summary: "rewritten by a manual review", findings: [{ severity: "high", file: "x", line: 1, evidence: "e", consequence: "c" }] });
+  // Every jq or cp that reads H2's verdict rewrites it right after the first such read.
+  const bin = path.join(root, `rw${n}`);
+  fs.mkdirSync(bin, { recursive: true });
+  for (const tool of ["jq", "cp"]) {
+    const real = execFileSync("bash", ["-c", `command -v ${tool}`], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(bin, tool), `#!/usr/bin/env bash\n${real} "$@"; rc=$?\nif [[ "$*" == *"verdicts/${h2}.json"* && "$*" != *.tmp* && ! -e "${bin}/done" ]]; then : > "${bin}/done"; printf '%s' '${replaced}' > "${file}.new" && mv "${file}.new" "${file}"; fi\nexit $rc\n`, { mode: 0o755 });
+  }
+  const r = await tick(h2, { extra: { PATH: `${bin}:${process.env.PATH}` } });
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(reviewed(), [h1], r.out);
+  const s = statusOf(h2);
+  assert.equal(s.state, "success", "the status is the PASS the carry stored");
+  const comment = M.comments.at(-1);
+  assert.match(comment, /\*\*PASS\*\*/);
+  assert.doesNotMatch(comment, /rewritten by a manual review/);
+  assert.doesNotMatch(comment, /\| high \|/, "no finding of the rewritten verdict is published with the PASS");
+});
+
+test("a manual verdict stored while a head waits for its review is published, and no review runs over it (Codex PR520-r3 pre-review, medium)", async () => {
+  const h1 = setup();
+  const bin = path.join(root, `q${n}`);
+  fs.mkdirSync(bin, { recursive: true });
+  const sort = execFileSync("bash", ["-c", "command -v sort"], { encoding: "utf8" }).trim();
+  const manual = JSON.stringify({ sha: h1, verdict: "CHANGES_REQUESTED", summary: "manual", findings: [] });
+  // The queue of heads is ordered by this `sort`; a manual review stores its verdict just after it.
+  fs.writeFileSync(path.join(bin, "sort"), `#!/usr/bin/env bash\nif [[ "$*" == *-k1,1n* ]]; then printf '%s' '${manual}' > "${path.join(dir, "verdicts", `${h1}.json`)}"; fi\nexec ${sort} "$@"\n`, { mode: 0o755 });
+  const r = await tick(h1, { extra: { PATH: `${bin}:${process.env.PATH}` } });
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(reviewed(), [], "the runner never ran");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "verdicts", `${h1}.json`), "utf8")).verdict, "CHANGES_REQUESTED");
+  await tick(h1);
+  assert.deepEqual(reviewed(), []);
+  assert.match(statusOf(h1).description, /PR7-manual/);
 });
 
 test("the fetch uses the runner's read-only deploy key", async () => {

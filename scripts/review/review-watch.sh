@@ -499,19 +499,24 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
 }
 
 verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from the stored verdict
-  local sha="$1" label="$2" contract="$3" v from
-  v="$(jq -r .verdict "$VDIR/$sha.json")"
-  from="$(jq -r '.carriedFrom // ""' "$VDIR/$sha.json")"
+  local sha="$1" label="$2" contract="$3" v from vf="$TMP/vm.$1.json"
+  # Codex PR520-r3 (high): one copy of the stored verdict, so the status, the verdict, the summary and the findings come from
+  # the same bytes even if a manual review rewrites the file while this runs. Nothing below reopens "$vf".
+  cp "$VDIR/$sha.json" "$vf" || return 1
+  # A copy that is not a whole verdict (a writer is mid-way) makes no message; the next tick publishes the stored one.
+  jq -e '.verdict == "PASS" or .verdict == "CHANGES_REQUESTED"' "$vf" >/dev/null 2>&1 || return 1
+  v="$(jq -r .verdict "$vf")"
+  from="$(jq -r '.carriedFrom // ""' "$vf")"
   {
     printf '### Codex review %s — **%s**\n\n' "$label" "$v"
-    printf -- '- **Commit:** `%s`\n- **Contract:** `%s`\n- **Summary:** %s\n\n' "$sha" "$contract" "$(jq -r .summary "$VDIR/$sha.json")"
-    if [[ "$(jq '.findings | length' "$VDIR/$sha.json")" -gt 0 ]]; then
+    printf -- '- **Commit:** `%s`\n- **Contract:** `%s`\n- **Summary:** %s\n\n' "$sha" "$contract" "$(jq -r .summary "$vf")"
+    if [[ "$(jq '.findings | length' "$vf")" -gt 0 ]]; then
       printf '| Severity | File:line | Evidence | Consequence |\n|---|---|---|---|\n'
-      jq -r '.findings[] | "| \(.severity) | `\(.file):\(.line)` | \(.evidence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) | \(.consequence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) |"' "$VDIR/$sha.json"
+      jq -r '.findings[] | "| \(.severity) | `\(.file):\(.line)` | \(.evidence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) | \(.consequence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) |"' "$vf"
       printf '\n'
     fi
     if [[ -n "$from" ]]; then
-      printf 'No new Codex review ran (decision 0042): this head only merges main (`%s`) into `%s`, which passed. Summary and findings are copied from that review.\n\n' "$(jq -r .mergeParent "$VDIR/$sha.json")" "$from"
+      printf 'No new Codex review ran (decision 0042): this head only merges main (`%s`) into `%s`, which passed. Summary and findings are copied from that review.\n\n' "$(jq -r .mergeParent "$vf")" "$from"
     fi
     printf 'Merge gate (D1): green CI **and** a PASS on this exact SHA. Verdict stored on the server as `verdicts/%s.json`.\n' "$sha"
   } | redact > "$STATE/$sha.msg"
@@ -653,7 +658,7 @@ for i in $(seq 0 $((count - 1))); do
     if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD publish the stored verdict"; continue; fi
     label="$(cat "$STATE/$sha.label" 2>/dev/null || echo "PR${pr}-manual")"
     echo "$pr" > "$STATE/$sha.pr"   # recorded before publishing, so the drain can finish it later
-    verdict_msg "$sha" "$label" "${contract:-unknown}"
+    verdict_msg "$sha" "$label" "${contract:-unknown}" || { log "PR #$pr ${sha:0:7}: the stored verdict is not a whole verdict; retried next tick"; continue; }
     publish "$pr" "$sha" && log "PR #$pr ${sha:0:7}: stored verdict published"
     continue
   fi
@@ -680,6 +685,9 @@ for i in $(seq 0 $((count - 1))); do
   # DEVOS-296: a clean merge of main over a passed head needs no review, so it never takes the tick's one review.
   # Only a fully green head: one with the floor guard red is reviewed, so Codex can judge its hits (DEVOS-195).
   if [[ $DRY -eq 0 && $ci -eq 0 ]] && jq -e ".[$i].base.ref == \"main\"" <<<"$prs" >/dev/null && try_carry "$pr" "$sha" "$contract" </dev/null; then continue; fi
+  # Codex PR520-r3 (medium): a verdict that appeared while the carry ran (a manual review won the race) is never reviewed over.
+  # It is published by the stored-verdict branch above on the next tick, under its own label.
+  if [[ $DRY -eq 0 && -s "$VDIR/$sha.json" ]]; then tried[$sha]=1; log "PR #$pr ${sha:0:7}: a verdict was stored while the carry ran; it is published next, no review"; continue; fi
 
   # DEVOS-172: a head whose review could not run waits for its back-off. A value further ahead than the cap
   # (clock stepped back, or a bad file) never blocks it for longer than the cap.
@@ -706,6 +714,8 @@ review_one() {  # pr sha contract
   done
   label="PR${pr}-r${round}"
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD review as $label against $contract"; return 0; fi
+  # Codex PR520-r3 (the same rule as after the carry): a verdict stored since this head was queued is published, never reviewed over.
+  if [[ -s "$VDIR/$sha.json" ]]; then tried[$sha]=1; log "PR #$pr ${sha:0:7}: a verdict was stored while the head waited; it is published next, no review"; return 0; fi
 
   log "PR #$pr ${sha:0:7}: reviewing as $label against $contract"
   set_status "$sha" pending "Codex review $label running" || true
@@ -746,7 +756,7 @@ review_one() {  # pr sha contract
   if (( ok )); then
     # Only this line makes a verdict carryable (behaviour 13): a manual run's stored verdict never gets it.
     sha256sum < "$VDIR/$sha.json" > "$STATE/$sha.reviewed"
-    verdict_msg "$sha" "$label" "$contract"
+    verdict_msg "$sha" "$label" "$contract" || { log "PR #$pr ${sha:0:7}: the stored verdict is not a whole verdict; retried next tick"; return 0; }
     log "PR #$pr ${sha:0:7}: $(jq -r .verdict "$VDIR/$sha.json")"
   else
     {
