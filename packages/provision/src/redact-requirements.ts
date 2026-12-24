@@ -148,15 +148,14 @@ const VALUE_STARTS: readonly RegExp[] = [
  * one word keeps its text (`the token uses "JWT", valid for 15 minutes`), and prose that quotes two phrases, or holds two
  * apostrophes, with a digit between them after a keyword loses that stretch in the repo copy only. The next closer of each
  * kind is remembered, so a line is read once: linear.
- * Design note "From the first quote" (Codex PR532-r2: `setPassword(getUser(), "example\"7")` kept `example`, because the
- * escaped quote ended the first stretch and opened the one with the digit): a quote inside a value, escaped or not, must
- * never decide where the value starts. The text is read as a reader sees it, so an escape is gone by then (`"exa\"7"`
- * reads as `"exa"7"`), and no test of the characters around a quote can tell a quote inside a string from one that opens
- * it (pre-review: `"hunter!\"2"`, `"pass\"2"`). So whenever any quote on a line qualifies, the value starts right after
- * the first quote on that line within 80 characters after a name (not one right after the name, which closes it:
- * `"--token","V"`); once that quote is there, every later quote of the line is tried, also past the 80 characters and
- * after a name inside the value. A value runs to the end of its line, so this only over-redacts: prose with a keyword, a
- * quoted word and later a quoted digit loses the rest of its line, in the repo copy only (rule 23).
+ * Design note "From the first quote" (Codex PR532-r2), replaced by "From the name" (DEADLOCKS after Codex PR532-r4:
+ * `PASSWORD'example''7'` kept `example'`, because a quote right after the name was never the first): a quote inside a
+ * value, escaped or not, must never decide where the value starts, and no rule over quotes can tell one inside a string
+ * from one that opens it (`"exa\"7"` reads as `"exa"7"`). So the start is fixed before any quote is judged: right after
+ * the name that the line's first quote follows when that quote is within 80 characters of it, else right after that quote.
+ * Every later quote of the line is still tried (also past the 80 characters) but only decides whether there is a value.
+ * A value runs to the end of its line, so this only over-redacts: a call or quoted list loses the line from the name on,
+ * and prose with a keyword, a quoted word and later a quoted digit loses the rest of its line, in the repo copy only.
  */
 const CLOSER: Readonly<Record<string, string>> = { '"': '"', "'": "'", "`": "`", "“": "”", "‘": "’", "”": "”", "’": "’", "«": "»", "„": "“”" };
 const NAME_AT = new RegExp(`${KEYWORD}|${PASS}`, "giu");
@@ -168,9 +167,11 @@ function quotedValueStarts(text: string): number[] {
     for (const m of line.matchAll(NAME_AT)) names.push(m.index + m[0].length);
     if (names.length > 0) {
       let n = 0; // the last name that ends at or before the quote looked at
-      // The first quote on the line within 80 characters after a name, not one right after it (that one closes the name:
-      // `"--token","V"`). Once it is set, a later name (`"pass\"2"`) or a quote past the 80 characters changes nothing.
-      let first = -1;
+      // Design note "From the name" (DEADLOCKS, Codex PR532-r4): where the value starts is set once per line, by the first
+      // quote after a name, before any quote is judged: right after that name when the quote is within 80 characters of it
+      // (also a quote right after the name: `PASSWORD'example''7'`, `"--token","V"`), else right after that quote. No later
+      // quote, and no name inside the value (`"pass\"2"`), can move it.
+      let anchor = -1;
       const nextClose = new Map<string, number>(); // per kind: the first closer after the last quote of that kind tried (-1: none left)
       for (let i = 0; i < line.length; i++) {
         const c = line[i] as string;
@@ -179,10 +180,7 @@ function quotedValueStarts(text: string): number[] {
         while (n + 1 < names.length && (names[n + 1] as number) <= i) n++;
         const after = names[n] as number;
         if (after > i) continue;
-        if (first === -1) {
-          if (i - after >= 80) continue;
-          if (i > after) first = i;
-        }
+        if (anchor === -1) anchor = i - after < 80 ? after : i + 1;
         let j = nextClose.get(c);
         if (j === -1) continue;
         if (j === undefined || j <= i) {
@@ -192,7 +190,10 @@ function quotedValueStarts(text: string): number[] {
           nextClose.set(c, j);
           if (j === -1) continue;
         }
-        if (/[0-9]/.test(line.slice(i + 1, Math.min(j, i + 61)))) out.push(lineStart + (first === -1 ? i : first) + 1);
+        if (/[0-9]/.test(line.slice(i + 1, Math.min(j, i + 61)))) {
+          out.push(lineStart + anchor);
+          break; // the earliest start on a line decides, and this one cannot move
+        }
       }
     }
     lineStart += line.length + 1;

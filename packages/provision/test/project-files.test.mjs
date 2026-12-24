@@ -525,6 +525,9 @@ test("AT-c16: a generated base64 key is redacted: always after its name, and wit
 
 test("AT-c16: a value that code names without a separator is redacted (an XML element, a call, a quoted list); a placeholder is kept", () => {
   const V = ["hun", "ter2"].join("");
+  // Design note "From the name" (DEADLOCKS, Codex PR532-r4): in a call or a quoted list the value starts right after the
+  // name, before any quote, so no quote of the value can decide where it starts. An XML element keeps its tag.
+  const cut = (a) => (/^[<&]/.test(a) ? a : a.slice(0, Math.max(...[...a.matchAll(/password|token|authorization|api-key/gi)].map((m) => m.index + m[0].length))));
   for (const [a, b] of [
     ["<password>", "</password>"], ["&lt;password&gt;", "&lt;/password&gt;"], ["<db.password>", "</db.password>"], ["<clientSecret>", "</clientSecret>"], ["<dbPass>", "</dbPass>"], ["<tokenForTheStagingEnvironmentAndMore>", "</x>"],
     ["<token> ", " </token>"], ["&lt;client\\_secret&gt; ", " &lt;/client\\_secret&gt;"], ["<dbPass>  ", " </dbPass>"],
@@ -534,14 +537,14 @@ test("AT-c16: a value that code names without a separator is redacted (an XML el
     ['setPassword(getUser(), "', '")'], ["setPassword\\(user\\(1\\), \"", '\"\\)'], ["setPassword(user, «", "»)"],
   ]) {
     const r = redactRequirements(`- Use ${a}${V}${b} here\n- Keep this\n`);
-    assert.equal(r.text, `- Use ${a}${REDACTED_MARK}\n- Keep this\n`, a);
+    assert.equal(r.text, `- Use ${cut(a)}${REDACTED_MARK}\n- Keep this\n`, a);
     assert.deepEqual(r.lines, [1]);
   }
-  // Design note "From the first quote" (Codex PR532-r2): the value starts after the first quote within reach of the name,
-  // so a quoted word before the value goes too (over-redaction, repo copy only), and the value is still redacted whole.
+  // Design note "From the name": the value starts right after the name, so a quoted word before the value goes too
+  // (over-redaction, repo copy only), and the value is still redacted whole.
   {
     const r = redactRequirements(`- Use addSecret(env('X'), '${V}') here\n- Keep this\n`);
-    assert.equal(r.text, `- Use addSecret(env('${REDACTED_MARK}\n- Keep this\n`);
+    assert.equal(r.text, `- Use addSecret${REDACTED_MARK}\n- Keep this\n`);
     assert.deepEqual(r.lines, [1]);
   }
   // `key=` is a separator after a name in `key`, so what it holds is lost too, and the value with it.
@@ -549,13 +552,13 @@ test("AT-c16: a value that code names without a separator is redacted (an XML el
   // In other code a value may hold blanks or open with a mark; its digit is what tells it from quoted prose.
   // Codex PR527-r3: also when it opens with marks that close a quote in prose (`.`, `,`, `;`, `:`).
   for (const v of ["correct horse battery 9", ["!Hun", "ter2"].join(""), ["(/Hun", "ter2"].join(""), "9 lives", ".demo42", ",x9", ";demo42", ":a1", "...7", ".7", "# 9 lives", "! hunter2", "- 2fa", "* 9 lives *", ".# 9", ")demo42", ".)demo42", ".......7", ">x9", ")) 1"]) for (const [a, b] of [['<property name="password">', "</property>"], ['&lt;entry id="passphrase"&gt;', "&lt;/entry&gt;"], ['setPassword(getUser(), "', '")']]) {
-    assert.equal(redactRequirements(`- Use ${a}${v}${b} here\n- Keep this\n`).text, `- Use ${a}${REDACTED_MARK}\n- Keep this\n`, a + v);
+    assert.equal(redactRequirements(`- Use ${a}${v}${b} here\n- Keep this\n`).text, `- Use ${cut(a)}${REDACTED_MARK}\n- Keep this\n`, a + v);
   }
   // Design note "Every quote may open a value": a literal is a value whatever it opens with, also a blank of any script.
-  for (const v of ["\u3000.demo42", " )x9", "'9"]) assert.equal(redactRequirements(`- Use setPassword(getUser(), "${v}") here\n`).text, `- Use setPassword(getUser(), "${REDACTED_MARK}\n`, v);
-  assert.equal(redactRequirements(`- cfg.set("db.password", ")demo42")\n`).text, `- cfg.set("db.password", "${REDACTED_MARK}\n`);
+  for (const v of ["\u3000.demo42", " )x9", "'9"]) assert.equal(redactRequirements(`- Use setPassword(getUser(), "${v}") here\n`).text, `- Use setPassword${REDACTED_MARK}\n`, v);
+  assert.equal(redactRequirements(`- cfg.set("db.password", ")demo42")\n`).text, `- cfg.set("db.password${REDACTED_MARK}\n`);
   // A stray quote earlier on the line flips no pair: every quote is tried.
-  assert.equal(redactRequirements(`- Use a 5" screen; setPassword(getUser(), ")demo42")\n`).text, `- Use a 5" screen; setPassword(getUser(), "${REDACTED_MARK}\n`);
+  assert.equal(redactRequirements(`- Use a 5" screen; setPassword(getUser(), ")demo42")\n`).text, `- Use a 5" screen; setPassword${REDACTED_MARK}\n`);
   assert.equal(redactRequirements(`- log("5\\""); setPassword(getUser(), ")demo42")\n`).text.includes("demo42"), false);
   assert.equal(redactRequirements(`- setPassword(getUser("a\\"b"), ")demo42")\n`).text.includes("demo42"), false);
   // Codex PR532-r1: a quote right after a letter or digit opens a value too (a Python raw or bytes string, `r')demo42'`), so no
@@ -564,13 +567,25 @@ test("AT-c16: a value that code names without a separator is redacted (an XML el
   assert.equal(redactRequirements(`- The token's lifetime isn't fixed\n`).text, `- The token's lifetime isn't fixed\n`);
   // Pre-review: Word types the `'` after a letter as `’`, so `’` and `”` open a value too.
   for (const v of ["set_password(r’demo42’)", "setPassword(user, r’demo42’)", "set_password(get_user(), r’)demo42’)", "set_password(get_user(), b’.demo42’)", "set_password(get_user(), r’ demo42’)", "set_password(get_user(), r”)demo42”)"]) assert.equal(redactRequirements(`- ${v}\n`).text.includes("demo42"), false, v);
-  // Codex PR532-r2, design note "From the first quote": a quote inside the value, escaped or not, of any kind, never decides
-  // where it starts; the value starts after the first quote within reach of the name, so no prefix stays.
-  for (const v of ['"example\\"7"', '"exa\'mple\'7"', '"example\\\\\\"x7"', '"ex`am`7"', '"exa”mple”7"', "'example\\'7'", '"exam\\u0022ple\\"7"', '"' + "e".repeat(70) + '\\"7"']) assert.equal(redactRequirements(`- setPassword(getUser(), ${v})\n`).text, `- setPassword(getUser(), ${v[0]}${REDACTED_MARK}\n`, v);
+  // Codex PR532-r2 and r4, design note "From the name": a quote inside the value, escaped or not, of any kind, never decides
+  // where it starts; the value starts right after the name, so no prefix stays, also when a quote stands right after the
+  // name (`PASSWORD'example''7'`).
+  for (const v of ['"example\\"7"', '"exa\'mple\'7"', '"example\\\\\\"x7"', '"ex`am`7"', '"exa”mple”7"', "'example\\'7'", '"exam\\u0022ple\\"7"', '"' + "e".repeat(70) + '\\"7"']) assert.equal(redactRequirements(`- setPassword(getUser(), ${v})\n`).text, `- setPassword${REDACTED_MARK}\n`, v);
   assert.equal(redactRequirements(`- cfg.set("db.password", "example\\"7")\n`).text.includes("example"), false);
+  for (const v of ["ALTER ROLE app PASSWORD'example''7'", 'ALTER ROLE app PASSWORD"example""7"', "set PASSWORD'exa'7'", "PGPASS'example''7'", "token`exa``7`"]) {
+    const r = redactRequirements(`- ${v}\n- Keep this\n`);
+    assert.equal(r.text.includes("exa"), false, v);
+    assert.equal(r.text, `- ${v.slice(0, v.search(/['"`]/))}${REDACTED_MARK}\n- Keep this\n`, v);
+    assert.deepEqual(r.lines, [1], v);
+  }
+  // A first quote past the 80 characters starts the value right after itself, and no later quote moves it.
+  {
+    const far = `- Set token ${"x".repeat(80)} "exa\\"7"\n`;
+    assert.equal(redactRequirements(far).text, `- Set token ${"x".repeat(80)} "${REDACTED_MARK}\n`);
+  }
   // Pre-review of that fix: no test of the characters around a quote tells a quote inside a string from an opener, and a
   // name inside the value (`pass`) must not restart the search.
-  for (const v of ['"hunter!\\"2"', '"hunter \\"2"', '"hunter.\\"2"', '"hunter-\\"2"', '“hunter!”2”', "'hunter!\\'2'", '"pass\\"2"', '"secret\\"42"', '"Password\\"1"', '"mytoken\\"9"']) assert.equal(redactRequirements(`- setPassword(getUser(), ${v})\n`).text, `- setPassword(getUser(), ${v[0]}${REDACTED_MARK}\n`, v);
+  for (const v of ['"hunter!\\"2"', '"hunter \\"2"', '"hunter.\\"2"', '"hunter-\\"2"', '“hunter!”2”', "'hunter!\\'2'", '"pass\\"2"', '"secret\\"42"', '"Password\\"1"', '"mytoken\\"9"']) assert.equal(redactRequirements(`- setPassword(getUser(), ${v})\n`).text, `- setPassword${REDACTED_MARK}\n`, v);
   for (const kept of ["- The “token” is refreshed by the user’s app", "- The user’s ‘token’ lasts 2 h", "- The “token” lasts 2 h"]) assert.equal(redactRequirements(`${kept}\n`).text, `${kept}\n`, kept);
   for (const kept of ["- Open /reset/<token>/confirm within 1 hour", "- The link holds &lt;token&gt;, valid for 1 hour", "- Send <token>.", "- Call resetToken() twice", "- An empty <token></token> is refused", "- See (token) and <token> below", "- A token (one per user) expires", "- <token>\n- Next item </b>", '- The token uses the "JWT" format', "- The token page shows “Expired” in red", '- The "token" expires after 1 hour', '- The token uses "JWT", valid for 15 minutes', '- The "token". Then 2 steps', '- Call "token"; then wait 5 s', "- The user's \"token\" lasts 2 h", '- The token "abc" lasts 2 h', '- A token ("JWT") for 2 users']) assert.equal(redactRequirements(`${kept}\n`).text, `${kept}\n`);
 });
