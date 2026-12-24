@@ -199,13 +199,17 @@ export class LauncherClient {
       const chunks: Buffer[] = [];
       let bytes = 0;
       let over = false; // the answer's newline has arrived
+      const lost = (): void => settle(connected ? "no_answer" : "unreachable");
+      // Codex PR528-r2, design note "Every outcome is judged at one place": the deadline is checked where the request
+      // settles, not in each handler, so no outcome taken after it (an answer, or bytes outside the protocol) can stand:
+      // past the deadline a call has no answer, whatever arrived.
       const settle = (r: Buffer | LauncherErrorCode): void => {
+        if (r !== "unreachable" && r !== "no_answer" && performance.now() >= deadline) r = connected ? "no_answer" : "unreachable";
         clearTimeout(timer);
         sock.destroy();
         if (typeof r === "string") reject(new LauncherError(r));
         else resolve(r);
       };
-      const lost = (): void => settle(connected ? "no_answer" : "unreachable");
       const timer = setTimeout(lost, limitMs);
       // Past the deadline nothing is written, so nothing was asked: `unreachable`, as when the connection never came.
       sock.on("connect", () => { if (performance.now() >= deadline) { lost(); return; } connected = true; sock.write(line); });
@@ -218,7 +222,7 @@ export class LauncherClient {
         over = d.includes(0x0a);
       });
       // The launcher ends the connection after its answer.
-      sock.on("end", () => { if (over && performance.now() < deadline) settle(Buffer.concat(chunks)); else lost(); });
+      sock.on("end", () => { if (over) settle(Buffer.concat(chunks)); else lost(); });
       sock.on("error", lost);
       sock.on("close", lost);
     });

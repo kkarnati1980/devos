@@ -319,6 +319,12 @@ test("AT15b a deadline is checked, not only timed: a socket event that comes aft
   const slow = await fake(t, (r, c) => { skew = 10_000; c.end(line({ ok: true, runId: r.runId })); });
   await assert.rejects(slow.client.start(req(2)), (e) => code("no_answer")(e) && e.maybeActed === true);
   assert.deepEqual(slow.seen, ["start"], "an answer that comes after the limit is not taken");
+  // Codex PR528-r2: bytes outside the protocol that come after the limit are no answer either (not `bad_answer`).
+  for (const late of [(r) => line({ ok: true, runId: r.runId }) + "x", () => "x".repeat(70_000), () => "nope\n"]) {
+    skew = 0;
+    const bad = await fake(t, (r, c) => { skew = 10_000; c.end(late(r)); });
+    await assert.rejects(bad.client.start(req(3)), (e) => code("no_answer")(e) && e.maybeActed === true, String(late({ runId: id(3) })).slice(0, 40));
+  }
 });
 
 test("AT15b an answer outside the protocol is refused, and no error repeats it", { timeout: 30_000 }, async (t) => {
