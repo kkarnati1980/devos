@@ -327,6 +327,25 @@ test("AT15b a deadline is checked, not only timed: a socket event that comes aft
   }
 });
 
+test("AT15b a cancel has one deadline: a clock that jumps between its questions never stretches its limit (PR528-r3)", { timeout: 30_000 }, async (t) => {
+  // A frozen clock that moves only where the test moves it. The cancel's limit ends at 3000.3. After `cancel_pending` the
+  // clock jumps to 1001.0, so what is left is 1999.3 ms: a deadline made again from that, rounded up, would end at 3001.0.
+  // The status answer comes at 3000.6, inside that wrong deadline but past the cancel's own: it is no answer, and what the
+  // launcher said before (`cancel_pending`) stands, so the cancel is `not_stopped`, never a run that has ended.
+  const real = performance.now.bind(performance);
+  let now = 1000.3;
+  performance.now = () => now;
+  t.after(() => { performance.now = real; });
+  const f = await fake(t, (r) => {
+    if (r.op === "cancel") { now = 1001.0; return line({ ok: false, error: "cancel_pending", runId: id(1) }); }
+    now = 3000.6;
+    return line({ ok: true, runId: id(1), state: "ended", reason: "cancel" });
+  });
+  const client = new LauncherClient(f.sock, { ...FAST, askMs: 5_000, cancelMs: 2_000 });
+  await assert.rejects(client.cancel(id(1)), (e) => code("not_stopped")(e) && e.maybeActed);
+  assert.deepEqual(f.seen, ["cancel", "status"], "nothing is asked after the limit");
+});
+
 test("AT15b an answer outside the protocol is refused, and no error repeats it", { timeout: 30_000 }, async (t) => {
   const secret = "SECRET-sk-1";
   const status = { ok: true, runId: id(1), state: "running", reason: null };
