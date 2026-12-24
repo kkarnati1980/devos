@@ -317,8 +317,18 @@ export function redactRequirements(text: string): { text: string; lines: number[
   // (`setPassword(getUser(), "exa\"7`) would decide it again.
   const anchors = new Map<number, number>();
   const quoted = quotedValueStarts(readText, anchors);
+  // The line start of a match by binary search over the newlines (pre-review r2: scanning back per match was quadratic).
+  const newlines: number[] = [];
+  for (let i = readText.indexOf("\n"); i !== -1; i = readText.indexOf("\n", i + 1)) newlines.push(i);
   const toAnchor = (v: number): number => {
-    const a = anchors.get(readText.lastIndexOf("\n", v - 1) + 1);
+    let lo = 0;
+    let hi = newlines.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if ((newlines[mid] as number) < v) lo = mid + 1;
+      else hi = mid;
+    }
+    const a = anchors.get(lo === 0 ? 0 : (newlines[lo - 1] as number) + 1);
     return a !== undefined && a < v ? a : v;
   };
   const valueStarts = [...VALUE_STARTS.flatMap((re, r) => [...readText.matchAll(re)].map((m) => (r >= QUOTE_RULES && r < QUOTE_RULES + 6 ? toAnchor(m.index + m[0].length) : m.index + m[0].length)))]
