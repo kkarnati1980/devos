@@ -139,7 +139,12 @@ const VALUE_STARTS: readonly RegExp[] = [
  * whatever follows the dash holds a keyword or `pass` (`--client-secret`, `--api.key`, `-token`, `--vault:token[0]`).
  */
 const FLAG = /--|^[^\p{L}\p{N}‐-―−-]{0,6}[-‐-―−]/u;
-const FLAG_NAME = new RegExp(`${KEYWORD}|${SHORT}`, "iu");
+/**
+ * Codex PR527-r1: `SHORT` asks that no letter follow `key` or `pw` (prose keeps `keyboard`), so `--keyValue V` kept V. Rule 23
+ * counts `key` or `pw` anywhere behind a flag's dash, so the flag name has no such guard: a flag is code, and over-detection
+ * there (`--keyboard x`) only redacts the repo copy.
+ */
+const FLAG_NAME = new RegExp(`${KEYWORD}|${PASS}|key|pw`, "iu");
 const FLAG_SEPARATOR = /[:=：]|%3D|%3A/i;
 /**
  * Where the value of the flag in token `read` starts: right after the first separator behind its keyword when it holds the
