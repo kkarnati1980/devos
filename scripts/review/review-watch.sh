@@ -466,12 +466,20 @@ record() {  # pr sha label contract -> each non-empty value replaces its record 
   # the PR it was reviewed for (behaviour 13). The caller sees the failure and does not publish under the other PR.
   # A record without a stored verdict or message is a stale one from a stopped tick and is replaced.
   if [[ -n "$1" && -s "$STATE/$sha.pr" && ( -s "$VDIR/$sha.json" || -s "$STATE/$sha.msg" ) ]]; then
-    old="$(cat "$STATE/$sha.pr")" || return 1; [[ "$old" == "$1" ]] || return 1
+    old="$(cat "$STATE/$sha.pr")" || return 1; [[ "$old" == "$1" ]] || return 2
   fi
   for kv in "contract=$4" "label=$3" "pr=$1"; do
     [[ -n "${kv#*=}" ]] || continue
     echo "${kv#*=}" > "$STATE/$sha.${kv%%=*}.tmp" && mv "$STATE/$sha.${kv%%=*}.tmp" "$STATE/$sha.${kv%%=*}" || return 1
   done
+}
+# Codex PR530-r2-1/2 (medium): 0 when <sha> has a pending publication (stored verdict or message) recorded for a PR other
+# than $2. The loop then leaves it to the drain, which publishes it to its own PR in the same tick.
+owned_elsewhere() {  # sha pr
+  local own
+  [[ -s "$STATE/$1.pr" && ( -s "$VDIR/$1.json" || -s "$STATE/$1.msg" ) ]] || return 1
+  own="$(cat "$STATE/$1.pr" 2>/dev/null)" || return 1
+  [[ "$own" != "$2" ]]
 }
 forget() { rm -f "${STATE:?}/${1:?}.pr" "${STATE:?}/${1:?}.label" "${STATE:?}/${1:?}.contract"; }  # sha: no verdict of ours was stored
 next_round() {  # pr -> 1 + this PR's heads that have a result; a record left by a stopped tick does not count
@@ -643,7 +651,7 @@ carry_one() {  # pr sha contract -> 0 carried (recorded and published); 1 review
   # Codex PR520-r2 (medium): every write that takes time comes before the last budget check, and ln, the commit point,
   # follows it at once. Label and PR first: if the tick dies after the verdict is stored, the next one publishes it under
   # this label. A budget spent at any step removes those records again, so a normal review starts clean.
-  record "$pr" "$sha" "$label" "$contract" || { forget "$sha"; return 1; }
+  record "$pr" "$sha" "$label" "$contract" || { [[ $? -eq 2 ]] || forget "$sha"; return 1; }  # 2: another PR's pending records stay
   cp "$TMP/carry.json" "$VDIR/$sha.json.tmp" || { rm -f "${VDIR:?}/${sha:?}.json.tmp"; forget "$sha"; return 1; }
   if ! (( $(carry_left) > 0 )); then
     rm -f "${VDIR:?}/${sha:?}.json.tmp"; forget "$sha"
@@ -696,6 +704,7 @@ for i in $(seq 0 $((count - 1))); do
 
   # Reviewed (or could not run) earlier, but publication is incomplete: publish again, never re-review.
   if [[ -s "$STATE/$sha.msg" ]]; then
+    if owned_elsewhere "$sha" "$pr"; then log "PR #$pr ${sha:0:7}: pending publication belongs to PR #$(cat "$STATE/$sha.pr"); left to the drain"; continue; fi
     tried[$sha]=1
     if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication"; continue; fi
     if publish "$pr" "$sha"; then log "PR #$pr ${sha:0:7}: publication completed"; rerun_cigate "$sha"; fi
@@ -703,6 +712,7 @@ for i in $(seq 0 $((count - 1))); do
   fi
   # A stored verdict without a message (e.g. from a manual run): build the message and publish it.
   if [[ -s "$VDIR/$sha.json" ]]; then
+    if owned_elsewhere "$sha" "$pr"; then log "PR #$pr ${sha:0:7}: pending publication belongs to PR #$(cat "$STATE/$sha.pr"); left to the drain"; continue; fi
     tried[$sha]=1
     if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD publish the stored verdict"; continue; fi
     # Recorded before publishing, so the drain can finish it later; a contract recorded with the review is kept.

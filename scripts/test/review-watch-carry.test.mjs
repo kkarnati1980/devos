@@ -31,9 +31,10 @@ before(async () => {
         return send(200, { total_count: 1, workflow_runs: [{ id: 401, workflow_id: 1, path: ".github/workflows/ci.yml", head_sha, status: "completed", conclusion: "success" }] });
       }
       if (/\/issues\/7\/comments$/.test(p)) {
-        if (req.method === "POST") { M.comments.push(JSON.parse(body).body); return send(201, {}); }
+        if (req.method === "POST") { if (M.failComment) return send(500, {}); M.comments.push(JSON.parse(body).body); return send(201, {}); }
         return send(200, M.comments.map((b) => ({ body: b, user: { login: "kkarnati1980" } })));
       }
+      if (/\/issues\/8\/comments$/.test(p)) { if (req.method === "POST") { (M.comments8 ??= []).push(JSON.parse(body).body); return send(201, {}); } return send(200, []); }
       const st = p.match(/\/statuses\/([0-9a-f]{40})$/);
       if (st && req.method === "POST") { const b = JSON.parse(body); M.statuses.push({ sha: st[1], ...b }); if (M.onPending && b.state === "pending") { const f = M.onPending; M.onPending = null; f(); } return send(201, {}); }
       send(404, {});
@@ -559,8 +560,27 @@ test("AT11: a pending verdict is not taken over by another PR with the same head
   const r = await new Promise((resolve) => execFile("bash", [WATCH], { env: { ...process.env, GITHUB_API: `http://127.0.0.1:${port}`, DEVOS_DIR: dir, REVIEW_RUNNER: path.join(dir, "runner.sh"), CARRY_REMOTE: remote, HEARTBEAT_SECONDS: "3600" } }, (e, o, s) => resolve({ code: e ? e.code : 0, out: o + s })));
   assert.equal(r.code, 0, r.out);
   assert.equal(fs.readFileSync(path.join(dir, "watch", `${h1}.pr`), "utf8").trim(), "7", "the record still names PR 7");
-  assert.equal(finals(h1).length, 0, "nothing was published for PR 8");
-  await publishedOnceAfter(h1, "closes", "PR7-r1");
+  assert.equal((M.comments8 ?? []).length, 0, "nothing was posted on PR 8");
+  assert.equal(about(h1).length, 1, "the drain published it on PR 7 in the same tick: " + r.out);
+  assert.ok(about(h1)[0].startsWith("### Codex review PR7-r1 — "), about(h1)[0]);
+  assert.deepEqual(finals(h1).map((x) => x.state), ["success"]);
+  for (let i = 0; i < 2; i++) await closedTick();
+  assert.equal(about(h1).length, 1, "published once");
+});
+
+test("AT11: a message whose comment failed is published on its own PR, not on another PR with the same head (Codex PR530-r2-2)", async () => {
+  const h1 = setup();
+  M.failComment = true;
+  await tick(h1);
+  assert.ok(fs.existsSync(path.join(dir, "watch", `${h1}.msg`)), "the message is built, the comment failed");
+  assert.equal(about(h1).length, 0);
+  M.failComment = false;
+  M.prs = [{ number: 8, draft: false, user: { login: "kkarnati1980" }, base: { ref: "main" }, head: { sha: h1, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S1.md" }];
+  const r = await new Promise((resolve) => execFile("bash", [WATCH], { env: { ...process.env, GITHUB_API: `http://127.0.0.1:${port}`, DEVOS_DIR: dir, REVIEW_RUNNER: path.join(dir, "runner.sh"), CARRY_REMOTE: remote, HEARTBEAT_SECONDS: "3600" } }, (e, o, s) => resolve({ code: e ? e.code : 0, out: o + s })));
+  assert.equal(r.code, 0, r.out);
+  assert.equal((M.comments8 ?? []).length, 0, "nothing was posted on PR 8");
+  assert.equal(about(h1).length, 1, "published on PR 7: " + r.out);
+  assert.equal(fs.readFileSync(path.join(dir, "watch", `${h1}.pr`), "utf8").trim(), "7");
 });
 
 test("AT11: a published PASS whose label names another PR is not carried (Codex PR530-r1)", async () => {
