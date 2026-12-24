@@ -540,10 +540,11 @@ test("AT-c16: a value that code names without a separator is redacted (an XML el
   // `key=` is a separator after a name in `key`, so what it holds is lost too, and the value with it.
   assert.equal(redactRequirements(`- Use <entry key="db.password">${V}</entry> here\n- Keep this\n`).text, `- Use <entry key=${REDACTED_MARK}\n- Keep this\n`);
   // In other code a value may hold blanks or open with a mark; its digit is what tells it from quoted prose.
-  for (const v of ["correct horse battery 9", ["!Hun", "ter2"].join(""), ["(/Hun", "ter2"].join(""), "9 lives"]) for (const [a, b] of [['<property name="password">', "</property>"], ['&lt;entry id="passphrase"&gt;', "&lt;/entry&gt;"], ['setPassword(getUser(), "', '")']]) {
+  // Codex PR527-r3: also when it opens with marks that close a quote in prose (`.`, `,`, `;`, `:`).
+  for (const v of ["correct horse battery 9", ["!Hun", "ter2"].join(""), ["(/Hun", "ter2"].join(""), "9 lives", ".demo42", ",x9", ";demo42", ":a1", "...7", ".7", "# 9 lives", "! hunter2", "- 2fa", "* 9 lives *", ".# 9"]) for (const [a, b] of [['<property name="password">', "</property>"], ['&lt;entry id="passphrase"&gt;', "&lt;/entry&gt;"], ['setPassword(getUser(), "', '")']]) {
     assert.equal(redactRequirements(`- Use ${a}${v}${b} here\n- Keep this\n`).text, `- Use ${a}${REDACTED_MARK}\n- Keep this\n`, a + v);
   }
-  for (const kept of ["- Open /reset/<token>/confirm within 1 hour", "- The link holds &lt;token&gt;, valid for 1 hour", "- Send <token>.", "- Call resetToken() twice", "- An empty <token></token> is refused", "- See (token) and <token> below", "- A token (one per user) expires", "- <token>\n- Next item </b>", '- The token uses the "JWT" format', "- The token page shows “Expired” in red", '- The "token" expires after 1 hour', '- The token uses "JWT", valid for 15 minutes']) assert.equal(redactRequirements(`${kept}\n`).text, `${kept}\n`);
+  for (const kept of ["- Open /reset/<token>/confirm within 1 hour", "- The link holds &lt;token&gt;, valid for 1 hour", "- Send <token>.", "- Call resetToken() twice", "- An empty <token></token> is refused", "- See (token) and <token> below", "- A token (one per user) expires", "- <token>\n- Next item </b>", '- The token uses the "JWT" format', "- The token page shows “Expired” in red", '- The "token" expires after 1 hour', '- The token uses "JWT", valid for 15 minutes', '- The "token". Then 2 steps', '- Call "token"; then wait 5 s']) assert.equal(redactRequirements(`${kept}\n`).text, `${kept}\n`);
 });
 
 test("AT-c16 (Codex PR518-r2): the repo copy of a text the store accepts is never too long for the selection", () => {

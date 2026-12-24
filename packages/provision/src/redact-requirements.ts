@@ -126,8 +126,11 @@ const VALUE_STARTS: readonly RegExp[] = [
   new RegExp(`${NAMED}["'\`”’][^\\S\\n]{0,4},[^\\S\\n]{0,4}["'\`“‘]${CODE_VALUE}`, "giu"),
   // Any other code around a name (`<property name="password">V 1</property>`, `setPassword(getUser(), "V 1")`): the first
   // `>` before a `</`, or opening quote, within 80 characters whose text has a digit in its first 60. A digit, because prose
-  // quotes words too (`the token uses "JWT"`). A quote before a blank or one of `,.;:)>` closes. `<token>V1` needs no `</`.
-  new RegExp(`(?:${KEYWORD}|${PASS})[^\\n]{0,80}?(?:>[^\\S\\n]{0,8}(?=[^\\s<])(?=[^\\n<]{0,60}[0-9][^\\n<]{0,200}</)|["'\`“‘«„](?=[^\\s,.;:)>][^\\n"'\`”’»]{0,60}[0-9]|[0-9]))`, "giu"),
+  // quotes words too (`the token uses "JWT"`). `<token>V1` needs no `</`. Codex PR527-r3, design note "A quote is judged by
+  // what follows its marks": a value may open with any mark (`"#a1"`, `"! x2"`) and also with up to 6 of `,.;:`
+  // (`".demo42"`); those four close the quote when a blank, another quote or the line end follows them (`"--token","V"`,
+  // `"token", 1`, `"token".`), and `)` and `>` always, since they close code (`"name">V1</x>` is taken by the `>` above).
+  new RegExp(`(?:${KEYWORD}|${PASS})[^\\n]{0,80}?(?:>[^\\S\\n]{0,8}(?=[^\\s<])(?=[^\\n<]{0,60}[0-9][^\\n<]{0,200}</)|["'\`“‘«„](?=[,.;:]{0,6}(?:[0-9]|[^\\s,.;:)>"'\`“‘”’«»„][^\\n"'\`”’»]{0,60}[0-9])))`, "giu"),
   new RegExp(`(?:${KEYWORD}|${PASS})[^\\n]{0,80}?[>"'\`“‘«„][^\\S\\n]{0,4}${CODE_VALUE}(?=[^\\s<>"'\`”’»]{0,60}[0-9])`, "giu"),
   // The other keywords are common words in requirements (`the session token is refreshed`), so in prose they count only
   // where `is`, `was`, `are` or `were` follows and the word after it has a digit (`The API key (prod) is abc123`).
