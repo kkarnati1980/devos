@@ -125,7 +125,7 @@ export class LauncherClient {
   async #cancel(runId: string): Promise<void> {
     const until = performance.now() + this.#cancelMs;
     let reached = false; // a question of this cancel has got through to the launcher
-    const left = (): number => Math.ceil(until - performance.now());
+    const left = (): number => until - performance.now(); // never rounded: design note "A call has one deadline"
     let pending = false;
     let fails = 0; // in a row
     let known: LauncherError | undefined;
@@ -164,7 +164,7 @@ export class LauncherClient {
       }
       if (left() <= this.#pollMs) throw failed;
       // A longer wait never uses up the limit: one last question is always asked.
-      await sleep(fails === 0 ? this.#pollMs : Math.min(backoff(this.#pollMs, fails), Math.max(1, left() - this.#pollMs)));
+      await sleep(fails === 0 ? this.#pollMs : Math.min(backoff(this.#pollMs, fails), left() - this.#pollMs));
     }
   }
 
