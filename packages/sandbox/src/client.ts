@@ -126,18 +126,20 @@ export class LauncherClient {
     let pending = false;
     let fails = 0; // in a row
     let known: LauncherError | undefined;
+    let failed: LauncherError | undefined;
     for (;;) {
-      let failed: LauncherError;
+      // Codex PR525-r2: the limit is whole. A sleep that overran it (a late timer) asks nothing more; the last answer stands.
+      if (failed !== undefined && left() <= 0) throw failed;
       try {
         if (pending) {
-          const s = await this.#status(runId, Math.min(this.#askMs, Math.max(1, left())));
+          const s = await this.#status(runId, Math.min(this.#askMs, left()));
           if (s === null || s.state === "ended") return;
           if (s.state === "cleanup-failed") throw new LauncherError("not_stopped");
           failed = known = new LauncherError("not_stopped");
           pending = !isOne(LIVE_STATES, s.state); // a run that is live has no cancel under way: ask for one again
           fails = 0;
         } else {
-          const a = await this.#ask({ op: "cancel", runId }, Math.max(1, left()));
+          const a = await this.#ask({ op: "cancel", runId }, left());
           if (a.ok === true) {
             if (a.runId !== runId || !hasOnly(a, ["ok", "runId"])) throw new LauncherError("bad_answer");
             return;
@@ -184,6 +186,9 @@ export class LauncherClient {
    */
   async #ask(req: { op: Op; runId?: string }, limitMs: number): Promise<Record<string, unknown>> {
     const line = `${JSON.stringify(parseRequest(JSON.parse(JSON.stringify(req)) as unknown))}\n`;
+    // Design note "A deadline is checked, not only timed" (Codex PR525-r2): Node can run a socket callback before an
+    // overdue timer, so the request is written, and the answer taken, only while the monotonic deadline has not passed.
+    const deadline = performance.now() + limitMs;
     const raw = await new Promise<Buffer>((resolve, reject) => {
       const sock = net.connect(this.#path);
       let connected = false;
@@ -198,7 +203,8 @@ export class LauncherClient {
       };
       const lost = (): void => settle(connected ? "no_answer" : "unreachable");
       const timer = setTimeout(lost, limitMs);
-      sock.on("connect", () => { connected = true; sock.write(line); });
+      // Past the deadline nothing is written, so nothing was asked: `unreachable`, as when the connection never came.
+      sock.on("connect", () => { if (performance.now() >= deadline) { lost(); return; } connected = true; sock.write(line); });
       sock.on("data", (d: Buffer) => {
         bytes += d.length;
         if (bytes > MAX_ANSWER) { settle("bad_answer"); return; }
@@ -208,7 +214,7 @@ export class LauncherClient {
         over = d.includes(0x0a);
       });
       // The launcher ends the connection after its answer.
-      sock.on("end", () => { if (over) settle(Buffer.concat(chunks)); else lost(); });
+      sock.on("end", () => { if (over && performance.now() < deadline) settle(Buffer.concat(chunks)); else lost(); });
       sock.on("error", lost);
       sock.on("close", lost);
     });
