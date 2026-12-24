@@ -137,13 +137,15 @@ const VALUE_STARTS: readonly RegExp[] = [
   new RegExp(`(?:${KEYWORD}|${SHORT})${BRIDGE}[^\\S\\n](?:is|was|are|were)[^\\S\\n]+(?=\\S{0,200}[0-9])`, "giu"),
 ];
 /**
- * Design note "A quote is paired, not guessed" (Codex PR527-r1 to r4, all one class): a regex that starts at a quote cannot
- * tell an opening quote from a closing one, so each new opening mark (`.`, `)`, …) let one more value through. Here the
- * quotes of a line are paired from its start, left to right, as code reads them: a quote opens a literal, and the next
- * quote of its kind closes it. A literal that opens within 80 characters after a keyword or `pass` on its line and holds a
- * digit in its first 60 characters is a value, from its first character, whatever that is. A `'` right after a letter is an
- * apostrophe (`the user's`), and a quote with no closer on its line opens nothing. Prose quotes words, which hold no digit
- * (`the token uses "JWT"`), so they are kept. One pass over each line: linear.
+ * Design note "Every quote may open a value" (Codex PR527-r1 to r4, all one class): the regex rules judge a quote by the
+ * mark after it, and each fix listed one more mark (`.demo42`, then `)demo42`). Pairing a line's quotes from its start
+ * fails too: one stray quote earlier on the line (`a 5" screen`, an escaped `\"`) flips every pair after it. So here no
+ * quote is taken for a closer: every quote within 80 characters after a keyword or `pass` on its line is tried as an
+ * opener, and the text up to the next quote of its kind is a value, from its first character whatever that is, when it
+ * holds a digit in its first 60 characters. A quote with no such closer on its line opens nothing, and a `'` right after a
+ * letter is an apostrophe (`the user's`), so prose that quotes one word keeps its text (`the token uses "JWT", valid for
+ * 15 minutes`). Prose that quotes two phrases with a digit between them after a keyword loses that stretch in the repo
+ * copy only. The next closer of each kind is remembered, so a line is read once: linear.
  */
 const CLOSER: Readonly<Record<string, string>> = { '"': '"', "'": "'", "`": "`", "“": "”", "‘": "’", "«": "»", "„": "“”" };
 const NAME_AT = new RegExp(`${KEYWORD}|${PASS}`, "giu");
@@ -154,19 +156,25 @@ function quotedValueStarts(text: string): number[] {
     const names: number[] = [];
     for (const m of line.matchAll(NAME_AT)) names.push(m.index + m[0].length);
     if (names.length > 0) {
-      let n = 0; // the first name that ends at or before the quote looked at
-      const unclosed = new Set<string>(); // a kind of quote with no closer left on the line: none later has one either, so the line is read once
+      let n = 0; // the last name that ends at or before the quote looked at
+      const nextClose = new Map<string, number>(); // per kind: the first closer after the last quote of that kind tried (-1: none left)
       for (let i = 0; i < line.length; i++) {
         const c = line[i] as string;
         const close = CLOSER[c];
-        if (close === undefined || unclosed.has(c) || (c === "'" && i > 0 && /[\p{L}\p{N}]/u.test(line[i - 1] as string))) continue;
-        let j = i + 1;
-        while (j < line.length && !close.includes(line[j] as string)) j++;
-        if (j >= line.length) { unclosed.add(c); continue; } // no closer: not a literal
+        if (close === undefined || (c === "'" && i > 0 && /[\p{L}\p{N}]/u.test(line[i - 1] as string))) continue;
         while (n + 1 < names.length && (names[n + 1] as number) <= i) n++;
         const after = names[n] as number;
-        if (after <= i && i - after < 80 && /[0-9]/.test(line.slice(i + 1, Math.min(j, i + 61)))) out.push(lineStart + i + 1);
-        i = j; // the closer is passed, so it never opens a literal
+        if (after > i || i - after >= 80) continue;
+        let j = nextClose.get(c);
+        if (j === -1) continue;
+        if (j === undefined || j <= i) {
+          j = i + 1;
+          while (j < line.length && !close.includes(line[j] as string)) j++;
+          if (j >= line.length) j = -1;
+          nextClose.set(c, j);
+          if (j === -1) continue;
+        }
+        if (/[0-9]/.test(line.slice(i + 1, Math.min(j, i + 61)))) out.push(lineStart + i + 1);
       }
     }
     lineStart += line.length + 1;

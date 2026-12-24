@@ -544,9 +544,13 @@ test("AT-c16: a value that code names without a separator is redacted (an XML el
   for (const v of ["correct horse battery 9", ["!Hun", "ter2"].join(""), ["(/Hun", "ter2"].join(""), "9 lives", ".demo42", ",x9", ";demo42", ":a1", "...7", ".7", "# 9 lives", "! hunter2", "- 2fa", "* 9 lives *", ".# 9", ")demo42", ".)demo42", ".......7", ">x9", ")) 1"]) for (const [a, b] of [['<property name="password">', "</property>"], ['&lt;entry id="passphrase"&gt;', "&lt;/entry&gt;"], ['setPassword(getUser(), "', '")']]) {
     assert.equal(redactRequirements(`- Use ${a}${v}${b} here\n- Keep this\n`).text, `- Use ${a}${REDACTED_MARK}\n- Keep this\n`, a + v);
   }
-  // Design note "A quote is paired, not guessed": a literal is a value whatever it opens with, also a blank of any script.
+  // Design note "Every quote may open a value": a literal is a value whatever it opens with, also a blank of any script.
   for (const v of ["\u3000.demo42", " )x9", "'9"]) assert.equal(redactRequirements(`- Use setPassword(getUser(), "${v}") here\n`).text, `- Use setPassword(getUser(), "${REDACTED_MARK}\n`, v);
   assert.equal(redactRequirements(`- cfg.set("db.password", ")demo42")\n`).text, `- cfg.set("db.password", "${REDACTED_MARK}\n`);
+  // A stray quote earlier on the line flips no pair: every quote is tried.
+  assert.equal(redactRequirements(`- Use a 5" screen; setPassword(getUser(), ")demo42")\n`).text, `- Use a 5" screen; setPassword(getUser(), "${REDACTED_MARK}\n`);
+  assert.equal(redactRequirements(`- log("5\\""); setPassword(getUser(), ")demo42")\n`).text.includes("demo42"), false);
+  assert.equal(redactRequirements(`- setPassword(getUser("a\\"b"), ")demo42")\n`).text.includes("demo42"), false);
   for (const kept of ["- Open /reset/<token>/confirm within 1 hour", "- The link holds &lt;token&gt;, valid for 1 hour", "- Send <token>.", "- Call resetToken() twice", "- An empty <token></token> is refused", "- See (token) and <token> below", "- A token (one per user) expires", "- <token>\n- Next item </b>", '- The token uses the "JWT" format', "- The token page shows “Expired” in red", '- The "token" expires after 1 hour', '- The token uses "JWT", valid for 15 minutes', '- The "token". Then 2 steps', '- Call "token"; then wait 5 s', "- The user's \"token\" lasts 2 h", '- The token "abc" lasts 2 h', '- A token ("JWT") for 2 users']) assert.equal(redactRequirements(`${kept}\n`).text, `${kept}\n`);
 });
 
