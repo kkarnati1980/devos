@@ -548,3 +548,25 @@ test("a fetch that fails means a normal review", async () => {
   assert.match(r, /carry: fetch failed; normal review/);
   assert.deepEqual(reviewed(), [h1, h2]);
 });
+
+// Codex PR530-r1 (medium): a pending verdict stays with the PR it was reviewed for (behaviour 13).
+test("AT11: a pending verdict is not taken over by another PR with the same head, and is published under its own PR (Codex PR530-r1)", async () => {
+  const h1 = setup();
+  await messageFails(h1);
+  assert.equal(fs.readFileSync(path.join(dir, "watch", `${h1}.pr`), "utf8").trim(), "7");
+  git("push", "-qf", remote, "main", "pr", `${h1}:refs/pull/8/head`);
+  M.prs = [{ number: 8, draft: false, user: { login: "kkarnati1980" }, base: { ref: "main" }, head: { sha: h1, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S1.md" }];
+  const r = await new Promise((resolve) => execFile("bash", [WATCH], { env: { ...process.env, GITHUB_API: `http://127.0.0.1:${port}`, DEVOS_DIR: dir, REVIEW_RUNNER: path.join(dir, "runner.sh"), CARRY_REMOTE: remote, HEARTBEAT_SECONDS: "3600" } }, (e, o, s) => resolve({ code: e ? e.code : 0, out: o + s })));
+  assert.equal(r.code, 0, r.out);
+  assert.equal(fs.readFileSync(path.join(dir, "watch", `${h1}.pr`), "utf8").trim(), "7", "the record still names PR 7");
+  assert.equal(finals(h1).length, 0, "nothing was published for PR 8");
+  await publishedOnceAfter(h1, "closes", "PR7-r1");
+});
+
+test("AT11: a published PASS whose label names another PR is not carried (Codex PR530-r1)", async () => {
+  const h1 = await passed();
+  fs.writeFileSync(path.join(dir, "watch", `${h1}.label`), "PR8-r1\n");
+  advanceMain();
+  const h2 = mergeMain();
+  await assertReviewed(h1, h2);
+});

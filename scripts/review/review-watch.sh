@@ -461,7 +461,13 @@ comment() {  # pr markdown-file
 # Codex PR529-r3 (medium): a publication is pending when <sha>.pr exists, <sha>.published does not, and there is a stored
 # verdict or a <sha>.msg. The message is only derived from these records, so publish can build it on any later tick.
 record() {  # pr sha label contract -> each non-empty value replaces its record whole; the PR number comes last
-  local sha="$2" kv
+  local sha="$2" kv old
+  # Codex PR530-r1 (medium): a record that already names another PR is never taken over, so a pending verdict stays with
+  # the PR it was reviewed for (behaviour 13). The caller sees the failure and does not publish under the other PR.
+  # A record without a stored verdict or message is a stale one from a stopped tick and is replaced.
+  if [[ -n "$1" && -s "$STATE/$sha.pr" && ( -s "$VDIR/$sha.json" || -s "$STATE/$sha.msg" ) ]]; then
+    old="$(cat "$STATE/$sha.pr")" || return 1; [[ "$old" == "$1" ]] || return 1
+  fi
   for kv in "contract=$4" "label=$3" "pr=$1"; do
     [[ -n "${kv#*=}" ]] || continue
     echo "${kv#*=}" > "$STATE/$sha.${kv%%=*}.tmp" && mv "$STATE/$sha.${kv%%=*}.tmp" "$STATE/$sha.${kv%%=*}" || return 1
@@ -577,6 +583,8 @@ verdict_msg() {  # pr sha -> writes <sha>.msg and <sha>.state from the stored ve
 passed_here() {  # pr sha -> 0 when this watcher reviewed <sha> for this PR, passed it and published that
   local pr="$1" sha="$2"
   [[ -s "$VDIR/$sha.json" && -e "$STATE/$sha.published" && "$(cat "$STATE/$sha.pr" 2>/dev/null)" == "$pr" ]] || return 1
+  # Codex PR530-r1: the label that was published must name this PR too (PR<n>-r<k>), not only the PR record.
+  [[ "$(cat "$STATE/$sha.label" 2>/dev/null)" == "PR${pr}-r"[0-9]* ]] || return 1
   [[ "$(cat "$STATE/$sha.state" 2>/dev/null)" == "success Codex PASS ("* ]] || return 1
   [[ -s "$STATE/$sha.reviewed" && "$(sha256sum < "$VDIR/$sha.json")" == "$(cat "$STATE/$sha.reviewed")" ]] || return 1
   jq -e '.verdict == "PASS" and (has("carriedFrom") | not)' "$VDIR/$sha.json" >/dev/null 2>&1
