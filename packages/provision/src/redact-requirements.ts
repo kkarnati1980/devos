@@ -123,7 +123,7 @@ const VALUE_STARTS: readonly RegExp[] = [
   // Code that names a value without a separator: the text of an XML element (`<password>V</password>`, `<token> V </token>`),
   // the first quoted argument of a call (`setPassword(user, "V")`), and the quoted item after a quoted name
   // (`"--token","V"`, `set("Authorization", "V")`).
-  new RegExp(`${NAMED}>(?:\\s{0,8}<!\\[CDATA\\[|${CODE_VALUE}|[^\\S\\n]+(?=[^\\s<][^\\n<]{0,200}</))`, "giu"),
+  new RegExp(`${NAMED}>(?:\\s*<!\\[CDATA\\[|${CODE_VALUE}|[^\\S\\n]+(?=[^\\s<][^\\n<]{0,200}</))`, "giu"),
   new RegExp(`${NAMED}\\([^\\n()"'\`“‘]{0,80}["'\`“‘”’]${CODE_VALUE}`, "giu"),
   new RegExp(`${NAMED}["'\`”’][^\\S\\n]{0,4},[^\\S\\n]{0,4}["'\`“‘”’]${CODE_VALUE}`, "giu"),
   // Any other code around a name (`<property name="password">V 1</property>`, `setPassword(getUser(), "V 1")`): the first
@@ -136,7 +136,7 @@ const VALUE_STARTS: readonly RegExp[] = [
   new RegExp(`(?:${KEYWORD}|${PASS})[^\\n]{0,80}?[>"'\`“‘”’«„][^\\S\\n]{0,4}${CODE_VALUE}(?=[^\\s<>"'\`”’»]{0,60}[0-9])`, "giu"),
   // Pre-review: an XML value in CDATA (`<password><![CDATA[V1]]></password>`, `<property name="password"><value><![CDATA[V1]]>`)
   // opens with a `<`, which the rules above take for a tag: it starts after the `<![CDATA[`.
-  new RegExp(`(?:${KEYWORD}|${PASS})[^\\n]{0,80}?>[^\\S\\n]{0,8}<!\\[CDATA\\[(?=[^\\n]{0,60}[0-9])`, "giu"),
+  new RegExp(`(?:${KEYWORD}|${PASS})[^\\n]{0,80}?>\\s*<!\\[CDATA\\[(?=[^\\n]{0,60}[0-9])`, "giu"),
   // The other keywords are common words in requirements (`the session token is refreshed`), so in prose they count only
   // where `is`, `was`, `are` or `were` follows and the word after it has a digit (`The API key (prod) is abc123`).
   new RegExp(`(?:${KEYWORD}|${SHORT})${BRIDGE}[^\\S\\n](?:is|was|are|were)[^\\S\\n]+(?=\\S{0,200}[0-9])`, "giu"),
