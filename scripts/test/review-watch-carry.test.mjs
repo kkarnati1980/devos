@@ -236,6 +236,58 @@ test("a budget spent after the last git command means a normal review", async ()
   assert.match(r.out, /carry: budget spent/);
 });
 
+// A shim for `cp` ahead of the real one on PATH; `body` runs after the real copy (arguments in "$@", the destination last).
+function cpShim(body) {
+  const bin = path.join(root, `cp${n}`);
+  fs.mkdirSync(bin, { recursive: true });
+  const cp = execFileSync("bash", ["-c", "command -v cp"], { encoding: "utf8" }).trim();
+  fs.writeFileSync(path.join(bin, "cp"), `#!/usr/bin/env bash\n${cp} "$@" || exit $?\ndest="\${@: -1}"\n${body}\n`, { mode: 0o755 });
+  return `${bin}:${process.env.PATH}`;
+}
+
+test("a verdict rewritten after the watcher copied it carries the copy that was checked (Codex PR520-r2, high)", async () => {
+  const h1 = await passed();
+  advanceMain();
+  const h2 = mergeMain();
+  const replaced = JSON.stringify({ sha: h1, verdict: "PASS", summary: "replaced by a manual review", findings: [] });
+  // A manual review rewrites H1's verdict while the watcher's git commands run, after its checks, before the old code re-read it.
+  const bin = path.join(root, `git${n}`);
+  fs.mkdirSync(bin, { recursive: true });
+  const git0 = execFileSync("bash", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  fs.writeFileSync(path.join(bin, "git"), `#!/usr/bin/env bash\nif [[ " $* " == *" merge-tree "* ]]; then printf '%s' '${replaced}' > "${path.join(dir, "verdicts", `${h1}.json`)}"; fi\nexec ${git0} "$@"\n`, { mode: 0o755 });
+  const PATH = `${bin}:${process.env.PATH}`;
+  const r = await tick(h2, { extra: { PATH } });
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(reviewed(), [h1], r.out);
+  const rec = JSON.parse(fs.readFileSync(path.join(dir, "verdicts", `${h2}.json`), "utf8"));
+  assert.equal(rec.summary, SUMMARY, "the carried summary is the one the watcher reviewed");
+  assert.ok(!M.comments.some((c) => c.includes("replaced by a manual review")));
+});
+
+test("a budget spent while the carried verdict is written stores no verdict and leaves no record (Codex PR520-r2, medium)", async () => {
+  const h1 = await passed();
+  advanceMain();
+  const h2 = mergeMain();
+  const PATH = cpShim(`if [[ "$dest" == *.json.tmp ]]; then sleep 6; fi`);
+  const r = await assertReviewed(h1, h2, { extra: { PATH, CARRY_BUDGET: "5" } });
+  assert.match(r.out, /carry: budget spent/);
+  assert.ok(!fs.readdirSync(path.join(dir, "verdicts")).some((f) => f.startsWith(h2) && f.endsWith(".tmp")), "no temporary verdict is left");
+  assert.equal(statusOf(h2).description.split(" ")[2], "(PR7-r2)", "the later review is labelled from a clean round count");
+});
+
+test("a manual verdict that lands just before the carried one is stored leaves no label or PR record behind (Codex PR520-r2 review, medium)", async () => {
+  const h1 = await passed();
+  advanceMain();
+  const h2 = mergeMain();
+  const manual = JSON.stringify({ sha: h2, verdict: "PASS", summary: "manual", findings: [] });
+  const PATH = cpShim(`if [[ "$dest" == *.json.tmp ]]; then printf '%s' '${manual}' > "\${dest%.tmp}"; fi`);
+  const r = await tick(h2, { extra: { PATH } });
+  assert.equal(r.code, 0, r.out);
+  assert.doesNotMatch(r.out, /PASS carried/);
+  assert.deepEqual(reviewed(), [h1, h2], "the head gets its normal review");
+  assert.equal(statusOf(h2).description.split(" ")[2], "(PR7-r2)", "no stale PR record inflates the round count");
+});
+
 test("the fetch uses the runner's read-only deploy key", async () => {
   const h1 = await passed();
   advanceMain();

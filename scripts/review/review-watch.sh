@@ -565,6 +565,12 @@ carry_one() {  # pr sha contract -> 0 carried (recorded and published); 1 review
   [[ "$line" =~ ^$sha\ ([0-9a-f]{40})\ ([0-9a-f]{40})$ ]] || return 1
   h1="${BASH_REMATCH[1]}"; m="${BASH_REMATCH[2]}"
   passed_here "$pr" "$h1" || return 1
+  # Codex PR520-r2 (high): one immutable snapshot of H1's verdict. It is copied once, and the digest the watcher stored at
+  # review time and the PASS shape are checked on the copy, so a manual review that rewrites $VDIR/$h1.json later cannot
+  # change what is carried. Everything below reads the snapshot, never $VDIR/$h1.json.
+  cp "$VDIR/$h1.json" "$TMP/h1.snap" || return 1
+  [[ "$(sha256sum < "$TMP/h1.snap")" == "$(cat "$STATE/$h1.reviewed" 2>/dev/null)" ]] || return 1
+  jq -e '.verdict == "PASS" and (has("carriedFrom") | not)' "$TMP/h1.snap" >/dev/null 2>&1 || return 1
   mgit merge-base --is-ancestor "$m" refs/carry/main || return 1
   tree="$(mgit merge-tree --write-tree "$h1" "$m")" || return 1   # exit 1 = conflict
   want="$(mgit rev-parse --verify -q "$sha^{tree}")" || return 1
@@ -578,14 +584,18 @@ carry_one() {  # pr sha contract -> 0 carried (recorded and published); 1 review
   done
   label="PR${pr}-r${round}"
   jq --arg s "$sha" --arg h "$h1" --arg m "$m" --arg at "$(date -u +%FT%TZ)" '. + {sha: $s, carriedFrom: $h, mergeParent: $m, carriedAt: $at}' \
-    "$VDIR/$h1.json" > "$TMP/carry.json" || return 1
-  # The last check before anything is recorded: a budget spent at any step means a normal review.
-  (( $(carry_left) > 0 )) || { log "PR #$pr ${sha:0:7}: carry: budget spent; normal review"; return 1; }
-  # Label and PR first: if the tick dies after the verdict is stored, the next one publishes it under this label.
-  echo "$label" > "$STATE/$sha.label" && echo "$pr" > "$STATE/$sha.pr" || return 1
+    "$TMP/h1.snap" > "$TMP/carry.json" || return 1
+  # Codex PR520-r2 (medium): every write that takes time comes before the last budget check, and ln, the commit point,
+  # follows it at once. Label and PR first: if the tick dies after the verdict is stored, the next one publishes it under
+  # this label. A budget spent at any step removes those records again, so a normal review starts clean.
+  echo "$label" > "$STATE/$sha.label" && echo "$pr" > "$STATE/$sha.pr" || { rm -f "$STATE/$sha.label" "$STATE/$sha.pr"; return 1; }
+  cp "$TMP/carry.json" "$VDIR/$sha.json.tmp" || { rm -f "$VDIR/$sha.json.tmp" "$STATE/$sha.label" "$STATE/$sha.pr"; return 1; }
+  if ! (( $(carry_left) > 0 )); then
+    rm -f "$VDIR/$sha.json.tmp" "$STATE/$sha.label" "$STATE/$sha.pr"
+    log "PR #$pr ${sha:0:7}: carry: budget spent; normal review"; return 1
+  fi
   # ln never replaces: a verdict a manual review stored while we were checking wins.
-  cp "$TMP/carry.json" "$VDIR/$sha.json.tmp" && ln "$VDIR/$sha.json.tmp" "$VDIR/$sha.json" 2>/dev/null \
-    || { rm -f "$VDIR/$sha.json.tmp"; return 1; }
+  ln "$VDIR/$sha.json.tmp" "$VDIR/$sha.json" 2>/dev/null || { rm -f "$VDIR/$sha.json.tmp" "$STATE/$sha.label" "$STATE/$sha.pr"; return 1; }
   rm -f "$VDIR/$sha.json.tmp"
   tried[$sha]=1
   log "PR #$pr ${sha:0:7}: PASS carried from ${h1:0:7} (clean merge of main) as $label"
