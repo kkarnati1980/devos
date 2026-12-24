@@ -341,6 +341,14 @@ test("AT15b an answer outside the protocol is refused, and no error repeats it",
   await assert.rejects((await bent({ ok: true })).list(), code("bad_answer"));
   await assert.rejects((await bent({ ok: true, runs: [{ runId: id(1), state: "x" }] })).list(), code("bad_answer"));
   await assert.rejects((await bent({ ok: true, runs: [{ runId: secret, state: "running" }] })).list(), code("bad_answer"));
+  // Codex PR528-r1: more runs holding a slot than the launcher can ever hold is no launcher's answer; ended runs hold none.
+  const held = RUN_STATES.filter((s) => s !== "ended");
+  for (const s of held) {
+    const runs = [1, 2, 3].map((n, i) => ({ runId: id(n), state: i === 2 ? s : held[i] }));
+    await assert.rejects((await bent({ ok: true, runs })).list(), code("bad_answer"), `three slot-holding runs, the last ${s}`);
+  }
+  const two = [{ runId: id(1), state: "cleanup-failed" }, { runId: id(2), state: "cleaning" }, { runId: id(3), state: "ended" }, { runId: id(4), state: "ended" }];
+  assert.deepEqual(await (await bent({ ok: true, runs: two })).list(), two, "two slot-holding runs and any ended ones are a whole answer");
 });
 
 test("AT15b a start's names are its run's own, and each question has its own refusals (PR521-r2)", { timeout: 30_000 }, async (t) => {

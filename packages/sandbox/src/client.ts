@@ -3,7 +3,7 @@
 // returned, and no error carries a byte of it.
 import net from "node:net";
 import { runNames } from "./plan.js";
-import { UUID, parseRequest, type StartRequest } from "./schema.js";
+import { CEILING, UUID, parseRequest, type StartRequest } from "./schema.js";
 import { END_REASONS, LIVE_STATES, PREFLIGHT_REASONS, REFUSALS, RUN_STATES, type EndReason, type RefusalShape, type RunState } from "./launcher.js";
 
 /**
@@ -100,6 +100,9 @@ export class LauncherClient {
       return { runId: r.runId, state: r.state };
     });
     if (new Set(runs.map((r) => r.runId)).size !== runs.length) throw new LauncherError("bad_answer"); // the launcher names a run once
+    // Codex PR528-r1: every state but `ended` holds one of the launcher's slots (a `cleanup-failed` run holds its slot for
+    // good), and the launcher never holds more than its catalogue's `caps.concurrent`, which is at most `CEILING.concurrent`.
+    if (runs.filter((r) => r.state !== "ended").length > CEILING.concurrent) throw new LauncherError("bad_answer");
     return runs;
   }
 
