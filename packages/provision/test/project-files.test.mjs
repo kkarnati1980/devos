@@ -531,10 +531,17 @@ test("AT-c16: a value that code names without a separator is redacted (an XML el
     ['setPassword("', '")'], ["setPassword\\('", "'\\)"], ["withToken( `", "`)"], ['setToken(user, "', '")'], ['setToken(  "', '")'],
     ['CMD ["deploy","--token","', '"]'], ['headers.set("Authorization", "', '")'], ["headers.set('X-API-Key','", "')"],
     ['<property name="password">', "</property>"], ['&lt;entry id="db.password"&gt;', "&lt;/entry&gt;"], ["<string name='client_secret'> ", "</string>"], ["<token id>", "</token>"],
-    ['setPassword(getUser(), "', '")'], ["addSecret(env('X'), '", "')"], ["setPassword\\(user\\(1\\), \"", '\"\\)'], ["setPassword(user, «", "»)"],
+    ['setPassword(getUser(), "', '")'], ["setPassword\\(user\\(1\\), \"", '\"\\)'], ["setPassword(user, «", "»)"],
   ]) {
     const r = redactRequirements(`- Use ${a}${V}${b} here\n- Keep this\n`);
     assert.equal(r.text, `- Use ${a}${REDACTED_MARK}\n- Keep this\n`, a);
+    assert.deepEqual(r.lines, [1]);
+  }
+  // Design note "From the first quote" (Codex PR532-r2): the value starts after the first quote within reach of the name,
+  // so a quoted word before the value goes too (over-redaction, repo copy only), and the value is still redacted whole.
+  {
+    const r = redactRequirements(`- Use addSecret(env('X'), '${V}') here\n- Keep this\n`);
+    assert.equal(r.text, `- Use addSecret(env('${REDACTED_MARK}\n- Keep this\n`);
     assert.deepEqual(r.lines, [1]);
   }
   // `key=` is a separator after a name in `key`, so what it holds is lost too, and the value with it.
@@ -557,6 +564,13 @@ test("AT-c16: a value that code names without a separator is redacted (an XML el
   assert.equal(redactRequirements(`- The token's lifetime isn't fixed\n`).text, `- The token's lifetime isn't fixed\n`);
   // Pre-review: Word types the `'` after a letter as `’`, so `’` and `”` open a value too.
   for (const v of ["set_password(r’demo42’)", "setPassword(user, r’demo42’)", "set_password(get_user(), r’)demo42’)", "set_password(get_user(), b’.demo42’)", "set_password(get_user(), r’ demo42’)", "set_password(get_user(), r”)demo42”)"]) assert.equal(redactRequirements(`- ${v}\n`).text.includes("demo42"), false, v);
+  // Codex PR532-r2, design note "From the first quote": a quote inside the value, escaped or not, of any kind, never decides
+  // where it starts; the value starts after the first quote within reach of the name, so no prefix stays.
+  for (const v of ['"example\\"7"', '"exa\'mple\'7"', '"example\\\\\\"x7"', '"ex`am`7"', '"exa”mple”7"', "'example\\'7'", '"exam\\u0022ple\\"7"', '"' + "e".repeat(70) + '\\"7"']) assert.equal(redactRequirements(`- setPassword(getUser(), ${v})\n`).text, `- setPassword(getUser(), ${v[0]}${REDACTED_MARK}\n`, v);
+  assert.equal(redactRequirements(`- cfg.set("db.password", "example\\"7")\n`).text.includes("example"), false);
+  // Pre-review of that fix: no test of the characters around a quote tells a quote inside a string from an opener, and a
+  // name inside the value (`pass`) must not restart the search.
+  for (const v of ['"hunter!\\"2"', '"hunter \\"2"', '"hunter.\\"2"', '"hunter-\\"2"', '“hunter!”2”', "'hunter!\\'2'", '"pass\\"2"', '"secret\\"42"', '"Password\\"1"', '"mytoken\\"9"']) assert.equal(redactRequirements(`- setPassword(getUser(), ${v})\n`).text, `- setPassword(getUser(), ${v[0]}${REDACTED_MARK}\n`, v);
   for (const kept of ["- The “token” is refreshed by the user’s app", "- The user’s ‘token’ lasts 2 h", "- The “token” lasts 2 h"]) assert.equal(redactRequirements(`${kept}\n`).text, `${kept}\n`, kept);
   for (const kept of ["- Open /reset/<token>/confirm within 1 hour", "- The link holds &lt;token&gt;, valid for 1 hour", "- Send <token>.", "- Call resetToken() twice", "- An empty <token></token> is refused", "- See (token) and <token> below", "- A token (one per user) expires", "- <token>\n- Next item </b>", '- The token uses the "JWT" format', "- The token page shows “Expired” in red", '- The "token" expires after 1 hour', '- The token uses "JWT", valid for 15 minutes', '- The "token". Then 2 steps', '- Call "token"; then wait 5 s', "- The user's \"token\" lasts 2 h", '- The token "abc" lasts 2 h', '- A token ("JWT") for 2 users']) assert.equal(redactRequirements(`${kept}\n`).text, `${kept}\n`);
 });
