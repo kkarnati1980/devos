@@ -566,7 +566,7 @@ if [[ "$BLOCK" == "$PREV" ]] && [[ -z "$(jump_ops)" ]] && live_matches "$BLOCK";
   echo "unchanged: ${#STACKS[@]} stacks, block already in place"; done_ok "unchanged"
 fi
 
-# Probe before the change: the S4 chains match only pool sources, so they cannot break a host probe. If the
+# Probe before the change: the S4 chains match only pool sources and packets from docker0, so a probe from the host itself is not affected. If the
 # host already fails before the change, the cause is elsewhere; the block is applied and kept (isolation is
 # the floor) and the failure is reported. Roll back only when the probe passed before and fails after.
 pre_ok=1; pre_msg="$(selftest)" || pre_ok=0
