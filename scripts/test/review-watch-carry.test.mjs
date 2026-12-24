@@ -35,7 +35,7 @@ before(async () => {
         return send(200, M.comments.map((b) => ({ body: b, user: { login: "kkarnati1980" } })));
       }
       const st = p.match(/\/statuses\/([0-9a-f]{40})$/);
-      if (st && req.method === "POST") { M.statuses.push({ sha: st[1], ...JSON.parse(body) }); return send(201, {}); }
+      if (st && req.method === "POST") { const b = JSON.parse(body); M.statuses.push({ sha: st[1], ...b }); if (M.onPending && b.state === "pending") { const f = M.onPending; M.onPending = null; f(); } return send(201, {}); }
       send(404, {});
     });
   });
@@ -291,7 +291,7 @@ test("a manual verdict that lands just before the carried one is stored is publi
   assert.deepEqual(reviewed(), [h1], "still no review");
   const s = statusOf(h2);
   assert.equal(s.state, "failure");
-  assert.match(s.description, /PR7-manual/, "published under its own label, with no stale round count");
+  assert.match(s.description, /\(PR7-manual\)/, "published under its own label, with no stale round count");
 });
 
 test("the message and the status come from one copy of the verdict, even if a manual review rewrites it meanwhile (Codex PR520-r3, high)", async () => {
@@ -332,7 +332,65 @@ test("a manual verdict stored while a head waits for its review is published, an
   assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "verdicts", `${h1}.json`), "utf8")).verdict, "CHANGES_REQUESTED");
   await tick(h1);
   assert.deepEqual(reviewed(), []);
-  assert.match(statusOf(h1).description, /PR7-manual/);
+  assert.match(statusOf(h1).description, /\(PR7-manual\)/);
+});
+
+test("a manual verdict stored while the pending status is set is published, and no review runs over it (Codex PR529-r1-1, medium)", async () => {
+  const h1 = setup();
+  const manual = JSON.stringify({ sha: h1, verdict: "CHANGES_REQUESTED", summary: "manual", findings: [] });
+  // The status call is a network round trip; a manual review stores its verdict while it runs.
+  M.onPending = () => fs.writeFileSync(path.join(dir, "verdicts", `${h1}.json`), manual);
+  const r = await tick(h1);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(reviewed(), [], "the runner never ran");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "verdicts", `${h1}.json`), "utf8")).verdict, "CHANGES_REQUESTED");
+  await tick(h1);
+  assert.deepEqual(reviewed(), []);
+  assert.match(statusOf(h1).description, /\(PR7-manual\)/);
+});
+
+test("a manual verdict that replaces the carried one before it is published is not published under the carry's label (Codex PR529-r1-2, medium)", async () => {
+  const h1 = await passed();
+  advanceMain();
+  const h2 = mergeMain();
+  const file = path.join(dir, "verdicts", `${h2}.json`);
+  const manual = JSON.stringify({ sha: h2, verdict: "PASS", summary: "manual pass", findings: [] });
+  // verdict_msg's own copy is the first cp that reads the stored verdict itself (the carry copies from a .tmp file).
+  const bin = path.join(root, `vm${n}`);
+  fs.mkdirSync(bin, { recursive: true });
+  const cp = execFileSync("bash", ["-c", "command -v cp"], { encoding: "utf8" }).trim();
+  fs.writeFileSync(path.join(bin, "cp"), `#!/usr/bin/env bash\nif [[ "$1" == "${file}" && ! -e "${bin}/done" ]]; then : > "${bin}/done"; printf '%s' '${manual}' > "${file}.new" && mv "${file}.new" "${file}"; fi\nexec ${cp} "$@"\n`, { mode: 0o755 });
+  const r = await tick(h2, { extra: { PATH: `${bin}:${process.env.PATH}` } });
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(reviewed(), [h1], r.out);
+  const s = statusOf(h2);
+  assert.equal(s.state, "success");
+  assert.match(s.description, /\(PR7-manual\)/, "a verdict the carry did not store has no carry label");
+  assert.doesNotMatch(s.description, /carried from/);
+  assert.doesNotMatch(M.comments.at(-1), /No new Codex review ran/);
+  assert.equal(fs.existsSync(path.join(dir, "watch", `${h2}.label`)), false, "the carry's label record is gone");
+});
+
+test("a half-written manual verdict seen by the carry's tick is still published as manual on the next tick (Codex PR529-r1-2 pre-review, medium)", async () => {
+  const h1 = await passed();
+  advanceMain();
+  const h2 = mergeMain();
+  const file = path.join(dir, "verdicts", `${h2}.json`);
+  const manual = JSON.stringify({ sha: h2, verdict: "PASS", summary: "manual pass", findings: [] });
+  // The first read of the stored verdict sees a truncated file; the whole manual verdict is there before the next tick.
+  const bin = path.join(root, `ht${n}`);
+  fs.mkdirSync(bin, { recursive: true });
+  const cp = execFileSync("bash", ["-c", "command -v cp"], { encoding: "utf8" }).trim();
+  fs.writeFileSync(path.join(bin, "cp"), `#!/usr/bin/env bash\nif [[ "$1" == "${file}" && ! -e "${bin}/done" ]]; then : > "${bin}/done"; printf '{"sha":' > "${file}.new" && mv "${file}.new" "${file}"; fi\nexec ${cp} "$@"\n`, { mode: 0o755 });
+  const r = await tick(h2, { extra: { PATH: `${bin}:${process.env.PATH}` } });
+  assert.equal(r.code, 0, r.out);
+  fs.writeFileSync(file, manual);
+  const next = await tick(h2);
+  assert.equal(next.code, 0, next.out);
+  assert.deepEqual(reviewed(), [h1], "no review runs over the manual verdict");
+  const s = statusOf(h2);
+  assert.match(s.description, /\(PR7-manual\)/);
+  assert.doesNotMatch(s.description, /carried from/);
 });
 
 test("the fetch uses the runner's read-only deploy key", async () => {

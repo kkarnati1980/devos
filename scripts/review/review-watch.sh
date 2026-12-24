@@ -507,6 +507,11 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
   jq -e '.verdict == "PASS" or .verdict == "CHANGES_REQUESTED"' "$vf" >/dev/null 2>&1 || return 1
   v="$(jq -r .verdict "$vf")"
   from="$(jq -r '.carriedFrom // ""' "$vf")"
+  # Codex PR529-r1-2 (medium) and its pre-review: a PR<n>-r<k> label belongs only to a verdict this watcher stored, decided from
+  # the copied bytes and not from the caller: the copy is a carry (it has carriedFrom) or it is the one the watcher's own review
+  # recorded (<sha>.reviewed). Any other verdict (a manual one that replaced the file, seen whole or after a half-written copy
+  # on an earlier tick) is published as PR<n>-manual, and the label record is dropped.
+  if [[ -z "$from" && "$(sha256sum < "$vf")" != "$(cat "$STATE/$sha.reviewed" 2>/dev/null)" ]]; then label="${label%-manual}"; label="${label%-r*}-manual"; rm -f "$STATE/$sha.label"; fi
   {
     printf '### Codex review %s — **%s**\n\n' "$label" "$v"
     printf -- '- **Commit:** `%s`\n- **Contract:** `%s`\n- **Summary:** %s\n\n' "$sha" "$contract" "$(jq -r .summary "$vf")"
@@ -604,7 +609,7 @@ carry_one() {  # pr sha contract -> 0 carried (recorded and published); 1 review
   rm -f "$VDIR/$sha.json.tmp"
   tried[$sha]=1
   log "PR #$pr ${sha:0:7}: PASS carried from ${h1:0:7} (clean merge of main) as $label"
-  verdict_msg "$sha" "$label" "$contract"
+  verdict_msg "$sha" "$label" "$contract" || { log "PR #$pr ${sha:0:7}: the stored verdict is not a whole verdict; retried next tick"; return 0; }
   if publish "$pr" "$sha"; then rerun_cigate "$sha"; fi
   return 0
 }
@@ -719,6 +724,8 @@ review_one() {  # pr sha contract
 
   log "PR #$pr ${sha:0:7}: reviewing as $label against $contract"
   set_status "$sha" pending "Codex review $label running" || true
+  # Codex PR529-r1-1 (medium): set_status can take up to 30 s, so the stored-verdict check is repeated after it, right before the runner.
+  if [[ -s "$VDIR/$sha.json" ]]; then tried[$sha]=1; log "PR #$pr ${sha:0:7}: a verdict was stored while the status was set; it is published next, no review"; return 0; fi
   local started=$SECONDS elapsed
   set +e
   "$RUNNER" main "$sha" "$contract" "$label" > "$TMP/run.log" 2>&1 8>&-; rc=$?
