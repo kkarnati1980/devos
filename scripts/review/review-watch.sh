@@ -802,8 +802,7 @@ review_one() {  # pr sha contract
   # content. A read or jq failure leaves it where it is (never deleted, never moved on doubt); a quarantine that fails keeps
   # the original; a retained copy is never overwritten (its name carries the time and the pid).
   if (( ! ok )) && [[ -s "$VDIR/$sha.json" ]] && cat "$VDIR/$sha.json" > "$TMP/vcheck.json" 2>/dev/null \
-     && ! jq -e '.verdict == "PASS" or .verdict == "CHANGES_REQUESTED"' "$TMP/vcheck.json" >/dev/null 2>&1 \
-     && ! jq -e . "$TMP/vcheck.json" >/dev/null 2>&1; then
+     && [[ "$(jq -Rsr 'try (fromjson | "whole") catch "partial"' "$TMP/vcheck.json" 2>/dev/null)" == partial ]]; then
     local q="$VDIR/$sha.json.partial.$(date +%s).$$"
     log "PR #$pr ${sha:0:7}: runner failed (exit $rc) and left a partial verdict; it is moved aside to ${q##*/}"
     mv -n "$VDIR/$sha.json" "$q" || log "PR #$pr ${sha:0:7}: could not move the partial verdict aside; it is left in place"

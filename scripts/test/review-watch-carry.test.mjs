@@ -541,6 +541,20 @@ test("AT11: a runner that fails and leaves a partial verdict is reported as a fa
   assert.deepEqual(reviewed(), [h1], "not re-reviewed");
 });
 
+// Codex PR530-r4 (medium, jq half): a jq that itself fails (killed, not found) is no proof that the stored verdict is partial.
+test("AT11: a failing jq never moves a whole verdict aside (Codex PR530-r4)", async () => {
+  const h1 = setup();
+  fs.appendFileSync(path.join(dir, "runner.sh"), "exit 1\n");
+  const bin = path.join(dir, "jqbin");
+  fs.mkdirSync(bin, { recursive: true });
+  const real = execFileSync("bash", ["-c", "command -v jq"]).toString().trim();
+  fs.writeFileSync(path.join(bin, "jq"), `#!/usr/bin/env bash\nfor a in "$@"; do [[ "$a" == *vcheck.json ]] && exit 137; done\nexec "${real}" "$@"\n`, { mode: 0o755 });
+  const r = await tick(h1, { extra: { REVIEW_RETRY_MAX: "1", PATH: `${bin}:${process.env.PATH}` } });
+  assert.equal(r.code, 0, r.out);
+  assert.ok(!fs.readdirSync(path.join(dir, "verdicts")).some((f) => f.includes(".partial.")), "nothing is moved aside");
+  await publishedOnceAfter(h1, "closes", "PR7-manual");
+});
+
 test("the fetch uses the runner's read-only deploy key", async () => {
   const h1 = await passed();
   advanceMain();
