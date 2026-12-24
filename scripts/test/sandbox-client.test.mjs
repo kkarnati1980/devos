@@ -6,7 +6,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { mkdtempSync, rmSync } from "node:fs";
-import { Launcher, LauncherClient, LauncherError, SandboxError } from "../../packages/sandbox/dist/index.js";
+import { Launcher, LauncherClient, LauncherError, PREFLIGHT_REASONS, RUN_STATES, LIVE_STATES, SandboxError } from "../../packages/sandbox/dist/index.js";
 
 const D = "a".repeat(64);
 const img = (n) => `ghcr.io/devos/${n}@sha256:${D}`;
@@ -361,6 +361,12 @@ test("AT15b a start's names are its run's own, and each question has its own ref
   for (const a of [no("start-failed"), ...["Bad Reason", "invented", "exited", "wait-failed", "bad_request", null].map((reason) => no("start-failed", { reason })), no("bad_request", { reason: "timeout" }), no("busy", { reason: "timeout" }), no("cancelled", { runId: id(1) })]) await assert.rejects(calls.start(await bent(a)), code("bad_answer"));
   // A run has a reason from its end on, and none before.
   for (const [state, reason] of [["running", "cancel"], ["ended", null], ["cleaning", null], ["ended", "invented"], ["ended", "start-failed"], ["cleaning", "bad_request"], ["cleanup-failed", "bad_request"]]) await assert.rejects(calls.status(await bent({ ok: true, runId: id(1), state, reason })), code("bad_answer"));
+  // Codex PR525-r4: every reason of a run that ended in preflight (`bad_request`, `bad_image`) with every state but
+  // `ended` is an answer the launcher cannot give, so each pair is refused; the same reasons with `ended` are taken.
+  for (const reason of PREFLIGHT_REASONS) {
+    for (const state of RUN_STATES.filter((s) => s !== "ended" && !LIVE_STATES.includes(s))) await assert.rejects(calls.status(await bent({ ok: true, runId: id(1), state, reason })), code("bad_answer"), `${state} ${reason}`);
+    assert.deepEqual(await calls.status(await bent({ ok: true, runId: id(1), state: "ended", reason })), { state: "ended", reason });
+  }
 });
 
 test("AT15b what counts as one answer never depends on how its bytes arrive (PR521-r2)", { timeout: 30_000 }, async (t) => {

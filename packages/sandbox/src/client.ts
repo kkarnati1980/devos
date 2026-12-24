@@ -4,7 +4,7 @@
 import net from "node:net";
 import { runNames } from "./plan.js";
 import { UUID, parseRequest, type StartRequest } from "./schema.js";
-import { END_REASONS, LIVE_STATES, REFUSALS, RUN_STATES, type EndReason, type RefusalShape, type RunState } from "./launcher.js";
+import { END_REASONS, LIVE_STATES, PREFLIGHT_REASONS, REFUSALS, RUN_STATES, type EndReason, type RefusalShape, type RunState } from "./launcher.js";
 
 /**
  * Why a call has no usable answer. `unreachable`: no connection, so nothing was asked. `no_answer`: connected, then no
@@ -170,8 +170,9 @@ export class LauncherClient {
     if (a.ok === false) return null; // `unknown_run`, the one refusal of this question
     if (a.ok !== true || !hasOnly(a, ["ok", "runId", "state", "reason"], ["exitCode"]) || a.runId !== runId || !isState(a.state)) throw new LauncherError("bad_answer");
     const reason = a.reason;
-    // A run has a reason from its end on, not before; one refused as `bad_request` made nothing, so it ends at once.
-    if ((reason === null) !== isOne(LIVE_STATES, a.state) || (reason === "bad_request" && a.state !== "ended")) throw new LauncherError("bad_answer");
+    // A run has a reason from its end on, not before; one that ended in preflight made nothing, so it is only ever
+    // `ended` (design note "A reason fixes the states it can have", Codex PR525-r4).
+    if ((reason === null) !== isOne(LIVE_STATES, a.state) || (isOne(PREFLIGHT_REASONS, reason) && a.state !== "ended")) throw new LauncherError("bad_answer");
     if (reason !== null && !isOne(END_REASONS, reason)) throw new LauncherError("bad_answer");
     if (a.exitCode === undefined) return { state: a.state, reason };
     if (reason !== "exited" || typeof a.exitCode !== "number" || !Number.isInteger(a.exitCode) || a.exitCode < 0 || a.exitCode > 255) throw new LauncherError("bad_answer");
