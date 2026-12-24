@@ -7,7 +7,8 @@
 #        host's admin and DevOS ports, the metadata address, the other probe env's containers and the host's tailnet
 #        address (each must time out or be unreachable within 3 s; refused or open fails), and one HTTPS GET, which
 #        must fail without declared egress and return 200 with it.
-#  AT12b (the build probe, S4-c1b, DEVOS-130): docker0 must be 172.17.0.1/16 (S4 decision 6); then `docker build` of a
+#  AT12b (the build probe, S4-c1b, DEVOS-130): docker0 must carry one private IPv4 address and the applied block must
+#        hold the build-bridge drops for it (S4 decision 24); then `docker build` of a
 #        throwaway context whose RUN step tries the host gateway's admin ports, the metadata address, the tailnet
 #        address and the probe projects' gateways (each must time out or be unreachable within 3 s) and one public HTTPS
 #        GET (must return 200). Two more throwaway contexts prove the build stays inside its context: a Dockerfile that
@@ -26,7 +27,12 @@ ADMIN_PORTS="22 8000 6001 6002 3001 3000"
 EGRESS_URL="https://api.github.com/zen"
 BUILD_S="${ISO_BUILD_SECONDS:-20}"     # each throwaway docker build, at most (the base image is local; nothing is pulled)
 BUDGET_S="${ISO_BUDGET_SECONDS:-100}"  # the whole check must end inside the server agent's 120 s (CHECK_TIMEOUT); builds get what is left of this
-BRIDGE_ADDR="172.17.0.1/16"            # docker0 (S4 decision 6)
+# The applied block's build-bridge drops (S4 decision 24): all of them must be in installed.rules, as whole lines.
+BRIDGE_DROPS=("-A DEVOS-ISO-IN -i docker0 -j DROP")
+for _c in 100.64.0.0/10 169.254.0.0/16 127.0.0.0/8 0.0.0.0/8 224.0.0.0/4 240.0.0.0/4 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do
+  BRIDGE_DROPS+=("-A DEVOS-ISO-FWD -i docker0 -d $_c -j DROP")
+done
+PRIVATE_ADDR='^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)'
 PUBLIC_IP="1.1.1.1"                    # raw TCP 443 without DNS: proves the firewall, not the resolver, blocks egress
 command -v docker >/dev/null 2>&1 || { echo "skipped: docker not installed"; exit 3; }
 # One daemon (Codex PR512-r4-1, S4 decision 21; the same rule as install-sandboxd.sh): the docker0 address read here and
@@ -68,7 +74,7 @@ iface_ipv4() { # iface_ipv4 <var> <iface>: <var> = the interface's only IPv4 add
 }
 fails=() checked=0 incomplete=()
 # The variables `look` and `iface_ipv4` assign by name (declared here so `set -u` and ShellCheck see them).
-nets="" b="" ids="" line="" pin="" ts="" gw="" nl="" pl="" bridge_addr=""
+nets="" b="" ids="" line="" pin="" ts="" gw="" nl="" pl="" bridge_addr="" applied=""
 # shellcheck disable=SC2034  # iid: only the image lookup's status is used
 iid=""
 fail() { fails+=("$1"); }
@@ -219,8 +225,15 @@ done
 # docker0 must be readable with a clean exit and carry exactly one IPv4 address (S4 decision 5; Codex PR510-r1; `iface_ipv4`).
 iface_ipv4 bridge_addr docker0
 bprobe="skipped"
-if [[ "$bridge_addr" != "$BRIDGE_ADDR" ]]; then
-  fail "AT12b: docker0 is ${bridge_addr:-unreadable}, not $BRIDGE_ADDR (the build bridge rules assume it)"
+missing=""
+look applied 5 cat "$DIR/isolation/installed.rules"
+for r in "${BRIDGE_DROPS[@]}"; do
+  [[ $'\n'"$applied"$'\n' == *$'\n'"$r"$'\n'* ]] || { missing="$r"; break; }
+done
+if [[ ! "$bridge_addr" =~ $PRIVATE_ADDR ]]; then
+  fail "AT12b: docker0 is ${bridge_addr:-unreadable}, not one private IPv4 address"
+elif [[ -n "$missing" ]]; then
+  fail "AT12b: the applied block does not cover docker0 (missing: $missing)"
 elif [[ -z "$img" ]]; then
   (( ${#probe_nets[@]} )) || incomplete+=("build probe: no pinned probe image")
 elif (( oot )); then
@@ -233,7 +246,7 @@ else
     trap 'rm -rf "$bdir"' EXIT
     btag="devos-iso-probe-build-$$"
     built=0
-    GW="${BRIDGE_ADDR%/*}"
+    GW="${bridge_addr%/*}"
     btargets=()
     for p in $ADMIN_PORTS; do btargets+=("$GW:$p"); done
     btargets+=("169.254.169.254:80")
