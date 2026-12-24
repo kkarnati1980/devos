@@ -533,7 +533,7 @@ test("AT11: a runner that fails and leaves a partial verdict is reported as a fa
   const r = await tick(h1, { extra: { REVIEW_RETRY_MAX: "1" } });
   assert.equal(r.code, 0, r.out);
   assert.ok(!fs.existsSync(path.join(dir, "verdicts", `${h1}.json`)), "the partial verdict is moved aside");
-  assert.ok(fs.existsSync(path.join(dir, "verdicts", `${h1}.json.partial`)), "and kept as .partial");
+  assert.ok(fs.readdirSync(path.join(dir, "verdicts")).some((f) => f.startsWith(`${h1}.json.partial.`)), "and kept as .partial.*");
   assert.equal(finals(h1).length, 1, "one final status: " + r.out);
   assert.equal(finals(h1)[0].state, "error", r.out);
   await tick(h1, { extra: { REVIEW_RETRY_MAX: "1" } });

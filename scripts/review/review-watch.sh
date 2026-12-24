@@ -798,9 +798,15 @@ review_one() {  # pr sha contract
   # "another review is running" exit above covers a manual review), so a file that is not a whole verdict is this run's own debris:
   # it is moved aside (never deleted, so a verdict caught mid-write by a manual review is not lost) and the failure takes the retry / final-report
   # path below, instead of pinning the SHA as pending for ever.
-  if (( ! ok )) && [[ -s "$VDIR/$sha.json" ]] && ! jq -e '.verdict == "PASS" or .verdict == "CHANGES_REQUESTED"' "$VDIR/$sha.json" >/dev/null 2>&1; then
-    log "PR #$pr ${sha:0:7}: runner failed (exit $rc) and left a partial verdict; it is moved aside, the failure is handled as a failed run"
-    mv -f "$VDIR/$sha.json" "$VDIR/$sha.json.partial" || rm -f "$VDIR/$sha.json"
+  # Codex PR530-r4: only CONFIRMED bad content is moved aside: the file must read back whole (cat) and jq must then reject it on
+  # content. A read or jq failure leaves it where it is (never deleted, never moved on doubt); a quarantine that fails keeps
+  # the original; a retained copy is never overwritten (its name carries the time and the pid).
+  if (( ! ok )) && [[ -s "$VDIR/$sha.json" ]] && cat "$VDIR/$sha.json" > "$TMP/vcheck.json" 2>/dev/null \
+     && ! jq -e '.verdict == "PASS" or .verdict == "CHANGES_REQUESTED"' "$TMP/vcheck.json" >/dev/null 2>&1 \
+     && ! jq -e . "$TMP/vcheck.json" >/dev/null 2>&1; then
+    local q="$VDIR/$sha.json.partial.$(date +%s).$$"
+    log "PR #$pr ${sha:0:7}: runner failed (exit $rc) and left a partial verdict; it is moved aside to ${q##*/}"
+    mv -n "$VDIR/$sha.json" "$q" || log "PR #$pr ${sha:0:7}: could not move the partial verdict aside; it is left in place"
   fi
   if (( ! ok )) && [[ -s "$VDIR/$sha.json" ]]; then
     # The runner failed, but a verdict is stored: it is published (as manual), not hidden behind a could-not-run report.
