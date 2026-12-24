@@ -415,6 +415,116 @@ test("a failed read of the stored verdict after the first check makes no message
   assert.match(s.description, /\(PR7-manual\)/);
 });
 
+// Codex PR529-r3: verdict_msg fails once (its summary read) after the verdict is stored, so there is no .msg; then the PR moves on.
+const failOnce = () => {
+  const bin = path.join(root, `once${n}`);
+  fs.mkdirSync(bin, { recursive: true });
+  const jq = execFileSync("bash", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+  fs.writeFileSync(path.join(bin, "jq"), `#!/usr/bin/env bash\nif [[ "$*" == *"-r .summary"* && ! -e "${bin}/done" ]]; then : > "${bin}/done"; exit 5; fi\nexec ${jq} "$@"\n`, { mode: 0o755 });
+  return { extra: { PATH: `${bin}:${process.env.PATH}` } };
+};
+const about = (sha) => M.comments.filter((c) => c.includes(`- **Commit:** \`${sha}\``));
+const finals = (sha) => M.statuses.filter((s) => s.sha === sha && s.context === "codex-review" && s.state !== "pending");
+const closedTick = () => new Promise((resolve) => { M.prs = []; execFile("bash", [WATCH], { env: { ...process.env, GITHUB_API: `http://127.0.0.1:${port}`, DEVOS_DIR: dir, REVIEW_RUNNER: path.join(dir, "runner.sh"), CARRY_REMOTE: remote } }, (e, o, s) => resolve({ code: e ? e.code : 0, out: o + s })); });
+const stored = (sha, verdict = "CHANGES_REQUESTED") => fs.writeFileSync(path.join(dir, "verdicts", `${sha}.json`), JSON.stringify({ sha, verdict, summary: "manual", findings: [] }));
+async function messageFails(head) {
+  const r = await tick(head, failOnce());
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /no message could be built/);
+  assert.equal(fs.existsSync(path.join(dir, "watch", `${head}.msg`)), false, "no message was built");
+  assert.equal(about(head).length + finals(head).length, 0);
+}
+// Three ticks after the PR advanced to a newer head, or closed: <sha> is published on the first one, and only once.
+async function publishedOnceAfter(sha, how, label, state = "success") {
+  const newer = how === "advances" ? commit("own.txt", "newer\n") : null;
+  for (let i = 0; i < 3; i++) {
+    const r = newer ? await tick(newer) : await closedTick();
+    assert.equal(r.code, 0, r.out);
+    assert.equal(about(sha).length, 1, `one comment after tick ${i + 1}: ${r.out}`);
+  }
+  assert.ok(about(sha)[0].startsWith(`### Codex review ${label} — `), about(sha)[0]);
+  assert.deepEqual(finals(sha).map((s) => s.state), [state], "one final status");
+  assert.ok(finals(sha)[0].description.includes(`(${label})`), finals(sha)[0].description);
+}
+
+for (const how of ["advances", "closes"]) {
+  test(`AT11: a carried verdict whose message failed is published once with its label after the PR ${how} (Codex PR529-r3, medium)`, async () => {
+    await passed();
+    advanceMain();
+    const h2 = mergeMain();
+    await messageFails(h2);
+    await publishedOnceAfter(h2, how, "PR7-r2");
+    assert.ok(about(h2)[0].includes("- **Contract:** `docs/modules/S1.md`"), "the recorded contract is named");
+    assert.match(finals(h2)[0].description, /carried from/);
+    assert.ok(!reviewed().includes(h2), "never reviewed");
+  });
+
+  test(`AT11: a reviewed verdict whose message failed is published once with its label after the PR ${how} (Codex PR529-r3)`, async () => {
+    const h1 = setup();
+    await messageFails(h1);
+    await publishedOnceAfter(h1, how, "PR7-r1");
+    assert.equal(reviewed().filter((s) => s === h1).length, 1);
+  });
+
+  test(`AT11: a manual verdict whose message failed is published once as manual after the PR ${how} (Codex PR529-r3)`, async () => {
+    const h1 = setup();
+    stored(h1);
+    await messageFails(h1);
+    await publishedOnceAfter(h1, how, "PR7-manual", "failure");
+  });
+}
+
+test("AT11: a verdict found just before the runner starts is published after the PR closes (Codex PR529-r3)", async () => {
+  const h1 = setup();
+  M.onPending = () => stored(h1);
+  await tick(h1);
+  assert.deepEqual(reviewed(), []);
+  await publishedOnceAfter(h1, "closes", "PR7-manual", "failure");
+});
+
+test("AT11: a manual verdict that won against the carry is published after the PR closes (Codex PR529-r3)", async () => {
+  await passed();
+  advanceMain();
+  const h2 = mergeMain();
+  const PATH = cpShim(`if [[ "$dest" == *.json.tmp ]]; then printf '%s' '${JSON.stringify({ sha: h2, verdict: "CHANGES_REQUESTED", summary: "manual", findings: [] })}' > "\${dest%.tmp}"; fi`);
+  await tick(h2, { extra: { PATH } });
+  await publishedOnceAfter(h2, "closes", "PR7-manual", "failure");
+});
+
+test("AT11: a tick stopped right after the runner stored its verdict leaves one the drain publishes (Codex PR529-r3)", async () => {
+  const h1 = setup();
+  // The runner stores its verdict, then its parent (the tick) is killed before it can record anything more.
+  fs.appendFileSync(path.join(dir, "runner.sh"), 'kill -9 "$PPID"\n');
+  const r = await tick(h1);
+  assert.notEqual(r.code, 0);
+  assert.equal(about(h1).length, 0);
+  // Nothing proves whose verdict it is, so it takes the manual label (and is never carried).
+  await publishedOnceAfter(h1, "closes", "PR7-manual");
+});
+
+test("AT26: a tick stopped before any verdict was stored uses up no round number and publishes nothing (Codex PR529-r3)", async () => {
+  const h1 = setup();
+  const runner = path.join(dir, "runner.sh"), real = fs.readFileSync(runner, "utf8");
+  fs.writeFileSync(runner, '#!/usr/bin/env bash\nkill -9 "$PPID"\n');
+  await tick(h1);
+  assert.ok(fs.existsSync(path.join(dir, "watch", `${h1}.pr`)), "the record is left behind");
+  fs.writeFileSync(runner, real);
+  const h2 = commit("own.txt", "newer\n");
+  const r = await tick(h2);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(reviewed(), [h2]);
+  assert.equal(about(h1).length + finals(h1).length, 0);
+  assert.match(finals(h2)[0].description, /\(PR7-r1\)/);
+});
+
+test("AT11: a runner that fails while a verdict is stored publishes that verdict, not a could-not-run report (Codex PR529-r3)", async () => {
+  const h1 = setup();
+  fs.appendFileSync(path.join(dir, "runner.sh"), "exit 1\n");
+  const r = await tick(h1, { extra: { REVIEW_RETRY_MAX: "1" } });
+  assert.equal(r.code, 0, r.out);
+  await publishedOnceAfter(h1, "closes", "PR7-manual");
+});
+
 test("the fetch uses the runner's read-only deploy key", async () => {
   const h1 = await passed();
   advanceMain();
