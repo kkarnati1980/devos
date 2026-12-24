@@ -6,7 +6,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { mkdtempSync, rmSync } from "node:fs";
-import { Launcher, LauncherClient, LauncherError, PREFLIGHT_REASONS, RUN_STATES, LIVE_STATES, SandboxError } from "../../packages/sandbox/dist/index.js";
+import { END_REASONS, Launcher, LauncherClient, LauncherError, PREFLIGHT_REASONS, RUN_STATES, LIVE_STATES, SandboxError } from "../../packages/sandbox/dist/index.js";
 
 const D = "a".repeat(64);
 const img = (n) => `ghcr.io/devos/${n}@sha256:${D}`;
@@ -366,6 +366,14 @@ test("AT15b a start's names are its run's own, and each question has its own ref
   for (const reason of PREFLIGHT_REASONS) {
     for (const state of RUN_STATES.filter((s) => s !== "ended" && !LIVE_STATES.includes(s))) await assert.rejects(calls.status(await bent({ ok: true, runId: id(1), state, reason })), code("bad_answer"), `${state} ${reason}`);
     assert.deepEqual(await calls.status(await bent({ ok: true, runId: id(1), state: "ended", reason })), { state: "ended", reason });
+  }
+  // The whole state x reason product, not a sample (pre-review of v2, low): a reason exactly when the run is not live,
+  // and a preflight reason only with `ended`. Every other pair is refused.
+  for (const state of RUN_STATES) for (const reason of [null, ...END_REASONS]) {
+    const ok = (reason === null) === LIVE_STATES.includes(state) && (!PREFLIGHT_REASONS.includes(reason) || state === "ended");
+    const p = calls.status(await bent({ ok: true, runId: id(1), state, reason }));
+    if (ok) assert.deepEqual(await p, { state, reason }, `${state} ${reason}`);
+    else await assert.rejects(p, code("bad_answer"), `${state} ${reason}`);
   }
 });
 
