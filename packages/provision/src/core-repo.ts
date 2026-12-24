@@ -57,11 +57,16 @@ export class CoreRepo {
     return buf;
   }
 
-  /** Every blob of a commit's tree, by path. A truncated listing is inconclusive, never "different". */
-  async treeOf(commit: string): Promise<Map<string, { mode: string; sha: string }>> {
+  /** The id of a commit's tree. */
+  async treeId(commit: string): Promise<string> {
     const c = await this.http.get<{ tree?: { sha?: unknown } }>(`${this.base}/git/commits/${sha(commit, "commit id")}`);
     if (c.status !== 200 || !c.body) throw badResponse("GET git/commits", c.status);
-    const tree = sha(c.body.tree?.sha, "GET git/commits", c.status);
+    return sha(c.body.tree?.sha, "GET git/commits", c.status);
+  }
+
+  /** Every blob of a commit's tree, by path. A truncated listing is inconclusive, never "different". */
+  async treeOf(commit: string): Promise<Map<string, { mode: string; sha: string }>> {
+    const tree = await this.treeId(commit);
     const t = await this.http.get<{ tree?: unknown; truncated?: unknown }>(`${this.base}/git/trees/${tree}?recursive=1`);
     if (t.status !== 200 || !t.body || !Array.isArray(t.body.tree) || t.body.truncated !== false) throw badResponse("GET git/trees", t.status);
     const out = new Map<string, { mode: string; sha: string }>();
@@ -95,6 +100,16 @@ export class CoreRepo {
     for (const e of entries) assertRepoPath(e.path);
     const r = await this.http.write<{ sha?: unknown }>("POST", `${this.base}/git/trees`, {
       tree: entries.map((e) => ({ path: e.path, mode: e.mode, type: "blob", sha: sha(e.sha, "tree entry") })),
+    });
+    return sha(r.body?.sha, "POST git/trees", r.status);
+  }
+
+  /** The tree `base` with these files put in it; every other entry stays as it is, whatever its name or kind. */
+  async createTreeOn(base: string, files: readonly RepoFile[]): Promise<string> {
+    for (const f of files) assertRepoPath(f.path);
+    const r = await this.http.write<{ sha?: unknown }>("POST", `${this.base}/git/trees`, {
+      base_tree: sha(base, "base tree"),
+      tree: files.map((f) => ({ path: f.path, mode: f.mode, type: "blob", sha: f.sha })),
     });
     return sha(r.body?.sha, "POST git/trees", r.status);
   }
