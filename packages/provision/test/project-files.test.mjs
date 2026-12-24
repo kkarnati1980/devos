@@ -584,6 +584,8 @@ test("AT-c16: a value that code names without a separator is redacted (an XML el
   for (const v of ['setPassword(getUser(), "exa\\"7', 'setPassword(getUser(), "exa\\"mple\\"7 when the user saves', "PGPASS'exa'7", "set_password(get_user(), '''exa'7"]) assert.equal(redactRequirements(`- Call ${v}\n- Keep\n`).text, `- Call ${v.slice(0, v.search(/\(|'/))}${REDACTED_MARK}\n- Keep\n`, v);
   for (const [a, b] of [["<db.password>", "</db.password>"], ["<password>", "</password>"], ["&lt;password&gt;", "&lt;/password&gt;"], ["<secret>", "</secret>"]]) assert.equal(redactRequirements(`- Use ${a}<![CDATA[${V}]]>${b}\n`).text, `- Use ${a}<![CDATA[${REDACTED_MARK}\n`, a);
   assert.equal(redactRequirements(`- <property name="password"><value><![CDATA[${V}]]></value></property>\n`).text.includes("hun"), false);
+  // Codex PR533-r1: blanks between the tag and the CDATA.
+  for (const x of [`<clientSecret> <![CDATA[demo42]]></clientSecret>`, `<password>\t<![CDATA[${V}]]></password>`, `<property name="password">  <![CDATA[${V}]]></property>`, `<secret>\n<![CDATA[${V}]]></secret>`]) assert.equal(/demo42|hun/.test(redactRequirements(`- Use ${x}\n`).text), false, x);
   // A first quote past the 80 characters starts the value right after itself, and no later quote moves it.
   {
     const far = `- Set token ${"x".repeat(80)} "exa\\"7"\n`;
