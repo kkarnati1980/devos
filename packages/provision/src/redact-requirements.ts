@@ -137,6 +137,43 @@ const VALUE_STARTS: readonly RegExp[] = [
   new RegExp(`(?:${KEYWORD}|${SHORT})${BRIDGE}[^\\S\\n](?:is|was|are|were)[^\\S\\n]+(?=\\S{0,200}[0-9])`, "giu"),
 ];
 /**
+ * Design note "A quote is paired, not guessed" (Codex PR527-r1 to r4, all one class): a regex that starts at a quote cannot
+ * tell an opening quote from a closing one, so each new opening mark (`.`, `)`, …) let one more value through. Here the
+ * quotes of a line are paired from its start, left to right, as code reads them: a quote opens a literal, and the next
+ * quote of its kind closes it. A literal that opens within 80 characters after a keyword or `pass` on its line and holds a
+ * digit in its first 60 characters is a value, from its first character, whatever that is. A `'` right after a letter is an
+ * apostrophe (`the user's`), and a quote with no closer on its line opens nothing. Prose quotes words, which hold no digit
+ * (`the token uses "JWT"`), so they are kept. One pass over each line: linear.
+ */
+const CLOSER: Readonly<Record<string, string>> = { '"': '"', "'": "'", "`": "`", "“": "”", "‘": "’", "«": "»", "„": "“”" };
+const NAME_AT = new RegExp(`${KEYWORD}|${PASS}`, "giu");
+function quotedValueStarts(text: string): number[] {
+  const out: number[] = [];
+  let lineStart = 0;
+  for (const line of text.split("\n")) {
+    const names: number[] = [];
+    for (const m of line.matchAll(NAME_AT)) names.push(m.index + m[0].length);
+    if (names.length > 0) {
+      let n = 0; // the first name that ends at or before the quote looked at
+      const unclosed = new Set<string>(); // a kind of quote with no closer left on the line: none later has one either, so the line is read once
+      for (let i = 0; i < line.length; i++) {
+        const c = line[i] as string;
+        const close = CLOSER[c];
+        if (close === undefined || unclosed.has(c) || (c === "'" && i > 0 && /[\p{L}\p{N}]/u.test(line[i - 1] as string))) continue;
+        let j = i + 1;
+        while (j < line.length && !close.includes(line[j] as string)) j++;
+        if (j >= line.length) { unclosed.add(c); continue; } // no closer: not a literal
+        while (n + 1 < names.length && (names[n + 1] as number) <= i) n++;
+        const after = names[n] as number;
+        if (after <= i && i - after < 80 && /[0-9]/.test(line.slice(i + 1, Math.min(j, i + 61)))) out.push(lineStart + i + 1);
+        i = j; // the closer is passed, so it never opens a literal
+      }
+    }
+    lineStart += line.length + 1;
+  }
+  return out;
+}
+/**
  * A flag, decided on its whole token (Codex PR518-r3: a list of the characters a name may hold missed `--api.key`): a `--`
  * anywhere in it, or a dash, as typed or as a word processor writes it, that opens it. Its value is the next token when
  * whatever follows the dash holds a keyword or `pass` (`--client-secret`, `--api.key`, `-token`, `--vault:token[0]`).
@@ -241,6 +278,7 @@ export function redactRequirements(text: string): { text: string; lines: number[
   // rules are taken in order, so each token is dropped at most once. While a line has shown no value (`Seen`), the line
   // after it goes too.
   const valueStarts = [...VALUE_STARTS.flatMap((re) => [...readText.matchAll(re)])].map((m) => m.index + m[0].length)
+    .concat(quotedValueStarts(readText))
     .concat(reads.flatMap(({ read }, k) => {
       if (k % 2 === 1) return [];
       const v = flagValue(read);
