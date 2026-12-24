@@ -142,10 +142,11 @@ const VALUE_STARTS: readonly RegExp[] = [
  * fails too: one stray quote earlier on the line (`a 5" screen`, an escaped `\"`) flips every pair after it. So here no
  * quote is taken for a closer: every quote within 80 characters after a keyword or `pass` on its line is tried as an
  * opener, and the text up to the next quote of its kind is a value, from its first character whatever that is, when it
- * holds a digit in its first 60 characters. A quote with no such closer on its line opens nothing, and a `'` right after a
- * letter is an apostrophe (`the user's`), so prose that quotes one word keeps its text (`the token uses "JWT", valid for
- * 15 minutes`). Prose that quotes two phrases with a digit between them after a keyword loses that stretch in the repo
- * copy only. The next closer of each kind is remembered, so a line is read once: linear.
+ * holds a digit in its first 60 characters. A quote with no such closer on its line opens nothing. No quote is skipped,
+ * also not a `'` right after a letter or digit (Codex PR532-r1: `r')demo42'`, a Python raw string), so prose that quotes
+ * one word keeps its text (`the token uses "JWT", valid for 15 minutes`), and prose that quotes two phrases, or holds two
+ * apostrophes, with a digit between them after a keyword loses that stretch in the repo copy only. The next closer of each
+ * kind is remembered, so a line is read once: linear.
  */
 const CLOSER: Readonly<Record<string, string>> = { '"': '"', "'": "'", "`": "`", "“": "”", "‘": "’", "«": "»", "„": "“”" };
 const NAME_AT = new RegExp(`${KEYWORD}|${PASS}`, "giu");
@@ -161,7 +162,7 @@ function quotedValueStarts(text: string): number[] {
       for (let i = 0; i < line.length; i++) {
         const c = line[i] as string;
         const close = CLOSER[c];
-        if (close === undefined || (c === "'" && i > 0 && /[\p{L}\p{N}]/u.test(line[i - 1] as string))) continue;
+        if (close === undefined) continue;
         while (n + 1 < names.length && (names[n + 1] as number) <= i) n++;
         const after = names[n] as number;
         if (after > i || i - after >= 80) continue;
