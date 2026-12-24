@@ -108,6 +108,8 @@ const CODE_VALUE = "(?=[^\\s<>,.;:?!/()\"'`\\]}])";
  * another began (`the token via --token V --region=R` matched from the first `token` to `R` and left V), so a rule could
  * hide a value. On its own, the first rule to start on a line wins, whatever the others match.
  */
+/** The index in VALUE_STARTS of the first rule for code (an XML element, a call, a quoted list, any other code). */
+const QUOTE_RULES = 3;
 const VALUE_STARTS: readonly RegExp[] = [
   // A keyword and a separator. `authorization` is a keyword, so a header with any scheme counts. A value of any length and
   // characters counts, and may be on a later line (`API_KEY:`).
@@ -121,7 +123,7 @@ const VALUE_STARTS: readonly RegExp[] = [
   // Code that names a value without a separator: the text of an XML element (`<password>V</password>`, `<token> V </token>`),
   // the first quoted argument of a call (`setPassword(user, "V")`), and the quoted item after a quoted name
   // (`"--token","V"`, `set("Authorization", "V")`).
-  new RegExp(`${NAMED}>(?:${CODE_VALUE}|[^\\S\\n]+(?=[^\\s<][^\\n<]{0,200}</))`, "giu"),
+  new RegExp(`${NAMED}>(?:<!\\[CDATA\\[|${CODE_VALUE}|[^\\S\\n]+(?=[^\\s<][^\\n<]{0,200}</))`, "giu"),
   new RegExp(`${NAMED}\\([^\\n()"'\`“‘]{0,80}["'\`“‘”’]${CODE_VALUE}`, "giu"),
   new RegExp(`${NAMED}["'\`”’][^\\S\\n]{0,4},[^\\S\\n]{0,4}["'\`“‘”’]${CODE_VALUE}`, "giu"),
   // Any other code around a name (`<property name="password">V 1</property>`, `setPassword(getUser(), "V 1")`): the first
@@ -132,6 +134,9 @@ const VALUE_STARTS: readonly RegExp[] = [
   // `"token", 1`, `"token".`), and `)` and `>` always, since they close code (`"name">V1</x>` is taken by the `>` above).
   new RegExp(`(?:${KEYWORD}|${PASS})[^\\n]{0,80}?(?:>[^\\S\\n]{0,8}(?=[^\\s<])(?=[^\\n<]{0,60}[0-9][^\\n<]{0,200}</)|["'\`“‘”’«„](?=[,.;:]{0,6}(?:[0-9]|[^\\s,.;:)>"'\`“‘”’«»„][^\\n"'\`”’»]{0,60}[0-9])))`, "giu"),
   new RegExp(`(?:${KEYWORD}|${PASS})[^\\n]{0,80}?[>"'\`“‘”’«„][^\\S\\n]{0,4}${CODE_VALUE}(?=[^\\s<>"'\`”’»]{0,60}[0-9])`, "giu"),
+  // Pre-review: an XML value in CDATA (`<password><![CDATA[V1]]></password>`, `<property name="password"><value><![CDATA[V1]]>`)
+  // opens with a `<`, which the rules above take for a tag: it starts after the `<![CDATA[`.
+  new RegExp(`(?:${KEYWORD}|${PASS})[^\\n]{0,80}?><!\\[CDATA\\[(?=[^\\n]{0,60}[0-9])`, "giu"),
   // The other keywords are common words in requirements (`the session token is refreshed`), so in prose they count only
   // where `is`, `was`, `are` or `were` follows and the word after it has a digit (`The API key (prod) is abc123`).
   new RegExp(`(?:${KEYWORD}|${SHORT})${BRIDGE}[^\\S\\n](?:is|was|are|were)[^\\S\\n]+(?=\\S{0,200}[0-9])`, "giu"),
@@ -159,7 +164,7 @@ const VALUE_STARTS: readonly RegExp[] = [
  */
 const CLOSER: Readonly<Record<string, string>> = { '"': '"', "'": "'", "`": "`", "“": "”", "‘": "’", "”": "”", "’": "’", "«": "»", "„": "“”" };
 const NAME_AT = new RegExp(`${KEYWORD}|${PASS}`, "giu");
-function quotedValueStarts(text: string): number[] {
+function quotedValueStarts(text: string, anchors?: Map<number, number>): number[] {
   const out: number[] = [];
   let lineStart = 0;
   for (const line of text.split("\n")) {
@@ -180,7 +185,10 @@ function quotedValueStarts(text: string): number[] {
         while (n + 1 < names.length && (names[n + 1] as number) <= i) n++;
         const after = names[n] as number;
         if (after > i) continue;
-        if (anchor === -1) anchor = i - after < 80 ? after : i + 1;
+        if (anchor === -1) {
+          anchor = i - after < 80 ? after : i + 1;
+          anchors?.set(lineStart, lineStart + anchor);
+        }
         let j = nextClose.get(c);
         if (j === -1) continue;
         if (j === undefined || j <= i) {
@@ -304,8 +312,17 @@ export function redactRequirements(text: string): { text: string; lines: number[
   // Keyword, header and prose values: from the value's first character to the end of its line. The value starts of all
   // rules are taken in order, so each token is dropped at most once. While a line has shown no value (`Seen`), the line
   // after it goes too.
-  const valueStarts = [...VALUE_STARTS.flatMap((re) => [...readText.matchAll(re)])].map((m) => m.index + m[0].length)
-    .concat(quotedValueStarts(readText))
+  // Pre-review of "From the name": a regex rule that starts a value at a quote or a `>` (the code rules, QUOTE_RULES on) must
+  // not start it later than the line's anchor either, or a quote inside the value with no closer of its kind
+  // (`setPassword(getUser(), "exa\"7`) would decide it again.
+  const anchors = new Map<number, number>();
+  const quoted = quotedValueStarts(readText, anchors);
+  const toAnchor = (v: number): number => {
+    const a = anchors.get(readText.lastIndexOf("\n", v - 1) + 1);
+    return a !== undefined && a < v ? a : v;
+  };
+  const valueStarts = [...VALUE_STARTS.flatMap((re, r) => [...readText.matchAll(re)].map((m) => (r >= QUOTE_RULES && r < QUOTE_RULES + 6 ? toAnchor(m.index + m[0].length) : m.index + m[0].length)))]
+    .concat(quoted)
     .concat(reads.flatMap(({ read }, k) => {
       if (k % 2 === 1) return [];
       const v = flagValue(read);

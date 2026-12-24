@@ -526,8 +526,9 @@ test("AT-c16: a generated base64 key is redacted: always after its name, and wit
 test("AT-c16: a value that code names without a separator is redacted (an XML element, a call, a quoted list); a placeholder is kept", () => {
   const V = ["hun", "ter2"].join("");
   // Design note "From the name" (DEADLOCKS, Codex PR532-r4): in a call or a quoted list the value starts right after the
-  // name, before any quote, so no quote of the value can decide where it starts. An XML element keeps its tag.
-  const cut = (a) => (/^[<&]/.test(a) ? a : a.slice(0, Math.max(...[...a.matchAll(/password|token|authorization|api-key/gi)].map((m) => m.index + m[0].length))));
+  // name when a quote follows it, before any quote, so no quote of the value can decide where it starts; an XML element
+  // with no quote keeps its tag.
+  const cut = (a) => (!/["'`«“‘]/.test(a) ? a : a.slice(0, Math.max(...[...a.matchAll(/password|passphrase|secret|token|authorization|api-key/gi)].map((m) => m.index + m[0].length))));
   for (const [a, b] of [
     ["<password>", "</password>"], ["&lt;password&gt;", "&lt;/password&gt;"], ["<db.password>", "</db.password>"], ["<clientSecret>", "</clientSecret>"], ["<dbPass>", "</dbPass>"], ["<tokenForTheStagingEnvironmentAndMore>", "</x>"],
     ["<token> ", " </token>"], ["&lt;client\\_secret&gt; ", " &lt;/client\\_secret&gt;"], ["<dbPass>  ", " </dbPass>"],
@@ -578,6 +579,11 @@ test("AT-c16: a value that code names without a separator is redacted (an XML el
     assert.equal(r.text, `- ${v.slice(0, v.search(/['"`]/))}${REDACTED_MARK}\n- Keep this\n`, v);
     assert.deepEqual(r.lines, [1], v);
   }
+  // Pre-review of "From the name": a quote of the value with no closer of its kind on the line moves no start either, and a
+  // value in CDATA is redacted.
+  for (const v of ['setPassword(getUser(), "exa\\"7', 'setPassword(getUser(), "exa\\"mple\\"7 when the user saves', "PGPASS'exa'7", "set_password(get_user(), '''exa'7"]) assert.equal(redactRequirements(`- Call ${v}\n- Keep\n`).text, `- Call ${v.slice(0, v.search(/\(|'/))}${REDACTED_MARK}\n- Keep\n`, v);
+  for (const [a, b] of [["<db.password>", "</db.password>"], ["<password>", "</password>"], ["&lt;password&gt;", "&lt;/password&gt;"], ["<secret>", "</secret>"]]) assert.equal(redactRequirements(`- Use ${a}<![CDATA[${V}]]>${b}\n`).text, `- Use ${a}<![CDATA[${REDACTED_MARK}\n`, a);
+  assert.equal(redactRequirements(`- <property name="password"><value><![CDATA[${V}]]></value></property>\n`).text.includes("hun"), false);
   // A first quote past the 80 characters starts the value right after itself, and no later quote moves it.
   {
     const far = `- Set token ${"x".repeat(80)} "exa\\"7"\n`;
