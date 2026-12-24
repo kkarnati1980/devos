@@ -555,6 +555,9 @@ test("AT-c16: a value that code names without a separator is redacted (an XML el
   // quote is ever skipped as an opener; an apostrophe after a keyword then costs only prose with a digit before its next `'`.
   for (const pre of ["r", "b", "u", "f", "rb", "Br", "x9"]) assert.equal(redactRequirements(`- set_password(get_user(), ${pre}')demo42')\n`).text.includes("demo42"), false, pre);
   assert.equal(redactRequirements(`- The token's lifetime isn't fixed\n`).text, `- The token's lifetime isn't fixed\n`);
+  // Pre-review: Word types the `'` after a letter as `’`, so `’` and `”` open a value too.
+  for (const v of ["set_password(r’demo42’)", "setPassword(user, r’demo42’)", "set_password(get_user(), r’)demo42’)", "set_password(get_user(), b’.demo42’)", "set_password(get_user(), r’ demo42’)", "set_password(get_user(), r”)demo42”)"]) assert.equal(redactRequirements(`- ${v}\n`).text.includes("demo42"), false, v);
+  for (const kept of ["- The “token” is refreshed by the user’s app", "- The user’s ‘token’ lasts 2 h", "- The “token” lasts 2 h"]) assert.equal(redactRequirements(`${kept}\n`).text, `${kept}\n`, kept);
   for (const kept of ["- Open /reset/<token>/confirm within 1 hour", "- The link holds &lt;token&gt;, valid for 1 hour", "- Send <token>.", "- Call resetToken() twice", "- An empty <token></token> is refused", "- See (token) and <token> below", "- A token (one per user) expires", "- <token>\n- Next item </b>", '- The token uses the "JWT" format', "- The token page shows “Expired” in red", '- The "token" expires after 1 hour', '- The token uses "JWT", valid for 15 minutes', '- The "token". Then 2 steps', '- Call "token"; then wait 5 s', "- The user's \"token\" lasts 2 h", '- The token "abc" lasts 2 h', '- A token ("JWT") for 2 users']) assert.equal(redactRequirements(`${kept}\n`).text, `${kept}\n`);
 });
 

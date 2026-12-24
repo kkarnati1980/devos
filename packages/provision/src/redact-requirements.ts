@@ -122,16 +122,16 @@ const VALUE_STARTS: readonly RegExp[] = [
   // the first quoted argument of a call (`setPassword(user, "V")`), and the quoted item after a quoted name
   // (`"--token","V"`, `set("Authorization", "V")`).
   new RegExp(`${NAMED}>(?:${CODE_VALUE}|[^\\S\\n]+(?=[^\\s<][^\\n<]{0,200}</))`, "giu"),
-  new RegExp(`${NAMED}\\([^\\n()"'\`“‘]{0,80}["'\`“‘]${CODE_VALUE}`, "giu"),
-  new RegExp(`${NAMED}["'\`”’][^\\S\\n]{0,4},[^\\S\\n]{0,4}["'\`“‘]${CODE_VALUE}`, "giu"),
+  new RegExp(`${NAMED}\\([^\\n()"'\`“‘]{0,80}["'\`“‘”’]${CODE_VALUE}`, "giu"),
+  new RegExp(`${NAMED}["'\`”’][^\\S\\n]{0,4},[^\\S\\n]{0,4}["'\`“‘”’]${CODE_VALUE}`, "giu"),
   // Any other code around a name (`<property name="password">V 1</property>`, `setPassword(getUser(), "V 1")`): the first
   // `>` before a `</`, or opening quote, within 80 characters whose text has a digit in its first 60. A digit, because prose
   // quotes words too (`the token uses "JWT"`). `<token>V1` needs no `</`. Codex PR527-r3, design note "A quote is judged by
   // what follows its marks": a value may open with any mark (`"#a1"`, `"! x2"`) and also with up to 6 of `,.;:`
   // (`".demo42"`); those four close the quote when a blank, another quote or the line end follows them (`"--token","V"`,
   // `"token", 1`, `"token".`), and `)` and `>` always, since they close code (`"name">V1</x>` is taken by the `>` above).
-  new RegExp(`(?:${KEYWORD}|${PASS})[^\\n]{0,80}?(?:>[^\\S\\n]{0,8}(?=[^\\s<])(?=[^\\n<]{0,60}[0-9][^\\n<]{0,200}</)|["'\`“‘«„](?=[,.;:]{0,6}(?:[0-9]|[^\\s,.;:)>"'\`“‘”’«»„][^\\n"'\`”’»]{0,60}[0-9])))`, "giu"),
-  new RegExp(`(?:${KEYWORD}|${PASS})[^\\n]{0,80}?[>"'\`“‘«„][^\\S\\n]{0,4}${CODE_VALUE}(?=[^\\s<>"'\`”’»]{0,60}[0-9])`, "giu"),
+  new RegExp(`(?:${KEYWORD}|${PASS})[^\\n]{0,80}?(?:>[^\\S\\n]{0,8}(?=[^\\s<])(?=[^\\n<]{0,60}[0-9][^\\n<]{0,200}</)|["'\`“‘”’«„](?=[,.;:]{0,6}(?:[0-9]|[^\\s,.;:)>"'\`“‘”’«»„][^\\n"'\`”’»]{0,60}[0-9])))`, "giu"),
+  new RegExp(`(?:${KEYWORD}|${PASS})[^\\n]{0,80}?[>"'\`“‘”’«„][^\\S\\n]{0,4}${CODE_VALUE}(?=[^\\s<>"'\`”’»]{0,60}[0-9])`, "giu"),
   // The other keywords are common words in requirements (`the session token is refreshed`), so in prose they count only
   // where `is`, `was`, `are` or `were` follows and the word after it has a digit (`The API key (prod) is abc123`).
   new RegExp(`(?:${KEYWORD}|${SHORT})${BRIDGE}[^\\S\\n](?:is|was|are|were)[^\\S\\n]+(?=\\S{0,200}[0-9])`, "giu"),
@@ -143,12 +143,13 @@ const VALUE_STARTS: readonly RegExp[] = [
  * quote is taken for a closer: every quote within 80 characters after a keyword or `pass` on its line is tried as an
  * opener, and the text up to the next quote of its kind is a value, from its first character whatever that is, when it
  * holds a digit in its first 60 characters. A quote with no such closer on its line opens nothing. No quote is skipped,
- * also not a `'` right after a letter or digit (Codex PR532-r1: `r')demo42'`, a Python raw string), so prose that quotes
+ * also not a `'` right after a letter or digit (Codex PR532-r1: `r')demo42'`, a Python raw string), nor its typed form `’`
+ * or `”`, which Word puts after a letter (pre-review: `r’demo42’`), so prose that quotes
  * one word keeps its text (`the token uses "JWT", valid for 15 minutes`), and prose that quotes two phrases, or holds two
  * apostrophes, with a digit between them after a keyword loses that stretch in the repo copy only. The next closer of each
  * kind is remembered, so a line is read once: linear.
  */
-const CLOSER: Readonly<Record<string, string>> = { '"': '"', "'": "'", "`": "`", "“": "”", "‘": "’", "«": "»", "„": "“”" };
+const CLOSER: Readonly<Record<string, string>> = { '"': '"', "'": "'", "`": "`", "“": "”", "‘": "’", "”": "”", "’": "’", "«": "»", "„": "“”" };
 const NAME_AT = new RegExp(`${KEYWORD}|${PASS}`, "giu");
 function quotedValueStarts(text: string): number[] {
   const out: number[] = [];
