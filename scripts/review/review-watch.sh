@@ -505,29 +505,45 @@ verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from t
   cp "$VDIR/$sha.json" "$vf" || return 1
   # A copy that is not a whole verdict (a writer is mid-way) makes no message; the next tick publishes the stored one.
   jq -e '.verdict == "PASS" or .verdict == "CHANGES_REQUESTED"' "$vf" >/dev/null 2>&1 || return 1
-  v="$(jq -r .verdict "$vf")"
-  from="$(jq -r '.carriedFrom // ""' "$vf")"
+  # Codex PR529-r2 (medium): this function runs in an `||` list, where errexit is off (rule 5), so every read and write checks
+  # its own status. Every value comes from the copy first; nothing is written until all of them are in hand, and each file
+  # is written to a temp name and renamed, so a failed step leaves no message and no state and the next tick retries.
+  local summary table="" parent="" nfind
+  v="$(jq -r .verdict "$vf")" || return 1
+  [[ "$v" == PASS || "$v" == CHANGES_REQUESTED ]] || return 1
+  from="$(jq -r '.carriedFrom // ""' "$vf")" || return 1
+  summary="$(jq -r .summary "$vf")" || return 1
+  nfind="$(jq '.findings | length' "$vf")" || return 1
+  [[ "$nfind" =~ ^[0-9]+$ ]] || return 1
+  if (( nfind > 0 )); then
+    table="$(jq -r '.findings[] | "| \(.severity) | `\(.file):\(.line)` | \(.evidence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) | \(.consequence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) |"' "$vf")" || return 1
+  fi
+  if [[ -n "$from" ]]; then parent="$(jq -r .mergeParent "$vf")" || return 1; fi
   # Codex PR529-r1-2 (medium) and its pre-review: a PR<n>-r<k> label belongs only to a verdict this watcher stored, decided from
   # the copied bytes and not from the caller: the copy is a carry (it has carriedFrom) or it is the one the watcher's own review
   # recorded (<sha>.reviewed). Any other verdict (a manual one that replaced the file, seen whole or after a half-written copy
   # on an earlier tick) is published as PR<n>-manual, and the label record is dropped.
-  if [[ -z "$from" && "$(sha256sum < "$vf")" != "$(cat "$STATE/$sha.reviewed" 2>/dev/null)" ]]; then label="${label%-manual}"; label="${label%-r*}-manual"; rm -f "$STATE/$sha.label"; fi
+  local sum have
+  sum="$(sha256sum < "$vf")" || return 1
+  have=""
+  if [[ -e "$STATE/$sha.reviewed" ]]; then have="$(cat "$STATE/$sha.reviewed")" || return 1; fi
+  if [[ -z "$from" && "$sum" != "$have" ]]; then label="${label%-manual}"; label="${label%-r*}-manual"; rm -f "$STATE/$sha.label"; fi
   {
     printf '### Codex review %s — **%s**\n\n' "$label" "$v"
-    printf -- '- **Commit:** `%s`\n- **Contract:** `%s`\n- **Summary:** %s\n\n' "$sha" "$contract" "$(jq -r .summary "$vf")"
-    if [[ "$(jq '.findings | length' "$vf")" -gt 0 ]]; then
-      printf '| Severity | File:line | Evidence | Consequence |\n|---|---|---|---|\n'
-      jq -r '.findings[] | "| \(.severity) | `\(.file):\(.line)` | \(.evidence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) | \(.consequence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) |"' "$vf"
-      printf '\n'
+    printf -- '- **Commit:** `%s`\n- **Contract:** `%s`\n- **Summary:** %s\n\n' "$sha" "$contract" "$summary"
+    if (( nfind > 0 )); then
+      printf '| Severity | File:line | Evidence | Consequence |\n|---|---|---|---|\n%s\n\n' "$table"
     fi
     if [[ -n "$from" ]]; then
-      printf 'No new Codex review ran (decision 0042): this head only merges main (`%s`) into `%s`, which passed. Summary and findings are copied from that review.\n\n' "$(jq -r .mergeParent "$vf")" "$from"
+      printf 'No new Codex review ran (decision 0042): this head only merges main (`%s`) into `%s`, which passed. Summary and findings are copied from that review.\n\n' "$parent" "$from"
     fi
     printf 'Merge gate (D1): green CI **and** a PASS on this exact SHA. Verdict stored on the server as `verdicts/%s.json`.\n' "$sha"
-  } | redact > "$STATE/$sha.msg"
+  } | redact > "$STATE/$sha.msg.tmp" || { rm -f "$STATE/$sha.msg.tmp"; return 1; }
   # DEVOS-296: the description starts "Codex PASS (PR<n>-r<k>)" as for a review, so every reader takes it unchanged.
-  if [[ "$v" == "PASS" ]]; then echo "success Codex PASS ($label)${from:+ carried from ${from:0:7} (clean merge of main)}" > "$STATE/$sha.state"
-  else echo "failure Codex CHANGES_REQUESTED ($label)" > "$STATE/$sha.state"; fi
+  if [[ "$v" == "PASS" ]]; then echo "success Codex PASS ($label)${from:+ carried from ${from:0:7} (clean merge of main)}" > "$STATE/$sha.state.tmp" || return 1
+  else echo "failure Codex CHANGES_REQUESTED ($label)" > "$STATE/$sha.state.tmp" || return 1; fi
+  # State first, then the message: the message is what makes a head publishable, so it comes last.
+  mv "$STATE/$sha.state.tmp" "$STATE/$sha.state" && mv "$STATE/$sha.msg.tmp" "$STATE/$sha.msg" || return 1
 }
 
 # DEVOS-296 (decision 0042): <sha> keeps the PASS of its first parent H1 only when all of these hold: two parents H1 and

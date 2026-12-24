@@ -393,6 +393,28 @@ test("a half-written manual verdict seen by the carry's tick is still published 
   assert.doesNotMatch(s.description, /carried from/);
 });
 
+test("a failed read of the stored verdict after the first check makes no message and no status, and the next tick publishes it (Codex PR529-r2, medium)", async () => {
+  const h1 = setup();
+  const manual = JSON.stringify({ sha: h1, verdict: "PASS", summary: "manual pass", findings: [] });
+  fs.writeFileSync(path.join(dir, "verdicts", `${h1}.json`), manual);
+  // verdict_msg runs where errexit is off: a jq that fails on the summary read must not turn a stored PASS into a failure status.
+  const bin = path.join(root, `jf${n}`);
+  fs.mkdirSync(bin, { recursive: true });
+  const jq = execFileSync("bash", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+  fs.writeFileSync(path.join(bin, "jq"), `#!/usr/bin/env bash\nif [[ "$*" == *"-r .summary"* && ! -e "${bin}/done" ]]; then : > "${bin}/done"; exit 5; fi\nexec ${jq} "$@"\n`, { mode: 0o755 });
+  const r = await tick(h1, { extra: { PATH: `${bin}:${process.env.PATH}` } });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(statusOf(h1)?.state === "failure", false, "no failure status for a stored PASS");
+  assert.ok(!M.comments.some((c) => c.includes("CHANGES_REQUESTED")));
+  assert.equal(fs.existsSync(path.join(dir, "watch", `${h1}.msg`)), false, "no message was written");
+  const next = await tick(h1);
+  assert.equal(next.code, 0, next.out);
+  assert.deepEqual(reviewed(), []);
+  const s = statusOf(h1);
+  assert.equal(s.state, "success");
+  assert.match(s.description, /\(PR7-manual\)/);
+});
+
 test("the fetch uses the runner's read-only deploy key", async () => {
   const h1 = await passed();
   advanceMain();
