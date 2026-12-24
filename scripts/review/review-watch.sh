@@ -801,8 +801,11 @@ review_one() {  # pr sha contract
   # Codex PR530-r4: only CONFIRMED bad content is moved aside: the file must read back whole (cat) and jq must then reject it on
   # content. A read or jq failure leaves it where it is (never deleted, never moved on doubt); a quarantine that fails keeps
   # the original; a retained copy is never overwritten (its name carries the time and the pid).
-  if (( ! ok )) && [[ -s "$VDIR/$sha.json" ]] && cat "$VDIR/$sha.json" > "$TMP/vcheck.json" 2>/dev/null \
-     && [[ "$(jq -Rsr 'try (fromjson | "whole") catch "partial"' "$TMP/vcheck.json" 2>/dev/null)" == partial ]]; then
+  local jv="" jrc=1
+  if (( ! ok )) && [[ -s "$VDIR/$sha.json" ]] && cat "$VDIR/$sha.json" > "$TMP/vcheck.json" 2>/dev/null; then
+    jv="$(jq -Rsr 'try (fromjson | "whole") catch "partial"' "$TMP/vcheck.json" 2>/dev/null)" && jrc=0 || jrc=$?   # Codex PR530-r5: jq must also exit 0
+  fi
+  if (( ! ok )) && (( jrc == 0 )) && [[ "$jv" == partial ]]; then
     local q="$VDIR/$sha.json.partial.$(date +%s).$$"
     log "PR #$pr ${sha:0:7}: runner failed (exit $rc) and left a partial verdict; it is moved aside to ${q##*/}"
     mv -n "$VDIR/$sha.json" "$q" || log "PR #$pr ${sha:0:7}: could not move the partial verdict aside; it is left in place"
