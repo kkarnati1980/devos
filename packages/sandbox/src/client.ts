@@ -77,7 +77,7 @@ export class LauncherClient {
   async start(req: Omit<StartRequest, "op">): Promise<StartAnswer> {
     const { runId } = req; // read once: the caller may reuse its object while the answer is on its way
     if (this.#cancelling.has(runId)) return { ok: false, error: "cancelled" };
-    const a = await this.#ask({ ...req, runId, op: "start" }, this.#startMs);
+    const a = await this.#ask({ ...req, runId, op: "start" }, performance.now() + this.#startMs);
     if (a.ok === true) {
       if (a.runId !== runId || !hasOnly(a, ["ok", "runId", "names"]) || !isObj(a.names)) throw new LauncherError("bad_answer");
       const names = runNames(runId);
@@ -89,11 +89,11 @@ export class LauncherClient {
 
   /** The run's state, or null when the launcher does not know it (never started, long ended, or the launcher restarted). */
   status(runId: string): Promise<StatusAnswer | null> {
-    return this.#status(runId, this.#askMs);
+    return this.#status(runId, performance.now() + this.#askMs);
   }
 
   async list(): Promise<{ runId: string; state: RunState }[]> {
-    const a = await this.#ask({ op: "list" }, this.#askMs);
+    const a = await this.#ask({ op: "list" }, performance.now() + this.#askMs);
     if (a.ok !== true || !hasOnly(a, ["ok", "runs"]) || !Array.isArray(a.runs)) throw new LauncherError("bad_answer");
     const runs = a.runs.map((r: unknown) => {
       if (!isObj(r) || !hasOnly(r, ["runId", "state"]) || typeof r.runId !== "string" || !UUID.test(r.runId) || !isState(r.state)) throw new LauncherError("bad_answer");
@@ -135,14 +135,14 @@ export class LauncherClient {
       if (failed !== undefined && left() <= 0) throw failed;
       try {
         if (pending) {
-          const s = await this.#status(runId, Math.min(this.#askMs, left()));
+          const s = await this.#status(runId, Math.min(performance.now() + this.#askMs, until));
           if (s === null || s.state === "ended") return;
           if (s.state === "cleanup-failed") throw new LauncherError("not_stopped");
           failed = known = new LauncherError("not_stopped");
           pending = !isOne(LIVE_STATES, s.state); // a run that is live has no cancel under way: ask for one again
           fails = 0;
         } else {
-          const a = await this.#ask({ op: "cancel", runId }, left());
+          const a = await this.#ask({ op: "cancel", runId }, until);
           if (a.ok === true) {
             if (a.runId !== runId || !hasOnly(a, ["ok", "runId"])) throw new LauncherError("bad_answer");
             return;
@@ -168,8 +168,8 @@ export class LauncherClient {
     }
   }
 
-  async #status(runId: string, limitMs: number): Promise<StatusAnswer | null> {
-    const a = await this.#ask({ op: "status", runId }, limitMs);
+  async #status(runId: string, until: number): Promise<StatusAnswer | null> {
+    const a = await this.#ask({ op: "status", runId }, until);
     if (a.ok === false) return null; // `unknown_run`, the one refusal of this question
     if (a.ok !== true || !hasOnly(a, ["ok", "runId", "state", "reason"], ["exitCode"]) || a.runId !== runId || !isState(a.state)) throw new LauncherError("bad_answer");
     const reason = a.reason;
@@ -188,11 +188,12 @@ export class LauncherClient {
    * answer never depends on how its bytes were cut. `ok` is a boolean, and a refusal is one of `REFUSALS` for this question,
    * `internal` excepted: that is no answer to it. The caller checks the fields of a success.
    */
-  async #ask(req: { op: Op; runId?: string }, limitMs: number): Promise<Record<string, unknown>> {
+  async #ask(req: { op: Op; runId?: string }, deadline: number): Promise<Record<string, unknown>> {
     const line = `${JSON.stringify(parseRequest(JSON.parse(JSON.stringify(req)) as unknown))}\n`;
     // Design note "A deadline is checked, not only timed" (Codex PR525-r2): Node can run a socket callback before an
     // overdue timer, so the request is written, and the answer taken, only while the monotonic deadline has not passed.
-    const deadline = performance.now() + limitMs;
+    // Codex PR528-r3, design note "A call has one deadline": the caller gives the absolute monotonic deadline, so a
+    // cancel's questions share its whole limit, and no duration is turned back into a deadline later (or rounded up).
     const raw = await new Promise<Buffer>((resolve, reject) => {
       const sock = net.connect(this.#path);
       let connected = false;
@@ -210,7 +211,7 @@ export class LauncherClient {
         if (typeof r === "string") reject(new LauncherError(r));
         else resolve(r);
       };
-      const timer = setTimeout(lost, limitMs);
+      const timer = setTimeout(lost, Math.max(0, deadline - performance.now()));
       // Past the deadline nothing is written, so nothing was asked: `unreachable`, as when the connection never came.
       sock.on("connect", () => { if (performance.now() >= deadline) { lost(); return; } connected = true; sock.write(line); });
       sock.on("data", (d: Buffer) => {
