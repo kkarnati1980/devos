@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, realpathSync } from "node:fs";
 import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { canWritePath, describe, normalisePath, worktreeFor, worktreeState, type Worktrees } from "./index.js";
@@ -151,6 +151,19 @@ async function applyEdit(checkout: string, path: string, request: EditRequest): 
   return { path, created: before === null, bytes };
 }
 
+// Rule 24 holds per checkout, not per tool: every tool made for one checkout waits in the same line. An entry lives only
+// while a call is waiting or running.
+const lines = new Map<string, Promise<unknown>>();
+
+/** The checkout's real place, so two spellings of one root share a line. A root that is not there fails in the call itself. */
+function lineKey(root: string, worktree: string): string {
+  try {
+    return join(realpathSync(root), worktree);
+  } catch {
+    return join(root, worktree);
+  }
+}
+
 export function createEditAndCheck(options: EditCheckOptions): (request: EditRequest) => Promise<EditCheckResult> {
   const { enabledRoles, role, root, registry, moduleId, agent, integrationOwner, runTest, timeoutMs = 600_000 } = options;
   if (!enabledRoles.includes(role)) throw new EditCheckError("disabled", `edit_and_check is not turned on for role ${describe(role)}`);
@@ -201,10 +214,13 @@ export function createEditAndCheck(options: EditCheckOptions): (request: EditReq
   };
 
   // One call at a time: an edit never lands while the previous call's test is running.
-  let tail: Promise<unknown> = Promise.resolve();
   return (request) => {
-    const next = tail.then(() => check(request));
-    tail = next.catch(() => undefined);
+    const key = lineKey(root, worktree);
+    const next = (lines.get(key) ?? Promise.resolve()).then(() => check(request));
+    const tail = next.catch(() => undefined).then(() => {
+      if (lines.get(key) === tail) lines.delete(key);
+    });
+    lines.set(key, tail);
     return next;
   };
 }

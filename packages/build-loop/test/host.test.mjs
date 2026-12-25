@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -128,9 +128,28 @@ test("AT17: nothing written inside a checkout makes the host run a program or lo
   mkdirSync(join(deps.path, "node_modules", "dep", ".git"), { recursive: true });
   assert.equal((await host.commit("withdeps", { agent: "b", message: "deps" })).changed, true);
 
+  // Codex PR523-r2: a directory whose name is not UTF-8 reads as the name of a link beside it; the walk stays inside.
+  const odd = await host.open({ moduleId: "odd", agent: "b", base });
+  const bytes = Buffer.concat([Buffer.from(`${odd.path}/`), Buffer.from([0xff])]);
+  mkdirSync(bytes);
+  writeFileSync(Buffer.concat([bytes, Buffer.from("/f")]), "f\n");
+  symlinkSync(sub, join(odd.path, "\ufffd"));
+  assert.equal((await host.commit("odd", { agent: "b", message: "odd" })).changed, true);
+  await host.release("odd", "b");
+  // An ignored node_modules does not hide another one whose parent's name only decodes to the same text.
+  const twin = await host.open({ moduleId: "twin", agent: "b", base });
+  writeFileSync(join(twin.path, ".gitignore"), "/\ufffd/node_modules/\n");
+  mkdirSync(join(twin.path, "\ufffd", "node_modules", "dep", ".git"), { recursive: true });
+  assert.equal((await host.commit("twin", { agent: "b", message: "ignored" })).changed, true);
+  const unignored = Buffer.concat([Buffer.from(`${twin.path}/`), Buffer.from([0xff]), Buffer.from("/node_modules/dep/.git")]);
+  mkdirSync(unignored, { recursive: true });
+  writeFileSync(Buffer.concat([unignored, Buffer.from("/../f")]), "f\n");
+  await assert.rejects(host.commit("twin", { agent: "b", message: "x" }), { code: "unsupported" });
+  await host.release("twin", "b");
+
   await host.release("nest", "b");
   await host.release("withdeps", "b");
-  assert.deepEqual((await host.cleanup()).kept, ["worktrees/evil", "worktrees/late", "worktrees/nest"]);
+  assert.deepEqual((await host.cleanup()).kept, ["worktrees/evil", "worktrees/late", "worktrees/nest", "worktrees/twin"]);
   assert.equal(existsSync(marker), false);
 });
 

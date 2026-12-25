@@ -95,6 +95,18 @@ test("AT21: a slow or failing runner is reported, output is bounded, and calls r
   ]);
   assert.deepEqual(both.map((r) => r.test.reason), ["timeout", "timeout"]);
   assert.equal(most, 1);
+  // Codex PR523-r2: two tools for one checkout share the line, also when one names the root through a link.
+  symlinkSync(slow.options.root, join(slow.dir, "alias"));
+  const second = createEditAndCheck(slow.options);
+  const third = createEditAndCheck({ ...slow.options, root: join(slow.dir, "alias") });
+  const across = await Promise.all([
+    slow.tool({ path: "a.txt", oldText: "1", newText: "one" }),
+    second({ path: "a.txt", oldText: "2", newText: "two" }),
+    third({ path: "a.txt", oldText: "one", newText: "three" }),
+  ]);
+  assert.deepEqual(across.map((r) => r.test.reason), ["timeout", "timeout", "timeout"]);
+  assert.equal(most, 1);
+  assert.equal(readFileSync(join(slow.checkout, "a.txt"), "utf8"), "three\ntwo\n");
   const broken = setup({ runTest: async () => { throw new Error("socket"); } });
   const failed = await broken.tool({ path: "a.txt", oldText: "one", newText: "1" });
   assert.equal(failed.test.reason, "runner_error");

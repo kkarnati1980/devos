@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -152,6 +152,11 @@ test("AT24: a cancel or the time limit ends the run without a handoff, after the
   const cancels = async () => { testing.abort(); return { exitCode: 0, output: "" }; };
   assert.deepEqual(await createModuleBuilder({ host, runBuilder: writes("z.txt"), runTest: cancels })(run(base, { signal: testing.signal })), { kind: "cancelled" });
   assert.notEqual(git(repoDir, "rev-parse", "build/m1"), base);
+  // Codex PR523-r2: a cancel that arrives while the checkout is being released is still a cancelled end, and the module is free after it.
+  const releasing = new AbortController();
+  const slowRelease = { ...host, release: async (...a) => { releasing.abort(); await host.release(...a); } };
+  assert.deepEqual(await createModuleBuilder({ host: slowRelease, runBuilder: writes("r.txt"), runTest: passes })(run(base, { signal: releasing.signal })), { kind: "cancelled" });
+  assert.equal((await createModuleBuilder({ host, runBuilder: writes("s.txt"), runTest: passes })(run(base))).kind, "built");
   await assert.rejects(createModuleBuilder({ host, runBuilder: slow, runTest: passes })(run(base, { testCommand: [] })), { code: "bad_input" });
 });
 
@@ -167,6 +172,23 @@ test("AT22: a copy the test left read-only is still removed, and only a start-up
     return { exitCode: 0, output: "" };
   };
   assert.equal((await createModuleBuilder({ host, runBuilder: writes("new.txt"), runTest: locks })(run(base))).kind, "built");
+  assert.equal(existsSync(copy), false);
+
+  // Codex PR523-r2: a directory whose name is not UTF-8 reads as the name of a link beside it. The link is never followed.
+  const outside = join(repoDir, "..", "outside");
+  mkdirSync(outside);
+  chmodSync(outside, 0o755);
+  const aliases = async ({ checkout }) => {
+    copy = checkout;
+    const odd = Buffer.concat([Buffer.from(`${checkout}/`), Buffer.from([0xff])]);
+    mkdirSync(odd);
+    writeFileSync(Buffer.concat([odd, Buffer.from("/f")]), "x\n");
+    chmodSync(odd, 0o500);
+    symlinkSync(outside, join(checkout, "\ufffd"));
+    return { exitCode: 0, output: "" };
+  };
+  assert.equal((await createModuleBuilder({ host, runBuilder: writes("newer.txt"), runTest: aliases })(run(base))).kind, "built");
+  assert.equal(statSync(outside).mode & 0o777, 0o755);
   assert.equal(existsSync(copy), false);
 
   const orphan = await host.exportCommit(base);

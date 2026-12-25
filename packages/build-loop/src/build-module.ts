@@ -52,7 +52,9 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
   const { host, runBuilder, runTest, timeoutMs = 3_600_000 } = options;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2 ** 31 - 1) throw new BuildLoopError("bad_input", "timeoutMs must be a positive integer");
 
-  return async (request) => {
+  const cancelled: BuildEnd = Object.freeze({ kind: "cancelled" });
+
+  const build = async (request: BuildModuleRequest): Promise<BuildEnd> => {
     const { moduleId, agent, base, signal } = request;
     const given: unknown = request.testCommand;
     const bad = () => new BuildLoopError("bad_input", `the declared test command of ${describe(moduleId)} is 1–${HANDOFF_LIMITS.command} characters of non-empty arguments`);
@@ -65,7 +67,6 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
 
     const failed = (reason: BuildFailure, headSha: string | null = null, tests: readonly HandoffTest[] = [], errorType: string | null = null): BuildEnd =>
       Object.freeze({ kind: "failed", reason, errorType, headSha, tests: Object.freeze(tests) });
-    const cancelled: BuildEnd = Object.freeze({ kind: "cancelled" });
     if (signal?.aborted) return cancelled;
 
     // Error text from the host or a port can name host paths or carry run output, so none of it is passed on.
@@ -167,5 +168,11 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
       // (the claim is already gone) never replaces the run's end.
       await host.release(moduleId, agent).catch(() => undefined);
     }
+  };
+
+  return async (request) => {
+    const end = await build(request);
+    // The release can wait behind other host work, so a cancel can still arrive after the end was chosen (rule 27).
+    return request.signal?.aborted ? cancelled : end;
   };
 }

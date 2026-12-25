@@ -97,9 +97,9 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     "-c", "user.email=builder@devos.invalid",
   ];
 
-  const run = (args: readonly string[], cwd: string, extra: Record<string, string> = {}): Promise<string> =>
+  const run = (args: readonly string[], cwd: string, extra: Record<string, string> = {}, encoding: "utf8" | "latin1" = "utf8"): Promise<string> =>
     new Promise((resolve, reject) => {
-      execFile(git, [...fixed, ...args], { cwd, env: { ...env, ...extra }, timeout: timeoutMs, maxBuffer: MAX_OUTPUT, encoding: "utf8", killSignal: "SIGKILL" }, (error, stdout) => {
+      execFile(git, [...fixed, ...args], { cwd, env: { ...env, ...extra }, timeout: timeoutMs, maxBuffer: MAX_OUTPUT, encoding, killSignal: "SIGKILL" }, (error, stdout) => {
         // The command line and stderr can hold file names chosen by a run, so neither is put in the error.
         if (error) reject(new WorktreeHostError("git_failed", `git ${args.find((a) => !a.startsWith("-")) ?? ""} failed`));
         else resolve(stdout);
@@ -122,12 +122,15 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   const commonDir = async (): Promise<string> => realpath((await run(["rev-parse", "--path-format=absolute", "--git-common-dir"], repoDir)).trim());
 
   // Rule 28d: a directory a run filled is read one entry at a time, so the entry limit holds before memory does.
-  async function* entries(dir: string, count: { n: number }): AsyncGenerator<import("node:fs").Dirent> {
-    const handle = await opendir(dir);
+  // Names stay raw bytes: decoded text can name another entry (invalid UTF-8 reads as U+FFFD), a link out of the tree included.
+  async function* entries(dir: Buffer, count: { n: number }): AsyncGenerator<{ name: Buffer; path: Buffer; isDirectory: boolean }> {
+    // The types know only text encodings; at run time "buffer" gives each name as a Buffer, as in `readdir` (AT17 and AT22 hold this).
+    const handle = await opendir(dir as unknown as string, { encoding: "buffer" as BufferEncoding });
     try {
       for await (const item of handle) {
         if (++count.n > MAX_ENTRIES) throw new WorktreeHostError("unsupported", "the checkout holds too many files to check");
-        yield item;
+        const name = item.name as unknown as Buffer;
+        yield { name, path: Buffer.concat([dir, Buffer.from(sep), name]), isDirectory: item.isDirectory() };
       }
     } finally {
       await handle.close().catch(() => undefined);
@@ -188,8 +191,8 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     }
   };
 
-  const inCheckout = (path: string, admin: string, args: readonly string[]): Promise<string> =>
-    run([`--git-dir=${admin}`, `--work-tree=${path}`, ...args], path);
+  const inCheckout = (path: string, admin: string, args: readonly string[], encoding?: "utf8" | "latin1"): Promise<string> =>
+    run([`--git-dir=${admin}`, `--work-tree=${path}`, ...args], path, {}, encoding);
 
   // Rule 19: ignored files are work too (a run can write its own ignore rules), except installed dependencies.
   const isDirty = async (path: string, admin: string): Promise<boolean> => {
@@ -203,15 +206,18 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     const seen = { n: 0 };
     // Installed dependencies git ignores as a whole are never staged, so they are not walked. A submodule entry that
     // still reaches the index is caught by the check after `add`.
-    const listed = await inCheckout(path, admin, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]);
-    const skipped = new Set(listed.split("\0").filter((l) => /(^|\/)node_modules\/$/.test(l)).map((l) => join(path, l.slice(0, -1))));
-    const pending = [path];
+    const listed = await inCheckout(path, admin, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], "latin1");
+    // Compared as latin1, one character per byte, so an ignored directory never stands for another that decodes alike.
+    const top = Buffer.from(path);
+    const skipped = new Set(listed.split("\0").filter((l) => /(^|\/)node_modules\/$/.test(l)).map((l) => `${top.toString("latin1")}${sep}${l.slice(0, -1)}`));
+    const pending: Buffer[] = [top];
     while (pending.length > 0) {
       const dir = pending.pop()!;
       for await (const item of entries(dir, seen)) {
-        if (item.name.toLowerCase() === ".git") {
-          if (dir !== path || item.name !== ".git") throw new WorktreeHostError("unsupported", "the checkout holds a nested repository");
-        } else if (item.isDirectory() && !skipped.has(join(dir, item.name))) pending.push(join(dir, item.name));
+        const name = item.name.toString();
+        if (name.toLowerCase() === ".git") {
+          if (dir !== top || name !== ".git") throw new WorktreeHostError("unsupported", "the checkout holds a nested repository");
+        } else if (item.isDirectory && !skipped.has(item.path.toString("latin1"))) pending.push(item.path);
       }
     }
     await refuseSubmodules(path, admin);
@@ -341,11 +347,13 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   // Copies of this object that could not be removed yet. It never touches a copy of another object (rule 25).
   const stuck = new Set<string>();
 
-  // A run can leave directories without write permission. Only real directories are walked, never a link.
-  const makeWritable = async (dir: string, count: { n: number } = { n: 0 }): Promise<void> => {
+  // A run can leave directories without write permission. `chmod` follows a link, so the very path it gets is checked
+  // first. (Not by handle: a directory without read permission cannot be opened. The run has stopped, so nothing changes in between.)
+  const makeWritable = async (dir: Buffer, count: { n: number } = { n: 0 }): Promise<void> => {
+    if (!(await lstat(dir)).isDirectory()) return;
     await chmod(dir, 0o700);
     for await (const item of entries(dir, count)) {
-      if (item.isDirectory()) await makeWritable(join(dir, item.name), count);
+      if (item.isDirectory) await makeWritable(item.path, count);
     }
   };
 
@@ -353,7 +361,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   const discard = async (dir: string): Promise<boolean> => {
     const gone = () => rm(dir, { recursive: true, force: true }).then(() => true, () => false);
     if (await gone()) return true;
-    await makeWritable(dir).catch(() => undefined);
+    await makeWritable(Buffer.from(dir)).catch(() => undefined);
     return gone();
   };
 
