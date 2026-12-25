@@ -465,7 +465,7 @@ record() {  # pr sha label contract -> each non-empty value replaces its record 
   # Codex PR530-r1 (medium): a record that already names another PR is never taken over, so a pending verdict stays with
   # the PR it was reviewed for (behaviour 13). The caller sees the failure and does not publish under the other PR.
   # A record without a stored verdict or message is a stale one from a stopped tick and is replaced.
-  if [[ -n "$1" && -s "$STATE/$sha.pr" && ( -s "$VDIR/$sha.json" || -s "$STATE/$sha.msg" ) ]]; then
+  if [[ -n "$1" && -s "$STATE/$sha.pr" && ( -e "$VDIR/$sha.json" || -s "$STATE/$sha.msg" ) ]]; then
     old="$(cat "$STATE/$sha.pr")" || return 1; [[ "$old" == "$1" ]] || return 2
   fi
   for kv in "contract=$4" "label=$3" "pr=$1"; do
@@ -477,7 +477,7 @@ record() {  # pr sha label contract -> each non-empty value replaces its record 
 # than $2. The loop then leaves it to the drain, which publishes it to its own PR in the same tick.
 owned_elsewhere() {  # sha pr
   local own
-  [[ -s "$STATE/$1.pr" && ( -s "$VDIR/$1.json" || -s "$STATE/$1.msg" ) ]] || return 1
+  [[ -s "$STATE/$1.pr" && ( -e "$VDIR/$1.json" || -s "$STATE/$1.msg" ) ]] || return 1
   own="$(cat "$STATE/$1.pr" 2>/dev/null)" || return 1
   [[ "$own" != "$2" ]]
 }
@@ -858,9 +858,9 @@ review_one() {  # pr sha contract
       echo "$(( $(date +%s) + wait ))" > "$STATE/$sha.retry_at"
       # Codex PR94-r2: a new pending retry needs its own close if the SHA is superseded again later.
       rm -f "$STATE/$sha.retry-closed"
+      if (( partial )); then set_aside_partial "$sha" || true; fi   # state is stored; the slow status call comes after the move
       set_status "$sha" pending "Codex review $label could not run (attempt $fails of $REVIEW_RETRY_MAX); retry in $((wait / 60)) min" || true
       log "PR #$pr ${sha:0:7}: runner failed (exit $rc) after ${elapsed}s, attempt $fails of $REVIEW_RETRY_MAX; retry in ${wait}s"
-      if (( partial )); then set_aside_partial "$sha" || true; fi
       return 0
     fi
     (( elapsed < REVIEW_RETRY_FAST )) || log "PR #$pr ${sha:0:7}: runner failed after ${elapsed}s (Codex may have run): final, not retried"

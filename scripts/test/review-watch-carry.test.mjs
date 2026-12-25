@@ -552,6 +552,21 @@ test("AT11: a zero-byte stored verdict is reported as a failed run on the next t
   assert.deepEqual(reviewed(), [h1], "not re-reviewed");
 });
 
+// Codex PR534 pre-review (medium): the owner guards judge a zero-byte verdict by existence too, so it stays with its PR.
+test("AT11: a zero-byte pending verdict stays with its recorded PR when another PR lists the same head (PR534 pre-review)", async () => {
+  const h1 = setup();
+  fs.mkdirSync(path.join(dir, "watch"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "watch", `${h1}.pr`), "7\n");
+  fs.writeFileSync(path.join(dir, "verdicts", `${h1}.json`), "");
+  git("push", "-qf", remote, "main", "pr", `${h1}:refs/pull/8/head`);
+  M.prs = [{ number: 8, draft: false, user: { login: "kkarnati1980" }, base: { ref: "main" }, head: { sha: h1, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S1.md" }];
+  const r = await new Promise((resolve) => execFile("bash", [WATCH], { env: { ...process.env, GITHUB_API: `http://127.0.0.1:${port}`, DEVOS_DIR: dir, REVIEW_RUNNER: path.join(dir, "runner.sh"), CARRY_REMOTE: remote, HEARTBEAT_SECONDS: "3600" } }, (e, o, s) => resolve({ code: e ? e.code : 0, out: o + s })));
+  assert.equal(r.code, 0, r.out);
+  assert.equal(fs.readFileSync(path.join(dir, "watch", `${h1}.pr`), "utf8").trim(), "7", "the record still names PR 7: " + r.out);
+  assert.equal((M.comments8 ?? []).length, 0, "nothing was posted on PR 8");
+});
+
 // Codex PR534-r1 (medium 2): on the failed-runner path the file is moved last, after the final report is stored.
 test("AT21: a tick stopped right after the partial verdict was moved aside has already stored the final report (Codex PR534-r1)", async () => {
   const h1 = setup();
