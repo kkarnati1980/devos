@@ -6,6 +6,8 @@
 // Every rule is linear in the text: the value shapes have no open-ended repeat and run per token, the keyword and scheme
 // rules start at a literal and consume each blank run once, and the URL and PEM checks are plain scans.
 
+import MarkdownIt from "markdown-it";
+
 export const REDACTED_MARK = "[redacted by DevOS]";
 /**
  * The longest text the standard selection reads (`MAX_REQUIREMENTS_TEXT` of @devos/selector and of the API's store, which
@@ -223,6 +225,28 @@ const CODE_NAME = new RegExp(`${KEYWORD}|${PASS}|key|pw`, "iu");
 const OWN_LINE_START = /^(?:#{2,6}[^\S\n]|Priority:|(?:[-*+]|[0-9]{1,9}[.)])(?:[^\S\n]|$))/;
 /** What may stand before a fence: blanks, list markers and a block quote's `>`, any number of each. */
 const FENCE_LEAD = /^(?:[^\S\n]|[-*+>]|[0-9]{1,9}[.)])*/;
+/**
+ * Design note "The parser says what is code" (Codex PR535-r1 and its pre-review: a fence after a list marker, then a
+ * content line `- \`\`\`` or `> \`\`\`` that closed the fence early). Each finding was a fence pairing our own rule
+ * judged differently from a CommonMark renderer, so the renderer's own pairing now decides: markdown-it (MIT, CommonMark
+ * preset, block rules only) gives the line range of every fenced block, indented code block and HTML block, in lists and
+ * block quotes too. A range with a name anywhere goes whole but for its fence lines, which hold no value unless they name one. The rule below is kept beside it and
+ * only made stricter (a closing fence has nothing but up to 3 blanks before it), and the two are joined: a line either
+ * of them calls code goes. Where they disagree, the copy loses more, never less. A lone `\r` is read as a blank, so the
+ * parser's lines are the lines split here.
+ */
+const BLOCKS = new MarkdownIt("commonmark");
+BLOCKS.core.ruler.disable(["inline", "text_join"]);
+const CODE_BLOCKS = new Set(["fence", "code_block", "html_block"]);
+function parserCodeRanges(text: string): Array<readonly [number, number]> {
+  const out: Array<readonly [number, number]> = [];
+  for (const t of BLOCKS.parse(text.replace(/\r(?!\n)/g, " "), {})) {
+    if (CODE_BLOCKS.has(t.type) && t.map !== null) out.push([t.map[0], t.map[1]]);
+  }
+  return out;
+}
+/** A closing fence of the rule below: up to 3 blanks, the fence run, then blanks only. */
+const CLOSING_LEAD = /^ {0,3}/;
 /** What a whole-line mark keeps: the indent and a list marker. */
 const LINE_PREFIX = /^[^\S\n]*(?:(?:[-*+]|[0-9]{1,9}[.)])[^\S\n]+)?/;
 /** The 0-based lines that go whole. One pass over the lines; each test is a plain search, so it is linear. */
@@ -236,10 +260,12 @@ function codeLines(text: string): number[] {
     const read = reads[i] as string;
     const trimmed = read.trimStart();
     const named = CODE_NAME.test(read);
-    // Codex PR535-r1: a fence may stand after list markers or a quote's `>` (`- ```sh`), so those are passed over first.
+    // Codex PR535-r1: a fence may open after list markers or a quote's `>` (`- ```sh`), so those are passed over first;
+    // it closes only on a line with nothing but blanks before it, so a content line `- ```` keeps it open.
     const open = FENCE.exec(read.replace(FENCE_LEAD, ""));
     if (fence !== null) {
-      if (open !== null && open[0][0] === fence.mark[0] && open[0].length >= fence.mark.length && read.replace(FENCE_LEAD, "").slice(open[0].length).trim() === "") {
+      const close = FENCE.exec(read.replace(CLOSING_LEAD, ""));
+      if (close !== null && close[0][0] === fence.mark[0] && close[0].length >= fence.mark.length && read.replace(CLOSING_LEAD, "").slice(close[0].length).trim() === "") {
         if (fence.named) for (let j = fence.from; j < i; j++) out.add(j);
         fence = null;
       } else fence.named ||= named;
@@ -260,6 +286,12 @@ function codeLines(text: string): number[] {
   }
   // An unclosed fence runs to the end of the text, as in CommonMark.
   if (fence !== null && fence.named) for (let j = fence.from; j < lines.length; j++) out.add(j);
+  for (const [from, to] of parserCodeRanges(text)) {
+    let named = false;
+    for (let j = from; j < to && j < lines.length && !named; j++) named = CODE_NAME.test(reads[j] as string);
+    // The fence lines themselves stay, unless one holds a name: they show where the block was.
+    if (named) for (let j = from; j < to && j < lines.length; j++) if (CODE_NAME.test(reads[j] as string) || !FENCE.test((reads[j] as string).replace(FENCE_LEAD, ""))) out.add(j);
+  }
   // A blank line holds nothing, so it is never marked (also the empty last line of a text that ends with a line break).
   return [...out].filter((i) => (reads[i] as string).trim() !== "").sort((x, y) => x - y);
 }

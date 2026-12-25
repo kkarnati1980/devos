@@ -631,6 +631,21 @@ test("AT-c16 (Codex PR533-r3, design note \"A code line goes whole\"): no mark a
     assert.deepEqual(r.lines, [2, 3], lead);
     assert.ok(r.text.endsWith("- next\n"), lead);
   }
+  // Pre-review of the PR535-r1 fix (design note "The parser says what is code"): a content line `- ```` or `> ```` does not
+  // close a fence, so the value after it goes too; so do fences the CommonMark parser sees in lists and quotes, indented
+  // code and HTML blocks that name a keyword. The fence lines themselves are kept.
+  for (const inner of ["- ```", "> ```", "* ```", "1. ```", "    ```", "> - ```"]) {
+    for (const outer of ["", "- ", "> "]) {
+      const r = redactRequirements(`${outer}\`\`\`sh\n${outer}export TOKEN=\n${outer}${inner}\n${outer}${V}\n${outer}\`\`\`\nnext\n`);
+      assert.equal(r.text.includes(V), false, JSON.stringify([outer, inner]));
+    }
+  }
+  assert.deepEqual(redactRequirements(`\`\`\`sh\nexport TOKEN=\n- \`\`\`\n${V}\n\`\`\`\nnext\n`), { text: `\`\`\`sh\n${M}\n- ${M}\n${M}\n\`\`\`\nnext\n`, lines: [2, 3, 4] });
+  assert.deepEqual(redactRequirements(`- item\n\n      export TOKEN=\n      ${V}\n\nnext\n`).text.includes(V), false);
+  assert.deepEqual(redactRequirements(`Text\n\n    export TOKEN=\n    ${V}\n\nnext\n`), { text: `Text\n\n    ${M}\n    ${M}\n\nnext\n`, lines: [3, 4] });
+  assert.deepEqual(redactRequirements(`<pre>\nexport TOKEN=\n${V}\n</pre>\n\nnext\n`), { text: `${M}\n${M}\n${M}\n${M}\n\nnext\n`, lines: [1, 2, 3, 4] });
+  assert.equal(redactRequirements(`> \`\`\`sh\n> export TOKEN=\n> ${V}\n> \`\`\`\n\nnext\n`).text.includes(V), false);
+  assert.equal(redactRequirements(`\`\`\`\rexport TOKEN=\r${V}\r\`\`\`\r`).text.includes(V), false);
   // A fence or a code line with no such name, and prose with a keyword but no code mark, keep every byte.
   for (const kept of ["```\nnpm run build\n```\n", "- Call render(view) twice\n- The session token is refreshed on login\n", "- <token>\n- Next item </b>\n".slice(10)]) assert.deepEqual(redactRequirements(kept), { text: kept, lines: [] }, kept);
   assert.deepEqual(redactRequirements("- <token>\n- Next item </b>\n"), { text: `- ${M}\n- Next item </b>\n`, lines: [1] });
