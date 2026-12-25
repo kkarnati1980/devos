@@ -112,13 +112,14 @@ const VALUE_STARTS: readonly RegExp[] = [
   new RegExp(`(?:${SHORT}${SUFFIX}|basic|bearer)${MARKS}\\s*${SEPARATOR}\\s*(?=\\S)`, "giu"),
   // Credentials named in prose, with no separator: an HTTP `Basic` or `Bearer` scheme, `password`, `passwd`, `passphrase`,
   // `secret (access) key` and an `Authorization header`. Everything from the next token on counts, since a filler word can
-  // stand before the secret (`The admin password is …`). On the same line only: `Reset password` at a line end takes nothing.
-  new RegExp(`(?:basic|bearer|password|passwd|passphrase|secret(?:${JOIN}access)?${JOIN}key|authorization${JOIN}header)${MARKS}(?:[^\\S\\n]|%20)+(?=\\S)`, "giu"),
+  // stand before the secret (`The admin password is …`, or its `'s`: pre-review of "A code line goes whole"). On the same line only: `Reset password` at a line end takes nothing.
+  new RegExp(`(?:basic|bearer|password|passwd|passphrase|secret(?:${JOIN}access)?${JOIN}key|authorization${JOIN}header)${MARKS}(?:['’]s)?(?:[^\\S\\n]|%20)+(?=\\S)`, "giu"),
   // The code forms (an XML element, a call, a quoted list, CDATA, any other code) are no rule here: design note "A code
   // line goes whole" (DEADLOCKS after Codex PR533-r3), in `codeLines` below.
   // The other keywords are common words in requirements (`the session token is refreshed`), so in prose they count only
-  // where `is`, `was`, `are` or `were` follows and the word after it has a digit (`The API key (prod) is abc123`).
-  new RegExp(`(?:${KEYWORD}|${SHORT})${BRIDGE}[^\\S\\n](?:is|was|are|were)[^\\S\\n]+(?=\\S{0,200}[0-9])`, "giu"),
+  // where `is`, `was`, `are`, `were` or the contraction `'s` follows and the word after it has a digit (`The API key (prod)
+  // is abc123`, `The token's abc123`).
+  new RegExp(`(?:${KEYWORD}|${SHORT})${BRIDGE}(?:[^\\S\\n](?:is|was|are|were)|['’]s)[^\\S\\n]+(?=\\S{0,200}[0-9])`, "giu"),
 ];
 /**
  * A flag, decided on its whole token (Codex PR518-r3: a list of the characters a name may hold missed `--api.key`): a `--`

@@ -566,6 +566,8 @@ test("AT-c16 (design note \"A code line goes whole\"): a line of code with a key
   for (const pre of ["r", "b", "u", "f", "rb", "Br", "x9"]) assert.equal(redactRequirements(`- set_password(get_user(), ${pre}')demo42')\n`).text.includes("demo42"), false, pre);
   // An apostrophe of English prose is no code mark; any other is one.
   for (const kept of ["- The token's lifetime isn't fixed", "- The user’s token isn’t shown", "- Show the session token's expiry", "- They'd keep the user's key; we'll see, I'm sure they're right and you've seen it"]) assert.deepEqual(redactRequirements(`${kept}\n`), { text: `${kept}\n`, lines: [] }, kept);
+  // Pre-review: a prose apostrophe is no code mark, so its `'s` must not hide a value as `is` does not.
+  for (const v of ["The admin password's hunter2", "The admin password’s hunter2", "The password's now hunter2", "The token's abc123xyz", "The API key's abc123", "The DB\\_PASS's hunter2"]) assert.equal(redactRequirements(`- ${v}\n`).text.includes("hunter2") || redactRequirements(`- ${v}\n`).text.includes("abc123"), false, v);
   for (const code of ["- PASSWORD's3cret", "- token'sx'", "- set pass'word", "- pw's'", "- The token’s ‘JWT’ form"]) assert.deepEqual(redactRequirements(`${code}\n`), { text: `- ${REDACTED_MARK}\n`, lines: [1] }, code);
   // Pre-review: Word types the `'` after a letter as `’`, so `’` and `”` open a value too.
   for (const v of ["set_password(r’demo42’)", "setPassword(user, r’demo42’)", "set_password(get_user(), r’)demo42’)", "set_password(get_user(), b’.demo42’)", "set_password(get_user(), r’ demo42’)", "set_password(get_user(), r”)demo42”)"]) assert.equal(redactRequirements(`- ${v}\n`).text.includes("demo42"), false, v);
