@@ -654,6 +654,13 @@ test("AT-c16 (Codex PR533-r3, design note \"A code line goes whole\"): no mark a
   // Codex PR535-r2: a value start that opens a line reads a `#` word there as a comment, so the line below goes too.
   for (const lead of ["", "  ", "\t"]) assert.deepEqual(redactRequirements(`password:\n${lead}#staging\n${lead}${V}\n`), { text: `password:\n${lead}${M}\n${lead}${M}\n`, lines: [2, 3] }, JSON.stringify(lead));
   assert.deepEqual(redactRequirements(`Token:\n#prod\n${V}\n- next\n`), { text: `Token:\n${M}\n${M}\n- next\n`, lines: [2, 3] });
+  // Pre-review of d62b2083: `//`, `--`, `;` and `/*` comments are comments too, on the keyword's line and on the line below.
+  for (const c of ["// staging", "-- prod", "; prod", "/* prod */", "//staging"]) {
+    for (const t of [`password: ${c}\n  "${V}"\n`, `password: ${c}\r\n  '${V}'\r\n`, `password:\n  ${c}\n  ${V}\n`, `const cfg = {\n  password: ${c}\n    '${V}',\n};\n`]) assert.equal(redactRequirements(t).text.includes(V), false, JSON.stringify(t));
+  }
+  // Pre-review of d62b2083: a code line takes the lines below it while its brackets are open, the line after a tag's `>`.
+  for (const t of [`setPassword(\n  getUser(),\n  "${V}"\n)\n`, `setPassword(\r\n  user,\r\n  '${V}')\r\n`, `setPassword(\n  getUser(),\n\n  "${V}"\n)\n`, `<password\n  id="1">\n  ${V}\n</password>\n`]) assert.equal(redactRequirements(t).text.includes(V), false, JSON.stringify(t));
+  assert.deepEqual(redactRequirements(`setToken(\n  a,\n  b\n)\nx\n- next\nkept\n`), { text: `${M}\n  ${M}\n  ${M}\n${M}\nx\n- next\nkept\n`, lines: [1, 2, 3, 4] });
   // A fence or a code line with no such name, and prose with a keyword but no code mark, keep every byte.
   for (const kept of ["```\nnpm run build\n```\n", "- Call render(view) twice\n- The session token is refreshed on login\n", "- <token>\n- Next item </b>\n".slice(10)]) assert.deepEqual(redactRequirements(kept), { text: kept, lines: [] }, kept);
   assert.deepEqual(redactRequirements("- <token>\n- Next item </b>\n"), { text: `- ${M}\n- Next item </b>\n`, lines: [1] });

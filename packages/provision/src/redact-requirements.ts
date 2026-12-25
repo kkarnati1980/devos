@@ -165,9 +165,18 @@ const WORD = /[\p{L}\p{N}]/u;
 type Seen = "none" | "value" | "opener";
 const FENCE = /^(?:`{3,}|~{3,})/;
 const NO_VALUE = /^(?:[|>][0-9+-]{0,2}|basic|bearer)$/i;
+/**
+ * Pre-review of d62b2083: a comment is not only `#`. `// staging`, `-- prod` (SQL), `; prod` (INI) and `/* prod *\/` after
+ * a keyword that has shown no value yet are comments too, so the line below goes as with `#`. On the keyword's own line
+ * a bare opener counts (a value may itself start with `#`, `-` or `;`), and a word glued to `//` or `/*`; on a line below,
+ * any word that starts with one. Reading too much as a comment only takes one line more.
+ */
+const COMMENT_ALONE = /^(?:#|\/\/|--|;|\/\*)$/;
+const COMMENT_GLUED = /^(?:\/\/|\/\*)/;
+const COMMENT_LEAD = /^(?:#|\/\/|--|;|\/\*)/;
 const see = (t: string, before: Seen, first: boolean): Seen => {
   if (before !== "none") return before;
-  if (FENCE.test(t) || (first ? t === "#" : t.startsWith("#"))) return "opener";
+  if (FENCE.test(t) || (first ? COMMENT_ALONE.test(t) || COMMENT_GLUED.test(t) : COMMENT_LEAD.test(t))) return "opener";
   return WORD.test(t) && !NO_VALUE.test(t) ? "value" : "none";
 };
 /** The analyst's own line in every requirements file (`renderRequirementsMd`): its hash names the spec and is no secret. */
@@ -267,13 +276,24 @@ const CLOSING_LEAD = /^ {0,3}/;
 const FENCE_PREFIX = /^(?:[^\S\n]|[-*+>]|[0-9]{1,9}[.)])*(?:`{3,}|~{3,})/;
 /** What a whole-line mark keeps: the indent and a list marker. */
 const LINE_PREFIX = /^[^\S\n]*(?:(?:[-*+]|[0-9]{1,9}[.)])[^\S\n]+)?/;
+/** How many brackets a line opens (`(`, `[`, `{`, `<`) less those it closes. */
+const bracketBalance = (read: string): number => { let b = 0; for (const c of read) { if (c === "(" || c === "[" || c === "{" || c === "<") b++; else if (c === ")" || c === "]" || c === "}" || c === ">") b--; } return b; };
+/** A line whose last mark is a tag's `>`. */
+const TAG_END = />[^\S\n]*$/;
+/** The most lines a code line takes below it while its brackets stay open. */
+const CONTINUE_MAX = 40;
 /** The 0-based lines that go whole. One pass over the lines; each test is a plain search, so it is linear. */
 function codeLines(text: string): number[] {
   const lines = text.split("\n");
   const reads = lines.map((l) => readToken(l).read);
   const out = new Set<number>();
   let fence: { mark: string; from: number; named: boolean } | null = null;
-  let takeNext = false;
+  // Pre-review of d62b2083: a code line takes the next non-blank line, or, when it leaves brackets open (a call wrapped
+  // over several lines, a tag whose `>` comes later), every line until they close, and the line after a tag's `>`;
+  // at most CONTINUE_MAX lines. A list item or heading still stops it.
+  let depth = 0;
+  let tail = 0;
+  let taken = 0;
   for (let i = 0; i < lines.length; i++) {
     const read = reads[i] as string;
     const trimmed = read.trimStart();
@@ -288,19 +308,32 @@ function codeLines(text: string): number[] {
         fence = null;
       } else fence.named ||= named;
       if (isCode(read)) out.add(i);
-      takeNext = false;
+      depth = 0; tail = 0;
       continue;
     }
-    if (takeNext && trimmed !== "") {
-      takeNext = false;
-      if (!OWN_LINE_START.test(trimmed)) out.add(i);
+    let took = false;
+    if ((depth > 0 || tail > 0) && trimmed !== "") {
+      if (OWN_LINE_START.test(trimmed)) { depth = 0; tail = 0; }
+      else {
+        out.add(i); took = true; taken++;
+        if (depth > 0) {
+          depth = taken >= CONTINUE_MAX ? 0 : Math.max(0, depth + bracketBalance(read));
+          // A tag that closes its `>` here has its value below it (`<password\n  id="1">\n  value`); a call does not.
+          if (depth === 0) tail = TAG_END.test(read) ? 1 : 0;
+        } else tail = 0;
+      }
     }
     if (open !== null) {
       fence = { mark: open[0], from: i + 1, named: false };
       if (named) { out.add(i); fence.named = true; }
+      depth = 0; tail = 0;
       continue;
     }
-    if (isCode(read)) { out.add(i); takeNext = true; }
+    if (isCode(read)) {
+      out.add(i);
+      if (!took) { depth = Math.max(0, bracketBalance(read)); taken = 0; tail = depth > 0 ? 0 : 1; }
+      else if (depth === 0) tail = 1;
+    }
   }
   // An unclosed fence runs to the end of the text, as in CommonMark.
   if (fence !== null && fence.named) for (let j = fence.from - 1; j < lines.length; j++) if (j >= fence.from || !isBareFence(reads[j] as string)) out.add(j);
