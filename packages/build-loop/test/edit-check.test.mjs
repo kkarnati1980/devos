@@ -42,6 +42,18 @@ test("AT19: one call returns the edit and the declared test's result, and only t
   assert.throws(() => createEditAndCheck({ ...options, role: "tester" }), { code: "disabled" });
   assert.throws(() => createEditAndCheck({ ...options, testCommand: [] }), { code: "bad_input" });
   await assert.rejects(setup({ agent: "builder-2" }).tool({ path: "a.txt", oldText: "one", newText: "1" }), { code: "not_writer" });
+  // Codex PR523-r3: a missing agent holds nothing, also on a free checkout, and malformed options turn nothing on.
+  for (const agent of [null, undefined, "", {}]) {
+    await assert.rejects(createEditAndCheck({ ...options, agent })({ path: "a.txt", oldText: "one", newText: "1" }), { code: "not_writer" });
+    await assert.rejects(createEditAndCheck({ ...options, agent, registry: emptyRegistry })({ path: "a.txt", oldText: "one", newText: "1" }), { code: "not_writer" });
+  }
+  assert.throws(() => createEditAndCheck({ ...options, enabledRoles: "builders" }), { code: "bad_input" });
+  assert.throws(() => createEditAndCheck({ ...options, enabledRoles: [undefined], role: undefined }), { code: "disabled" });
+  assert.throws(() => createEditAndCheck({ ...options, testCommand: "npm" }), { code: "bad_input" });
+  for (const bad of [null, undefined, Symbol("h"), new Proxy({}, { getPrototypeOf() { throw new Error("native"); } })]) {
+    assert.throws(() => createEditAndCheck(bad), { code: "bad_input" });
+    await assert.rejects(tool(bad), { code: "bad_input" });
+  }
   assert.equal(runs.length, 2);
 });
 

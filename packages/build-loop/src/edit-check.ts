@@ -2,7 +2,9 @@ import { randomBytes } from "node:crypto";
 import { constants, realpathSync } from "node:fs";
 import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
-import { canWritePath, describe, normalisePath, worktreeFor, worktreeState, type Worktrees } from "./index.js";
+import { types } from "node:util";
+import { plainArray, plainObject } from "./caller-data.js";
+import { canWritePath, describe, isWriter, normalisePath, worktreeFor, type Worktrees } from "./index.js";
 
 // M3.2-c2 (docs/modules/M3.2.md, rules 21–24; ADR-0008 §2 action fusion): one tool call applies one edit to the
 // Builder's checkout and runs the module contract's declared test command. The input is model output and the checkout
@@ -61,7 +63,7 @@ function readRequest(raw: unknown): EditRequest {
   const bad = (): never => {
     throw new EditCheckError("bad_input", "a request is exactly { path, oldText, newText }, all text");
   };
-  if (typeof raw !== "object" || raw === null || Object.getPrototypeOf(raw) !== Object.prototype) return bad();
+  if (typeof raw !== "object" || raw === null || types.isProxy(raw) || Object.getPrototypeOf(raw) !== Object.prototype) return bad();
   const keys = Reflect.ownKeys(raw);
   // Any other key, a command included, is refused: the request cannot say what to run.
   if (keys.length !== REQUEST_KEYS.length || !keys.every((k) => typeof k === "string" && REQUEST_KEYS.includes(k))) return bad();
@@ -164,13 +166,27 @@ function lineKey(root: string, worktree: string): string {
   }
 }
 
+/** Options are caller data too (rule 29c); a malformed one is this tool's own typed error. */
+function readOptions<T>(read: () => T): T {
+  try {
+    return read();
+  } catch {
+    throw new EditCheckError("bad_input", "the tool's options are a plain object with plain lists");
+  }
+}
+
 export function createEditAndCheck(options: EditCheckOptions): (request: EditRequest) => Promise<EditCheckResult> {
-  const { enabledRoles, role, root, registry, moduleId, agent, integrationOwner, runTest, timeoutMs = 600_000 } = options;
-  if (!enabledRoles.includes(role)) throw new EditCheckError("disabled", `edit_and_check is not turned on for role ${describe(role)}`);
-  const command = Object.freeze([...options.testCommand]);
-  if (command.length < 1 || command.length > EDIT_LIMITS.args || !command.every((a) => typeof a === "string" && a.length > 0 && a.length <= EDIT_LIMITS.arg && !a.includes("\0"))) {
+  const { enabledRoles, role, root, registry, moduleId, agent, integrationOwner, testCommand, runTest, timeoutMs = 600_000 } = readOptions(() =>
+    plainObject(options, ["enabledRoles", "role", "root", "registry", "moduleId", "agent", "integrationOwner", "testCommand", "runTest", "timeoutMs"], "bad_input", "options"),
+  ) as unknown as EditCheckOptions;
+  // The flag is a list of role names: a text that merely contains the role, or a missing role, turns nothing on.
+  const roles = readOptions(() => plainArray(enabledRoles, EDIT_LIMITS.args, "bad_input", "enabledRoles"));
+  if (typeof role !== "string" || role === "" || !roles.includes(role)) throw new EditCheckError("disabled", `edit_and_check is not turned on for role ${describe(role)}`);
+  const command = Object.freeze(readOptions(() => plainArray(testCommand, EDIT_LIMITS.args, "bad_input", "testCommand"))) as readonly string[];
+  if (command.length < 1 || !command.every((a) => typeof a === "string" && a.length > 0 && a.length <= EDIT_LIMITS.arg && !a.includes("\0"))) {
     throw new EditCheckError("bad_input", "the declared test command is a list of 1–50 non-empty arguments");
   }
+  if (typeof registry !== "function" || typeof runTest !== "function") throw new EditCheckError("bad_input", "registry and runTest must be functions");
   if (typeof root !== "string" || !isAbsolute(root)) throw new EditCheckError("bad_input", "root must be an absolute path");
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2 ** 31 - 1) throw new EditCheckError("bad_input", "timeoutMs must be a positive integer");
   const worktree = worktreeFor(moduleId);
@@ -178,7 +194,7 @@ export function createEditAndCheck(options: EditCheckOptions): (request: EditReq
 
   const check = async (raw: EditRequest): Promise<EditCheckResult> => {
     const request = readRequest(raw);
-    if (worktreeState(registry(), worktree)?.writer !== agent) throw new EditCheckError("not_writer", "only the worktree's writer can edit it");
+    if (!isWriter(registry(), worktree, agent)) throw new EditCheckError("not_writer", "only the worktree's writer can edit it");
     let path: string;
     try {
       path = normalisePath(request.path);

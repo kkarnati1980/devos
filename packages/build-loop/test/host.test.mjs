@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -161,11 +161,44 @@ test("AT18: a later process takes over only a recorded checkout, and settings an
   const first = await host.open({ moduleId: "m1", agent: "b", base });
   writeFileSync(join(first.path, "w.txt"), "kept\n");
 
+  // Codex PR523-r3: while the first host holds the checkout, no other host object of this process gets it, commits to it
+  // or removes it, also when it names the root through a link.
+  symlinkSync(root, join(dir, "alias"));
   const second = createWorktreeHost({ repoDir, root });
+  for (const other of [second, createWorktreeHost({ repoDir, root: join(dir, "alias") })]) {
+    await assert.rejects(other.open({ moduleId: "m1", agent: "b", base }), { code: "busy" });
+    await assert.rejects(other.open({ moduleId: "m1", agent: "c", base }), { code: "worktree_has_writer" });
+    await assert.rejects(other.commit("m1", { agent: "c", message: "w" }), { code: "not_open" });
+    await assert.rejects(other.release("m1", "c"), { code: "not_holder" });
+    assert.deepEqual(await other.cleanup(), { removed: [], kept: ["worktrees/m1"], keptCopies: [] });
+  }
+  assert.equal(git(repoDir, "rev-parse", "build/m1"), base);
+  // Two hosts that open one free checkout at the same moment: exactly one gets it.
+  const race = await Promise.allSettled([host, second].map((h) => h.open({ moduleId: "race", agent: "b", base })));
+  assert.deepEqual(race.map((r) => r.status).sort(), ["fulfilled", "rejected"]);
+  assert.equal(race.find((r) => r.status === "rejected").reason.code, "busy");
+
+  // Released, it is taken over with its uncommitted work.
+  await host.release("m1", "b");
   const taken = await second.open({ moduleId: "m1", agent: "b", base });
   assert.equal(taken.reused, true);
   assert.equal(readFileSync(join(taken.path, "w.txt"), "utf8"), "kept\n");
   assert.equal((await second.commit("m1", { agent: "b", message: "w" })).changed, true);
+
+  // A process that was killed while it held a checkout leaves no claim behind: the next one takes over its work.
+  const crash = `
+    import { writeFileSync } from "node:fs";
+    const { createWorktreeHost } = await import(process.argv[1]);
+    const [, , repoDir, root, base] = process.argv;
+    const { path } = await createWorktreeHost({ repoDir, root }).open({ moduleId: "crashed", agent: "b", base });
+    writeFileSync(path + "/half.txt", "half\\n");
+    process.kill(process.pid, "SIGKILL");`;
+  const died = spawnSync(process.execPath, ["--input-type=module", "-e", crash, new URL("../dist/host.js", import.meta.url).href, repoDir, root, base]);
+  assert.equal(died.signal, "SIGKILL", String(died.stderr));
+  const resumed = await second.open({ moduleId: "crashed", agent: "b", base });
+  assert.equal(resumed.reused, true);
+  assert.equal(readFileSync(join(resumed.path, "half.txt"), "utf8"), "half\n");
+  assert.equal((await second.commit("crashed", { agent: "b", message: "w" })).changed, true);
 
   mkdirSync(join(root, "worktrees", "m2"));
   await assert.rejects(second.open({ moduleId: "m2", agent: "b", base }), { code: "exists" });
@@ -212,4 +245,54 @@ test("AT24 (Codex PR523-r1): a commit whose signal is aborted, before or while i
   assert.equal(git(one.path, "diff", "--cached", "--name-only"), "");
   await assert.rejects(host.open({ moduleId: "m2", agent: "b", base, signal: stop.signal }), { code: "cancelled" });
   assert.equal(host.registry().entries["worktrees/m2"], undefined);
+});
+
+test("AT15 (Codex PR523-r3): only a named agent that holds the checkout can commit; a missing or malformed one never matches a free checkout", async () => {
+  const { repoDir, host, base } = setup();
+  const one = await host.open({ moduleId: "m1", agent: "b", base });
+  writeFileSync(join(one.path, "b.txt"), "two\n");
+  const nobody = [null, undefined, "", 0, false, {}, ["b"], { toString: () => "b" }];
+  const refusedFor = async (moduleId) => {
+    for (const agent of nobody) await assert.rejects(host.commit(moduleId, { agent, message: "x" }), { code: "not_open" });
+    await assert.rejects(host.commit(moduleId, { message: "x" }), { code: "not_open" });
+  };
+  await refusedFor("m1"); // held
+  await host.release("m1", "b");
+  await refusedFor("m1"); // released: no writer
+  await refusedFor("never"); // not registered
+  for (const agent of nobody) {
+    await assert.rejects(host.open({ moduleId: "m1", agent, base }), { code: "bad_input" });
+    await assert.rejects(host.release("m1", agent), { code: "bad_input" });
+    await assert.rejects(host.addReader("m1", agent), { code: "bad_input" });
+  }
+  assert.equal(git(repoDir, "rev-parse", "build/m1"), base);
+  assert.equal(git(one.path, "diff", "--cached", "--name-only"), "");
+});
+
+test("AT10 (Codex PR523-r3): hostile values at the host's entry points give the typed error and run no caller code", async () => {
+  const { host, base, repoDir, root } = setup();
+  let ran = 0;
+  const boom = { toString() { ran++; throw new Error("native"); }, [Symbol.toPrimitive]() { ran++; throw new Error("native"); } };
+  const trap = new Proxy({}, { get() { ran++; throw new Error("native"); }, getPrototypeOf() { ran++; throw new Error("native"); } });
+  const getter = { get agent() { ran++; throw new Error("native"); } };
+  for (const h of [Symbol("h"), boom, trap, getter, null, undefined, 7]) {
+    assert.throws(() => createWorktreeHost(h), { code: "bad_input" });
+    for (const field of ["repoDir", "root", "git", "timeoutMs", "integrationOwner"]) {
+      if (h !== undefined && !(field === "timeoutMs" && h === 7)) assert.throws(() => createWorktreeHost({ repoDir, root, [field]: h }), { code: "bad_input" }, field);
+    }
+    await assert.rejects(host.open(h), { code: "bad_input" });
+    await assert.rejects(host.open({ moduleId: h, agent: "b", base }), { code: "bad_input" });
+    await assert.rejects(host.open({ moduleId: "m1", agent: "b", base: h }), { code: "bad_input" });
+    if (h !== undefined) await assert.rejects(host.open({ moduleId: "m1", agent: "b", base, signal: h }), { code: "bad_input" });
+    // `boom` is a plain object without an agent, so it is read and then holds nothing.
+    await assert.rejects(host.commit("m1", h), { code: h === boom ? "not_open" : "bad_input" });
+    await assert.rejects(host.commit(h, { agent: "b", message: "x" }), { code: "bad_input" });
+    await assert.rejects(host.release(h, "b"), { code: "bad_input" });
+    await assert.rejects(host.addReader(h, "b"), { code: "bad_input" });
+    await assert.rejects(host.exportCommit(h), { code: "bad_input" });
+  }
+  assert.equal(ran, 0);
+  const absent = createWorktreeHost({ repoDir, root: join(root, "absent") });
+  assert.deepEqual(Object.keys(absent.registry().entries), []);
+  await assert.rejects(absent.open({ moduleId: "m1", agent: "b", base }), { code: "bad_input" });
 });

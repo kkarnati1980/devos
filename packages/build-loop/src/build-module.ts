@@ -1,4 +1,5 @@
 import { describe, makeHandoff, BuildLoopError, type Handoff, type HandoffTest, HANDOFF_LIMITS } from "./index.js";
+import { plainArray, plainObject, plainSignal } from "./caller-data.js";
 import type { OpenedWorktree, WorktreeHost } from "./host.js";
 import type { RunDeclaredTest } from "./edit-check.js";
 
@@ -49,7 +50,7 @@ export interface BuildModuleRequest {
 const ERROR_TYPE_RE = /^[a-z_]{1,64}$/;
 
 export function createModuleBuilder(options: BuildModuleOptions): (request: BuildModuleRequest) => Promise<BuildEnd> {
-  const { host, runBuilder, runTest, timeoutMs = 3_600_000 } = options;
+  const { host, runBuilder, runTest, timeoutMs = 3_600_000 } = plainObject(options, ["host", "runBuilder", "runTest", "timeoutMs"], "bad_input", "options") as unknown as BuildModuleOptions;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2 ** 31 - 1) throw new BuildLoopError("bad_input", "timeoutMs must be a positive integer");
 
   const cancelled: BuildEnd = Object.freeze({ kind: "cancelled" });
@@ -59,9 +60,13 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
     const given: unknown = request.testCommand;
     const bad = () => new BuildLoopError("bad_input", `the declared test command of ${describe(moduleId)} is 1–${HANDOFF_LIMITS.command} characters of non-empty arguments`);
     // Bounded and checked before anything joins it.
-    if (!Array.isArray(given) || given.length === 0 || given.length > HANDOFF_LIMITS.command) throw bad();
-    const command = Object.freeze([...given]) as readonly string[];
-    if (!command.every((a) => typeof a === "string" && a !== "" && a.length <= HANDOFF_LIMITS.command && !a.includes("\0"))) throw bad();
+    let command: readonly string[];
+    try {
+      command = Object.freeze(plainArray(given, HANDOFF_LIMITS.command, "bad_input", "testCommand")) as readonly string[];
+    } catch {
+      throw bad();
+    }
+    if (command.length === 0 || !command.every((a) => typeof a === "string" && a !== "" && a.length <= HANDOFF_LIMITS.command && !a.includes("\0"))) throw bad();
     const shown = command.join(" ");
     if (shown.length > HANDOFF_LIMITS.command) throw bad();
 
@@ -170,7 +175,10 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
     }
   };
 
-  return async (request) => {
+  return async (raw) => {
+    // Read once (rule 29c), so the run and the last look at its signal see the same request.
+    const request = plainObject(raw, ["moduleId", "agent", "base", "testCommand", "signal"], "bad_input", "build request") as unknown as BuildModuleRequest;
+    plainSignal(request.signal, "signal");
     const end = await build(request);
     // The release can wait behind other host work, so a cancel can still arrive after the end was chosen (rule 27).
     return request.signal?.aborted ? cancelled : end;

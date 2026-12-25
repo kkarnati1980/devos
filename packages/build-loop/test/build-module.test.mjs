@@ -158,6 +158,12 @@ test("AT24: a cancel or the time limit ends the run without a handoff, after the
   assert.deepEqual(await createModuleBuilder({ host: slowRelease, runBuilder: writes("r.txt"), runTest: passes })(run(base, { signal: releasing.signal })), { kind: "cancelled" });
   assert.equal((await createModuleBuilder({ host, runBuilder: writes("s.txt"), runTest: passes })(run(base))).kind, "built");
   await assert.rejects(createModuleBuilder({ host, runBuilder: slow, runTest: passes })(run(base, { testCommand: [] })), { code: "bad_input" });
+  // Codex PR523-r3: a malformed request or signal is refused before anything starts.
+  for (const bad of [null, undefined, Symbol("h"), run(base, { signal: { aborted: false } }), run(base, { signal: null }), run(base, { testCommand: "npm" })]) {
+    await assert.rejects(createModuleBuilder({ host, runBuilder: builds, runTest: passes })(bad), { code: "bad_input" });
+  }
+  assert.equal(started, false);
+  assert.throws(() => createModuleBuilder(null), { code: "bad_input" });
 });
 
 test("AT22: a copy the test left read-only is still removed, and only a start-up call removes a copy of another process", async () => {

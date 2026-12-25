@@ -1,4 +1,4 @@
-import { types } from "node:util";
+import { plainArray, plainObject } from "./caller-data.js";
 
 // M3.2-a build-loop core (docs/modules/M3.2.md): module planner, lane scheduler, deadlock handler (a1), worktree
 // rules and handoff format (a2); M3.2-b adds the Architect side (selection, contract tests, Builder context). No I/O in this file (the host side of the worktrees is host.ts, M3.2-c1); every function returns new frozen state (the only shared state is the lifecycle-token counter, rule 5b).
@@ -51,50 +51,6 @@ function mint<T extends object>(kind: WeakSet<object>, value: T): T {
 }
 function isMinted(kind: WeakSet<object>, value: unknown): boolean {
   return value !== null && typeof value === "object" && kind.has(value);
-}
-
-/*
- * Rule 10b (design note, Codex PR436-r2: caller data is read through property descriptors only). A copy of the
- * whole input (structuredClone) did work before any bound was checked and dropped non-enumerable fields. So caller
- * data is never copied or iterated: only the named own fields are read, each from its descriptor (so no caller code
- * runs: an accessor, enumerable or not, is refused), only from a real plain object or array (a Proxy, a class
- * instance or an array subclass is refused), and an array's length is checked against its bound before any element
- * is read. Unknown fields are ignored and never read.
- */
-function plainObject(v: unknown, fields: readonly string[], code: BuildLoopErrorCode, what: string): Record<string, unknown> {
-  if (v === null || typeof v !== "object" || types.isProxy(v) || types.isModuleNamespaceObject(v) || Array.isArray(v)) {
-    throw new BuildLoopError(code, `${what} must be a plain object`);
-  }
-  const proto: unknown = Object.getPrototypeOf(v);
-  if (proto !== Object.prototype && proto !== null) throw new BuildLoopError(code, `${what} must be a plain object`);
-  const out: Record<string, unknown> = Object.create(null);
-  for (const f of fields) {
-    let d: PropertyDescriptor | undefined;
-    try {
-      d = Object.getOwnPropertyDescriptor(v, f);
-    } catch {
-      throw new BuildLoopError(code, `${what}.${f} cannot be read`); // rule 11: never a native error
-    }
-    if (d === undefined) continue;
-    if (!("value" in d)) throw new BuildLoopError(code, `${what}.${f} must be a data field, not an accessor`);
-    out[f] = d.value;
-  }
-  return out;
-}
-
-function plainArray(v: unknown, max: number, code: BuildLoopErrorCode, what: string): unknown[] {
-  if (v === null || typeof v !== "object" || types.isProxy(v) || !Array.isArray(v) || Object.getPrototypeOf(v) !== Array.prototype) {
-    throw new BuildLoopError(code, `${what} must be an array`);
-  }
-  const n = v.length; // a real array's length is an own data field: no caller code, and checked before any element
-  if (n > max) throw new BuildLoopError(code, `${what} holds at most ${max} entries`);
-  const out: unknown[] = [];
-  for (let i = 0; i < n; i++) {
-    const d = Object.getOwnPropertyDescriptor(v, i);
-    if (d === undefined || !("value" in d)) throw new BuildLoopError(code, `${what}[${i}] must be a data entry (no holes or accessors)`);
-    out.push(d.value);
-  }
-  return out;
 }
 
 /**
@@ -655,6 +611,15 @@ export function worktreeState(reg: Worktrees, path: string): WorktreeState | nul
   return reg.entries[k]!;
 }
 
+/**
+ * Rule 29b: the one question "does this agent hold the worktree?". Only an id (rule 4a) can hold one, so a missing or
+ * malformed agent never matches a worktree that has no writer or is not registered.
+ */
+export function isWriter(reg: Worktrees, path: string, agent: unknown): boolean {
+  const state = worktreeState(reg, path);
+  return validId(agent) && state !== null && state.writer === agent;
+}
+
 export function cleanupPlan(reg: Worktrees): { remove: readonly string[]; keep: readonly string[] } {
   ownRegistry(reg);
   const remove: string[] = [];
@@ -690,10 +655,12 @@ export function isIntegrationPath(path: string): boolean {
 /**
  * Rule 28b: the same lockfile and root-manifest test as `isIntegrationPath`, for a path git reported. It never throws and
  * does not apply rule 4b's character set (a Next.js `[id]` route is an ordinary file); names that only look like an
- * integration file (trailing dots or spaces, any case) count as one.
+ * integration file (trailing dots or spaces, any case) count as one. Anything but a string counts as one too (rule 29c:
+ * no caller code runs, and the answer is the safe one).
  */
-export function isIntegrationFile(gitPath: string): boolean {
-  const lower = String(gitPath).toLowerCase();
+export function isIntegrationFile(gitPath: unknown): boolean {
+  if (typeof gitPath !== "string") return true;
+  const lower = gitPath.toLowerCase();
   const trim = (n: string) => n.replace(/[. ]+$/, "");
   const base = trim(lower.slice(lower.lastIndexOf("/") + 1));
   return LOCKFILES_LC.has(base) || (!lower.includes("/") && ROOT_MANIFESTS_LC.has(trim(lower)));

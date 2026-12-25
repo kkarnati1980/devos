@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, open, opendir, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { isAbsolute, join, sep } from "node:path";
 import {
@@ -6,6 +7,7 @@ import {
   assignWriter,
   branchFor,
   isIntegrationFile,
+  isWriter,
   cleanupPlan,
   describe,
   emptyRegistry,
@@ -16,6 +18,7 @@ import {
   worktreeState,
   type Worktrees,
 } from "./index.js";
+import { plainObject, plainSignal } from "./caller-data.js";
 
 // M3.2-c1 (docs/modules/M3.2.md, rules 16–20): the host side of the worktree rules. It is the only file of this
 // package that does I/O. A sandboxed Builder run can write anything inside its checkout, so nothing read from a
@@ -69,12 +72,37 @@ const SHA_RE = /^[0-9a-f]{40}$/;
 const MAX_ENTRIES = 200_000;
 const MAX_OUTPUT = 16 * 1024 * 1024;
 
+// Rule 29a: who holds a checkout is decided in one place for the whole process, keyed by the root's real path. Every host
+// object on that root shares this registry and this line of operations, so none can act on a claim it cannot see.
+interface Site {
+  readonly root: string;
+  registry: Worktrees;
+  tail: Promise<unknown>;
+}
+const sites = new Map<string, Site>();
+
+function siteAt(root: string): Site {
+  let real: string;
+  try {
+    real = realpathSync.native(root);
+  } catch {
+    throw new WorktreeHostError("bad_input", "root is not an existing directory");
+  }
+  let site = sites.get(real);
+  if (site === undefined) sites.set(real, (site = { root: real, registry: emptyRegistry(), tail: Promise.resolve() }));
+  return site;
+}
+
 export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
-  const { repoDir, root, git = "git", timeoutMs = 120_000, integrationOwner = "release" } = options;
+  const given = plainObject(options, ["repoDir", "root", "git", "timeoutMs", "integrationOwner"], "bad_input", "options");
+  const { repoDir, root, git = "git", timeoutMs = 120_000, integrationOwner = "release" } = given as unknown as WorktreeHostOptions;
   if (typeof repoDir !== "string" || !isAbsolute(repoDir) || typeof root !== "string" || !isAbsolute(root)) {
     throw new WorktreeHostError("bad_input", "repoDir and root must be absolute paths");
   }
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw new WorktreeHostError("bad_input", "timeoutMs must be a positive integer");
+  if (typeof git !== "string" || git === "" || typeof integrationOwner !== "string" || integrationOwner === "") {
+    throw new WorktreeHostError("bad_input", "git and integrationOwner must be non-empty text");
+  }
 
   // Rule 18: a fixed environment (nothing inherited but PATH) and fixed settings on every call.
   const env = {
@@ -106,16 +134,18 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       });
     });
 
-  let registry = emptyRegistry();
+  // Found on first use (the root may be made after this object) and then kept: a link that moves later never moves a host.
+  let found: Site | undefined;
+  const site = (): Site => (found ??= siteAt(root));
 
-  // One operation at a time, so the registry is carried forward in one line (rule 5b) and no status is read while
-  // another operation changes a checkout.
-  let tail: Promise<unknown> = Promise.resolve();
+  // One operation at a time on a root, whichever host object it comes from, so the registry is carried forward in one
+  // line (rule 5b) and no status is read while another operation changes a checkout.
   // A job whose signal is already aborted when its turn comes does nothing (rule 27: a cancelled run starts no work).
   const serial = <T>(job: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
     const guarded = () => (signal?.aborted ? Promise.reject(new WorktreeHostError("cancelled", "the run was cancelled")) : job());
-    const next = tail.then(guarded, guarded);
-    tail = next.catch(() => undefined);
+    const at = site();
+    const next = at.tail.then(guarded, guarded);
+    at.tail = next.catch(() => undefined);
     return next;
   };
 
@@ -148,7 +178,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   };
 
   const checkoutPath = async (relative: string): Promise<string> => {
-    const path = join(await realpath(root), relative);
+    const path = join(site().root, relative);
     const common = await commonDir();
     if (path === common || path.startsWith(`${common}${sep}`)) throw new WorktreeHostError("bad_input", "root must be outside the repository's git directory");
     return path;
@@ -237,9 +267,9 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     if (typeof base !== "string" || !SHA_RE.test(base)) throw new WorktreeHostError("bad_input", "base must be a full commit SHA");
     // Rule 28a: a checkout held by this same agent is busy (another agent is refused by `assignWriter`): two runs never share one checkout, and
     // the first release can never clear the second run's claim.
-    if (worktreeState(registry, worktree)?.writer === agent) throw new WorktreeHostError("busy", `${describe(worktree)} already has a writer`);
+    if (isWriter(site().registry, worktree, agent)) throw new WorktreeHostError("busy", `${describe(worktree)} already has a writer`);
     // Claimed first, so a refused writer never touches the disk.
-    const claimed = assignWriter(registry, worktree, agent);
+    const claimed = assignWriter(site().registry, worktree, agent);
     const path = await checkoutPath(worktree);
     let admin = await adminDir(path);
     let reused = true;
@@ -259,14 +289,14 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       throw new WorktreeHostError("exists", `${describe(worktree)} is not on its module branch`);
     }
     const headSha = await headOf(path, admin);
-    registry = claimed;
+    site().registry = claimed;
     return Object.freeze({ path, worktree, branch, headSha, reused });
   };
 
   const commit = async (moduleId: string, request: { agent: string; message: string; signal?: AbortSignal }): Promise<{ headSha: string; changed: boolean }> => {
     const { agent, message, signal } = request;
     const worktree = worktreeFor(moduleId);
-    if (worktreeState(registry, worktree)?.writer !== agent) throw new WorktreeHostError("not_open", `${describe(worktree)} is not open for that writer`);
+    if (!isWriter(site().registry, worktree, agent)) throw new WorktreeHostError("not_open", `${describe(worktree)} is not open for that writer`);
     if (typeof message !== "string" || message.trim() === "" || message.length > 4000 || message.includes("\0")) {
       throw new WorktreeHostError("bad_input", "a commit message is 1–4,000 characters of text");
     }
@@ -310,9 +340,9 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   const cleanup = async (): Promise<{ removed: readonly string[]; kept: readonly string[]; keptCopies: readonly string[] }> => {
     // First a fresh status for every unheld checkout, each tied to the lifecycle it was read in (rule 5b).
     // Every unheld one, also one already reported clean: a removal that failed earlier must not leave an old answer.
-    const { remove: clean, keep: others } = cleanupPlan(registry);
+    const { remove: clean, keep: others } = cleanupPlan(site().registry);
     for (const worktree of [...clean, ...others]) {
-      const state = worktreeState(registry, worktree)!;
+      const state = worktreeState(site().registry, worktree)!;
       if (state.writer !== null || state.readers.length > 0) continue;
       let dirty = true;
       try {
@@ -325,22 +355,22 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       } catch {
         dirty = true; // Unreadable or tampered: kept for recovery.
       }
-      registry = markDirty(registry, worktree, dirty, state.epoch);
+      site().registry = markDirty(site().registry, worktree, dirty, state.epoch);
     }
     const removed: string[] = [];
-    for (const worktree of cleanupPlan(registry).remove) {
-      const { epoch } = worktreeState(registry, worktree)!;
+    for (const worktree of cleanupPlan(site().registry).remove) {
+      const { epoch } = worktreeState(site().registry, worktree)!;
       try {
         // No --force: git itself refuses a checkout with changed or untracked files.
         await run(["worktree", "remove", "--", await checkoutPath(worktree)], repoDir);
       } catch {
         continue;
       }
-      registry = retire(registry, worktree, epoch);
+      site().registry = retire(site().registry, worktree, epoch);
       removed.push(worktree);
     }
     const keptCopies = Object.freeze(await retryStuck());
-    const { remove, keep } = cleanupPlan(registry);
+    const { remove, keep } = cleanupPlan(site().registry);
     return Object.freeze({ removed: Object.freeze(removed), kept: Object.freeze([...remove, ...keep].sort()), keptCopies });
   };
 
@@ -409,20 +439,33 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
 
   return Object.freeze({
     exportCommit,
-    removeLeftoverCopies: () => serial(removeLeftoverCopies),
-    open: (request: { moduleId: string; agent: string; base: string; signal?: AbortSignal }) => serial(() => openWorktree(request), request?.signal),
-    addReader: (moduleId: string, agent: string) =>
+    removeLeftoverCopies: async () => serial(removeLeftoverCopies),
+    // Requests are read once, before they wait, so nothing in them can change between a check and its use (rule 29c).
+    open: async (request: { moduleId: string; agent: string; base: string; signal?: AbortSignal }) => {
+      const read = plainObject(request, ["moduleId", "agent", "base", "signal"], "bad_input", "open request");
+      return serial(() => openWorktree(read as unknown as typeof request), plainSignal(read.signal, "signal"));
+    },
+    addReader: async (moduleId: string, agent: string) =>
       serial(async () => {
         const worktree = worktreeFor(moduleId);
-        if (worktreeState(registry, worktree) === null) throw new WorktreeHostError("not_open", `${describe(worktree)} is not open`);
-        registry = addReader(registry, worktree, agent);
+        if (worktreeState(site().registry, worktree) === null) throw new WorktreeHostError("not_open", `${describe(worktree)} is not open`);
+        site().registry = addReader(site().registry, worktree, agent);
       }),
-    commit: (moduleId: string, request: { agent: string; message: string; signal?: AbortSignal }) => serial(() => commit(moduleId, request), request?.signal),
-    release: (moduleId: string, agent: string) =>
+    commit: async (moduleId: string, request: { agent: string; message: string; signal?: AbortSignal }) => {
+      const read = plainObject(request, ["agent", "message", "signal"], "bad_input", "commit request");
+      return serial(() => commit(moduleId, read as unknown as typeof request), plainSignal(read.signal, "signal"));
+    },
+    release: async (moduleId: string, agent: string) =>
       serial(async () => {
-        registry = release(registry, worktreeFor(moduleId), agent);
+        site().registry = release(site().registry, worktreeFor(moduleId), agent);
       }),
-    cleanup: () => serial(cleanup),
-    registry: () => registry,
+    cleanup: async () => serial(cleanup),
+    registry: () => {
+      try {
+        return site().registry;
+      } catch {
+        return emptyRegistry(); // No root yet, so nothing is held there.
+      }
+    },
   });
 }
