@@ -651,6 +651,9 @@ test("AT-c16 (Codex PR533-r3, design note \"A code line goes whole\"): no mark a
   for (const t of [`Note\r\`\`\`\npassword\n${V}\n\`\`\`\n`, `Note\r\`\`\`\rpassword\r${V}\r\`\`\`\r\nnext\n`, `a\r\n\`\`\`\r\ntoken\r\n${V}\r\n\`\`\`\r\n`]) assert.equal(redactRequirements(t).text.includes(V), false, JSON.stringify(t));
   for (const t of [`\`\`\`${V}\nexport PASSWORD\n\`\`\`\n`, `\`\`\`sh ${V}\nexport PASSWORD\n\`\`\`\n`, `- \`\`\`sh ${V}\n  export PASSWORD\n  \`\`\`\n`, `~~~ ${V}\nset_password()\n~~~\n`, `${"> ".repeat(25)}\`\`\`sh ${V}\n${"> ".repeat(25)}export PASSWORD\n\`\`\`\n`]) assert.equal(redactRequirements(t).text.includes(V), false, t);
   assert.deepEqual(redactRequirements(`\`\`\`sh ${V}\nexport PASSWORD\n\`\`\`\nnext\n`), { text: `\`\`\`${M}\n${M}\n\`\`\`\nnext\n`, lines: [1, 2] });
+  // Codex PR535-r2: a value start that opens a line reads a `#` word there as a comment, so the line below goes too.
+  for (const lead of ["", "  ", "\t"]) assert.deepEqual(redactRequirements(`password:\n${lead}#staging\n${lead}${V}\n`), { text: `password:\n${lead}${M}\n${lead}${M}\n`, lines: [2, 3] }, JSON.stringify(lead));
+  assert.deepEqual(redactRequirements(`Token:\n#prod\n${V}\n- next\n`), { text: `Token:\n${M}\n${M}\n- next\n`, lines: [2, 3] });
   // A fence or a code line with no such name, and prose with a keyword but no code mark, keep every byte.
   for (const kept of ["```\nnpm run build\n```\n", "- Call render(view) twice\n- The session token is refreshed on login\n", "- <token>\n- Next item </b>\n".slice(10)]) assert.deepEqual(redactRequirements(kept), { text: kept, lines: [] }, kept);
   assert.deepEqual(redactRequirements("- <token>\n- Next item </b>\n"), { text: `- ${M}\n- Next item </b>\n`, lines: [1] });

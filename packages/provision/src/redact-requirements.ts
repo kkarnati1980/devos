@@ -378,7 +378,9 @@ export function redactRequirements(text: string): { text: string; lines: number[
     const r = reads[k] as { read: string; at: number[] };
     const from = v - (starts[k] as number);
     cutAt(k, r.at[from] as number);
-    let seen = pass(k, from, "none");
+    // Codex PR535-r2: a value start that opens a line (the separator took the line end, `password:\n  #staging`) is
+    // below its keyword, so a `#` word there is a comment as on any line below one, and the next line goes too.
+    let seen = pass(k, from, "none", !(from === 0 && k > 0 && (parts[k - 1] as string).includes("\n")));
     let opens = false; // token `j` is the first of a line that this value runs over
     let j = k + 1;
     for (; j < pemFrom; j++) {
