@@ -5,7 +5,7 @@
 
 import type { GitHubClient } from "./github.js";
 import { ProviderError, type Transport } from "./http.js";
-import { TEMPLATE_MANIFEST, assertRepoPath, blobSha, type RepoFile } from "./repo-content.js";
+import { PROJECT_FILE, TEMPLATE_MANIFEST, assertRepoPath, blobSha, type RepoFile } from "./repo-content.js";
 import { StepError, type Found, type StepSpec } from "./runner.js";
 
 const NAME_RE = /^[A-Za-z0-9._-]{1,100}$/;
@@ -169,8 +169,9 @@ export async function mainState(repo: CoreRepo, files: RepoFile[]): Promise<Main
     manifestOk = got.sha === manifest.sha || (manifestKey(await repo.blobContent(got.sha)) ?? "x") === manifestKey(manifest.content);
   }
   const rest = files.filter((f) => f !== manifest);
-  // M2.4-c2c2: the generated deploy Compose files sit on top of the core, so a lost journal still sees the core.
-  const size = [...tree.keys()].filter((k) => !DEPLOY_COMPOSE_RE.test(k) || files.some((f) => f.path === k)).length;
+  // M2.4-c2c2: the generated deploy Compose files sit on top of the core, so a lost journal still sees the core. So do the
+  // files DevOS writes for the project (S5-c2-c2-b).
+  const size = [...tree.keys()].filter((k) => !(DEPLOY_COMPOSE_RE.test(k) || PROJECT_FILE.test(k)) || files.some((f) => f.path === k)).length;
   if (manifestOk && size === files.length && rest.every((f) => tree.get(f.path)?.sha === f.sha && tree.get(f.path)?.mode === f.mode)) {
     return { kind: "core", head };
   }

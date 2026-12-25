@@ -61,6 +61,8 @@ export async function stepWiring(db: any, databaseUrl: string, env: NodeJS.Proce
     vault,
     policy: engine as unknown as ProvisionWiring["policy"],
     rows: new PrismaProvisioningRows(db, timeoutMs),
+    // S5 rule 23: the probe's project has no requirements, so there is nothing KK approved to commit.
+    projectFiles: null,
     // The probe's own slug can never take a real project's name (ensureProbeProject refuses `probe-slug-taken`), so a
     // name-conflict card means something is wrong: it fails the run instead of raising a card to KK.
     raiseCard: async () => { throw new Error("probe-name-conflict"); },
