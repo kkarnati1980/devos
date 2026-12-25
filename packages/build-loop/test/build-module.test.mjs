@@ -204,3 +204,27 @@ test("AT22: a copy the test left read-only is still removed, and only a start-up
   assert.deepEqual(await later.removeLeftoverCopies(), { kept: [] });
   assert.equal(existsSync(orphan.path), false, "a later process removes what an earlier one left");
 });
+
+test("AT23: a caller bug is a thrown bad_input, never a failed attempt, and a reused branch with nothing new is no_change", async () => {
+  const { host, base } = setup();
+  const build = createModuleBuilder({ host, runBuilder: writes("new.txt"), runTest: passes });
+  for (const bad of [{ moduleId: "../x" }, { moduleId: 5 }, { agent: "" }, { agent: 7 }, { base: "main" }, { base: base.toUpperCase() }]) {
+    await assert.rejects(build(run(base, bad)), (e) => e.code === "bad_input");
+  }
+  for (const options of [{ host: {}, runBuilder: writes("a"), runTest: passes }, { host, runBuilder: 1, runTest: passes }, { host, runBuilder: writes("a"), runTest: null }]) {
+    assert.throws(() => createModuleBuilder(options), (e) => e.code === "bad_input");
+  }
+  // A forged signal (prototype only) is refused; a real one is accepted.
+  await assert.rejects(build(run(base, { signal: Object.create(AbortSignal.prototype) })), (e) => e.code === "bad_input");
+  await assert.rejects(build(run(base, { signal: { aborted: false, addEventListener() {} } })), (e) => e.code === "bad_input");
+  // A branch cut from an older base stays empty while main moves: a run that writes nothing is no_change, not built.
+  const { repoDir: repo2, host: host2, base: old } = setup();
+  assert.equal((await createModuleBuilder({ host: host2, runBuilder: async () => done, runTest: passes })(run(old))).reason, "no_change");
+  writeFileSync(join(repo2, "b.txt"), "two\n");
+  git(repo2, "add", "-A");
+  git(repo2, "commit", "--quiet", "-m", "main moves");
+  const moved = git(repo2, "rev-parse", "HEAD");
+  const end = await createModuleBuilder({ host: host2, runBuilder: async () => done, runTest: passes })(run(moved));
+  assert.equal(end.kind, "failed");
+  assert.equal(end.reason, "no_change");
+});

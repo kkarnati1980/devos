@@ -53,6 +53,8 @@ export interface OpenedWorktree {
   readonly headSha: string;
   /** True when the checkout or its branch already existed, so `base` was not used. */
   readonly reused: boolean;
+  /** True when the branch tip holds commits that `base` does not (an earlier run's work); false for a fresh or empty branch. */
+  readonly ownWork: boolean;
 }
 
 export interface WorktreeHost {
@@ -155,13 +157,18 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   // Names stay raw bytes: decoded text can name another entry (invalid UTF-8 reads as U+FFFD), a link out of the tree included.
   async function* entries(dir: Buffer, count: { n: number }): AsyncGenerator<{ name: Buffer; path: Buffer; isDirectory: boolean }> {
     // The types know only text encodings; at run time "buffer" gives each name as a Buffer, as in `readdir` (AT17 and AT22 hold this).
-    const handle = await opendir(dir as unknown as string, { encoding: "buffer" as BufferEncoding });
+    const handle = await opendir(dir as unknown as string, { encoding: "buffer" as BufferEncoding }).catch((error: unknown) => {
+      throw new WorktreeHostError("unsupported", `a directory of the checkout cannot be read (${(error as NodeJS.ErrnoException).code ?? "error"})`);
+    });
     try {
       for await (const item of handle) {
         if (++count.n > MAX_ENTRIES) throw new WorktreeHostError("unsupported", "the checkout holds too many files to check");
         const name = item.name as unknown as Buffer;
         yield { name, path: Buffer.concat([dir, Buffer.from(sep), name]), isDirectory: item.isDirectory() };
       }
+    } catch (error) {
+      if (error instanceof WorktreeHostError) throw error;
+      throw new WorktreeHostError("unsupported", `a directory of the checkout cannot be read (${(error as NodeJS.ErrnoException).code ?? "error"})`);
     } finally {
       await handle.close().catch(() => undefined);
     }
@@ -289,8 +296,10 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       throw new WorktreeHostError("exists", `${describe(worktree)} is not on its module branch`);
     }
     const headSha = await headOf(path, admin);
+    // An unknown answer counts as own work: the run then continues from the branch, as it always did.
+    const ownWork = await run(["rev-list", "--count", `${base}..${headSha}`], repoDir).then((n) => n.trim() !== "0", () => true);
     site().registry = claimed;
-    return Object.freeze({ path, worktree, branch, headSha, reused });
+    return Object.freeze({ path, worktree, branch, headSha, reused, ownWork });
   };
 
   const commit = async (moduleId: string, request: { agent: string; message: string; signal?: AbortSignal }): Promise<{ headSha: string; changed: boolean }> => {

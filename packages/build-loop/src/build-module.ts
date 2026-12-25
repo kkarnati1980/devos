@@ -1,4 +1,4 @@
-import { describe, makeHandoff, BuildLoopError, type Handoff, type HandoffTest, HANDOFF_LIMITS } from "./index.js";
+import { describe, makeHandoff, worktreeFor, BuildLoopError, type Handoff, type HandoffTest, HANDOFF_LIMITS } from "./index.js";
 import { plainArray, plainObject, plainSignal } from "./caller-data.js";
 import type { OpenedWorktree, WorktreeHost } from "./host.js";
 import type { RunDeclaredTest } from "./edit-check.js";
@@ -51,12 +51,26 @@ const ERROR_TYPE_RE = /^[a-z_]{1,64}$/;
 
 export function createModuleBuilder(options: BuildModuleOptions): (request: BuildModuleRequest) => Promise<BuildEnd> {
   const { host, runBuilder, runTest, timeoutMs = 3_600_000 } = plainObject(options, ["host", "runBuilder", "runTest", "timeoutMs"], "bad_input", "options") as unknown as BuildModuleOptions;
+  // A caller bug is a thrown bad_input, never a failed attempt the router would count (rule 29c).
+  const fn = (v: unknown): boolean => typeof v === "function";
+  const h = host as unknown as Record<string, unknown>;
+  if (h === null || typeof h !== "object" || !["open", "commit", "release", "exportCommit"].every((m) => fn(h[m])) || !fn(runBuilder) || !fn(runTest)) {
+    throw new BuildLoopError("bad_input", "host, runBuilder and runTest must be the worktree host and two functions");
+  }
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2 ** 31 - 1) throw new BuildLoopError("bad_input", "timeoutMs must be a positive integer");
 
   const cancelled: BuildEnd = Object.freeze({ kind: "cancelled" });
 
   const build = async (request: BuildModuleRequest): Promise<BuildEnd> => {
     const { moduleId, agent, base, signal } = request;
+    try {
+      worktreeFor(moduleId);
+    } catch {
+      throw new BuildLoopError("bad_input", "moduleId is not a module id");
+    }
+    if (typeof agent !== "string" || agent === "" || agent.length > 64 || typeof base !== "string" || !/^[0-9a-f]{40}$/.test(base)) {
+      throw new BuildLoopError("bad_input", "agent is a name of 1–64 characters and base a full commit SHA");
+    }
     const given: unknown = request.testCommand;
     const bad = () => new BuildLoopError("bad_input", `the declared test command of ${describe(moduleId)} is 1–${HANDOFF_LIMITS.command} characters of non-empty arguments`);
     // Bounded and checked before anything joins it.
@@ -129,12 +143,15 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
 
       // Committed before the test, so the test runs on exactly the commit the handoff names.
       let headSha: string;
+      let changed: boolean;
       try {
-        ({ headSha } = await host.commit(moduleId, { agent, message: `build(${moduleId}): Builder run`, signal: stop.signal }));
+        ({ headSha, changed } = await host.commit(moduleId, { agent, message: `build(${moduleId}): Builder run`, signal: stop.signal }));
       } catch {
         return stopped(null) ?? failed("checkout");
       }
-      if (headSha === base) return stopped(null) ?? failed("no_change");
+      // Nothing new: this run wrote nothing and the branch holds no earlier work above this base (main may have moved
+      // since the branch was cut). A branch with earlier work continues from it (AT23).
+      if (headSha === base || (!changed && opened.ownWork === false)) return stopped(null) ?? failed("no_change");
       const beforeTest = stopped(headSha);
       if (beforeTest !== null) return beforeTest;
 

@@ -48,9 +48,18 @@ export function plainArray(v: unknown, max: number, code: BuildLoopErrorCode, wh
   return out;
 }
 
+const ABORTED = Object.getOwnPropertyDescriptor(AbortSignal.prototype, "aborted")!.get as (this: unknown) => boolean;
+
 /** An optional run signal: absent, or a real AbortSignal. */
 export function plainSignal(v: unknown, what: string): AbortSignal | undefined {
   if (v === undefined) return undefined;
-  if (types.isProxy(v) || !(v instanceof AbortSignal)) throw new BuildLoopError("bad_input", `${what} must be an AbortSignal`);
-  return v;
+  // Brand check (Codex-class finding, pre-review PR523-r3): `instanceof` accepts Object.create(AbortSignal.prototype). The
+  // native `aborted` getter throws on anything that is not a real signal, and runs no caller code on a real one.
+  try {
+    if (types.isProxy(v) || typeof v !== "object" || v === null) throw new TypeError("not a signal");
+    ABORTED.call(v);
+  } catch {
+    throw new BuildLoopError("bad_input", `${what} must be an AbortSignal`);
+  }
+  return v as AbortSignal;
 }
