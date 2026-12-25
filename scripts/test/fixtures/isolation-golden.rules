@@ -1,19 +1,19 @@
 *filter
 :DEVOS-ISO-FWD - [0:0]
 :DEVOS-ISO-IN - [0:0]
--A DEVOS-ISO-FWD -s 172.17.0.0/16 -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
--A DEVOS-ISO-FWD -s 172.17.0.0/16 -d 172.17.0.0/16 -j RETURN
--A DEVOS-ISO-FWD -s 172.17.0.0/16 -d 100.64.0.0/10 -j DROP
--A DEVOS-ISO-FWD -s 172.17.0.0/16 -d 169.254.0.0/16 -j DROP
--A DEVOS-ISO-FWD -s 172.17.0.0/16 -d 127.0.0.0/8 -j DROP
--A DEVOS-ISO-FWD -s 172.17.0.0/16 -d 0.0.0.0/8 -j DROP
--A DEVOS-ISO-FWD -s 172.17.0.0/16 -d 224.0.0.0/4 -j DROP
--A DEVOS-ISO-FWD -s 172.17.0.0/16 -d 240.0.0.0/4 -j DROP
--A DEVOS-ISO-FWD -s 172.17.0.0/16 -p udp --dport 53 -j RETURN
--A DEVOS-ISO-FWD -s 172.17.0.0/16 -p tcp --dport 53 -j RETURN
--A DEVOS-ISO-FWD -s 172.17.0.0/16 -d 10.0.0.0/8 -j DROP
--A DEVOS-ISO-FWD -s 172.17.0.0/16 -d 172.16.0.0/12 -j DROP
--A DEVOS-ISO-FWD -s 172.17.0.0/16 -d 192.168.0.0/16 -j DROP
+-A DEVOS-ISO-FWD -i docker0 -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A DEVOS-ISO-FWD -i docker0 -o docker0 -j RETURN
+-A DEVOS-ISO-FWD -i docker0 -d 100.64.0.0/10 -j DROP
+-A DEVOS-ISO-FWD -i docker0 -d 169.254.0.0/16 -j DROP
+-A DEVOS-ISO-FWD -i docker0 -d 127.0.0.0/8 -j DROP
+-A DEVOS-ISO-FWD -i docker0 -d 0.0.0.0/8 -j DROP
+-A DEVOS-ISO-FWD -i docker0 -d 224.0.0.0/4 -j DROP
+-A DEVOS-ISO-FWD -i docker0 -d 240.0.0.0/4 -j DROP
+-A DEVOS-ISO-FWD -i docker0 -p udp --dport 53 -j RETURN
+-A DEVOS-ISO-FWD -i docker0 -p tcp --dport 53 -j RETURN
+-A DEVOS-ISO-FWD -i docker0 -d 10.0.0.0/8 -j DROP
+-A DEVOS-ISO-FWD -i docker0 -d 172.16.0.0/12 -j DROP
+-A DEVOS-ISO-FWD -i docker0 -d 192.168.0.0/16 -j DROP
 -A DEVOS-ISO-FWD ! -s 10.208.0.0/14 -j RETURN
 -A DEVOS-ISO-FWD -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
 -A DEVOS-ISO-FWD -s 10.208.0.0/24 -d 10.208.0.0/24 -m comment --comment "alpha/preview" -j RETURN
@@ -30,10 +30,10 @@
 -A DEVOS-ISO-FWD -d 240.0.0.0/4 -j DROP
 -A DEVOS-ISO-FWD -s 10.209.1.0/24 -m comment --comment "beta/live egress" -j RETURN
 -A DEVOS-ISO-FWD -j DROP
--A DEVOS-ISO-IN -s 172.17.0.0/16 -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
--A DEVOS-ISO-IN -s 172.17.0.0/16 -d 172.17.0.1 -p udp --dport 53 -j ACCEPT
--A DEVOS-ISO-IN -s 172.17.0.0/16 -d 172.17.0.1 -p tcp --dport 53 -j ACCEPT
--A DEVOS-ISO-IN -s 172.17.0.0/16 -j DROP
+-A DEVOS-ISO-IN -i docker0 -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A DEVOS-ISO-IN -i docker0 -p udp -m addrtype --dst-type LOCAL --limit-iface-in -m udp --dport 53 -j ACCEPT
+-A DEVOS-ISO-IN -i docker0 -p tcp -m addrtype --dst-type LOCAL --limit-iface-in -m tcp --dport 53 -j ACCEPT
+-A DEVOS-ISO-IN -i docker0 -j DROP
 -A DEVOS-ISO-IN ! -s 10.208.0.0/14 -j RETURN
 -A DEVOS-ISO-IN -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
 -A DEVOS-ISO-IN -s 10.208.0.0/24 -d 10.208.0.1 -p udp --dport 53 -j ACCEPT
