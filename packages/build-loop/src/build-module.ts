@@ -1,4 +1,4 @@
-import { describe, makeHandoff, worktreeFor, BuildLoopError, type Handoff, type HandoffTest, HANDOFF_LIMITS } from "./index.js";
+import { describe, makeHandoff, worktreeFor, branchFor, BuildLoopError, type Handoff, type HandoffTest, HANDOFF_LIMITS } from "./index.js";
 import { plainArray, plainObject, plainSignal } from "./caller-data.js";
 import type { OpenedWorktree, WorktreeHost } from "./host.js";
 import type { RunDeclaredTest } from "./edit-check.js";
@@ -68,8 +68,13 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
     } catch {
       throw new BuildLoopError("bad_input", "moduleId is not a module id");
     }
-    if (typeof agent !== "string" || agent === "" || agent.length > 64 || typeof base !== "string" || !/^[0-9a-f]{40}$/.test(base)) {
-      throw new BuildLoopError("bad_input", "agent is a name of 1–64 characters and base a full commit SHA");
+    try {
+      branchFor(agent); // the package's own id check (rule 4a): a writer name is an id too
+    } catch {
+      throw new BuildLoopError("bad_input", "agent is not a writer id");
+    }
+    if (typeof base !== "string" || !/^[0-9a-f]{40}$/.test(base)) {
+      throw new BuildLoopError("bad_input", "base must be a full commit SHA");
     }
     const given: unknown = request.testCommand;
     const bad = () => new BuildLoopError("bad_input", `the declared test command of ${describe(moduleId)} is 1–${HANDOFF_LIMITS.command} characters of non-empty arguments`);

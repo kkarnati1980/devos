@@ -208,7 +208,7 @@ test("AT22: a copy the test left read-only is still removed, and only a start-up
 test("AT23: a caller bug is a thrown bad_input, never a failed attempt, and a reused branch with nothing new is no_change", async () => {
   const { host, base } = setup();
   const build = createModuleBuilder({ host, runBuilder: writes("new.txt"), runTest: passes });
-  for (const bad of [{ moduleId: "../x" }, { moduleId: 5 }, { agent: "" }, { agent: 7 }, { base: "main" }, { base: base.toUpperCase() }]) {
+  for (const bad of [{ moduleId: "../x" }, { moduleId: 5 }, { agent: "" }, { agent: 7 }, { agent: "builder one" }, { agent: "a..b" }, { base: "main" }, { base: base.toUpperCase() }]) {
     await assert.rejects(build(run(base, bad)), (e) => e.code === "bad_input");
   }
   for (const options of [{ host: {}, runBuilder: writes("a"), runTest: passes }, { host, runBuilder: 1, runTest: passes }, { host, runBuilder: writes("a"), runTest: null }]) {

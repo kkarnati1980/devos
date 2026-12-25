@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -295,4 +295,28 @@ test("AT10 (Codex PR523-r3): hostile values at the host's entry points give the 
   const absent = createWorktreeHost({ repoDir, root: join(root, "absent") });
   assert.deepEqual(Object.keys(absent.registry().entries), []);
   await assert.rejects(absent.open({ moduleId: "m1", agent: "b", base }), { code: "bad_input" });
+});
+
+test("AT18: a checkout whose creation was cut short is made again, never taken over half-filled", async () => {
+  const { repoDir, host, base, root } = setup();
+  const one = await host.open({ moduleId: "m1", agent: "builder-1", base });
+  await host.release("m1", "builder-1");
+  rmSync(join(one.path, "a.txt")); // what a killed `worktree add` leaves
+  const admin = join(repoDir, ".git", "worktrees", "m1");
+  writeFileSync(join(admin, "locked"), "initializing");
+  const again = await createWorktreeHost({ repoDir, root }).open({ moduleId: "m1", agent: "builder-2", base });
+  assert.equal(readFileSync(join(again.path, "a.txt"), "utf8"), "one\n");
+});
+
+test("AT19: a directory a run left read-only does not lose the checkout's record when cleanup runs", { skip: process.getuid?.() === 0 }, async () => {
+  const { repoDir, host, base } = setup();
+  const one = await host.open({ moduleId: "m1", agent: "builder-1", base });
+  mkdirSync(join(one.path, "work"));
+  writeFileSync(join(one.path, "work", "x"), "x");
+  chmodSync(join(one.path, "work"), 0o000);
+  await host.release("m1", "builder-1");
+  const end = await host.cleanup();
+  assert.deepEqual(end.kept, ["worktrees/m1"], "the work is kept");
+  assert.match(git(repoDir, "worktree", "list"), /m1/, "the record is still there");
+  assert.equal((await host.open({ moduleId: "m1", agent: "builder-2", base })).reused, true);
 });

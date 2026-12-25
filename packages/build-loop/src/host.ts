@@ -280,6 +280,12 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     const path = await checkoutPath(worktree);
     let admin = await adminDir(path);
     let reused = true;
+    // A checkout whose creation was cut short (time limit or a crash) is still marked by git as initializing. It never had a
+    // writer, so it holds no work: it is removed and made again, never taken over half-filled.
+    if (admin !== null && (await readFile(join(admin, "locked"), "utf8").catch(() => "")).startsWith("initializing")) {
+      await run(["worktree", "remove", "--force", "--force", "--", path], repoDir);
+      admin = await adminDir(path);
+    }
     if (await exists(path)) {
       // A checkout left by an earlier process is taken over only when the repository records it at this path.
       if (admin === null) throw new WorktreeHostError("exists", `${describe(worktree)} exists and is not a worktree of this repository`);
@@ -359,6 +365,9 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         const admin = await adminDir(path);
         if (admin !== null) {
           await verify(path, admin);
+          // Git does not track directory modes: a run's read-only or unreadable directory would read as clean, and the removal
+          // would then half-delete the checkout and lose its record. Restored first, so git sees what is really there.
+          await makeWritable(Buffer.from(path));
           dirty = await isDirty(path, admin);
         }
       } catch {
