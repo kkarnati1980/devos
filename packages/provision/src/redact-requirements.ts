@@ -98,18 +98,12 @@ const SEPARATOR = "(?:[:=：→]|->|%3D|%3A|\\|(?:[^\\S\\n]*\\|)*)";
 const BRIDGE = "[^\\n:=：→|]{0,40}?";
 /** Up to 6 closing marks after a word (quotes of any kind, brackets, emphasis, code): no letter, digit, blank, separator or `,.;?!`, which end a phrase. */
 const MARKS = "[^\\p{L}\\p{N}\\s:=：→|,.;?!]{0,6}";
-/** A name in code that holds a keyword or `pass`, up to 40 characters after it. */
-const NAMED = `(?:${KEYWORD}|${SHORT})[^\\s:=：→|<>()"'\`“‘”’,]{0,40}`;
-/** A value in code follows. A placeholder ends its name with a mark (`/reset/<token>/confirm`, `<token>, valid for 1 hour`), so not one of those. */
-const CODE_VALUE = "(?=[^\\s<>,.;:?!/()\"'`\\]}])";
 /**
  * Where a value starts: each match ends right before its first character, and the value runs to the end of its line.
  * Codex PR518-r2: every rule is searched on its own. In one expression a match of one rule used up the text in which
  * another began (`the token via --token V --region=R` matched from the first `token` to `R` and left V), so a rule could
  * hide a value. On its own, the first rule to start on a line wins, whatever the others match.
  */
-/** The index in VALUE_STARTS of the first rule for code (an XML element, a call, a quoted list, any other code). */
-const QUOTE_RULES = 3;
 const VALUE_STARTS: readonly RegExp[] = [
   // A keyword and a separator. `authorization` is a keyword, so a header with any scheme counts. A value of any length and
   // characters counts, and may be on a later line (`API_KEY:`).
@@ -120,97 +114,12 @@ const VALUE_STARTS: readonly RegExp[] = [
   // `secret (access) key` and an `Authorization header`. Everything from the next token on counts, since a filler word can
   // stand before the secret (`The admin password is …`). On the same line only: `Reset password` at a line end takes nothing.
   new RegExp(`(?:basic|bearer|password|passwd|passphrase|secret(?:${JOIN}access)?${JOIN}key|authorization${JOIN}header)${MARKS}(?:[^\\S\\n]|%20)+(?=\\S)`, "giu"),
-  // Design note "An element's text is its value" (Codex PR533-r2: `<clientSecret>!demo42<!-- c --></clientSecret>`): after
-  // a tag's `>`, when a `</` follows on its line, the value starts at the first non-blank character, whatever it is, and
-  // a `<` before the `</` (a comment, an entity, a nested tag) no longer hides it. A CDATA start is left to its own rule. Only the first mark was ever judged.
-  // Code that names a value without a separator: the text of an XML element (`<password>V</password>`, `<token> V </token>`),
-  // the first quoted argument of a call (`setPassword(user, "V")`), and the quoted item after a quoted name
-  // (`"--token","V"`, `set("Authorization", "V")`).
-  new RegExp(`${NAMED}>(?:\\s*<!\\[CDATA\\[|${CODE_VALUE}|[^\\S\\n]{0,200}(?!\\s|</|<!\\[CDATA\\[)(?=[^\\n]{0,200}</))`, "giu"),
-  new RegExp(`${NAMED}\\([^\\n()"'\`“‘]{0,80}["'\`“‘”’]${CODE_VALUE}`, "giu"),
-  new RegExp(`${NAMED}["'\`”’][^\\S\\n]{0,4},[^\\S\\n]{0,4}["'\`“‘”’]${CODE_VALUE}`, "giu"),
-  // Any other code around a name (`<property name="password">V 1</property>`, `setPassword(getUser(), "V 1")`): the first
-  // `>` before a `</`, or opening quote, within 80 characters whose text has a digit in its first 60. A digit, because prose
-  // quotes words too (`the token uses "JWT"`). `<token>V1` needs no `</`. Codex PR527-r3, design note "A quote is judged by
-  // what follows its marks": a value may open with any mark (`"#a1"`, `"! x2"`) and also with up to 6 of `,.;:`
-  // (`".demo42"`); those four close the quote when a blank, another quote or the line end follows them (`"--token","V"`,
-  // `"token", 1`, `"token".`), and `)` and `>` always, since they close code (`"name">V1</x>` is taken by the `>` above).
-  new RegExp(`(?:${KEYWORD}|${PASS})[^\\n]{0,80}?(?:>[^\\S\\n]{0,200}(?!\\s|</|<!\\[CDATA\\[)(?=[^\\n]{0,60}[0-9][^\\n]{0,200}</)|["'\`“‘”’«„](?=[,.;:]{0,6}(?:[0-9]|[^\\s,.;:)>"'\`“‘”’«»„][^\\n"'\`”’»]{0,60}[0-9])))`, "giu"),
-  new RegExp(`(?:${KEYWORD}|${PASS})[^\\n]{0,80}?[>"'\`“‘”’«„][^\\S\\n]{0,4}${CODE_VALUE}(?=[^\\s<>"'\`”’»]{0,60}[0-9])`, "giu"),
-  // Pre-review: an XML value in CDATA (`<password><![CDATA[V1]]></password>`, `<property name="password"><value><![CDATA[V1]]>`)
-  // opens with a `<`, which the rules above take for a tag: it starts after the `<![CDATA[`.
-  new RegExp(`(?:${KEYWORD}|${PASS})[^\\n]{0,80}?>\\s*<!\\[CDATA\\[(?=[^\\n]{0,60}[0-9])`, "giu"),
+  // The code forms (an XML element, a call, a quoted list, CDATA, any other code) are no rule here: design note "A code
+  // line goes whole" (DEADLOCKS after Codex PR533-r3), in `codeLines` below.
   // The other keywords are common words in requirements (`the session token is refreshed`), so in prose they count only
   // where `is`, `was`, `are` or `were` follows and the word after it has a digit (`The API key (prod) is abc123`).
   new RegExp(`(?:${KEYWORD}|${SHORT})${BRIDGE}[^\\S\\n](?:is|was|are|were)[^\\S\\n]+(?=\\S{0,200}[0-9])`, "giu"),
 ];
-/**
- * Design note "Every quote may open a value" (Codex PR527-r1 to r4, all one class): the regex rules judge a quote by the
- * mark after it, and each fix listed one more mark (`.demo42`, then `)demo42`). Pairing a line's quotes from its start
- * fails too: one stray quote earlier on the line (`a 5" screen`, an escaped `\"`) flips every pair after it. So here no
- * quote is taken for a closer: every quote within 80 characters after a keyword or `pass` on its line is tried as an
- * opener, and the text up to the next quote of its kind is a value, from its first character whatever that is, when it
- * holds a digit in its first 60 characters. A quote with no such closer on its line opens nothing. No quote is skipped,
- * also not a `'` right after a letter or digit (Codex PR532-r1: `r')demo42'`, a Python raw string), nor its typed form `’`
- * or `”`, which Word puts after a letter (pre-review: `r’demo42’`), so prose that quotes
- * one word keeps its text (`the token uses "JWT", valid for 15 minutes`), and prose that quotes two phrases, or holds two
- * apostrophes, with a digit between them after a keyword loses that stretch in the repo copy only. The next closer of each
- * kind is remembered, so a line is read once: linear.
- * Design note "From the first quote" (Codex PR532-r2), replaced by "From the name" (DEADLOCKS after Codex PR532-r4:
- * `PASSWORD'example''7'` kept `example'`, because a quote right after the name was never the first): a quote inside a
- * value, escaped or not, must never decide where the value starts, and no rule over quotes can tell one inside a string
- * from one that opens it (`"exa\"7"` reads as `"exa"7"`). So the start is fixed before any quote is judged: right after
- * the name that the line's first quote follows when that quote is within 80 characters of it, else right after that quote.
- * Every later quote of the line is still tried (also past the 80 characters) but only decides whether there is a value.
- * A value runs to the end of its line, so this only over-redacts: a call or quoted list loses the line from the name on,
- * and prose with a keyword, a quoted word and later a quoted digit loses the rest of its line, in the repo copy only.
- */
-const CLOSER: Readonly<Record<string, string>> = { '"': '"', "'": "'", "`": "`", "“": "”", "‘": "’", "”": "”", "’": "’", "«": "»", "„": "“”" };
-const NAME_AT = new RegExp(`${KEYWORD}|${PASS}`, "giu");
-function quotedValueStarts(text: string, anchors?: Map<number, number>): number[] {
-  const out: number[] = [];
-  let lineStart = 0;
-  for (const line of text.split("\n")) {
-    const names: number[] = [];
-    for (const m of line.matchAll(NAME_AT)) names.push(m.index + m[0].length);
-    if (names.length > 0) {
-      let n = 0; // the last name that ends at or before the quote looked at
-      // Design note "From the name" (DEADLOCKS, Codex PR532-r4): where the value starts is set once per line, by the first
-      // quote after a name, before any quote is judged: right after that name when the quote is within 80 characters of it
-      // (also a quote right after the name: `PASSWORD'example''7'`, `"--token","V"`), else right after that quote. No later
-      // quote, and no name inside the value (`"pass\"2"`), can move it.
-      let anchor = -1;
-      const nextClose = new Map<string, number>(); // per kind: the first closer after the last quote of that kind tried (-1: none left)
-      for (let i = 0; i < line.length; i++) {
-        const c = line[i] as string;
-        const close = CLOSER[c];
-        if (close === undefined) continue;
-        while (n + 1 < names.length && (names[n + 1] as number) <= i) n++;
-        const after = names[n] as number;
-        if (after > i) continue;
-        if (anchor === -1) {
-          anchor = i - after < 80 ? after : i + 1;
-          anchors?.set(lineStart, lineStart + anchor);
-        }
-        let j = nextClose.get(c);
-        if (j === -1) continue;
-        if (j === undefined || j <= i) {
-          j = i + 1;
-          while (j < line.length && !close.includes(line[j] as string)) j++;
-          if (j >= line.length) j = -1;
-          nextClose.set(c, j);
-          if (j === -1) continue;
-        }
-        if (/[0-9]/.test(line.slice(i + 1, Math.min(j, i + 61)))) {
-          out.push(lineStart + anchor);
-          break; // the earliest start on a line decides, and this one cannot move
-        }
-      }
-    }
-    lineStart += line.length + 1;
-  }
-  return out;
-}
 /**
  * A flag, decided on its whole token (Codex PR518-r3: a list of the characters a name may hold missed `--api.key`): a `--`
  * anywhere in it, or a dash, as typed or as a word processor writes it, that opens it. Its value is the next token when
@@ -290,6 +199,68 @@ function readToken(stored: string): { read: string; at: number[] } {
 const urlWithUserinfo = (token: string): boolean => { const t = token.replaceAll("\\/", "/"); const i = t.indexOf("://"); return i !== -1 && t.indexOf("@", i + 3) !== -1; };
 
 /**
+ * Design note "A code line goes whole" (DEADLOCKS after Codex PR533-r3, `setToken ("correcthorse")`): eleven of the last
+ * twelve findings were a value in code (a quote, a call, an XML element, CDATA) that a rule judged by the marks around it
+ * and missed. No rule judges them now. A line that holds a code mark (any bracket or quote, as read: `&lt;` is `<`) and a
+ * name with a keyword, `pass`, `key` or `pw` anywhere in it is replaced whole, its indent and list marker kept, whatever
+ * stands before or after the name; so is the next non-blank line (a value continued below a call or tag), unless it opens
+ * a list item, a heading of `##` or deeper or the analyst's `Priority:` line: those are texts of their own. In a fenced code block that holds such a name anywhere,
+ * every line between the fences goes. Cost, accepted: prose with a keyword and a quote or bracket (`The token page shows
+ * “Expired”`, `See (token)`) is lost from the repo copy too; the stored text keeps it, and the commit names the line.
+ */
+const CODE_MARK = /[()<>[\]{}"'`“”‘’«»„‚‹›「」]/u;
+/**
+ * An apostrophe of English prose is no code mark: after a letter, before `s`, `t`, `d`, `m`, `re`, `ve` or `ll` that no
+ * letter or digit follows (`token's`, `isn’t`). Any other `'` or `’` is one (`PASSWORD'example'`, `r'demo42'`, `'s3cret`).
+ */
+const PROSE_APOSTROPHE = /(?<=\p{L})['’](?=(?:s|t|d|m|re|ve|ll)(?![\p{L}\p{N}]))/giu;
+/** The analyst's own `Generated by …` line (`renderRequirementsMd`), whole: its brackets, its code span and "model pass" are its own. */
+const ANALYST_LINE = /^Generated by the DevOS Analyst from spec version [0-9]{1,9} \(SHA-256 `[0-9a-f]{64}`\) on [0-9]{4}-[0-9]{2}-[0-9]{2}\. Spec IDs are kept; IDs marked _assigned_ were added by the Analyst; items marked _proposed_ came from the model pass and cite their spec text\. KK approves this file once\.$/;
+const isCode = (read: string): boolean => !ANALYST_LINE.test(read) && CODE_NAME.test(read) && CODE_MARK.test(read.replace(PROSE_APOSTROPHE, ""));
+const CODE_NAME = new RegExp(`${KEYWORD}|${PASS}|key|pw`, "iu");
+/** A list item, a heading of `##` or deeper, or the analyst's `Priority:` line: never a value continued from the line above. */
+const OWN_LINE_START = /^(?:#{2,6}[^\S\n]|Priority:|(?:[-*+]|[0-9]{1,9}[.)])(?:[^\S\n]|$))/;
+/** What a whole-line mark keeps: the indent and a list marker. */
+const LINE_PREFIX = /^[^\S\n]*(?:(?:[-*+]|[0-9]{1,9}[.)])[^\S\n]+)?/;
+/** The 0-based lines that go whole. One pass over the lines; each test is a plain search, so it is linear. */
+function codeLines(text: string): number[] {
+  const lines = text.split("\n");
+  const reads = lines.map((l) => readToken(l).read);
+  const out = new Set<number>();
+  let fence: { mark: string; from: number; named: boolean } | null = null;
+  let takeNext = false;
+  for (let i = 0; i < lines.length; i++) {
+    const read = reads[i] as string;
+    const trimmed = read.trimStart();
+    const named = CODE_NAME.test(read);
+    const open = FENCE.exec(trimmed);
+    if (fence !== null) {
+      if (open !== null && open[0][0] === fence.mark[0] && open[0].length >= fence.mark.length && trimmed.slice(open[0].length).trim() === "") {
+        if (fence.named) for (let j = fence.from; j < i; j++) out.add(j);
+        fence = null;
+      } else fence.named ||= named;
+      if (isCode(read)) out.add(i);
+      takeNext = false;
+      continue;
+    }
+    if (takeNext && trimmed !== "") {
+      takeNext = false;
+      if (!OWN_LINE_START.test(trimmed)) out.add(i);
+    }
+    if (open !== null) {
+      fence = { mark: open[0], from: i + 1, named: false };
+      if (named) { out.add(i); fence.named = true; }
+      continue;
+    }
+    if (isCode(read)) { out.add(i); takeNext = true; }
+  }
+  // An unclosed fence runs to the end of the text, as in CommonMark.
+  if (fence !== null && fence.named) for (let j = fence.from; j < lines.length; j++) out.add(j);
+  // A blank line holds nothing, so it is never marked (also the empty last line of a text that ends with a line break).
+  return [...out].filter((i) => (reads[i] as string).trim() !== "").sort((x, y) => x - y);
+}
+
+/**
  * The approved text with every secret-like value redacted, and the 1-based lines that changed. A text that has none comes
  * back byte for byte. Deterministic, so a repeated run makes the same blob.
  */
@@ -315,27 +286,7 @@ export function redactRequirements(text: string): { text: string; lines: number[
   // Keyword, header and prose values: from the value's first character to the end of its line. The value starts of all
   // rules are taken in order, so each token is dropped at most once. While a line has shown no value (`Seen`), the line
   // after it goes too.
-  // Pre-review of "From the name": a regex rule that starts a value at a quote or a `>` (the code rules, QUOTE_RULES on) must
-  // not start it later than the line's anchor either, or a quote inside the value with no closer of its kind
-  // (`setPassword(getUser(), "exa\"7`) would decide it again.
-  const anchors = new Map<number, number>();
-  const quoted = quotedValueStarts(readText, anchors);
-  // The line start of a match by binary search over the newlines (pre-review r2: scanning back per match was quadratic).
-  const newlines: number[] = [];
-  for (let i = readText.indexOf("\n"); i !== -1; i = readText.indexOf("\n", i + 1)) newlines.push(i);
-  const toAnchor = (v: number): number => {
-    let lo = 0;
-    let hi = newlines.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if ((newlines[mid] as number) < v) lo = mid + 1;
-      else hi = mid;
-    }
-    const a = anchors.get(lo === 0 ? 0 : (newlines[lo - 1] as number) + 1);
-    return a !== undefined && a < v ? a : v;
-  };
-  const valueStarts = [...VALUE_STARTS.flatMap((re, r) => [...readText.matchAll(re)].map((m) => (r >= QUOTE_RULES && r < QUOTE_RULES + 6 ? toAnchor(m.index + m[0].length) : m.index + m[0].length)))]
-    .concat(quoted)
+  const valueStarts = [...VALUE_STARTS.flatMap((re) => [...readText.matchAll(re)].map((m) => m.index + m[0].length))]
     .concat(reads.flatMap(({ read }, k) => {
       if (k % 2 === 1) return [];
       const v = flagValue(read);
@@ -389,8 +340,22 @@ export function redactRequirements(text: string): { text: string; lines: number[
     const read = (reads[k] as { read: string }).read;
     if (VALUE_SHAPES.some((re) => re.test(stored) || re.test(read)) || urlWithUserinfo(read) || (k !== specHash && looksRandom(read))) cutAt(k, 0);
   }
-  const marked = write(REDACTED_MARK);
-  return marked.text.length > MAX_COPY ? write(SHORT_MARK) : marked;
+  const pemLine = pem === null ? Number.POSITIVE_INFINITY : countNewlines(parts.slice(0, pemFrom).join(""));
+  const whole = codeLines(text).filter((i) => i < pemLine);
+  const marked = wholeLines(write(REDACTED_MARK), REDACTED_MARK);
+  return marked.text.length > MAX_COPY ? wholeLines(write(SHORT_MARK), SHORT_MARK) : marked;
+
+  /** Each line of `whole` replaced by its indent and list marker and one mark; the lines of the copy before the PEM line are those of the text. */
+  function wholeLines(copy: { text: string; lines: number[] }, mark: string): { text: string; lines: number[] } {
+    if (whole.length === 0) return copy;
+    const out = copy.text.split("\n");
+    const stored = text.split("\n");
+    for (const i of whole) {
+      const line = stored[i] as string;
+      out[i] = (LINE_PREFIX.exec(line)?.[0] ?? "") + mark + (line.endsWith("\r") ? "\r" : "");
+    }
+    return { text: out.join("\n"), lines: [...new Set([...copy.lines, ...whole.map((i) => i + 1)])].sort((x, y) => x - y) };
+  }
 
   function write(mark: string): { text: string; lines: number[] } {
     let out = "";
