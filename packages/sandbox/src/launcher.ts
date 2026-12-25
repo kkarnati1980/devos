@@ -94,6 +94,12 @@ export type RunState = (typeof RUN_STATES)[number];
 /** Every reason a run can end for: before its sandbox started (a `start` is then refused with it), and after. */
 export const START_END_REASONS = ["bad_request", "bad_image", "cancel", "internal", "key-failed", "step-failed", "timeout", "wall-clock"] as const;
 export const END_REASONS = [...START_END_REASONS, "exited", "wait-failed"] as const;
+/**
+ * Design note "A reason fixes the states it can have" (Codex PR525-r4): a run refused for one of these ends in preflight,
+ * before any key or Docker object exists, so its cleanup has nothing to wait for or remove and its end is confirmed at
+ * once. A run with one of these reasons is therefore only ever `ended`, never `cleaning` or `cleanup-failed`.
+ */
+export const PREFLIGHT_REASONS = ["bad_request", "bad_image"] as const satisfies readonly (typeof START_END_REASONS)[number][];
 export type EndReason = (typeof END_REASONS)[number];
 interface RefusalShape { readonly must?: readonly string[]; readonly may?: readonly string[]; readonly reasons?: readonly EndReason[] }
 /** Every refusal of each question, with the fields it has besides `ok` and `error`. The client accepts these only. */

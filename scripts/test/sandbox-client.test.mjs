@@ -6,7 +6,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { mkdtempSync, rmSync } from "node:fs";
-import { Launcher, LauncherClient, LauncherError, SandboxError } from "../../packages/sandbox/dist/index.js";
+import { END_REASONS, Launcher, LauncherClient, LauncherError, PREFLIGHT_REASONS, RUN_STATES, LIVE_STATES, SandboxError } from "../../packages/sandbox/dist/index.js";
 
 const D = "a".repeat(64);
 const img = (n) => `ghcr.io/devos/${n}@sha256:${D}`;
@@ -302,6 +302,50 @@ test("AT15b every call is bounded as a whole, and says whether the launcher may 
   await assert.rejects(cut.client.start(req(1)), code("no_answer"));
 });
 
+test("AT15b a deadline is checked, not only timed: a socket event that comes after the limit sends and takes nothing (PR525-r2)", { timeout: 30_000 }, async (t) => {
+  // Node can run a socket callback before an overdue timer. A clock moved past the limit stands in for that: the timer is
+  // still far off, so only the deadline check can stop the request (and, below, the answer).
+  const real = performance.now.bind(performance);
+  let skew = 0;
+  performance.now = () => real() + skew;
+  t.after(() => { performance.now = real; });
+  const f = await fake(t, (r) => line({ ok: true, runId: r.runId }));
+  const p = f.client.start(req(1));
+  skew = 10_000;
+  await assert.rejects(p, (e) => code("unreachable")(e) && e.maybeActed === false);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(f.seen, [], "no request is written after its limit");
+  skew = 0;
+  const slow = await fake(t, (r, c) => { skew = 10_000; c.end(line({ ok: true, runId: r.runId })); });
+  await assert.rejects(slow.client.start(req(2)), (e) => code("no_answer")(e) && e.maybeActed === true);
+  assert.deepEqual(slow.seen, ["start"], "an answer that comes after the limit is not taken");
+  // Codex PR528-r2: bytes outside the protocol that come after the limit are no answer either (not `bad_answer`).
+  for (const late of [(r) => line({ ok: true, runId: r.runId }) + "x", () => "x".repeat(70_000), () => "nope\n"]) {
+    skew = 0;
+    const bad = await fake(t, (r, c) => { skew = 10_000; c.end(late(r)); });
+    await assert.rejects(bad.client.start(req(3)), (e) => code("no_answer")(e) && e.maybeActed === true, String(late({ runId: id(3) })).slice(0, 40));
+  }
+});
+
+test("AT15b a cancel has one deadline: a clock that jumps between its questions never stretches its limit (PR528-r3)", { timeout: 30_000 }, async (t) => {
+  // A frozen clock that moves only where the test moves it. The cancel's limit ends at 3000.3. After `cancel_pending` the
+  // clock jumps to 1001.0, so what is left is 1999.3 ms: a deadline made again from that, rounded up, would end at 3001.0.
+  // The status answer comes at 3000.6, inside that wrong deadline but past the cancel's own: it is no answer, and what the
+  // launcher said before (`cancel_pending`) stands, so the cancel is `not_stopped`, never a run that has ended.
+  const real = performance.now.bind(performance);
+  let now = 1000.3;
+  performance.now = () => now;
+  t.after(() => { performance.now = real; });
+  const f = await fake(t, (r) => {
+    if (r.op === "cancel") { now = 1001.0; return line({ ok: false, error: "cancel_pending", runId: id(1) }); }
+    now = 3000.6;
+    return line({ ok: true, runId: id(1), state: "ended", reason: "cancel" });
+  });
+  const client = new LauncherClient(f.sock, { ...FAST, askMs: 5_000, cancelMs: 2_000 });
+  await assert.rejects(client.cancel(id(1)), (e) => code("not_stopped")(e) && e.maybeActed);
+  assert.deepEqual(f.seen, ["cancel", "status"], "nothing is asked after the limit");
+});
+
 test("AT15b an answer outside the protocol is refused, and no error repeats it", { timeout: 30_000 }, async (t) => {
   const secret = "SECRET-sk-1";
   const status = { ok: true, runId: id(1), state: "running", reason: null };
@@ -322,6 +366,14 @@ test("AT15b an answer outside the protocol is refused, and no error repeats it",
   await assert.rejects((await bent({ ok: true })).list(), code("bad_answer"));
   await assert.rejects((await bent({ ok: true, runs: [{ runId: id(1), state: "x" }] })).list(), code("bad_answer"));
   await assert.rejects((await bent({ ok: true, runs: [{ runId: secret, state: "running" }] })).list(), code("bad_answer"));
+  // Codex PR528-r1: more runs holding a slot than the launcher can ever hold is no launcher's answer; ended runs hold none.
+  const held = RUN_STATES.filter((s) => s !== "ended");
+  for (const s of held) {
+    const runs = [1, 2, 3].map((n, i) => ({ runId: id(n), state: i === 2 ? s : held[i] }));
+    await assert.rejects((await bent({ ok: true, runs })).list(), code("bad_answer"), `three slot-holding runs, the last ${s}`);
+  }
+  const two = [{ runId: id(1), state: "cleanup-failed" }, { runId: id(2), state: "cleaning" }, { runId: id(3), state: "ended" }, { runId: id(4), state: "ended" }];
+  assert.deepEqual(await (await bent({ ok: true, runs: two })).list(), two, "two slot-holding runs and any ended ones are a whole answer");
 });
 
 test("AT15b a start's names are its run's own, and each question has its own refusals (PR521-r2)", { timeout: 30_000 }, async (t) => {
@@ -342,6 +394,20 @@ test("AT15b a start's names are its run's own, and each question has its own ref
   for (const a of [no("start-failed"), ...["Bad Reason", "invented", "exited", "wait-failed", "bad_request", null].map((reason) => no("start-failed", { reason })), no("bad_request", { reason: "timeout" }), no("busy", { reason: "timeout" }), no("cancelled", { runId: id(1) })]) await assert.rejects(calls.start(await bent(a)), code("bad_answer"));
   // A run has a reason from its end on, and none before.
   for (const [state, reason] of [["running", "cancel"], ["ended", null], ["cleaning", null], ["ended", "invented"], ["ended", "start-failed"], ["cleaning", "bad_request"], ["cleanup-failed", "bad_request"]]) await assert.rejects(calls.status(await bent({ ok: true, runId: id(1), state, reason })), code("bad_answer"));
+  // Codex PR525-r4: every reason of a run that ended in preflight (`bad_request`, `bad_image`) with every state but
+  // `ended` is an answer the launcher cannot give, so each pair is refused; the same reasons with `ended` are taken.
+  for (const reason of PREFLIGHT_REASONS) {
+    for (const state of RUN_STATES.filter((s) => s !== "ended" && !LIVE_STATES.includes(s))) await assert.rejects(calls.status(await bent({ ok: true, runId: id(1), state, reason })), code("bad_answer"), `${state} ${reason}`);
+    assert.deepEqual(await calls.status(await bent({ ok: true, runId: id(1), state: "ended", reason })), { state: "ended", reason });
+  }
+  // The whole state x reason product, not a sample (pre-review of v2, low): a reason exactly when the run is not live,
+  // and a preflight reason only with `ended`. Every other pair is refused.
+  for (const state of RUN_STATES) for (const reason of [null, ...END_REASONS]) {
+    const ok = (reason === null) === LIVE_STATES.includes(state) && (!PREFLIGHT_REASONS.includes(reason) || state === "ended");
+    const p = calls.status(await bent({ ok: true, runId: id(1), state, reason }));
+    if (ok) assert.deepEqual(await p, { state, reason }, `${state} ${reason}`);
+    else await assert.rejects(p, code("bad_answer"), `${state} ${reason}`);
+  }
 });
 
 test("AT15b what counts as one answer never depends on how its bytes arrive (PR521-r2)", { timeout: 30_000 }, async (t) => {
