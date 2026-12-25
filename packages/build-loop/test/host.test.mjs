@@ -320,3 +320,13 @@ test("AT16: a directory a run left read-only does not lose the checkout's record
   assert.match(git(repoDir, "worktree", "list"), /m1/, "the record is still there");
   assert.equal((await host.open({ moduleId: "m1", agent: "builder-2", base })).reused, true);
 });
+
+test("AT18 (Codex PR536-r1): only git's own `initializing` lock marks a half-made checkout, so a user's lock and its uncommitted work are kept", async () => {
+  const { repoDir, host, base, root } = setup();
+  const one = await host.open({ moduleId: "m1", agent: "builder-1", base });
+  writeFileSync(join(one.path, "work.txt"), "uncommitted\n");
+  await host.release("m1", "builder-1");
+  writeFileSync(join(repoDir, ".git", "worktrees", "m1", "locked"), "initializing dependencies");
+  const again = await createWorktreeHost({ repoDir, root }).open({ moduleId: "m1", agent: "builder-2", base });
+  assert.equal(readFileSync(join(again.path, "work.txt"), "utf8"), "uncommitted\n");
+});

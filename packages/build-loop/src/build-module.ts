@@ -54,7 +54,16 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
   // A caller bug is a thrown bad_input, never a failed attempt the router would count (rule 29c).
   const fn = (v: unknown): boolean => typeof v === "function";
   const h = host as unknown as Record<string, unknown>;
-  if (h === null || typeof h !== "object" || !["open", "commit", "release", "exportCommit"].every((m) => fn(h[m])) || !fn(runBuilder) || !fn(runTest)) {
+  // Each method is read from its descriptor: a getter would run caller code (rule 10b).
+  const method = (m: string): boolean => {
+    try {
+      const d = Object.getOwnPropertyDescriptor(h, m) ?? Object.getOwnPropertyDescriptor(Object.getPrototypeOf(h) ?? {}, m);
+      return d !== undefined && "value" in d && fn(d.value);
+    } catch {
+      return false;
+    }
+  };
+  if (h === null || typeof h !== "object" || !["open", "commit", "release", "exportCommit"].every(method) || !fn(runBuilder) || !fn(runTest)) {
     throw new BuildLoopError("bad_input", "host, runBuilder and runTest must be the worktree host and two functions");
   }
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2 ** 31 - 1) throw new BuildLoopError("bad_input", "timeoutMs must be a positive integer");

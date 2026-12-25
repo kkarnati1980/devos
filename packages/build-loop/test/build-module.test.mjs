@@ -214,6 +214,11 @@ test("AT23: a caller bug is a thrown bad_input, never a failed attempt, and a re
   for (const options of [{ host: {}, runBuilder: writes("a"), runTest: passes }, { host, runBuilder: 1, runTest: passes }, { host, runBuilder: writes("a"), runTest: null }]) {
     assert.throws(() => createModuleBuilder(options), (e) => e.code === "bad_input");
   }
+  // A host whose method is a getter runs no caller code: it is refused as a typed bad_input.
+  let ran = false;
+  const trap = { open() {}, commit() {}, release() {}, get exportCommit() { ran = true; throw new Error("boom"); } };
+  assert.throws(() => createModuleBuilder({ host: trap, runBuilder: writes("a"), runTest: passes }), (e) => e.code === "bad_input");
+  assert.equal(ran, false);
   // A forged signal (prototype only) is refused; a real one is accepted.
   await assert.rejects(build(run(base, { signal: Object.create(AbortSignal.prototype) })), (e) => e.code === "bad_input");
   await assert.rejects(build(run(base, { signal: { aborted: false, addEventListener() {} } })), (e) => e.code === "bad_input");

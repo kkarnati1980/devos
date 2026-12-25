@@ -282,7 +282,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     let reused = true;
     // A checkout whose creation was cut short (time limit or a crash) is still marked by git as initializing. It never had a
     // writer, so it holds no work: it is removed and made again, never taken over half-filled.
-    if (admin !== null && (await readFile(join(admin, "locked"), "utf8").catch(() => "")).startsWith("initializing")) {
+    if (admin !== null && (await readFile(join(admin, "locked"), "utf8").catch(() => "")).trim() === "initializing") {
       // The directory goes first and git's record only after it: a removal that stops half-way keeps the record, so the
       // module can still be opened again (a git child cut off by the time limit may still be writing: then it is busy).
       if (!(await discard(path))) throw new WorktreeHostError("busy", `${describe(worktree)} is still being made`);
@@ -306,8 +306,16 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       throw new WorktreeHostError("exists", `${describe(worktree)} is not on its module branch`);
     }
     const headSha = await headOf(path, admin);
-    // An unknown answer counts as own work: the run then continues from the branch, as it always did.
-    const ownWork = await run(["rev-list", "--count", `${base}..${headSha}`], repoDir).then((n) => n.trim() !== "0", () => true);
+    // Only a reused branch can hold earlier work. A history question that cannot be answered fails the open: it never
+    // establishes that the branch holds module work (the claim above is not yet in the registry, so nothing is left held).
+    let ownWork = false;
+    if (reused) {
+      try {
+        ownWork = (await run(["rev-list", "--count", `${base}..${headSha}`], repoDir)).trim() !== "0";
+      } catch {
+        throw new WorktreeHostError("git_failed", "the history of the module branch could not be read");
+      }
+    }
     site().registry = claimed;
     return Object.freeze({ path, worktree, branch, headSha, reused, ownWork });
   };
