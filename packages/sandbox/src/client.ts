@@ -3,8 +3,8 @@
 // returned, and no error carries a byte of it.
 import net from "node:net";
 import { runNames } from "./plan.js";
-import { UUID, parseRequest, type StartRequest } from "./schema.js";
-import { END_REASONS, LIVE_STATES, REFUSALS, RUN_STATES, type EndReason, type RefusalShape, type RunState } from "./launcher.js";
+import { CEILING, UUID, parseRequest, type StartRequest } from "./schema.js";
+import { END_REASONS, LIVE_STATES, PREFLIGHT_REASONS, REFUSALS, RUN_STATES, type EndReason, type RefusalShape, type RunState } from "./launcher.js";
 
 /**
  * Why a call has no usable answer. `unreachable`: no connection, so nothing was asked. `no_answer`: connected, then no
@@ -77,7 +77,7 @@ export class LauncherClient {
   async start(req: Omit<StartRequest, "op">): Promise<StartAnswer> {
     const { runId } = req; // read once: the caller may reuse its object while the answer is on its way
     if (this.#cancelling.has(runId)) return { ok: false, error: "cancelled" };
-    const a = await this.#ask({ ...req, runId, op: "start" }, this.#startMs);
+    const a = await this.#ask({ ...req, runId, op: "start" }, performance.now() + this.#startMs);
     if (a.ok === true) {
       if (a.runId !== runId || !hasOnly(a, ["ok", "runId", "names"]) || !isObj(a.names)) throw new LauncherError("bad_answer");
       const names = runNames(runId);
@@ -89,17 +89,20 @@ export class LauncherClient {
 
   /** The run's state, or null when the launcher does not know it (never started, long ended, or the launcher restarted). */
   status(runId: string): Promise<StatusAnswer | null> {
-    return this.#status(runId, this.#askMs);
+    return this.#status(runId, performance.now() + this.#askMs);
   }
 
   async list(): Promise<{ runId: string; state: RunState }[]> {
-    const a = await this.#ask({ op: "list" }, this.#askMs);
+    const a = await this.#ask({ op: "list" }, performance.now() + this.#askMs);
     if (a.ok !== true || !hasOnly(a, ["ok", "runs"]) || !Array.isArray(a.runs)) throw new LauncherError("bad_answer");
     const runs = a.runs.map((r: unknown) => {
       if (!isObj(r) || !hasOnly(r, ["runId", "state"]) || typeof r.runId !== "string" || !UUID.test(r.runId) || !isState(r.state)) throw new LauncherError("bad_answer");
       return { runId: r.runId, state: r.state };
     });
     if (new Set(runs.map((r) => r.runId)).size !== runs.length) throw new LauncherError("bad_answer"); // the launcher names a run once
+    // Codex PR528-r1: every state but `ended` holds one of the launcher's slots (a `cleanup-failed` run holds its slot for
+    // good), and the launcher never holds more than its catalogue's `caps.concurrent`, which is at most `CEILING.concurrent`.
+    if (runs.filter((r) => r.state !== "ended").length > CEILING.concurrent) throw new LauncherError("bad_answer");
     return runs;
   }
 
@@ -122,22 +125,24 @@ export class LauncherClient {
   async #cancel(runId: string): Promise<void> {
     const until = performance.now() + this.#cancelMs;
     let reached = false; // a question of this cancel has got through to the launcher
-    const left = (): number => Math.ceil(until - performance.now());
+    const left = (): number => until - performance.now(); // never rounded: design note "A call has one deadline"
     let pending = false;
     let fails = 0; // in a row
     let known: LauncherError | undefined;
+    let failed: LauncherError | undefined;
     for (;;) {
-      let failed: LauncherError;
+      // Codex PR525-r2: the limit is whole. A sleep that overran it (a late timer) asks nothing more; the last answer stands.
+      if (failed !== undefined && left() <= 0) throw failed;
       try {
         if (pending) {
-          const s = await this.#status(runId, Math.min(this.#askMs, Math.max(1, left())));
+          const s = await this.#status(runId, Math.min(performance.now() + this.#askMs, until));
           if (s === null || s.state === "ended") return;
           if (s.state === "cleanup-failed") throw new LauncherError("not_stopped");
           failed = known = new LauncherError("not_stopped");
           pending = !isOne(LIVE_STATES, s.state); // a run that is live has no cancel under way: ask for one again
           fails = 0;
         } else {
-          const a = await this.#ask({ op: "cancel", runId }, Math.max(1, left()));
+          const a = await this.#ask({ op: "cancel", runId }, until);
           if (a.ok === true) {
             if (a.runId !== runId || !hasOnly(a, ["ok", "runId"])) throw new LauncherError("bad_answer");
             return;
@@ -159,17 +164,18 @@ export class LauncherClient {
       }
       if (left() <= this.#pollMs) throw failed;
       // A longer wait never uses up the limit: one last question is always asked.
-      await sleep(fails === 0 ? this.#pollMs : Math.min(backoff(this.#pollMs, fails), Math.max(1, left() - this.#pollMs)));
+      await sleep(fails === 0 ? this.#pollMs : Math.min(backoff(this.#pollMs, fails), left() - this.#pollMs));
     }
   }
 
-  async #status(runId: string, limitMs: number): Promise<StatusAnswer | null> {
-    const a = await this.#ask({ op: "status", runId }, limitMs);
+  async #status(runId: string, until: number): Promise<StatusAnswer | null> {
+    const a = await this.#ask({ op: "status", runId }, until);
     if (a.ok === false) return null; // `unknown_run`, the one refusal of this question
     if (a.ok !== true || !hasOnly(a, ["ok", "runId", "state", "reason"], ["exitCode"]) || a.runId !== runId || !isState(a.state)) throw new LauncherError("bad_answer");
     const reason = a.reason;
-    // A run has a reason from its end on, not before; one refused as `bad_request` made nothing, so it ends at once.
-    if ((reason === null) !== isOne(LIVE_STATES, a.state) || (reason === "bad_request" && a.state !== "ended")) throw new LauncherError("bad_answer");
+    // A run has a reason from its end on, not before; one that ended in preflight made nothing, so it is only ever
+    // `ended` (design note "A reason fixes the states it can have", Codex PR525-r4).
+    if ((reason === null) !== isOne(LIVE_STATES, a.state) || (isOne(PREFLIGHT_REASONS, reason) && a.state !== "ended")) throw new LauncherError("bad_answer");
     if (reason !== null && !isOne(END_REASONS, reason)) throw new LauncherError("bad_answer");
     if (a.exitCode === undefined) return { state: a.state, reason };
     if (reason !== "exited" || typeof a.exitCode !== "number" || !Number.isInteger(a.exitCode) || a.exitCode < 0 || a.exitCode > 255) throw new LauncherError("bad_answer");
@@ -182,23 +188,32 @@ export class LauncherClient {
    * answer never depends on how its bytes were cut. `ok` is a boolean, and a refusal is one of `REFUSALS` for this question,
    * `internal` excepted: that is no answer to it. The caller checks the fields of a success.
    */
-  async #ask(req: { op: Op; runId?: string }, limitMs: number): Promise<Record<string, unknown>> {
+  async #ask(req: { op: Op; runId?: string }, deadline: number): Promise<Record<string, unknown>> {
     const line = `${JSON.stringify(parseRequest(JSON.parse(JSON.stringify(req)) as unknown))}\n`;
+    // Design note "A deadline is checked, not only timed" (Codex PR525-r2): Node can run a socket callback before an
+    // overdue timer, so the request is written, and the answer taken, only while the monotonic deadline has not passed.
+    // Codex PR528-r3, design note "A call has one deadline": the caller gives the absolute monotonic deadline, so a
+    // cancel's questions share its whole limit, and no duration is turned back into a deadline later (or rounded up).
     const raw = await new Promise<Buffer>((resolve, reject) => {
       const sock = net.connect(this.#path);
       let connected = false;
       const chunks: Buffer[] = [];
       let bytes = 0;
       let over = false; // the answer's newline has arrived
+      const lost = (): void => settle(connected ? "no_answer" : "unreachable");
+      // Codex PR528-r2, design note "Every outcome is judged at one place": the deadline is checked where the request
+      // settles, not in each handler, so no outcome taken after it (an answer, or bytes outside the protocol) can stand:
+      // past the deadline a call has no answer, whatever arrived.
       const settle = (r: Buffer | LauncherErrorCode): void => {
+        if (r !== "unreachable" && r !== "no_answer" && performance.now() >= deadline) r = connected ? "no_answer" : "unreachable";
         clearTimeout(timer);
         sock.destroy();
         if (typeof r === "string") reject(new LauncherError(r));
         else resolve(r);
       };
-      const lost = (): void => settle(connected ? "no_answer" : "unreachable");
-      const timer = setTimeout(lost, limitMs);
-      sock.on("connect", () => { connected = true; sock.write(line); });
+      const timer = setTimeout(lost, Math.max(0, deadline - performance.now()));
+      // Past the deadline nothing is written, so nothing was asked: `unreachable`, as when the connection never came.
+      sock.on("connect", () => { if (performance.now() >= deadline) { lost(); return; } connected = true; sock.write(line); });
       sock.on("data", (d: Buffer) => {
         bytes += d.length;
         if (bytes > MAX_ANSWER) { settle("bad_answer"); return; }
