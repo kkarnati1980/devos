@@ -221,6 +221,8 @@ const isCode = (read: string): boolean => !ANALYST_LINE.test(read) && CODE_NAME.
 const CODE_NAME = new RegExp(`${KEYWORD}|${PASS}|key|pw`, "iu");
 /** A list item, a heading of `##` or deeper, or the analyst's `Priority:` line: never a value continued from the line above. */
 const OWN_LINE_START = /^(?:#{2,6}[^\S\n]|Priority:|(?:[-*+]|[0-9]{1,9}[.)])(?:[^\S\n]|$))/;
+/** What may stand before a fence: blanks, list markers and a block quote's `>`, any number of each. */
+const FENCE_LEAD = /^(?:[^\S\n]|[-*+>]|[0-9]{1,9}[.)])*/;
 /** What a whole-line mark keeps: the indent and a list marker. */
 const LINE_PREFIX = /^[^\S\n]*(?:(?:[-*+]|[0-9]{1,9}[.)])[^\S\n]+)?/;
 /** The 0-based lines that go whole. One pass over the lines; each test is a plain search, so it is linear. */
@@ -234,9 +236,10 @@ function codeLines(text: string): number[] {
     const read = reads[i] as string;
     const trimmed = read.trimStart();
     const named = CODE_NAME.test(read);
-    const open = FENCE.exec(trimmed);
+    // Codex PR535-r1: a fence may stand after list markers or a quote's `>` (`- ```sh`), so those are passed over first.
+    const open = FENCE.exec(read.replace(FENCE_LEAD, ""));
     if (fence !== null) {
-      if (open !== null && open[0][0] === fence.mark[0] && open[0].length >= fence.mark.length && trimmed.slice(open[0].length).trim() === "") {
+      if (open !== null && open[0][0] === fence.mark[0] && open[0].length >= fence.mark.length && read.replace(FENCE_LEAD, "").slice(open[0].length).trim() === "") {
         if (fence.named) for (let j = fence.from; j < i; j++) out.add(j);
         fence = null;
       } else fence.named ||= named;
@@ -356,7 +359,10 @@ export function redactRequirements(text: string): { text: string; lines: number[
     const stored = text.split("\n");
     for (const i of whole) {
       const line = stored[i] as string;
-      out[i] = (LINE_PREFIX.exec(line)?.[0] ?? "") + mark + (line.endsWith("\r") ? "\r" : "");
+      // Codex PR535-r1: with the one-character mark the prefix is kept only where the line is longer than it and the mark,
+      // so a marked line is never longer than it was (a line that is only `- ` becomes the mark alone).
+      const prefix = LINE_PREFIX.exec(line)?.[0] ?? "";
+      out[i] = (mark !== SHORT_MARK || prefix.length + mark.length <= line.replace(/\r$/, "").length ? prefix : "") + mark + (line.endsWith("\r") ? "\r" : "");
     }
     return { text: out.join("\n"), lines: [...new Set([...copy.lines, ...whole.map((i) => i + 1)])].sort((x, y) => x - y) };
   }

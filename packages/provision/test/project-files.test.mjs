@@ -624,6 +624,13 @@ test("AT-c16 (Codex PR533-r3, design note \"A code line goes whole\"): no mark a
   // In a fenced code block that names a keyword anywhere, every line between the fences goes, also when it is never closed.
   assert.deepEqual(redactRequirements(`\`\`\`\nexport SECRET\n${V}\n\`\`\`\nnext\n`), { text: `\`\`\`\n${M}\n${M}\n\`\`\`\nnext\n`, lines: [2, 3] });
   assert.deepEqual(redactRequirements(`~~~~\n${V}\nAPI key above\n~~~\n${V}2\n`), { text: `~~~~\n${M}\n${M}\n${M}\n${M}\n`, lines: [2, 3, 4, 5] });
+  // Codex PR535-r1: a fence after list markers or a quote's `>` is a fence too.
+  for (const lead of ["- ", "  - ", "1. ", "> ", "> - ", "* "]) {
+    const r = redactRequirements(`${lead}\`\`\`sh\n  export TOKEN\n  ${V}\n  \`\`\`\n- next\n`);
+    assert.equal(r.text.includes(V), false, lead);
+    assert.deepEqual(r.lines, [2, 3], lead);
+    assert.ok(r.text.endsWith("- next\n"), lead);
+  }
   // A fence or a code line with no such name, and prose with a keyword but no code mark, keep every byte.
   for (const kept of ["```\nnpm run build\n```\n", "- Call render(view) twice\n- The session token is refreshed on login\n", "- <token>\n- Next item </b>\n".slice(10)]) assert.deepEqual(redactRequirements(kept), { text: kept, lines: [] }, kept);
   assert.deepEqual(redactRequirements("- <token>\n- Next item </b>\n"), { text: `- ${M}\n- Next item </b>\n`, lines: [1] });
@@ -648,6 +655,15 @@ test("AT-c16 (Codex PR518-r2): the repo copy of a text the store accepts is neve
   }
   // Below the limit the mark is the long one, also when the copy grows.
   assert.equal(redactRequirements("Password: x\n").text, `Password: ${REDACTED_MARK}\n`);
+});
+
+test("AT-c16 (Codex PR535-r1): with the one-character mark, no whole-line mark makes the copy longer, also on lines that are only a list marker", () => {
+  const body = "- \n".repeat(60_000);
+  const text = `\`\`\`\nTOKEN\n${body}\`\`\`\n`.padEnd(MAX_COPY, "x");
+  const r = redactRequirements(text);
+  assert.ok(r.text.length <= text.length, `${r.text.length} > ${text.length}`);
+  assert.ok(r.text.length <= MAX_COPY);
+  assert.equal(redactRequirements("```\nTOKEN\n- \n```\n").text, `\`\`\`\n${REDACTED_MARK}\n- ${REDACTED_MARK}\n\`\`\`\n`);
 });
 
 test("F1: the redaction takes bounded time on a long text (Codex PR516-r3)", () => {
