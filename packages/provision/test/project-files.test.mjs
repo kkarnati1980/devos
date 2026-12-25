@@ -448,6 +448,8 @@ test("AT-c16 (F1, design note \"Redact, don't refuse\"): every secret-like value
   const words = "- The session token is refreshed on login\n- Bypass: none\n- Trespass: none, compass: north\n- See docs/2024-product-requirements-overview-v2.md\n- Keep task-list and risk-assessment pages\n- The secret santa page\n- A deployment-configuration-overview page\n- Pass the tests\n- Token\n- well-known and state-of-the-art words - all kept\n";
   assert.deepEqual(redactRequirements(words), { text: words, lines: [] });
   // A private key ends the repo copy, whatever follows; every line from it on is reported.
+  // Pre-review: from the start of the BEGIN line, so a value before it on that line goes too.
+  for (const pre of ['- setPassword("hunter2") then ', '- token("hunter2") ', "- The admin password hunter2 and "]) assert.deepEqual(redactRequirements(`a\n${pre}${PEM}\nx\n`), { text: `a\n${REDACTED_MARK}\n`, lines: [2, 3] }, pre);
   assert.deepEqual(redactRequirements(`a\n${PEM}\nx\n`), { text: `a\n${REDACTED_MARK}\n`, lines: [2, 3] });
   // A text with no secret-like value is committed byte for byte, and the commit says nothing was redacted.
   const plainText = "# Approved\n\n- A risk-assessment-framework page\n- The DSN has the form postgres://host/db\n- xoxo-hugs-and-kisses-card template\n- Rotate keys every 90 days\n";

@@ -283,7 +283,10 @@ export function redactRequirements(text: string): { text: string; lines: number[
   const cutAt = (k: number, storedIndex: number): void => { const c = cut.get(k); if (c === undefined || storedIndex < c) cut.set(k, storedIndex); };
   // A PEM BEGIN line ends the repo copy.
   const pem = PEM_BEGIN.exec(readText);
-  const pemFrom = pem === null ? parts.length : tokenAt(pem.index);
+  // Pre-review of "A code line goes whole": the whole BEGIN line goes, not only from its token, so nothing that stands before
+  // it on that line (a value in code, which the analyst puts on the key's line) is kept.
+  let pemFrom = pem === null ? parts.length : tokenAt(pem.index);
+  while (pem !== null && pemFrom >= 2 && !(parts[pemFrom - 1] as string).includes("\n")) pemFrom -= 2;
   // Keyword, header and prose values: from the value's first character to the end of its line. The value starts of all
   // rules are taken in order, so each token is dropped at most once. While a line has shown no value (`Seen`), the line
   // after it goes too.
