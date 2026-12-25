@@ -584,6 +584,45 @@ verdict_msg() {  # pr sha -> writes <sha>.msg and <sha>.state from the stored ve
   mv "$STATE/$sha.state.tmp" "$STATE/$sha.state" && mv "$STATE/$sha.msg.tmp" "$STATE/$sha.msg" || return 1
 }
 
+# Codex PR530-r3 to r5 (one class: a tool's failure read as a fact about the file). Is <file> a whole verdict? The answer is an
+# exit code of its own, never output and never a common failure code: 0 valid (verdict_msg's own condition), 10 invalid
+# (every byte was read and it is not a verdict). Anything else (cannot read, no python3, killed, traceback) is "unknown".
+# Bad UTF-8 is replaced, as jq does, so nothing verdict_msg could publish is ever called invalid for it.
+VERDICT_STATE_PY='
+import json, sys
+try:
+    with open(sys.argv[1], "rb") as fh: raw = fh.read()
+except OSError:
+    sys.exit(11)
+try: d = json.loads(raw.decode("utf-8", "replace"))
+except ValueError: sys.exit(10)
+sys.exit(0 if isinstance(d, dict) and d.get("verdict") in ("PASS", "CHANGES_REQUESTED") else 10)
+'
+verdict_state() { python3 -I -c "$VERDICT_STATE_PY" "$1" >/dev/null 2>&1; }
+# The only code that moves a stored verdict. It holds the review runner's own lock, so no review (manual or ours) is midway
+# through writing the file. Only state 10 is acted on; a busy lock or any other state leaves the file, and the next tick asks
+# again. The file is renamed to a new name, never deleted or overwritten. With <pr>, the final could-not-run report is written
+# first, so neither a failed rename nor a stopped tick can leave the head pending for ever.
+set_aside_partial() {  # sha [pr] -> 0 when the verdict was confirmed invalid and moved (or, with pr, reported)
+  local sha="$1" pr="${2:-}" f="$VDIR/$1.json" q
+  (
+    flock -n 9 || exit 1
+    rc=0; verdict_state "$f" || rc=$?
+    (( rc == 10 )) || { (( rc == 0 )) || log "${sha:0:7}: cannot tell whether the stored verdict is whole (exit $rc); left in place"; exit 1; }
+    if [[ -n "$pr" ]]; then
+      label="PR$pr-manual"; if [[ -s "$STATE/$sha.label" ]]; then label="$(cat "$STATE/$sha.label")" || exit 1; fi
+      echo "error Codex review could not run ($label)" > "$STATE/$sha.state" || exit 1
+      printf '### Codex review %s — could not run (partial verdict)\n\n- **Commit:** `%s`\n\nThe review stopped while it stored its verdict, so there is no whole verdict. The partial file is kept on the server.\nIt will not be retried again for this commit; push a new commit, or run the installer with RETRY_FAILED=1.\n' "$label" "$sha" > "$STATE/$sha.msg.tmp" \
+        && mv "$STATE/$sha.msg.tmp" "$STATE/$sha.msg" || exit 1
+    fi
+    q="$f.partial.$(date +%s).$$"
+    mv -nT "$f" "$q" 2>/dev/null || true
+    if [[ ! -e "$f" ]]; then log "${sha:0:7}: the stored verdict is partial; moved aside to ${q##*/}"; exit 0; fi
+    log "${sha:0:7}: could not move the partial verdict aside; it is left in place"
+    [[ -n "$pr" ]]
+  ) 9>>"$DIR/review.lock"
+}
+
 # DEVOS-296 (decision 0042): <sha> keeps the PASS of its first parent H1 only when all of these hold: two parents H1 and
 # M; H1 has a PASS this watcher reviewed (not itself carried) and published for this PR; M is in main; merging H1 and M
 # gives exactly <sha>'s tree with no conflict; and <sha> changes no file against main that H1 did not. The PR's base is
@@ -718,6 +757,7 @@ for i in $(seq 0 $((count - 1))); do
     # Recorded before publishing, so the drain can finish it later; a contract recorded with the review is kept.
     known="$contract"; if [[ -s "$STATE/$sha.contract" ]]; then known=""; fi
     record "$pr" "$sha" "" "$known" || { log "PR #$pr ${sha:0:7}: cannot record the PR number; retried next tick"; continue; }
+    set_aside_partial "$sha" "$pr" || true   # a partial verdict an earlier tick could not settle is reported, not left pending
     if publish "$pr" "$sha"; then log "PR #$pr ${sha:0:7}: stored verdict published"; fi
     continue
   fi
@@ -794,22 +834,9 @@ review_one() {  # pr sha contract
     set_status "$sha" pending "Codex review queued (runner busy)" || true
     return 0
   fi
-  # Codex PR530-r3 (medium): a failed runner can leave a partial verdict (its cp stopped midway). The runner lock was ours (the
-  # "another review is running" exit above covers a manual review), so a file that is not a whole verdict is this run's own debris:
-  # it is moved aside (never deleted, so a verdict caught mid-write by a manual review is not lost) and the failure takes the retry / final-report
-  # path below, instead of pinning the SHA as pending for ever.
-  # Codex PR530-r4: only CONFIRMED bad content is moved aside: the file must read back whole (cat) and jq must then reject it on
-  # content. A read or jq failure leaves it where it is (never deleted, never moved on doubt); a quarantine that fails keeps
-  # the original; a retained copy is never overwritten (its name carries the time and the pid).
-  local jv="" jrc=1
-  if (( ! ok )) && [[ -s "$VDIR/$sha.json" ]] && cat "$VDIR/$sha.json" > "$TMP/vcheck.json" 2>/dev/null; then
-    jv="$(jq -Rsr 'try (fromjson | "whole") catch "partial"' "$TMP/vcheck.json" 2>/dev/null)" && jrc=0 || jrc=$?   # Codex PR530-r5: jq must also exit 0
-  fi
-  if (( ! ok )) && (( jrc == 0 )) && [[ "$jv" == partial ]]; then
-    local q="$VDIR/$sha.json.partial.$(date +%s).$$"
-    log "PR #$pr ${sha:0:7}: runner failed (exit $rc) and left a partial verdict; it is moved aside to ${q##*/}"
-    mv -n "$VDIR/$sha.json" "$q" || log "PR #$pr ${sha:0:7}: could not move the partial verdict aside; it is left in place"
-  fi
+  # Codex PR530-r3 to r5: a failed runner can leave a partial verdict (its cp stopped midway). Once confirmed and moved aside, the
+  # failure takes the retry / final-report path below. On any doubt the file stays and a later tick decides (set_aside_partial).
+  if (( ! ok )) && [[ -s "$VDIR/$sha.json" ]]; then set_aside_partial "$sha" || true; fi
   if (( ! ok )) && [[ -s "$VDIR/$sha.json" ]]; then
     # The runner failed, but a verdict is stored: it is published (as manual), not hidden behind a could-not-run report.
     tried[$sha]=1; log "PR #$pr ${sha:0:7}: runner failed (exit $rc), but a verdict is stored; it is published"
@@ -876,6 +903,7 @@ for f in "$STATE"/*.pr; do
   pr="$(cat "$STATE/$sha.pr" 2>/dev/null || true)"
   [[ "$pr" =~ ^[0-9]+$ ]] || { log "${sha:0:7}: pending publication has no PR number; skipped"; continue; }
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication (no longer the PR head)"; continue; fi
+  if [[ ! -s "$STATE/$sha.msg" ]]; then set_aside_partial "$sha" "$pr" || true; fi
   if publish "$pr" "$sha"; then log "PR #$pr ${sha:0:7}: publication completed (no longer the PR head)"; fi
 done
 

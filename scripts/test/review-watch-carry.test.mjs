@@ -3,7 +3,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -541,18 +541,79 @@ test("AT11: a runner that fails and leaves a partial verdict is reported as a fa
   assert.deepEqual(reviewed(), [h1], "not re-reviewed");
 });
 
-// Codex PR530-r4 (medium, jq half): a jq that itself fails (killed, not found) is no proof that the stored verdict is partial.
-test("AT11: a failing jq never moves a whole verdict aside (Codex PR530-r4)", async () => {
-  const h1 = setup();
-  fs.appendFileSync(path.join(dir, "runner.sh"), "exit 1\n");
-  const bin = path.join(dir, "jqbin");
+// Codex PR530-r4 and r5 (medium): only the validator's own "invalid" exit code (10) moves a file. Any other end is no proof.
+const partials = (sha) => fs.readdirSync(path.join(dir, "verdicts")).filter((f) => f.startsWith(`${sha}.json.partial.`));
+const partialRunner = () => fs.writeFileSync(path.join(dir, "runner.sh"), `#!/usr/bin/env bash\necho "$2" >> "${dir}/runner.log"\nprintf '{"sha":"%s","verdict":"PA' "$2" > "${dir}/verdicts/$2.json"\nexit 1\n`, { mode: 0o755 });
+// A PATH where the verdict validator (and no other python3 call) ends with `body`.
+function brokenValidator(body) {
+  const bin = path.join(dir, "pybin");
   fs.mkdirSync(bin, { recursive: true });
-  const real = execFileSync("bash", ["-c", "command -v jq"]).toString().trim();
-  fs.writeFileSync(path.join(bin, "jq"), `#!/usr/bin/env bash\nfor a in "$@"; do [[ "$a" == *vcheck.json ]] && { echo partial; exit 137; }; done\nexec "${real}" "$@"\n`, { mode: 0o755 });
-  const r = await tick(h1, { extra: { REVIEW_RETRY_MAX: "1", PATH: `${bin}:${process.env.PATH}` } });
-  assert.equal(r.code, 0, r.out);
-  assert.ok(!fs.readdirSync(path.join(dir, "verdicts")).some((f) => f.includes(".partial.")), "nothing is moved aside");
-  await publishedOnceAfter(h1, "closes", "PR7-manual");
+  const real = execFileSync("bash", ["-c", "command -v python3"], { encoding: "utf8" }).trim();
+  fs.writeFileSync(path.join(bin, "python3"), `#!/usr/bin/env bash\nif [[ "$*" == *"/verdicts/"* ]]; then : > "${bin}/hit"; ${body}; fi\nexec "${real}" "$@"\n`, { mode: 0o755 });
+  return { hit: path.join(bin, "hit"), extra: { REVIEW_RETRY_MAX: "1", PATH: `${bin}:${process.env.PATH}` } };
+}
+for (const [what, body] of [["is killed after printing", "echo partial; exit 137"], ["is missing", "exit 127"], ["crashes", "exit 1"], ["cannot read the file", "exit 11"]]) {
+  test(`AT11: a validator that ${what} never moves a whole verdict aside (Codex PR530-r4, r5)`, async () => {
+    const h1 = setup();
+    fs.appendFileSync(path.join(dir, "runner.sh"), "exit 1\n");
+    const v = brokenValidator(body);
+    const r = await tick(h1, { extra: v.extra });
+    assert.equal(r.code, 0, r.out);
+    assert.ok(fs.existsSync(v.hit), "the broken validator was used");
+    assert.deepEqual(partials(h1), [], "nothing is moved aside");
+    await publishedOnceAfter(h1, "closes", "PR7-manual");
+  });
+}
+
+for (const how of ["stays the head", "closes"]) {
+  test(`AT21: a partial verdict that could not be judged is settled on the next tick when the PR ${how}, not pending for ever (PR530 class)`, async () => {
+    const h1 = setup();
+    partialRunner();
+    const r = await tick(h1, { extra: brokenValidator("exit 137").extra });
+    assert.equal(r.code, 0, r.out);
+    assert.deepEqual(partials(h1), [], "on doubt the file stays: " + r.out);
+    assert.equal(finals(h1).length, 0);
+    for (let i = 0; i < 2; i++) {
+      const next = how === "closes" ? await closedTick() : await tick(h1);
+      assert.equal(next.code, 0, next.out);
+      assert.deepEqual(finals(h1).map((s) => s.state), ["error"], next.out);
+      assert.equal(about(h1).length, 1, "reported once");
+    }
+    assert.ok(about(h1)[0].startsWith("### Codex review PR7-r1 — could not run"), about(h1)[0]);
+    assert.equal(partials(h1).length, 1, "the partial file is kept");
+    assert.deepEqual(reviewed(), [h1], "not re-reviewed");
+  });
+}
+
+test("AT21: a partial verdict that cannot be renamed is left in place and still reported once (Codex PR530-r4)", async () => {
+  const h1 = setup();
+  partialRunner();
+  const bin = path.join(dir, "mvbin");
+  fs.mkdirSync(bin, { recursive: true });
+  const real = execFileSync("bash", ["-c", "command -v mv"], { encoding: "utf8" }).trim();
+  fs.writeFileSync(path.join(bin, "mv"), `#!/usr/bin/env bash\n[[ "$*" == *.partial.* ]] && exit 1\nexec "${real}" "$@"\n`, { mode: 0o755 });
+  const extra = { REVIEW_RETRY_MAX: "1", PATH: `${bin}:${process.env.PATH}` };
+  for (let i = 0; i < 3; i++) { const r = await tick(h1, { extra }); assert.equal(r.code, 0, r.out); }
+  assert.ok(fs.readFileSync(path.join(dir, "verdicts", `${h1}.json`), "utf8").endsWith('"verdict":"PA'), "the original is untouched");
+  assert.deepEqual(finals(h1).map((s) => s.state), ["error"]);
+  assert.equal(about(h1).length, 1);
+  assert.deepEqual(reviewed(), [h1]);
+});
+
+test("AT11: a half-written verdict is left alone while a review holds the runner lock, then published whole (PR530 class)", async () => {
+  const h1 = setup();
+  const file = path.join(dir, "verdicts", `${h1}.json`);
+  fs.writeFileSync(file, '{"sha":');
+  const holder = spawn("flock", [path.join(dir, "review.lock"), "sh", "-c", "echo held; exec cat"], { stdio: ["pipe", "pipe", "ignore"] });
+  try {
+    await new Promise((r) => holder.stdout.once("data", r));
+    const r = await tick(h1);
+    assert.equal(r.code, 0, r.out);
+    assert.equal(fs.readFileSync(file, "utf8"), '{"sha":', "the file being written is not moved");
+    assert.equal(finals(h1).length + about(h1).length, 0);
+    stored(h1);
+  } finally { const gone = new Promise((r) => holder.once("close", r)); holder.stdin.end(); await gone; }
+  await publishedOnceAfter(h1, "closes", "PR7-manual", "failure");
 });
 
 test("the fetch uses the runner's read-only deploy key", async () => {
