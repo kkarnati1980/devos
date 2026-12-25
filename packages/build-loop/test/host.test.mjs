@@ -308,7 +308,7 @@ test("AT18: a checkout whose creation was cut short is made again, never taken o
   assert.equal(readFileSync(join(again.path, "a.txt"), "utf8"), "one\n");
 });
 
-test("AT19: a directory a run left read-only does not lose the checkout's record when cleanup runs", { skip: process.getuid?.() === 0 }, async () => {
+test("AT16: a directory a run left read-only does not lose the checkout's record when cleanup runs", async () => {
   const { repoDir, host, base } = setup();
   const one = await host.open({ moduleId: "m1", agent: "builder-1", base });
   mkdirSync(join(one.path, "work"));

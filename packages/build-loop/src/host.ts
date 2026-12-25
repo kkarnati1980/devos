@@ -283,7 +283,11 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     // A checkout whose creation was cut short (time limit or a crash) is still marked by git as initializing. It never had a
     // writer, so it holds no work: it is removed and made again, never taken over half-filled.
     if (admin !== null && (await readFile(join(admin, "locked"), "utf8").catch(() => "")).startsWith("initializing")) {
-      await run(["worktree", "remove", "--force", "--force", "--", path], repoDir);
+      // The directory goes first and git's record only after it: a removal that stops half-way keeps the record, so the
+      // module can still be opened again (a git child cut off by the time limit may still be writing: then it is busy).
+      if (!(await discard(path))) throw new WorktreeHostError("busy", `${describe(worktree)} is still being made`);
+      await rm(join(admin, "locked"), { force: true }); // git prunes no locked record
+      await run(["worktree", "prune"], repoDir);
       admin = await adminDir(path);
     }
     if (await exists(path)) {
@@ -399,7 +403,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   // first. (Not by handle: a directory without read permission cannot be opened. The run has stopped, so nothing changes in between.)
   const makeWritable = async (dir: Buffer, count: { n: number } = { n: 0 }): Promise<void> => {
     if (!(await lstat(dir)).isDirectory()) return;
-    await chmod(dir, 0o700);
+    await chmod(dir, ((await lstat(dir)).mode & 0o7777) | 0o700); // only the owner bits that are missing
     for await (const item of entries(dir, count)) {
       if (item.isDirectory) await makeWritable(item.path, count);
     }
