@@ -541,6 +541,34 @@ test("AT11: a runner that fails and leaves a partial verdict is reported as a fa
   assert.deepEqual(reviewed(), [h1], "not re-reviewed");
 });
 
+// Codex PR534-r1 (medium 1): a zero-byte verdict (cp stopped before its first byte) is partial too, not pending for ever.
+test("AT11: a zero-byte stored verdict is reported as a failed run on the next tick, not left pending (Codex PR534-r1)", async () => {
+  const h1 = setup();
+  fs.writeFileSync(path.join(dir, "runner.sh"), `#!/usr/bin/env bash\necho "$2" >> "${dir}/runner.log"\n: > "${dir}/verdicts/$2.json"\nexit 1\n`, { mode: 0o755 });
+  for (let i = 0; i < 3; i++) { const r = await tick(h1, { extra: { REVIEW_RETRY_MAX: "1" } }); assert.equal(r.code, 0, r.out); }
+  assert.ok(!fs.existsSync(path.join(dir, "verdicts", `${h1}.json`)), "the empty verdict is moved aside");
+  assert.equal(fs.readdirSync(path.join(dir, "verdicts")).filter((f) => f.startsWith(`${h1}.json.partial.`)).length, 1);
+  assert.deepEqual(finals(h1).map((x) => x.state), ["error"]);
+  assert.deepEqual(reviewed(), [h1], "not re-reviewed");
+});
+
+// Codex PR534-r1 (medium 2): on the failed-runner path the file is moved last, after the final report is stored.
+test("AT21: a tick stopped right after the partial verdict was moved aside has already stored the final report (Codex PR534-r1)", async () => {
+  const h1 = setup();
+  partialRunner();
+  const bin = path.join(dir, "mvbin2");
+  fs.mkdirSync(bin, { recursive: true });
+  const real = execFileSync("bash", ["-c", "command -v mv"], { encoding: "utf8" }).trim();
+  // the rename succeeds, then the tick is killed
+  fs.writeFileSync(path.join(bin, "mv"), `#!/usr/bin/env bash\n"${real}" "$@"; rc=$?\n[[ "$*" == *.partial.* ]] && kill -9 $PPID\nexit $rc\n`, { mode: 0o755 });
+  await tick(h1, { extra: { REVIEW_RETRY_MAX: "1", PATH: `${bin}:${process.env.PATH}` } }).catch(() => {});
+  const next = await tick(h1, { extra: { REVIEW_RETRY_MAX: "1" } });
+  assert.equal(next.code, 0, next.out);
+  assert.deepEqual(finals(h1).map((x) => x.state), ["error"], next.out);
+  assert.equal(about(h1).length, 1, "reported once");
+  assert.deepEqual(reviewed(), [h1], "not re-reviewed");
+});
+
 // Codex PR530-r4 and r5 (medium): only the validator's own "invalid" exit code (10) moves a file. Any other end is no proof.
 const partials = (sha) => fs.readdirSync(path.join(dir, "verdicts")).filter((f) => f.startsWith(`${sha}.json.partial.`));
 const partialRunner = () => fs.writeFileSync(path.join(dir, "runner.sh"), `#!/usr/bin/env bash\necho "$2" >> "${dir}/runner.log"\nprintf '{"sha":"%s","verdict":"PA' "$2" > "${dir}/verdicts/$2.json"\nexit 1\n`, { mode: 0o755 });

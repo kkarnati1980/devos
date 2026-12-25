@@ -749,8 +749,9 @@ for i in $(seq 0 $((count - 1))); do
     if publish "$pr" "$sha"; then log "PR #$pr ${sha:0:7}: publication completed"; rerun_cigate "$sha"; fi
     continue
   fi
-  # A stored verdict without a message (e.g. from a manual run): build the message and publish it.
-  if [[ -s "$VDIR/$sha.json" ]]; then
+  # A stored verdict without a message (e.g. from a manual run): build the message and publish it. -e, not -s: a zero-byte
+  # file (cp stopped before its first byte) must reach verdict_state too (Codex PR534-r1).
+  if [[ -e "$VDIR/$sha.json" ]]; then
     if owned_elsewhere "$sha" "$pr"; then log "PR #$pr ${sha:0:7}: pending publication belongs to PR #$(cat "$STATE/$sha.pr"); left to the drain"; continue; fi
     tried[$sha]=1
     if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD publish the stored verdict"; continue; fi
@@ -836,8 +837,11 @@ review_one() {  # pr sha contract
   fi
   # Codex PR530-r3 to r5: a failed runner can leave a partial verdict (its cp stopped midway). Once confirmed and moved aside, the
   # failure takes the retry / final-report path below. On any doubt the file stays and a later tick decides (set_aside_partial).
-  if (( ! ok )) && [[ -s "$VDIR/$sha.json" ]]; then set_aside_partial "$sha" || true; fi
-  if (( ! ok )) && [[ -s "$VDIR/$sha.json" ]]; then
+  # Codex PR534-r1: the file is only judged here (read-only). It is moved aside LAST, after the retry state or the final report
+  # is stored, so a tick stopped right after the rename loses nothing. A zero-byte file counts as partial (-e, not -s).
+  partial=0
+  if (( ! ok )) && [[ -e "$VDIR/$sha.json" ]]; then vrc=0; verdict_state "$VDIR/$sha.json" || vrc=$?; (( vrc == 10 )) && partial=1; fi
+  if (( ! ok )) && (( ! partial )) && [[ -s "$VDIR/$sha.json" ]]; then
     # The runner failed, but a verdict is stored: it is published (as manual), not hidden behind a could-not-run report.
     tried[$sha]=1; log "PR #$pr ${sha:0:7}: runner failed (exit $rc), but a verdict is stored; it is published"
     if publish "$pr" "$sha"; then rerun_cigate "$sha"; fi
@@ -856,6 +860,7 @@ review_one() {  # pr sha contract
       rm -f "$STATE/$sha.retry-closed"
       set_status "$sha" pending "Codex review $label could not run (attempt $fails of $REVIEW_RETRY_MAX); retry in $((wait / 60)) min" || true
       log "PR #$pr ${sha:0:7}: runner failed (exit $rc) after ${elapsed}s, attempt $fails of $REVIEW_RETRY_MAX; retry in ${wait}s"
+      if (( partial )); then set_aside_partial "$sha" || true; fi
       return 0
     fi
     (( elapsed < REVIEW_RETRY_FAST )) || log "PR #$pr ${sha:0:7}: runner failed after ${elapsed}s (Codex may have run): final, not retried"
@@ -875,6 +880,7 @@ review_one() {  # pr sha contract
       printf '```\nIt will not be retried again for this commit; push a new commit, or run the installer with RETRY_FAILED=1.\n'
     } > "$STATE/$sha.msg.tmp"
     mv "$STATE/$sha.msg.tmp" "$STATE/$sha.msg"
+    if (( partial )); then set_aside_partial "$sha" || true; fi
     log "PR #$pr ${sha:0:7}: runner failed (exit $rc)"
   fi
   if publish "$pr" "$sha"; then rerun_cigate "$sha"; fi
@@ -899,7 +905,7 @@ for f in "$STATE"/*.pr; do
   sha="${f##*/}"; sha="${sha%.pr}"
   [[ -n "${tried[$sha]:-}" ]] && continue
   published "$sha" && continue
-  [[ -s "$STATE/$sha.msg" || -s "$VDIR/$sha.json" ]] || continue
+  [[ -s "$STATE/$sha.msg" || -e "$VDIR/$sha.json" ]] || continue
   pr="$(cat "$STATE/$sha.pr" 2>/dev/null || true)"
   [[ "$pr" =~ ^[0-9]+$ ]] || { log "${sha:0:7}: pending publication has no PR number; skipped"; continue; }
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication (no longer the PR head)"; continue; fi
