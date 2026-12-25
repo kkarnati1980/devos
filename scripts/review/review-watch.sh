@@ -487,7 +487,7 @@ next_round() {  # pr -> 1 + this PR's heads that have a result; a record left by
   for f in "$STATE"/*.pr; do
     [[ -f "$f" && "$(cat "$f")" == "$1" ]] || continue
     sha="${f##*/}"; sha="${sha%.pr}"
-    if [[ -s "$VDIR/$sha.json" || -s "$STATE/$sha.msg" ]] || published "$sha"; then n=$((n + 1)); fi
+    if [[ -e "$VDIR/$sha.json" || -s "$STATE/$sha.msg" ]] || published "$sha"; then n=$((n + 1)); fi
   done
   echo "$n"
 }
@@ -788,7 +788,7 @@ for i in $(seq 0 $((count - 1))); do
   # Codex PR520-r3 (medium): a verdict that appeared while the carry ran (a manual review won the race) is never reviewed over.
   # It is published by the stored-verdict branch above on the next tick, under its own label.
   # Its PR is recorded now, so the drain publishes it if this head is superseded first (PR529-r3).
-  if [[ $DRY -eq 0 && -s "$VDIR/$sha.json" ]]; then tried[$sha]=1; record "$pr" "$sha" "" "$contract" || true; log "PR #$pr ${sha:0:7}: a verdict was stored while the carry ran; it is published next, no review"; continue; fi
+  if [[ $DRY -eq 0 && -e "$VDIR/$sha.json" ]]; then tried[$sha]=1; record "$pr" "$sha" "" "$contract" || true; log "PR #$pr ${sha:0:7}: a verdict was stored while the carry ran; it is published next, no review"; continue; fi
 
   # DEVOS-172: a head whose review could not run waits for its back-off. A value further ahead than the cap
   # (clock stepped back, or a bad file) never blocks it for longer than the cap.
@@ -815,12 +815,12 @@ review_one() {  # pr sha contract
   # Recorded before the runner can store a verdict, so a tick stopped at any later point leaves one the drain can publish (PR529-r3).
   record "$pr" "$sha" "$label" "$contract" || { log "PR #$pr ${sha:0:7}: cannot record the review; not started, retried next tick"; return 0; }
   # Codex PR520-r3 (the same rule as after the carry): a verdict stored since this head was queued is published, never reviewed over.
-  if [[ -s "$VDIR/$sha.json" ]]; then tried[$sha]=1; log "PR #$pr ${sha:0:7}: a verdict was stored while the head waited; it is published next, no review"; return 0; fi
+  if [[ -e "$VDIR/$sha.json" ]]; then tried[$sha]=1; log "PR #$pr ${sha:0:7}: a verdict was stored while the head waited; it is published next, no review"; return 0; fi
 
   log "PR #$pr ${sha:0:7}: reviewing as $label against $contract"
   set_status "$sha" pending "Codex review $label running" || true
   # Codex PR529-r1-1 (medium): set_status can take up to 30 s, so the stored-verdict check is repeated after it, right before the runner.
-  if [[ -s "$VDIR/$sha.json" ]]; then tried[$sha]=1; log "PR #$pr ${sha:0:7}: a verdict was stored while the status was set; it is published next, no review"; return 0; fi
+  if [[ -e "$VDIR/$sha.json" ]]; then tried[$sha]=1; log "PR #$pr ${sha:0:7}: a verdict was stored while the status was set; it is published next, no review"; return 0; fi
   local started=$SECONDS elapsed
   set +e
   "$RUNNER" main "$sha" "$contract" "$label" > "$TMP/run.log" 2>&1 8>&-; rc=$?
@@ -920,7 +920,7 @@ for f in "$STATE"/*.retry_at; do
   [[ -e "$f" ]] || continue
   sha="$(basename "$f" .retry_at)"
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
-  [[ -n "${heads[$sha]:-}" || -s "$STATE/$sha.msg" || ( -s "$VDIR/$sha.json" && -s "$STATE/$sha.pr" ) || -e "$STATE/$sha.retry-closed" ]] && continue
+  [[ -n "${heads[$sha]:-}" || -s "$STATE/$sha.msg" || ( -e "$VDIR/$sha.json" && -s "$STATE/$sha.pr" ) || -e "$STATE/$sha.retry-closed" ]] && continue
   if [[ $DRY -eq 1 ]]; then log "${sha:0:7}: WOULD close the pending retry (no longer a PR head)"; continue; fi
   if set_status "$sha" error "Codex review could not run; not retried: no longer a PR head"; then
     : > "$STATE/$sha.retry-closed"; log "${sha:0:7}: pending retry closed (no longer a PR head)"

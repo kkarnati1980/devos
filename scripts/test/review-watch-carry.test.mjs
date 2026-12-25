@@ -552,6 +552,18 @@ test("AT11: a zero-byte stored verdict is reported as a failed run on the next t
   assert.deepEqual(reviewed(), [h1], "not re-reviewed");
 });
 
+// Codex PR534-r2 (medium): a zero-byte verdict stored while the pending status is set is preserved and reported, never reviewed over.
+test("AT26: a zero-byte verdict stored while the pending status is set is not reviewed over (Codex PR534-r2)", async () => {
+  const h1 = setup();
+  M.onPending = () => fs.writeFileSync(path.join(dir, "verdicts", `${h1}.json`), "");
+  const r = await tick(h1, { extra: { REVIEW_RETRY_MAX: "1" } });
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(reviewed(), [], "the runner never ran: " + r.out);
+  await tick(h1, { extra: { REVIEW_RETRY_MAX: "1" } });
+  assert.deepEqual(reviewed(), [], "still no review");
+  assert.deepEqual(finals(h1).map((v) => v.state), ["error"], "reported once");
+});
+
 // Codex PR534 pre-review (medium): the owner guards judge a zero-byte verdict by existence too, so it stays with its PR.
 test("AT11: a zero-byte pending verdict stays with its recorded PR when another PR lists the same head (PR534 pre-review)", async () => {
   const h1 = setup();
