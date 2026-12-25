@@ -230,23 +230,41 @@ const FENCE_LEAD = /^(?:[^\S\n]|[-*+>]|[0-9]{1,9}[.)])*/;
  * content line `- \`\`\`` or `> \`\`\`` that closed the fence early). Each finding was a fence pairing our own rule
  * judged differently from a CommonMark renderer, so the renderer's own pairing now decides: markdown-it (MIT, CommonMark
  * preset, block rules only) gives the line range of every fenced block, indented code block and HTML block, in lists and
- * block quotes too. A range with a name anywhere goes whole but for its fence lines, which hold no value unless they name one. The rule below is kept beside it and
+ * block quotes too. A range with a name anywhere goes whole but for its bare fence lines (nothing after the fence run); an info string goes with it. The rule below is kept beside it and
  * only made stricter (a closing fence has nothing but up to 3 blanks before it), and the two are joined: a line either
- * of them calls code goes. Where they disagree, the copy loses more, never less. A lone `\r` is read as a blank, so the
- * parser's lines are the lines split here.
+ * of them calls code goes. Where they disagree, the copy loses more, never less. The parser's lines (a lone `\r` ends one too) are
+ * mapped back to the lines split here.
  */
 const BLOCKS = new MarkdownIt("commonmark");
 BLOCKS.core.ruler.disable(["inline", "text_join"]);
 const CODE_BLOCKS = new Set(["fence", "code_block", "html_block"]);
+/**
+ * The code blocks as the parser sees them, each as the first and last line of `text.split("\n")` it touches. The parser
+ * ends a line at `\r\n`, `\r` and `\n` alike (pre-review of ed9adee2: `Note\r` then a fence), so its lines are mapped
+ * back to the `\n`-lines that hold them; a `\n`-line that holds any part of a block is judged with it, never less.
+ */
 function parserCodeRanges(text: string): Array<readonly [number, number]> {
+  const lineOf: number[] = [0];
+  let nl = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 13) { if (text.charCodeAt(i + 1) === 10) { i++; nl++; } lineOf.push(nl); }
+    else if (c === 10) { nl++; lineOf.push(nl); }
+  }
   const out: Array<readonly [number, number]> = [];
-  for (const t of BLOCKS.parse(text.replace(/\r(?!\n)/g, " "), {})) {
-    if (CODE_BLOCKS.has(t.type) && t.map !== null) out.push([t.map[0], t.map[1]]);
+  for (const t of BLOCKS.parse(text, {})) {
+    if (!CODE_BLOCKS.has(t.type) || t.map === null) continue;
+    const last = Math.max(t.map[0], t.map[1] - 1);
+    out.push([lineOf[Math.min(t.map[0], lineOf.length - 1)] as number, lineOf[Math.min(last, lineOf.length - 1)] as number]);
   }
   return out;
 }
+/** A bare fence line: blanks, list markers or `>`, the fence run, then blanks only. Anything else on it (an info string) can hold a value. */
+const isBareFence = (read: string): boolean => { const t = read.replace(FENCE_LEAD, ""); const f = FENCE.exec(t); return f !== null && t.slice(f[0].length).trim() === ""; };
 /** A closing fence of the rule below: up to 3 blanks, the fence run, then blanks only. */
 const CLOSING_LEAD = /^ {0,3}/;
+/** What a whole-line mark keeps of a fence line: what stands before the fence run, and the run. */
+const FENCE_PREFIX = /^(?:[^\S\n]|[-*+>]|[0-9]{1,9}[.)])*(?:`{3,}|~{3,})/;
 /** What a whole-line mark keeps: the indent and a list marker. */
 const LINE_PREFIX = /^[^\S\n]*(?:(?:[-*+]|[0-9]{1,9}[.)])[^\S\n]+)?/;
 /** The 0-based lines that go whole. One pass over the lines; each test is a plain search, so it is linear. */
@@ -266,7 +284,7 @@ function codeLines(text: string): number[] {
     if (fence !== null) {
       const close = FENCE.exec(read.replace(CLOSING_LEAD, ""));
       if (close !== null && close[0][0] === fence.mark[0] && close[0].length >= fence.mark.length && read.replace(CLOSING_LEAD, "").slice(close[0].length).trim() === "") {
-        if (fence.named) for (let j = fence.from; j < i; j++) out.add(j);
+        if (fence.named) for (let j = fence.from - 1; j < i; j++) if (j >= fence.from || !isBareFence(reads[j] as string)) out.add(j);
         fence = null;
       } else fence.named ||= named;
       if (isCode(read)) out.add(i);
@@ -285,12 +303,16 @@ function codeLines(text: string): number[] {
     if (isCode(read)) { out.add(i); takeNext = true; }
   }
   // An unclosed fence runs to the end of the text, as in CommonMark.
-  if (fence !== null && fence.named) for (let j = fence.from; j < lines.length; j++) out.add(j);
+  if (fence !== null && fence.named) for (let j = fence.from - 1; j < lines.length; j++) if (j >= fence.from || !isBareFence(reads[j] as string)) out.add(j);
+  // Each line is tested once: many parser blocks can share one line (`\r` endings), and the blocks, mapped to lines,
+  // overlap only at their ends, so this stays linear.
+  const namedLine = reads.map((r) => CODE_NAME.test(r));
+  const bareLine = reads.map((r) => isBareFence(r));
   for (const [from, to] of parserCodeRanges(text)) {
     let named = false;
-    for (let j = from; j < to && j < lines.length && !named; j++) named = CODE_NAME.test(reads[j] as string);
-    // The fence lines themselves stay, unless one holds a name: they show where the block was.
-    if (named) for (let j = from; j < to && j < lines.length; j++) if (CODE_NAME.test(reads[j] as string) || !FENCE.test((reads[j] as string).replace(FENCE_LEAD, ""))) out.add(j);
+    for (let j = from; j <= to && j < lines.length && !named; j++) named = namedLine[j] as boolean;
+    // Bare fence lines stay: they show where the block was and hold nothing. A fence line with an info string goes.
+    if (named) for (let j = from; j <= to && j < lines.length; j++) if (!(bareLine[j] as boolean)) out.add(j);
   }
   // A blank line holds nothing, so it is never marked (also the empty last line of a text that ends with a line break).
   return [...out].filter((i) => (reads[i] as string).trim() !== "").sort((x, y) => x - y);
@@ -393,7 +415,8 @@ export function redactRequirements(text: string): { text: string; lines: number[
       const line = stored[i] as string;
       // Codex PR535-r1: with the one-character mark the prefix is kept only where the line is longer than it and the mark,
       // so a marked line is never longer than it was (a line that is only `- ` becomes the mark alone).
-      const prefix = LINE_PREFIX.exec(line)?.[0] ?? "";
+      // A fence line keeps its fence run too, so the block still opens and closes where it did; its info string goes.
+      const prefix = FENCE_PREFIX.exec(line)?.[0] ?? LINE_PREFIX.exec(line)?.[0] ?? "";
       out[i] = (mark !== SHORT_MARK || prefix.length + mark.length <= line.replace(/\r$/, "").length ? prefix : "") + mark + (line.endsWith("\r") ? "\r" : "");
     }
     return { text: out.join("\n"), lines: [...new Set([...copy.lines, ...whole.map((i) => i + 1)])].sort((x, y) => x - y) };

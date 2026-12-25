@@ -417,7 +417,7 @@ test("AT-c16 (F1, design note \"Redact, don't refuse\"): every secret-like value
     [`password: | # prod\n  ${value}\nnext\n`, `password: ${M}\n  ${M}\nnext\n`, [1, 2]],
     [`Authorization: Bearer\n  ${value}\nnext\n`, `Authorization: ${M}\n  ${M}\nnext\n`, [1, 2]],
     [`password: | # the admin password for prod\n  ${value}\nnext\n`, `password: ${M}\n  ${M}\nnext\n`, [1, 2]],
-    [`Password:\n\`\`\`text password file\n${value}\n\`\`\`\n`, `Password:\n${M}\n${M}\n\`\`\`\n`, [2, 3]],
+    [`Password:\n\`\`\`text password file\n${value}\n\`\`\`\n`, `Password:\n\`\`\`${M}\n${M}\n\`\`\`\n`, [2, 3]],
     [`password: # prod\n  ${value}\nnext\n`, `password: ${M}\n  ${M}\nnext\n`, [1, 2]],
     [`Password: #${value}\nnext\n`, `Password: ${M}\nnext\n`, [1]],
     [`password: | # set by -token\n  #c note\n  ${value}\nnext\n`, `password: ${M}\n  ${M}\n  ${M}\nnext\n`, [1, 2, 3]],
@@ -623,12 +623,13 @@ test("AT-c16 (Codex PR533-r3, design note \"A code line goes whole\"): no mark a
   for (const own of ["## R-2 — Next", "Priority: Must", "- next item", "2. next item"]) assert.deepEqual(redactRequirements(`- See (token)\n${own}\n`), { text: `- ${M}\n${own}\n`, lines: [1] }, own);
   // In a fenced code block that names a keyword anywhere, every line between the fences goes, also when it is never closed.
   assert.deepEqual(redactRequirements(`\`\`\`\nexport SECRET\n${V}\n\`\`\`\nnext\n`), { text: `\`\`\`\n${M}\n${M}\n\`\`\`\nnext\n`, lines: [2, 3] });
-  assert.deepEqual(redactRequirements(`~~~~\n${V}\nAPI key above\n~~~\n${V}2\n`), { text: `~~~~\n${M}\n${M}\n${M}\n${M}\n`, lines: [2, 3, 4, 5] });
+  assert.deepEqual(redactRequirements(`~~~~\n${V}\nAPI key above\n~~~\n${V}2\n`), { text: `~~~~\n${M}\n${M}\n~~~${M}\n${M}\n`, lines: [2, 3, 4, 5] });
   // Codex PR535-r1: a fence after list markers or a quote's `>` is a fence too.
   for (const lead of ["- ", "  - ", "1. ", "> ", "> - ", "* "]) {
     const r = redactRequirements(`${lead}\`\`\`sh\n  export TOKEN\n  ${V}\n  \`\`\`\n- next\n`);
     assert.equal(r.text.includes(V), false, lead);
-    assert.deepEqual(r.lines, [2, 3], lead);
+    assert.deepEqual(r.lines, [1, 2, 3], lead);
+    assert.ok(r.text.startsWith(`${lead}\`\`\`${M}\n`), lead);
     assert.ok(r.text.endsWith("- next\n"), lead);
   }
   // Pre-review of the PR535-r1 fix (design note "The parser says what is code"): a content line `- ```` or `> ```` does not
@@ -640,12 +641,16 @@ test("AT-c16 (Codex PR533-r3, design note \"A code line goes whole\"): no mark a
       assert.equal(r.text.includes(V), false, JSON.stringify([outer, inner]));
     }
   }
-  assert.deepEqual(redactRequirements(`\`\`\`sh\nexport TOKEN=\n- \`\`\`\n${V}\n\`\`\`\nnext\n`), { text: `\`\`\`sh\n${M}\n- ${M}\n${M}\n\`\`\`\nnext\n`, lines: [2, 3, 4] });
+  assert.deepEqual(redactRequirements(`\`\`\`sh\nexport TOKEN=\n- \`\`\`\n${V}\n\`\`\`\nnext\n`), { text: `\`\`\`${M}\n${M}\n- \`\`\`${M}\n${M}\n\`\`\`\nnext\n`, lines: [1, 2, 3, 4] });
   assert.deepEqual(redactRequirements(`- item\n\n      export TOKEN=\n      ${V}\n\nnext\n`).text.includes(V), false);
   assert.deepEqual(redactRequirements(`Text\n\n    export TOKEN=\n    ${V}\n\nnext\n`), { text: `Text\n\n    ${M}\n    ${M}\n\nnext\n`, lines: [3, 4] });
   assert.deepEqual(redactRequirements(`<pre>\nexport TOKEN=\n${V}\n</pre>\n\nnext\n`), { text: `${M}\n${M}\n${M}\n${M}\n\nnext\n`, lines: [1, 2, 3, 4] });
   assert.equal(redactRequirements(`> \`\`\`sh\n> export TOKEN=\n> ${V}\n> \`\`\`\n\nnext\n`).text.includes(V), false);
   assert.equal(redactRequirements(`\`\`\`\rexport TOKEN=\r${V}\r\`\`\`\r`).text.includes(V), false);
+  // Pre-review of ed9adee2: a lone `\r` ends a line for the parser too, and a fence line's info string goes with its block.
+  for (const t of [`Note\r\`\`\`\npassword\n${V}\n\`\`\`\n`, `Note\r\`\`\`\rpassword\r${V}\r\`\`\`\r\nnext\n`, `a\r\n\`\`\`\r\ntoken\r\n${V}\r\n\`\`\`\r\n`]) assert.equal(redactRequirements(t).text.includes(V), false, JSON.stringify(t));
+  for (const t of [`\`\`\`${V}\nexport PASSWORD\n\`\`\`\n`, `\`\`\`sh ${V}\nexport PASSWORD\n\`\`\`\n`, `- \`\`\`sh ${V}\n  export PASSWORD\n  \`\`\`\n`, `~~~ ${V}\nset_password()\n~~~\n`, `${"> ".repeat(25)}\`\`\`sh ${V}\n${"> ".repeat(25)}export PASSWORD\n\`\`\`\n`]) assert.equal(redactRequirements(t).text.includes(V), false, t);
+  assert.deepEqual(redactRequirements(`\`\`\`sh ${V}\nexport PASSWORD\n\`\`\`\nnext\n`), { text: `\`\`\`${M}\n${M}\n\`\`\`\nnext\n`, lines: [1, 2] });
   // A fence or a code line with no such name, and prose with a keyword but no code mark, keep every byte.
   for (const kept of ["```\nnpm run build\n```\n", "- Call render(view) twice\n- The session token is refreshed on login\n", "- <token>\n- Next item </b>\n".slice(10)]) assert.deepEqual(redactRequirements(kept), { text: kept, lines: [] }, kept);
   assert.deepEqual(redactRequirements("- <token>\n- Next item </b>\n"), { text: `- ${M}\n- Next item </b>\n`, lines: [1] });
@@ -682,7 +687,7 @@ test("AT-c16 (Codex PR535-r1): with the one-character mark, no whole-line mark m
 });
 
 test("F1: the redaction takes bounded time on a long text (Codex PR516-r3)", () => {
-  for (const run of ["a".repeat(200_000), "a1".repeat(100_000), "pass'1".repeat(33_000), "password>" + " ".repeat(199_000), "pwd> <![CDATA[1".repeat(13_000), 'pwd"1'.repeat(40_000), 'token("1'.repeat(25_000), 'token "a" ' + "pwd\"1".repeat(39_000), "token is ".repeat(22_000), "token is" + " ".repeat(190_000), "--token".repeat(28_000), "--token.".repeat(25_000), "-".repeat(200_000), `${"-a.".repeat(66_000)} x`, "-token ".repeat(28_000), ...["-pass", "--key", "--pw=", "--token", "--api-key", "--token=", "--pass:"].map((u) => `${u.repeat(180_000 / u.length)} x`), "api ".repeat(50_000), "api%20".repeat(33_000), "secret access ".repeat(14_000), "authorization  ".repeat(13_000), "password]]]".repeat(18_000), "$".repeat(200_000), "$$$$$$- ".repeat(25_000), "--pass ".repeat(28_000), "token |".repeat(28_000), "password:\n|\n".repeat(16_000), "password%20".repeat(18_000), `sk-${"a-".repeat(99_000)}`, "ask-".repeat(50_000), "sk-a".repeat(50_000), "token: --token \\\\\n".repeat(12_000), "secret  ".repeat(25_000), "ab1".repeat(70_000), "sk-".repeat(70_000), "Basic ".repeat(35_000), "x://".repeat(50_000), "password=".repeat(25_000), "eyJ".repeat(66_666), `${"eyJ".repeat(66_666)}.`, "password= ".repeat(20_000), "<password>a".repeat(18_000), "token('a ".repeat(22_000), "<token".repeat(33_000), "<token> ".repeat(25_000), "token(".repeat(33_000), "token(a".repeat(28_000), "\"token\",".repeat(22_000), "token\"a".repeat(28_000), "token>>>>".repeat(22_000), `${"token>".repeat(100)}${"a".repeat(199_000)}`, "a:".repeat(100_000), "key ".repeat(50_000), "key is ".repeat(28_000), "key=".repeat(50_000), "pw_1".repeat(50_000), "key_a".repeat(40_000), "pass(a".repeat(33_000), "key (a) ".repeat(25_000), "pw-".repeat(66_000), "aB1/".repeat(50_000), "a+".repeat(100_000), "a://b:".repeat(30_000), "\\_".repeat(100_000), "&amp;".repeat(40_000), "-----BEGIN ".repeat(18_000), "token:\n".repeat(25_000), "password ".repeat(22_000), `password${"x".repeat(199_000)}`, `secret${" a".repeat(99_000)}`, "secret access ".repeat(14_000), "--a-b-c-d-e-f-g-h ".repeat(11_000), `--${"x".repeat(199_990)}token  v`]) {
+  for (const run of ["a".repeat(200_000), "a1".repeat(100_000), "pass'1".repeat(33_000), "password>" + " ".repeat(199_000), "pwd> <![CDATA[1".repeat(13_000), 'pwd"1'.repeat(40_000), 'token("1'.repeat(25_000), 'token "a" ' + "pwd\"1".repeat(39_000), "token is ".repeat(22_000), "token is" + " ".repeat(190_000), "--token".repeat(28_000), "--token.".repeat(25_000), "-".repeat(200_000), `${"-a.".repeat(66_000)} x`, "-token ".repeat(28_000), ...["-pass", "--key", "--pw=", "--token", "--api-key", "--token=", "--pass:"].map((u) => `${u.repeat(180_000 / u.length)} x`), "api ".repeat(50_000), "api%20".repeat(33_000), "secret access ".repeat(14_000), "authorization  ".repeat(13_000), "password]]]".repeat(18_000), "$".repeat(200_000), "$$$$$$- ".repeat(25_000), "--pass ".repeat(28_000), "token |".repeat(28_000), "password:\n|\n".repeat(16_000), "password%20".repeat(18_000), `sk-${"a-".repeat(99_000)}`, "ask-".repeat(50_000), "sk-a".repeat(50_000), "token: --token \\\\\n".repeat(12_000), "secret  ".repeat(25_000), "ab1".repeat(70_000), "sk-".repeat(70_000), "Basic ".repeat(35_000), "x://".repeat(50_000), "password=".repeat(25_000), "eyJ".repeat(66_666), `${"eyJ".repeat(66_666)}.`, "password= ".repeat(20_000), "<password>a".repeat(18_000), "token('a ".repeat(22_000), "<token".repeat(33_000), "<token> ".repeat(25_000), "token(".repeat(33_000), "token(a".repeat(28_000), "\"token\",".repeat(22_000), "token\"a".repeat(28_000), "token>>>>".repeat(22_000), `${"token>".repeat(100)}${"a".repeat(199_000)}`, "a:".repeat(100_000), "key ".repeat(50_000), "key is ".repeat(28_000), "key=".repeat(50_000), "pw_1".repeat(50_000), "key_a".repeat(40_000), "pass(a".repeat(33_000), "key (a) ".repeat(25_000), "pw-".repeat(66_000), "aB1/".repeat(50_000), "a+".repeat(100_000), "a://b:".repeat(30_000), "\\_".repeat(100_000), "&amp;".repeat(40_000), "-----BEGIN ".repeat(18_000), "token:\n".repeat(25_000), "password ".repeat(22_000), `password${"x".repeat(199_000)}`, `secret${" a".repeat(99_000)}`, "secret access ".repeat(14_000), "--a-b-c-d-e-f-g-h ".repeat(11_000), `--${"x".repeat(199_990)}token  v`, "\r```\r".repeat(40_000), "\r```\rtoken(\r".repeat(15_000), "> ".repeat(100_000), "- ```sh\n".repeat(25_000), "<pre>\n".repeat(33_000)]) {
     const t0 = performance.now();
     redactRequirements(run);
     assert.ok(performance.now() - t0 < 2000, `${run.slice(0, 6)}… took too long`);
