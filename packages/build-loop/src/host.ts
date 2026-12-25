@@ -286,8 +286,8 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       // The directory goes first and git's record only after it: a removal that stops half-way keeps the record, so the
       // module can still be opened again (a git child cut off by the time limit may still be writing: then it is busy).
       if (!(await discard(path))) throw new WorktreeHostError("busy", `${describe(worktree)} is still being made`);
-      await rm(join(admin, "locked"), { force: true }); // git prunes no locked record
-      await run(["worktree", "prune"], repoDir);
+      // Only this one record is dropped (a locked one too), never another worktree's.
+      await run(["worktree", "remove", "--force", "--force", "--", path], repoDir);
       admin = await adminDir(path);
     }
     if (await exists(path)) {
