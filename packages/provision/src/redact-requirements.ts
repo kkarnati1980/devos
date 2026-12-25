@@ -120,10 +120,13 @@ const VALUE_STARTS: readonly RegExp[] = [
   // `secret (access) key` and an `Authorization header`. Everything from the next token on counts, since a filler word can
   // stand before the secret (`The admin password is …`). On the same line only: `Reset password` at a line end takes nothing.
   new RegExp(`(?:basic|bearer|password|passwd|passphrase|secret(?:${JOIN}access)?${JOIN}key|authorization${JOIN}header)${MARKS}(?:[^\\S\\n]|%20)+(?=\\S)`, "giu"),
+  // Design note "An element's text is its value" (Codex PR533-r2: `<clientSecret>!demo42<!-- c --></clientSecret>`): after
+  // a tag's `>`, when a `</` follows on its line, the value starts at the first non-blank character, whatever it is, and
+  // a `<` before the `</` (a comment, an entity, a nested tag) no longer hides it. A CDATA start is left to its own rule. Only the first mark was ever judged.
   // Code that names a value without a separator: the text of an XML element (`<password>V</password>`, `<token> V </token>`),
   // the first quoted argument of a call (`setPassword(user, "V")`), and the quoted item after a quoted name
   // (`"--token","V"`, `set("Authorization", "V")`).
-  new RegExp(`${NAMED}>(?:\\s*<!\\[CDATA\\[|${CODE_VALUE}|[^\\S\\n]+(?=[^\\s<][^\\n<]{0,200}</))`, "giu"),
+  new RegExp(`${NAMED}>(?:\\s*<!\\[CDATA\\[|${CODE_VALUE}|[^\\S\\n]{0,200}(?!\\s|</|<!\\[CDATA\\[)(?=[^\\n]{0,200}</))`, "giu"),
   new RegExp(`${NAMED}\\([^\\n()"'\`“‘]{0,80}["'\`“‘”’]${CODE_VALUE}`, "giu"),
   new RegExp(`${NAMED}["'\`”’][^\\S\\n]{0,4},[^\\S\\n]{0,4}["'\`“‘”’]${CODE_VALUE}`, "giu"),
   // Any other code around a name (`<property name="password">V 1</property>`, `setPassword(getUser(), "V 1")`): the first
@@ -132,7 +135,7 @@ const VALUE_STARTS: readonly RegExp[] = [
   // what follows its marks": a value may open with any mark (`"#a1"`, `"! x2"`) and also with up to 6 of `,.;:`
   // (`".demo42"`); those four close the quote when a blank, another quote or the line end follows them (`"--token","V"`,
   // `"token", 1`, `"token".`), and `)` and `>` always, since they close code (`"name">V1</x>` is taken by the `>` above).
-  new RegExp(`(?:${KEYWORD}|${PASS})[^\\n]{0,80}?(?:>[^\\S\\n]{0,8}(?=[^\\s<])(?=[^\\n<]{0,60}[0-9][^\\n<]{0,200}</)|["'\`“‘”’«„](?=[,.;:]{0,6}(?:[0-9]|[^\\s,.;:)>"'\`“‘”’«»„][^\\n"'\`”’»]{0,60}[0-9])))`, "giu"),
+  new RegExp(`(?:${KEYWORD}|${PASS})[^\\n]{0,80}?(?:>[^\\S\\n]{0,200}(?!\\s|</|<!\\[CDATA\\[)(?=[^\\n]{0,60}[0-9][^\\n]{0,200}</)|["'\`“‘”’«„](?=[,.;:]{0,6}(?:[0-9]|[^\\s,.;:)>"'\`“‘”’«»„][^\\n"'\`”’»]{0,60}[0-9])))`, "giu"),
   new RegExp(`(?:${KEYWORD}|${PASS})[^\\n]{0,80}?[>"'\`“‘”’«„][^\\S\\n]{0,4}${CODE_VALUE}(?=[^\\s<>"'\`”’»]{0,60}[0-9])`, "giu"),
   // Pre-review: an XML value in CDATA (`<password><![CDATA[V1]]></password>`, `<property name="password"><value><![CDATA[V1]]>`)
   // opens with a `<`, which the rules above take for a tag: it starts after the `<![CDATA[`.

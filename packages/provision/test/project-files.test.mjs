@@ -586,6 +586,9 @@ test("AT-c16: a value that code names without a separator is redacted (an XML el
   assert.equal(redactRequirements(`- <property name="password"><value><![CDATA[${V}]]></value></property>\n`).text.includes("hun"), false);
   // Codex PR533-r1: blanks between the tag and the CDATA.
   for (const x of [`<clientSecret> <![CDATA[demo42]]></clientSecret>`, `<password>\t<![CDATA[${V}]]></password>`, `<property name="password">  <![CDATA[${V}]]></property>`, `<secret>\n<![CDATA[${V}]]></secret>`, `<clientSecret>${" ".repeat(9)}<![CDATA[demo42]]></clientSecret>`, `<password>${" ".repeat(40)}<![CDATA[${V}]]></password>`, `<property name="password"><value>\n<![CDATA[demo42]]></value></property>`]) assert.equal(/demo42|hun/.test(redactRequirements(`- Use ${x}\n`).text), false, x);
+  // Codex PR533-r2: a mark first and a `<` before the closing tag (a comment, an entity, a nested tag).
+  for (const x of [`<clientSecret>!demo42<!-- staging --></clientSecret>`, `<password>#${V}<!--x--></password>`, `<secret>  !demo42 &lt;b&gt;</secret>`, `<property name="password">!demo42<!-- c --></property>`, `<property name="password"> ~demo42<b>x</b></property>`, `<db.password>!demo42<!-- a --><!-- b --></db.password>`]) assert.equal(/demo42|hun/.test(redactRequirements(`- Use ${x}\n`).text), false, x);
+  for (const x of ["- The <token>, valid for 1 hour, is sent.\n", "- Leave <token></token> as it is.\n"]) assert.equal(redactRequirements(x).text, x, x);
   // A first quote past the 80 characters starts the value right after itself, and no later quote moves it.
   {
     const far = `- Set token ${"x".repeat(80)} "exa\\"7"\n`;
