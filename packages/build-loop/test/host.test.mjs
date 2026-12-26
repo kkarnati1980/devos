@@ -333,7 +333,7 @@ test("AT16: a directory a run left read-only does not lose the checkout's record
   assert.equal((await host.open({ moduleId: "m1", agent: "builder-2", base })).reused, true);
 });
 
-test("AT18 (Codex PR536-r1): only git's own `initializing` lock marks a half-made checkout, so a user's lock and its uncommitted work are kept", async () => {
+test("AT18 (Codex PR536-r1): a user's lock reading `initializing dependencies` is not proof of a half-made checkout: its uncommitted work is kept", async () => {
   const { repoDir, host, base, root } = setup();
   const one = await host.open({ moduleId: "m1", agent: "builder-1", base });
   writeFileSync(join(one.path, "work.txt"), "uncommitted\n");
@@ -397,4 +397,16 @@ test("AT18 (pre-review r6): a removal cut off by the time limit keeps its mark e
   const again = await createWorktreeHost({ repoDir, root }).open({ moduleId: "m1", agent: "builder-2", base });
   assert.equal(existsSync(join(again.path, "node_modules")), false, "the half-removed checkout is made again, not taken over");
   assert.equal(readFileSync(join(again.path, "a.txt"), "utf8"), "one\n");
+});
+
+test("AT18 (pre-review PR536-r2b): a creation git itself refused leaves no mark, so a checkout made by hand later is kept", async () => {
+  const { repoDir, host, root } = setup();
+  await assert.rejects(host.open({ moduleId: "m1", agent: "builder-1", base: "f".repeat(40) }), { code: "git_failed" });
+  assert.equal(existsSync(join(root, ".creating", "m1")), false);
+  await host.release("m1", "builder-1").catch(() => undefined);
+  const path = join(root, "worktrees", "m1");
+  git(repoDir, "worktree", "add", "-b", "build/m1", "--", path);
+  writeFileSync(join(path, "hand.txt"), "work\n");
+  const again = await createWorktreeHost({ repoDir, root }).open({ moduleId: "m1", agent: "builder-2", base: git(repoDir, "rev-parse", "HEAD") });
+  assert.equal(readFileSync(join(again.path, "hand.txt"), "utf8"), "work\n");
 });

@@ -18,7 +18,7 @@ import {
   worktreeState,
   type Worktrees,
 } from "./index.js";
-import { plainObject, plainSignal } from "./caller-data.js";
+import { isAborted, plainObject, plainSignal } from "./caller-data.js";
 
 // M3.2-c1 (docs/modules/M3.2.md, rules 16–20): the host side of the worktree rules. It is the only file of this
 // package that does I/O. A sandboxed Builder run can write anything inside its checkout, so nothing read from a
@@ -149,7 +149,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   // line (rule 5b) and no status is read while another operation changes a checkout.
   // A job whose signal is already aborted when its turn comes does nothing (rule 27: a cancelled run starts no work).
   const serial = <T>(job: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
-    const guarded = () => (signal?.aborted ? Promise.reject(new WorktreeHostError("cancelled", "the run was cancelled")) : job());
+    const guarded = () => (isAborted(signal) ? Promise.reject(new WorktreeHostError("cancelled", "the run was cancelled")) : job());
     const at = site();
     const next = at.tail.then(guarded, guarded);
     at.tail = next.catch(() => undefined);
@@ -315,7 +315,14 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       const hasBranch = (await run(["for-each-ref", "--format=%(refname)", `refs/heads/${branch}`], repoDir)).split("\n").includes(`refs/heads/${branch}`);
       await mkdir(join(making, ".."), { recursive: true });
       await writeFile(making, "creating\n");
-      await run(hasBranch ? ["worktree", "add", "--", path, branch] : ["worktree", "add", "-b", branch, "--", path, base], repoDir);
+      try {
+        await run(hasBranch ? ["worktree", "add", "--", path, branch] : ["worktree", "add", "-b", branch, "--", path, base], repoDir);
+      } catch (error) {
+        // A refusal by git itself (not a time limit or a signal) made nothing: its mark goes once nothing is at the path or recorded, so a
+        // checkout made by hand later is never read as a cut-short creation.
+        if (!cutShort.has(error as object) && !(await exists(path)) && (await adminDir(path)) === null) await rm(making, { force: true });
+        throw error;
+      }
       reused = hasBranch;
       admin = await adminDir(path);
       if (admin === null) throw new WorktreeHostError("git_failed", "git did not record the new worktree");
@@ -356,7 +363,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     }
     await refuseNested(path, admin);
     const cancelled = () => {
-      if (signal?.aborted) throw new WorktreeHostError("cancelled", "the run was cancelled");
+      if (isAborted(signal)) throw new WorktreeHostError("cancelled", "the run was cancelled");
     };
     cancelled();
     await inCheckout(path, admin, ["add", "--all"]);

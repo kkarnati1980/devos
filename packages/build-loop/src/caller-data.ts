@@ -50,6 +50,11 @@ export function plainArray(v: unknown, max: number, code: BuildLoopErrorCode, wh
 
 const ABORTED = Object.getOwnPropertyDescriptor(AbortSignal.prototype, "aborted")!.get as (this: unknown) => boolean;
 
+/** The run signal's state read through the native getter: an own `aborted` property of the caller's object never runs or lies. */
+export function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal !== undefined && ABORTED.call(signal);
+}
+
 /** An optional run signal: absent, or a real AbortSignal. */
 export function plainSignal(v: unknown, what: string): AbortSignal | undefined {
   if (v === undefined) return undefined;

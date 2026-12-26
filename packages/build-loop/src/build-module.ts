@@ -1,6 +1,6 @@
 import { types } from "node:util";
 import { describe, makeHandoff, worktreeFor, branchFor, BuildLoopError, type Handoff, type HandoffTest, HANDOFF_LIMITS } from "./index.js";
-import { plainArray, plainObject, plainSignal } from "./caller-data.js";
+import { isAborted, plainArray, plainObject, plainSignal } from "./caller-data.js";
 import type { OpenedWorktree, WorktreeHost } from "./host.js";
 import type { RunDeclaredTest } from "./edit-check.js";
 
@@ -58,11 +58,21 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
   const fn = (v: unknown): boolean => typeof v === "function";
   const h = host as unknown as Record<string, unknown>;
   // Each method is read from its descriptor: a getter would run caller code (rule 10b).
+  // Each method is read once, from its descriptor, and the captured functions are the ones called later (rules 10b, 29c): a Proxy
+  // (the host or its prototype) or a host changed after this check can neither run caller code nor swap a method.
+  const picked: Record<string, (...args: never[]) => unknown> = {};
   const method = (m: string): boolean => {
-    if (types.isProxy(h)) return false; // a Proxy trap would run caller code on the descriptor reads
     try {
-      const d = Object.getOwnPropertyDescriptor(h, m) ?? Object.getOwnPropertyDescriptor(Object.getPrototypeOf(h) ?? {}, m);
-      return d !== undefined && "value" in d && fn(d.value);
+      if (types.isProxy(h)) return false;
+      let d = Object.getOwnPropertyDescriptor(h, m);
+      if (d === undefined) {
+        const proto = Object.getPrototypeOf(h);
+        if (proto === null || types.isProxy(proto)) return false;
+        d = Object.getOwnPropertyDescriptor(proto, m);
+      }
+      if (d === undefined || !("value" in d) || !fn(d.value)) return false;
+      picked[m] = d.value as (...args: never[]) => unknown;
+      return true;
     } catch {
       return false;
     }
@@ -104,15 +114,15 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
 
     const failed = (reason: BuildFailure, headSha: string | null = null, tests: readonly HandoffTest[] = [], errorType: string | null = null): BuildEnd =>
       Object.freeze({ kind: "failed", reason, errorType, headSha, tests: Object.freeze(tests) });
-    if (signal?.aborted) return cancelled;
+    if (isAborted(signal)) return cancelled;
 
     // Error text from the host or a port can name host paths or carry run output, so none of it is passed on.
     let opened: OpenedWorktree;
     try {
-      opened = await host.open({ moduleId, agent, base, signal });
+      opened = await (picked.open as WorktreeHost["open"]).call(host, { moduleId, agent, base, signal });
     } catch {
       // A cancel seen while the checkout was opening is answered by a cancelled end, whatever the open reported (rule 27).
-      return signal?.aborted ? cancelled : failed("checkout");
+      return isAborted(signal) ? cancelled : failed("checkout");
     }
 
     const stop = new AbortController();
@@ -123,10 +133,10 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
     }, timeoutMs);
     const cancel = () => stop.abort();
     if (signal !== undefined) ADD_LISTENER.call(signal, "abort", cancel, { once: true }); // the native method: an own property of the signal never runs
-    if (signal?.aborted) stop.abort();
+    if (isAborted(signal)) stop.abort();
     /** A cancel wins over a time limit: every `cancel_run` is answered by one cancelled end (rule 15). */
     const stopped = (headSha: string | null, tests: readonly HandoffTest[] = []): BuildEnd | null =>
-      signal?.aborted ? cancelled : timedOut ? failed("timeout", headSha, tests) : null;
+      isAborted(signal) ? cancelled : timedOut ? failed("timeout", headSha, tests) : null;
 
     try {
       // A cancel seen while the checkout was opened starts no run.
@@ -163,7 +173,7 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
       let headSha: string;
       let changed: boolean;
       try {
-        ({ headSha, changed } = await host.commit(moduleId, { agent, message: `build(${moduleId}): Builder run`, signal: stop.signal }));
+        ({ headSha, changed } = await (picked.commit as WorktreeHost["commit"]).call(host, moduleId, { agent, message: `build(${moduleId}): Builder run`, signal: stop.signal }));
       } catch {
         return stopped(null) ?? failed("checkout");
       }
@@ -177,7 +187,7 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
       // can reach the Builder's checkout or a later commit.
       let copy: Awaited<ReturnType<WorktreeHost["exportCommit"]>>;
       try {
-        copy = await host.exportCommit(headSha);
+        copy = await (picked.exportCommit as WorktreeHost["exportCommit"]).call(host, headSha);
       } catch {
         return stopped(headSha) ?? failed("checkout", headSha);
       }
@@ -206,7 +216,7 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
       if (signal !== undefined) REMOVE_LISTENER.call(signal, "abort", cancel);
       // Released on every end. The checkout stays until cleanup finds it clean (rule 19). A release that is refused
       // (the claim is already gone) never replaces the run's end.
-      await host.release(moduleId, agent).catch(() => undefined);
+      await (picked.release as WorktreeHost["release"]).call(host, moduleId, agent).catch(() => undefined);
     }
   };
 
@@ -216,6 +226,6 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
     plainSignal(request.signal, "signal");
     const end = await build(request);
     // The release can wait behind other host work, so a cancel can still arrive after the end was chosen (rule 27).
-    return request.signal?.aborted ? cancelled : end;
+    return isAborted(request.signal) ? cancelled : end;
   };
 }

@@ -250,3 +250,34 @@ test("AT23 (Codex PR536-r2): a real signal with a throwing own addEventListener 
   assert.equal(end.kind, "built");
   assert.equal((await createModuleBuilder({ host, runBuilder: writes("a3.txt"), runTest: passes })(run(base, { agent: "builder-2" }))).kind, "built", "the checkout was released");
 });
+
+test("AT23 (pre-review PR536-r2b): an own `aborted` property on a real signal neither strands the checkout nor hides a cancel", async () => {
+  const { host, base } = setup();
+  const lying = new AbortController();
+  Object.defineProperty(lying.signal, "aborted", { value: false });
+  const end = await createModuleBuilder({
+    host,
+    runBuilder: async ({ checkout }) => {
+      lying.abort();
+      writeFileSync(join(checkout, "x.txt"), "x");
+      return done;
+    },
+    runTest: passes,
+  })(run(base, { signal: lying.signal }));
+  assert.equal(end.kind, "cancelled");
+  const throwing = new AbortController();
+  Object.defineProperty(throwing.signal, "aborted", { get() { throw new Error("caller code ran"); } });
+  assert.equal((await createModuleBuilder({ host, runBuilder: writes("y.txt"), runTest: passes })(run(base, { signal: throwing.signal, agent: "builder-2" }))).kind, "built");
+});
+
+test("AT23 (pre-review PR536-r2b): a host whose prototype is a Proxy is refused, and a method swapped after the check is not called", async () => {
+  const { host, base } = setup();
+  let trapped = 0;
+  const proto = new Proxy({ ...host }, { getOwnPropertyDescriptor: (...a) => (trapped++, Reflect.getOwnPropertyDescriptor(...a)) });
+  assert.throws(() => createModuleBuilder({ host: Object.create(proto), runBuilder: writes("x"), runTest: passes }), { code: "bad_input" });
+  assert.equal(trapped, 0);
+  const mutable = { ...host };
+  const build = createModuleBuilder({ host: mutable, runBuilder: writes("z.txt"), runTest: passes });
+  mutable.open = async () => { throw new Error("swapped"); };
+  assert.equal((await build(run(base))).kind, "built");
+});
