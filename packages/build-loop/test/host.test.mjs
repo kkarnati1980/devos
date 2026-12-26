@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -474,4 +474,78 @@ test("AT18: a mark that cannot be written starts nothing, and the error names no
   await assert.rejects(host.open({ moduleId: "m1", agent: "b", base }), (e) => e.code === "git_failed" && !e.message.includes(root));
   assert.equal(existsSync(join(root, "worktrees", "m1")), false);
   assert.equal(git(repoDir, "branch", "--list", "build/m1"), "");
+});
+
+test("AT15 (pre-review p1): a killed git leaves its locks behind, and the next commit still works; a lock of another process is waited out", async () => {
+  const { dir, repoDir, root, base } = setup();
+  const admin = join(repoDir, ".git", "worktrees", "m1");
+  const refLock = join(repoDir, ".git", "refs", "heads", "build", "m1.lock");
+  const once = join(dir, "once");
+  const bad = gitThat(dir, `case " $* " in *" add --all "*) if [ ! -e ${once} ]; then touch ${once} ${admin}/index.lock ${admin}/HEAD.lock ${refLock}; exec sleep 30; fi;; esac`);
+  const host = createWorktreeHost({ repoDir, root, git: bad.git, timeoutMs: 1500 });
+  const one = await host.open({ moduleId: "m1", agent: "b", base });
+  writeFileSync(join(one.path, "b.txt"), "two\n");
+  await assert.rejects(host.commit("m1", { agent: "b", message: "x" }), { code: "git_failed" });
+  assert.equal(existsSync(join(admin, "index.lock")), true, "the killed add left its lock");
+  assert.equal((await host.commit("m1", { agent: "b", message: "x" })).changed, true);
+  assert.equal(git(repoDir, "show", "build/m1:b.txt"), "two");
+
+  writeFileSync(join(one.path, "c.txt"), "three\n");
+  writeFileSync(join(admin, "index.lock"), "");
+  await assert.rejects(host.commit("m1", { agent: "b", message: "y" }), { code: "busy" });
+  assert.equal(existsSync(join(admin, "index.lock")), true, "a lock that may be in use is not touched");
+  utimesSync(join(admin, "index.lock"), new Date(0), new Date(0)); // left by a process that crashed long ago
+  assert.equal((await host.commit("m1", { agent: "b", message: "y" })).changed, true);
+});
+
+test("AT15 (pre-review p1): an unstage that fails never replaces the reason a commit was refused", async () => {
+  const { dir, repoDir, root, base } = setup();
+  const bad = gitThat(dir, `case " $* " in *" reset "*) exit 1;; esac`);
+  const host = createWorktreeHost({ repoDir, root, git: bad.git });
+  const one = await host.open({ moduleId: "m1", agent: "b", base });
+  writeFileSync(join(one.path, "pnpm-lock.yaml"), "x\n");
+  await assert.rejects(host.commit("m1", { agent: "b", message: "x" }), { code: "refused" });
+  await assert.rejects(host.commit("m1", { agent: "b", message: "x" }), { code: "refused" }); // what stayed staged is checked again
+  assert.equal(git(repoDir, "rev-parse", "build/m1"), base);
+  const late = await host.open({ moduleId: "late", agent: "b", base });
+  const dep = join(late.path, "node_modules", "dep");
+  mkdirSync(dep, { recursive: true });
+  git(dep, "init", "--quiet");
+  git(dep, "commit", "--quiet", "--allow-empty", "-m", "s");
+  await assert.rejects(host.commit("late", { agent: "b", message: "x" }), { code: "unsupported" });
+});
+
+test("AT18 (pre-review p1): a removal stopped by the output limit was cut short, so its mark stays", async () => {
+  const { dir, repoDir, root, base } = setup();
+  const bad = gitThat(dir, `case " $* " in *" worktree remove "*) exec yes;; esac`);
+  const host = createWorktreeHost({ repoDir, root, git: bad.git });
+  await host.open({ moduleId: "m1", agent: "b", base });
+  await host.release("m1", "b");
+  assert.deepEqual((await host.cleanup()).kept, ["worktrees/m1"]);
+  assert.equal(existsSync(join(root, ".removing", "m1")), true);
+});
+
+test("AT18 (pre-review p1): a confirmed removal leaves no mark of either kind, and a cleared checkout leaves no registry entry", async () => {
+  const { dir, repoDir, root, base } = setup();
+  const refuse = join(dir, "refuse");
+  const bad = gitThat(dir, `case " $* " in *" worktree add "*) [ ! -e ${refuse} ] || exit 1;; esac`);
+  const host = createWorktreeHost({ repoDir, root, git: bad.git });
+  const mark = join(root, ".creating", "m1");
+  await host.open({ moduleId: "m1", agent: "b", base });
+  await host.release("m1", "b");
+  writeFileSync(mark, "creating\n");
+  assert.deepEqual((await host.cleanup()).removed, ["worktrees/m1"]);
+  assert.equal(existsSync(mark), false);
+  assert.equal(existsSync(join(root, ".removing", "m1")), false);
+
+  await host.open({ moduleId: "m1", agent: "b", base });
+  await host.release("m1", "b");
+  writeFileSync(mark, "creating\n");
+  writeFileSync(refuse, "");
+  await assert.rejects(host.open({ moduleId: "m1", agent: "b", base }), { code: "git_failed" });
+  assert.equal(host.registry().entries["worktrees/m1"], undefined);
+  assert.deepEqual((await host.cleanup()).kept, []);
+  rmSync(refuse);
+  assert.equal((await host.open({ moduleId: "m1", agent: "b", base })).reused, true);
+  assert.equal(host.registry().entries["worktrees/m1"].writer, "b");
 });

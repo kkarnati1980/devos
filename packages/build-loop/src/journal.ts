@@ -19,7 +19,7 @@ export interface JournalStep<T> {
 }
 
 export interface Journal {
-  /** prove, mark, act, confirm, drop the mark. The step's own error is always the one thrown. */
+  /** prove, mark, act, confirm, drop every mark of the checkout (its state is known again). The step's own error is always the one thrown. */
   during<T>(kind: MarkKind, worktree: string, step: JournalStep<T>): Promise<T>;
   /** Finishes a step that was cut short: when a mark exists, `clear` removes the checkout and only then the mark goes. */
   settle(worktree: string, clear: () => Promise<void>): Promise<void>;
@@ -58,7 +58,7 @@ export function createJournal(host: {
         if (!host.wasCutShort(error) && (await step.untouched().catch(() => false))) await drop(mark).catch(() => undefined);
         throw error;
       }
-      await drop(mark);
+      for (const left of await marksOf(worktree)) await drop(left);
       return result;
     },
     settle: async (worktree: string, clear: () => Promise<void>): Promise<void> => {

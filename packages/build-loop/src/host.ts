@@ -81,6 +81,8 @@ const MAX_OUTPUT = 16 * 1024 * 1024;
 interface Site {
   readonly root: string;
   registry: Worktrees;
+  /** Admin directories in which a git command of this process was killed since their locks were last cleared. */
+  readonly killedIn: Set<string>;
   tail: Promise<unknown>;
 }
 const sites = new Map<string, Site>();
@@ -93,7 +95,7 @@ function siteAt(root: string): Site {
     throw new WorktreeHostError("bad_input", "root is not an existing directory");
   }
   let site = sites.get(real);
-  if (site === undefined) sites.set(real, (site = { root: real, registry: emptyRegistry(), tail: Promise.resolve() }));
+  if (site === undefined) sites.set(real, (site = { root: real, registry: emptyRegistry(), killedIn: new Set(), tail: Promise.resolve() }));
   return site;
 }
 
@@ -138,8 +140,10 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         // The command line and stderr can hold file names chosen by a run, so neither is put in the error.
         if (error) {
           const failure = new WorktreeHostError("git_failed", `git ${args.find((a) => !a.startsWith("-")) ?? ""} failed`);
-          // A command cut off by the time limit (or a signal) may have stopped half-way; one that ended by itself with an error did not.
-          if ((error as NodeJS.ErrnoException & { killed?: boolean; signal?: string }).killed || (error as { signal?: string }).signal) cutShort.add(failure);
+          // A command cut off by the time limit, the output limit or a signal may have stopped half-way; one that ended by itself
+          // with an error did not. Node reports the output limit only by its code.
+          const { killed, signal, code } = error as { killed?: boolean; signal?: string | null; code?: unknown };
+          if (killed || signal || code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") cutShort.add(failure);
           reject(failure);
         } else resolve(stdout);
       });
@@ -266,6 +270,9 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     if (!(await discard(path))) throw new WorktreeHostError("busy", `${describe(worktree)} is still being made or removed`);
     // Only this one record is dropped (a locked one too), never another worktree's.
     if (admin !== null) await run(["worktree", "remove", "--force", "--force", "--", path], repoDir);
+    // The checkout is gone, so its entry goes too (rule 5c), also when the creation that follows is refused.
+    const state = worktreeState(site().registry, worktree);
+    if (state !== null) site().registry = retire(markDirty(site().registry, worktree, false, state.epoch), worktree, state.epoch);
   };
 
   const createCheckout = (worktree: string, path: string, args: readonly string[]): Promise<string> =>
@@ -299,7 +306,23 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     });
 
   const inCheckout = (path: string, admin: string, args: readonly string[], encoding?: "utf8" | "latin1"): Promise<string> =>
-    run([`--git-dir=${admin}`, `--work-tree=${path}`, ...args], path, {}, encoding);
+    run([`--git-dir=${admin}`, `--work-tree=${path}`, ...args], path, {}, encoding).catch((error: unknown) => {
+      if (cutShort.has(error as object)) site().killedIn.add(admin);
+      throw error;
+    });
+
+  // A killed git leaves its lock files, and git then refuses every later commit of the module. Operations run one at a time and
+  // `run` settles only once its git has exited, so a lock left by a kill of this process is nobody's. Any other lock may belong to a
+  // git that outlived a crashed process: it is `busy` until it is older than any git call may last.
+  const clearLocks = async (admin: string, branch: string): Promise<void> => {
+    const ours = site().killedIn.has(admin);
+    for (const lock of [join(admin, "index.lock"), join(admin, "HEAD.lock"), join(await commonDir(), "refs", "heads", `${branch}.lock`)]) {
+      if (!(await exists(lock))) continue;
+      if (!ours && Date.now() - (await lstat(lock)).mtimeMs <= timeoutMs) throw new WorktreeHostError("busy", "another git command may still be using the checkout");
+      await rm(lock, { force: true });
+    }
+    site().killedIn.delete(admin);
+  };
 
   // Rule 19: ignored files are work too (a run can write its own ignore rules), except installed dependencies.
   const isDirty = async (path: string, admin: string): Promise<boolean> => {
@@ -345,8 +368,8 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     // Rule 28a: a checkout held by this same agent is busy (another agent is refused by `assignWriter`): two runs never share one checkout, and
     // the first release can never clear the second run's claim.
     if (isWriter(site().registry, worktree, agent)) throw new WorktreeHostError("busy", `${describe(worktree)} already has a writer`);
-    // Claimed first, so a refused writer never touches the disk.
-    const claimed = assignWriter(site().registry, worktree, agent);
+    // Asked first, so a refused writer never touches the disk. The claim is recorded at the end, by the same operation.
+    assignWriter(site().registry, worktree, agent);
     const path = await checkoutPath(worktree);
     // A creation or removal that was cut short (time limit or a crash) is finished first, never taken over half-filled.
     await journal.settle(worktree, () => clear(worktree, path));
@@ -364,7 +387,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     if (!(await onBranch(admin, branch))) throw new WorktreeHostError("exists", `${describe(worktree)} is not on its module branch`);
     const headSha = await headOf(path, admin);
     // Only a reused branch can hold earlier work. A history question that cannot be answered fails the open: it never
-    // establishes that the branch holds module work (the claim above is not yet in the registry, so nothing is left held).
+    // establishes that the branch holds module work (the claim is not yet in the registry, so nothing is left held).
     let ownWork = false;
     if (reused) {
       try {
@@ -373,7 +396,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         throw new WorktreeHostError("git_failed", "the history of the module branch could not be read");
       }
     }
-    site().registry = claimed;
+    site().registry = assignWriter(site().registry, worktree, agent);
     return Object.freeze({ path, worktree, branch, headSha, reused, ownWork });
   };
 
@@ -394,25 +417,23 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       if (isAborted(signal)) throw new WorktreeHostError("cancelled", "the run was cancelled");
     };
     cancelled();
+    await clearLocks(admin, branchFor(moduleId));
     await inCheckout(path, admin, ["add", "--all"]);
-    // Again on what was staged: a repository made after the walk is refused before it is committed.
-    await refuseSubmodules(path, admin).catch(async (error: unknown) => {
-      // The refused entry does not stay staged. The files are untouched.
-      await inCheckout(path, admin, ["reset", "--quiet"]);
-      throw error;
-    });
-    const staged = await inCheckout(path, admin, ["diff", "--cached", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"]);
-    // Rule 6, on what is about to be committed: the host stages everything, so it checks every staged path against
-    // the same rule `edit_and_check` uses. A refused change is unstaged; the files stay for the owner to see.
-    const refused = staged.split("\0").filter((name) => name !== "" && agent !== integrationOwner && isIntegrationFile(name));
-    if (refused.length > 0) {
-      await inCheckout(path, admin, ["reset", "--quiet"]);
-      throw new WorktreeHostError("refused", "the checkout changes a file only the integration owner may change");
-    }
+    let staged: string;
     try {
+      // Again on what was staged: a repository made after the walk is refused before it is committed.
+      await refuseSubmodules(path, admin);
+      staged = await inCheckout(path, admin, ["diff", "--cached", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"]);
+      // Rule 6, on what is about to be committed: the host stages everything, so it checks every staged path against
+      // the same rule `edit_and_check` uses.
+      if (agent !== integrationOwner && staged.split("\0").some((name) => name !== "" && isIntegrationFile(name))) {
+        throw new WorktreeHostError("refused", "the checkout changes a file only the integration owner may change");
+      }
       cancelled();
     } catch (error) {
-      await inCheckout(path, admin, ["reset", "--quiet"]);
+      // The one unstage path. The files stay for the owner to see. A reset that fails never replaces the reason: what stays
+      // staged is staged and checked again by the next commit.
+      await inCheckout(path, admin, ["reset", "--quiet"]).catch(() => undefined);
       throw error;
     }
     if (staged !== "") await inCheckout(path, admin, ["commit", "--quiet", "--no-verify", "-m", message]);
