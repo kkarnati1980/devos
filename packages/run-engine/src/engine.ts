@@ -152,11 +152,11 @@ export class RunEngine {
     this.now = opts.now ?? Date.now;
   }
 
-  /** Cancel a running run. The adapter stops its runtime within 10 s; the run ends `cancelled`. Rejects within `resultTimeoutMs` when the adapter does not answer. */
+  /** Cancel a running run. The adapter stops its runtime within 10 s; the run ends `cancelled`, unless a limit came first (it keeps that ending). Rejects within `resultTimeoutMs` when the adapter does not answer. */
   async cancel(runId: string): Promise<boolean> {
     const a = this.active.get(runId);
     if (!a) return false;
-    a.reason = "cancelled";
+    a.reason ??= "cancelled"; // a limit that came first keeps its ending (behaviour 14, PR537-r1)
     // Not stopped until a cancel has worked: one that failed, hangs or is still on its way when the run ends is not a stop,
     // and execute then sends one more (rule 15).
     a.unstopped = true;
@@ -198,6 +198,19 @@ export class RunEngine {
       over = true;
       clearTimeout(timer);
     };
+  }
+
+  /** The last read of the row before an ending is recorded: a failed read is tried again with backoff and jitter (ADR-0011 rule 9), at most 4 times in all. */
+  private async readStopped(runId: string): Promise<boolean> {
+    const ms = this.opts.stopPollMs ?? 2_000;
+    for (let i = 0; ; i++) {
+      try {
+        return await this.opts.store.isRunStopped(runId);
+      } catch (e) {
+        if (i >= 3) throw e;
+        await new Promise((r) => setTimeout(r, ms * 2 ** i * (1 + Math.random())));
+      }
+    }
   }
 
   async execute(input: RunInput): Promise<RunOutcome> {
@@ -447,7 +460,9 @@ export class RunEngine {
         limit = "timeout"; // the run's max_seconds, not just an adapter call, ran out
         slot.reason ??= "limit";
       }
-      if (!(e instanceof RunFailure && e.type === "sandbox_error")) {
+      // Only a runtime this attempt started can need stopping. A cancel for one never started (the last read before the
+      // start failed) would make the launcher refuse the queue's retry of the run (PR537-r1).
+      if (startCalled && !(e instanceof RunFailure && e.type === "sandbox_error")) {
         sentAgain = slot.failed; // one that worked, but on a runtime still starting, is no failure to follow up
         await cancelRuntime();
       }
@@ -468,11 +483,22 @@ export class RunEngine {
     } finally {
       endWatch();
       // Rule 15: no cancel has worked, whatever the runtime then reported: one more, best effort, unless that was sent above.
-      if (slot.unstopped && !sentAgain) await cancelRuntime();
+      if (startCalled && slot.unstopped && !sentAgain) await cancelRuntime();
       this.active.delete(run.id);
     }
-    // A stop since the last tick: the outcome agrees with the row (a failed read leaves the run's own ending).
-    if (!slot.reason && (await store.isRunStopped(run.id).catch(() => false))) slot.reason = "cancelled";
+    // A stop since the last tick: the outcome agrees with the row. A read that keeps failing is a store error: the money is
+    // settled and the error reaches the queue, so no ending is recorded over a stop it could not see (PR537-r1).
+    if (!slot.reason) {
+      let stopped: boolean;
+      try {
+        stopped = await this.readStopped(run.id);
+      } catch (e) {
+        const crashTokens = Math.max(runTokens, usageTokens(result?.usage));
+        await this.bestEffortSettle(run, state, reservationId, failClosedUsd(result, crashTokens, reserveUsd), crashTokens, result?.usage ?? ZERO_USAGE, input.provider, checkpoint);
+        throw e;
+      }
+      if (stopped) slot.reason = "cancelled";
+    }
 
     // ---- ending: outcome first, then settle → cost → record → event → finish ----
     const usage = result?.usage ?? ZERO_USAGE;

@@ -231,6 +231,55 @@ test("AT16 a stop that commits while the started event is written, before the ne
   s.isRunStopped = async (id) => { if (began) throw new Error("store-down"); return real(id); };
   await assert.rejects(run(s, a, policy(), { stopPollMs: 60_000 }), /store-down/);
   assert.equal(a.started, 0);
+  assert.equal(a.cancels, 0, "no cancel for a runtime never started: the launcher would refuse the queue's retry (PR537-r1)");
+  // The same through ProbeGateAdapter, which forwards a cancel to the provider's adapter.
+  const s2 = storeWith(row()); const a2 = runtime(); let began2 = false;
+  const append2 = s2.appendEvent.bind(s2);
+  s2.appendEvent = async (e) => { await append2(e); if (e.payload.state === "started") began2 = true; };
+  const real2 = s2.isRunStopped.bind(s2);
+  s2.isRunStopped = async (id) => { if (began2) throw new Error("store-down"); return real2(id); };
+  await assert.rejects(run(s2, new ProbeGateAdapter("anthropic", () => a2), policy(), { stopPollMs: 60_000 }), /store-down/);
+  assert.deepEqual([a2.started, a2.cancels], [0, 0]);
+});
+
+test("AT16 a stop that commits after the last tick is seen by the last read, also when that read fails at first (PR537-r1)", async () => {
+  // The stop commits as the runtime reports: no tick of the watch can run before the last read.
+  const stopAtResult = (s, a, fails) => {
+    const result = a.result;
+    a.result = async () => { await s.cancelProjectRuns("p1", "x"); failing = fails; return result(); };
+  };
+  let failing = 0;
+  const flaky = (s) => { const real = s.isRunStopped.bind(s); s.isRunStopped = async (id) => { if (failing > 0) { failing -= 1; throw new Error("store-down"); } return real(id); }; };
+  const s = storeWith(row()); const a = runtime(); const p = policy(); flaky(s); stopAtResult(s, a, 2);
+  const out = run(s, a, p);
+  await until(() => a.started === 1);
+  a.finish();
+  const o = await out;
+  assert.deepEqual([o.status, o.countsAsAttempt, o.retryable], ["cancelled", false, false]);
+  assert.deepEqual(ends(s), [["error", "cancelled"]]);
+  assert.deepEqual(p.released, ["res-1"]);
+  // A read that keeps failing is a store error: no ending is recorded, the money is settled, the error reaches the queue.
+  const s2 = storeWith(row()); const a2 = runtime(); flaky(s2); stopAtResult(s2, a2, Infinity);
+  const out2 = run(s2, a2);
+  await until(() => a2.started === 1);
+  a2.finish();
+  await assert.rejects(out2, /store-down/);
+  assert.deepEqual(ends(s2), []);
+  assert.equal(s2.costs.length, 1, "what the runtime used is recorded");
+  failing = 0;
+});
+
+test("AT16 a direct cancel after a limit does not replace it, while that limit's cancel is still on its way (PR537-r1)", async () => {
+  const s = storeWith(row({ maxTurns: 1, maxSeconds: 5 })); const a = runtime();
+  const real = a.cancel; let asked = 0; let stopped = false;
+  a.cancel = async () => { asked += 1; if (asked === 1) await new Promise((r) => setTimeout(r, 100)); await real(); stopped = true; };
+  a.events = async function* () { yield { type: "usage", payload: { turn: 1, ...ZERO, inputTokens: 1, contextTokens: 1 } }; await until(() => stopped); };
+  const engine = new RunEngine({ store: s, policy: policy(), adapterFor: () => a, stopPollMs: 60_000, resultTimeoutMs: 1_000 });
+  const out = engine.execute({ runId: "r1", provider: "anthropic", prompt: "x", cwd: "." });
+  await until(() => asked === 1);
+  assert.equal(await engine.cancel("r1"), true);
+  const o = await out;
+  assert.deepEqual([o.status, s.errors.at(-1).message], ["limit_hit", "max-turns"]);
 });
 
 test("AT16 a run whose worker was killed is ended, and the runtime it left is cancelled", async () => {
