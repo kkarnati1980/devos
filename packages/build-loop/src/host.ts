@@ -127,12 +127,17 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     "-c", "user.email=builder@devos.invalid",
   ];
 
+  const cutShort = new WeakSet<object>();
   const run = (args: readonly string[], cwd: string, extra: Record<string, string> = {}, encoding: "utf8" | "latin1" = "utf8"): Promise<string> =>
     new Promise((resolve, reject) => {
       execFile(git, [...fixed, ...args], { cwd, env: { ...env, ...extra }, timeout: timeoutMs, maxBuffer: MAX_OUTPUT, encoding, killSignal: "SIGKILL" }, (error, stdout) => {
         // The command line and stderr can hold file names chosen by a run, so neither is put in the error.
-        if (error) reject(new WorktreeHostError("git_failed", `git ${args.find((a) => !a.startsWith("-")) ?? ""} failed`));
-        else resolve(stdout);
+        if (error) {
+          const failure = new WorktreeHostError("git_failed", `git ${args.find((a) => !a.startsWith("-")) ?? ""} failed`);
+          // A command cut off by the time limit (or a signal) may have stopped half-way; one that ended by itself with an error did not.
+          if ((error as NodeJS.ErrnoException & { killed?: boolean; signal?: string }).killed || (error as { signal?: string }).signal) cutShort.add(failure);
+          reject(failure);
+        } else resolve(stdout);
       });
     });
 
@@ -376,7 +381,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   // The host's own removal mark lives outside every module's checkout path (`worktrees/<id>`), where no module id can reach it.
   const markerFor = (worktree: string): Promise<string> => checkoutPath(`.removing/${worktree.slice(worktree.lastIndexOf("/") + 1)}`);
 
-  // True when git lists no tracked file as missing, so a refused or failed removal changed nothing.
+  // Called only for a removal git itself refused (never one cut off by the time limit): the mark goes when no tracked file is missing.
   const dropMarkerIfWhole = async (worktree: string): Promise<void> => {
     try {
       const path = await checkoutPath(worktree);
@@ -425,9 +430,9 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         // No --force: git itself refuses a checkout with changed or untracked files.
         await run(["worktree", "remove", "--", path], repoDir);
         await rm(marker, { force: true });
-      } catch {
+      } catch (error) {
         // A refusal by git that left every tracked file in place drops the marker. A removal cut short keeps it (files may already be gone).
-        await dropMarkerIfWhole(worktree);
+        if (!cutShort.has(error as object)) await dropMarkerIfWhole(worktree);
         continue;
       }
       site().registry = retire(site().registry, worktree, epoch);

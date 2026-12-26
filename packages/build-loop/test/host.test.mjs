@@ -363,3 +363,26 @@ test("AT18 (pre-review r5): a module whose id ends in `.removing` is not another
   const again = await createWorktreeHost({ repoDir, root }).open({ moduleId: "m1", agent: "builder-3", base });
   assert.equal(readFileSync(join(again.path, "work.txt"), "utf8"), "uncommitted\n");
 });
+
+test("AT18 (pre-review r6): a removal cut off by the time limit keeps its mark even when only an ignored file was deleted, and the next open makes the checkout again", async () => {
+  const { dir, repoDir, root, base } = setup();
+  writeFileSync(join(repoDir, ".git", "info", "exclude"), "node_modules/\n");
+  const wrapper = join(dir, "slow-git.sh");
+  const real = execFileSync("which", ["git"]).toString().trim();
+  writeFileSync(
+    wrapper,
+    `#!/bin/sh\ncase " $* " in *" worktree remove "*) for a in "$@"; do last="$a"; done; rm -f "$last/node_modules/p/index.js"; sleep 5;; esac\nexec ${real} "$@"\n`,
+  );
+  chmodSync(wrapper, 0o755);
+  const first = createWorktreeHost({ repoDir, root });
+  const one = await first.open({ moduleId: "m1", agent: "builder-1", base });
+  mkdirSync(join(one.path, "node_modules", "p"), { recursive: true });
+  writeFileSync(join(one.path, "node_modules", "p", "index.js"), "x");
+  writeFileSync(join(one.path, "node_modules", "p", "package.json"), "{}");
+  await first.release("m1", "builder-1");
+  await createWorktreeHost({ repoDir, root, git: wrapper, timeoutMs: 800 }).cleanup();
+  assert.equal(existsSync(join(root, ".removing", "m1")), true, "a cut-off removal keeps its mark");
+  const again = await createWorktreeHost({ repoDir, root }).open({ moduleId: "m1", agent: "builder-2", base });
+  assert.equal(existsSync(join(again.path, "node_modules")), false, "the half-removed checkout is made again, not taken over");
+  assert.equal(readFileSync(join(again.path, "a.txt"), "utf8"), "one\n");
+});
