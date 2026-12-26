@@ -618,7 +618,9 @@ test("AT-c16 (Codex PR533-r3, design note \"A code line goes whole\"): no mark a
     }
   }
   // A value continued on the next line below a call or tag goes too; a heading, the `Priority:` line or a list item there is kept.
-  assert.deepEqual(redactRequirements(`setPassword(\n  "${V}")\nnext\n`), { text: `${M}\n  ${M}\nnext\n`, lines: [1, 2] });
+  // Design note "A code paragraph goes whole": the rest of its paragraph goes with it; the next paragraph is kept.
+  assert.deepEqual(redactRequirements(`setPassword(\n  "${V}")\nnext\n`), { text: `${M}\n  ${M}\n${M}\n`, lines: [1, 2, 3] });
+  assert.deepEqual(redactRequirements(`setPassword(\n  "${V}")\n\nnext\n`), { text: `${M}\n  ${M}\n\nnext\n`, lines: [1, 2] });
   assert.deepEqual(redactRequirements(`<token>\n\n${V}\n</token>\n`), { text: `${M}\n\n${M}\n${M}\n`, lines: [1, 3, 4] });
   for (const own of ["## R-2 — Next", "Priority: Must", "- next item", "2. next item"]) assert.deepEqual(redactRequirements(`- See (token)\n${own}\n`), { text: `- ${M}\n${own}\n`, lines: [1] }, own);
   // In a fenced code block that names a keyword anywhere, every line between the fences goes, also when it is never closed.
