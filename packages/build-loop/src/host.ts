@@ -292,11 +292,10 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     }
     // A removal that was cut short (time limit or a crash) is marked by the host before it starts, and the marker is written only after
     // a clean status. Git deletes the files first and its record last, so such a checkout is half-empty: it is finished, never taken over.
-    const marker = `${path}.removing`;
+    const marker = await markerFor(worktree);
     if (await exists(marker)) {
       if (!(await discard(path))) throw new WorktreeHostError("busy", `${describe(worktree)} is still being removed`);
       if (admin !== null) await run(["worktree", "remove", "--force", "--force", "--", path], repoDir);
-      await run(["worktree", "prune"], repoDir);
       await rm(marker, { force: true });
       admin = await adminDir(path);
     }
@@ -374,6 +373,9 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     return Object.freeze({ headSha: await headOf(path, admin), changed: staged !== "" });
   };
 
+  // The host's own removal mark lives outside every module's checkout path (`worktrees/<id>`), where no module id can reach it.
+  const markerFor = (worktree: string): Promise<string> => checkoutPath(`.removing/${worktree.slice(worktree.lastIndexOf("/") + 1)}`);
+
   // True when git lists no tracked file as missing, so a refused or failed removal changed nothing.
   const dropMarkerIfWhole = async (worktree: string): Promise<void> => {
     try {
@@ -381,7 +383,8 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       const admin = await adminDir(path);
       if (admin === null || !(await exists(path))) return;
       const missing = await inCheckout(path, admin, ["ls-files", "--deleted", "-z"]);
-      if (missing === "") await rm(`${path}.removing`, { force: true });
+      await verify(path, admin); // a removal that had only deleted the .git file keeps its marker
+      if (missing === "") await rm(await markerFor(worktree), { force: true });
     } catch {
       // Unreadable: the marker stays, and the next open finishes the removal.
     }
@@ -416,12 +419,14 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       try {
         const path = await checkoutPath(worktree);
         // Marked before the removal starts, so a removal cut short is finished by the next `open` and never read as a whole checkout.
-        await writeFile(`${path}.removing`, "removing\n");
+        const marker = await markerFor(worktree);
+        await mkdir(join(marker, ".."), { recursive: true });
+        await writeFile(marker, "removing\n");
         // No --force: git itself refuses a checkout with changed or untracked files.
         await run(["worktree", "remove", "--", path], repoDir);
-        await rm(`${path}.removing`, { force: true });
+        await rm(marker, { force: true });
       } catch {
-        // A refusal by git leaves the checkout whole: its marker goes. A removal cut short keeps it (files may already be gone).
+        // A refusal by git that left every tracked file in place drops the marker. A removal cut short keeps it (files may already be gone).
         await dropMarkerIfWhole(worktree);
         continue;
       }
