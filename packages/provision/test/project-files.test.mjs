@@ -673,6 +673,14 @@ test("AT-c16 (Codex PR533-r3, design note \"A code line goes whole\"): no mark a
     [`setPassword(\n  getUser(),\n  user\n)\n"${V}"\n\nnext\n`, `${M}\n  ${M}\n  ${M}\n${M}\n${M}\n\nnext\n`, [1, 2, 3, 4, 5]],
     [`setPassword(\n  getUser(),\n\n  "${V}"\n)\n\nnext\n`, `${M}\n  ${M}\n\n  ${M}\n${M}\n\nnext\n`, [1, 2, 4, 5]],
   ]) assert.deepEqual(redactRequirements(t), { text: copy, lines }, JSON.stringify(t));
+  // Pre-review of 3f021489 (F1): an indented comment, a C block comment's ` * ` line or a list-like argument inside a call
+  // stays in the code's paragraph; only a list item, a `##` heading or `Priority:` at the line start begins a new one.
+  for (const t of [`set_password(\n    # staging\n    "${V}"\n)\n`, `set_password(\r\n  # staging\r\n  "${V}"\r\n)\r\n`, `setPassword(\n  /*\n   * staging\n   */\n  "${V}"\n);\n`,
+    `setPassword(getUser(),\n  - 1,\n  "${V}")\n`, `setPassword(\n  1. "${V}")\n`, `set_password(\n# staging\n"${V}")\n`]) {
+    const r = redactRequirements(`${t}\n- next\n`);
+    assert.equal(r.text.includes(V), false, JSON.stringify(t));
+    assert.ok(r.text.endsWith("\n- next\n"), JSON.stringify(t));
+  }
   // A fence or a code line with no such name, and prose with a keyword but no code mark, keep every byte.
   for (const kept of ["```\nnpm run build\n```\n", "- Call render(view) twice\n- The session token is refreshed on login\n", "- <token>\n- Next item </b>\n".slice(10)]) assert.deepEqual(redactRequirements(kept), { text: kept, lines: [] }, kept);
   assert.deepEqual(redactRequirements("- <token>\n- Next item </b>\n"), { text: `- ${M}\n- Next item </b>\n`, lines: [1] });
