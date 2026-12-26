@@ -285,14 +285,17 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     const path = await checkoutPath(worktree);
     let admin = await adminDir(path);
     let reused = true;
-    // A checkout whose creation was cut short (time limit or a crash) is still marked by git as initializing. It never had a
-    // writer, so it holds no work: it is removed and made again, never taken over half-filled.
-    if (admin !== null && (await readFile(join(admin, "locked"), "utf8").catch(() => "")).trim() === "initializing") {
-      // The directory goes first and git's record only after it: a removal that stops half-way keeps the record, so the
-      // module can still be opened again (a git child cut off by the time limit may still be writing: then it is busy).
+    // A checkout whose creation was cut short (time limit or a crash) is marked by the host before `worktree add` starts. It never had a
+    // writer, so it holds no work: it is removed and made again, never taken over half-filled. The mark is the host's own, never a
+    // git lock (a user can write any lock reason, so a lock proves nothing about what the directory holds).
+    const making = await markerFor(worktree, ".creating");
+    if (await exists(making)) {
+      // The directory goes first and git's record only after it: a removal that stops half-way keeps the record and the mark,
+      // so the module can still be opened again (a git child cut off by the time limit may still be writing: then it is busy).
       if (!(await discard(path))) throw new WorktreeHostError("busy", `${describe(worktree)} is still being made`);
       // Only this one record is dropped (a locked one too), never another worktree's.
-      await run(["worktree", "remove", "--force", "--force", "--", path], repoDir);
+      if (admin !== null) await run(["worktree", "remove", "--force", "--force", "--", path], repoDir);
+      await rm(making, { force: true });
       admin = await adminDir(path);
     }
     // A removal that was cut short (time limit or a crash) is marked by the host before it starts, and the marker is written only after
@@ -310,10 +313,13 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     } else {
       if (admin !== null) throw new WorktreeHostError("exists", `${describe(worktree)} is still recorded but its directory is gone`);
       const hasBranch = (await run(["for-each-ref", "--format=%(refname)", `refs/heads/${branch}`], repoDir)).split("\n").includes(`refs/heads/${branch}`);
+      await mkdir(join(making, ".."), { recursive: true });
+      await writeFile(making, "creating\n");
       await run(hasBranch ? ["worktree", "add", "--", path, branch] : ["worktree", "add", "-b", branch, "--", path, base], repoDir);
       reused = hasBranch;
       admin = await adminDir(path);
       if (admin === null) throw new WorktreeHostError("git_failed", "git did not record the new worktree");
+      await rm(making, { force: true });
     }
     await verify(path, admin);
     if ((await readFile(join(admin, "HEAD"), "utf8")) !== `ref: refs/heads/${branch}\n`) {
@@ -379,7 +385,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   };
 
   // The host's own removal mark lives outside every module's checkout path (`worktrees/<id>`), where no module id can reach it.
-  const markerFor = (worktree: string): Promise<string> => checkoutPath(`.removing/${worktree.slice(worktree.lastIndexOf("/") + 1)}`);
+  const markerFor = (worktree: string, dir = ".removing"): Promise<string> => checkoutPath(`${dir}/${worktree.slice(worktree.lastIndexOf("/") + 1)}`);
 
   // Called only for a removal git itself refused (never one cut off by the time limit): the mark goes when no tracked file is missing.
   const dropMarkerIfWhole = async (worktree: string): Promise<void> => {

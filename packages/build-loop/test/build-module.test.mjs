@@ -233,3 +233,20 @@ test("AT23: a caller bug is a thrown bad_input, never a failed attempt, and a re
   assert.equal(end.kind, "failed");
   assert.equal(end.reason, "no_change");
 });
+
+test("AT23 (Codex PR536-r2): a Proxy host is refused before any trap runs", () => {
+  const { host } = setup();
+  let trapped = 0;
+  const spy = new Proxy(host, { getOwnPropertyDescriptor: (...a) => (trapped++, Reflect.getOwnPropertyDescriptor(...a)), getPrototypeOf: (...a) => (trapped++, Reflect.getPrototypeOf(...a)) });
+  assert.throws(() => createModuleBuilder({ host: spy, runBuilder: writes("x"), runTest: passes }), { code: "bad_input" });
+  assert.equal(trapped, 0);
+});
+
+test("AT23 (Codex PR536-r2): a real signal with a throwing own addEventListener never strands the checkout", async () => {
+  const { host, base } = setup();
+  const signal = new AbortController().signal;
+  Object.defineProperty(signal, "addEventListener", { get() { throw new Error("caller code ran"); } });
+  const end = await createModuleBuilder({ host, runBuilder: writes("a2.txt"), runTest: passes })(run(base, { signal }));
+  assert.equal(end.kind, "built");
+  assert.equal((await createModuleBuilder({ host, runBuilder: writes("a3.txt"), runTest: passes })(run(base, { agent: "builder-2" }))).kind, "built", "the checkout was released");
+});

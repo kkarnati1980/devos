@@ -302,10 +302,22 @@ test("AT18: a checkout whose creation was cut short is made again, never taken o
   const one = await host.open({ moduleId: "m1", agent: "builder-1", base });
   await host.release("m1", "builder-1");
   rmSync(join(one.path, "a.txt")); // what a killed `worktree add` leaves
-  const admin = join(repoDir, ".git", "worktrees", "m1");
-  writeFileSync(join(admin, "locked"), "initializing");
+  mkdirSync(join(root, ".creating"), { recursive: true });
+  writeFileSync(join(root, ".creating", "m1"), "creating\n"); // the host's own mark, written before `worktree add` started
   const again = await createWorktreeHost({ repoDir, root }).open({ moduleId: "m1", agent: "builder-2", base });
   assert.equal(readFileSync(join(again.path, "a.txt"), "utf8"), "one\n");
+  assert.equal(existsSync(join(root, ".creating", "m1")), false);
+});
+
+test("AT18 (Codex PR536-r2): a lock reading exactly `initializing` is a user's lock, not proof of a cut-short creation: its uncommitted work is kept", async () => {
+  const { repoDir, host, base, root } = setup();
+  const one = await host.open({ moduleId: "m1", agent: "builder-1", base });
+  writeFileSync(join(one.path, "work.txt"), "uncommitted\n");
+  await host.release("m1", "builder-1");
+  writeFileSync(join(repoDir, ".git", "worktrees", "m1", "locked"), "initializing");
+  const again = await createWorktreeHost({ repoDir, root }).open({ moduleId: "m1", agent: "builder-2", base });
+  assert.equal(readFileSync(join(again.path, "work.txt"), "utf8"), "uncommitted\n");
+  assert.equal(existsSync(join(root, ".creating", "m1")), false, "a finished creation leaves no mark");
 });
 
 test("AT16: a directory a run left read-only does not lose the checkout's record when cleanup runs", async () => {

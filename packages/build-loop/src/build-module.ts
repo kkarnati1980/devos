@@ -1,3 +1,4 @@
+import { types } from "node:util";
 import { describe, makeHandoff, worktreeFor, branchFor, BuildLoopError, type Handoff, type HandoffTest, HANDOFF_LIMITS } from "./index.js";
 import { plainArray, plainObject, plainSignal } from "./caller-data.js";
 import type { OpenedWorktree, WorktreeHost } from "./host.js";
@@ -47,6 +48,8 @@ export interface BuildModuleRequest {
   readonly signal?: AbortSignal;
 }
 
+const ADD_LISTENER = EventTarget.prototype.addEventListener;
+const REMOVE_LISTENER = EventTarget.prototype.removeEventListener;
 const ERROR_TYPE_RE = /^[a-z_]{1,64}$/;
 
 export function createModuleBuilder(options: BuildModuleOptions): (request: BuildModuleRequest) => Promise<BuildEnd> {
@@ -56,6 +59,7 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
   const h = host as unknown as Record<string, unknown>;
   // Each method is read from its descriptor: a getter would run caller code (rule 10b).
   const method = (m: string): boolean => {
+    if (types.isProxy(h)) return false; // a Proxy trap would run caller code on the descriptor reads
     try {
       const d = Object.getOwnPropertyDescriptor(h, m) ?? Object.getOwnPropertyDescriptor(Object.getPrototypeOf(h) ?? {}, m);
       return d !== undefined && "value" in d && fn(d.value);
@@ -118,7 +122,7 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
       stop.abort();
     }, timeoutMs);
     const cancel = () => stop.abort();
-    signal?.addEventListener("abort", cancel, { once: true });
+    if (signal !== undefined) ADD_LISTENER.call(signal, "abort", cancel, { once: true }); // the native method: an own property of the signal never runs
     if (signal?.aborted) stop.abort();
     /** A cancel wins over a time limit: every `cancel_run` is answered by one cancelled end (rule 15). */
     const stopped = (headSha: string | null, tests: readonly HandoffTest[] = []): BuildEnd | null =>
@@ -199,7 +203,7 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
       return exitCode === 0 ? Object.freeze({ kind: "built", handoff }) : failed("tests_failed", headSha, handoff.tests);
     } finally {
       clearTimeout(timer);
-      signal?.removeEventListener("abort", cancel);
+      if (signal !== undefined) REMOVE_LISTENER.call(signal, "abort", cancel);
       // Released on every end. The checkout stays until cleanup finds it clean (rule 19). A release that is refused
       // (the claim is already gone) never replaces the run's end.
       await host.release(moduleId, agent).catch(() => undefined);
