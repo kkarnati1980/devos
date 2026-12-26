@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { realpathSync } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, open, opendir, readdir, readFile, realpath, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, opendir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, sep } from "node:path";
 import {
   addReader,
@@ -290,6 +290,16 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       await run(["worktree", "remove", "--force", "--force", "--", path], repoDir);
       admin = await adminDir(path);
     }
+    // A removal that was cut short (time limit or a crash) is marked by the host before it starts, and the marker is written only after
+    // a clean status. Git deletes the files first and its record last, so such a checkout is half-empty: it is finished, never taken over.
+    const marker = `${path}.removing`;
+    if (await exists(marker)) {
+      if (!(await discard(path))) throw new WorktreeHostError("busy", `${describe(worktree)} is still being removed`);
+      if (admin !== null) await run(["worktree", "remove", "--force", "--force", "--", path], repoDir);
+      await run(["worktree", "prune"], repoDir);
+      await rm(marker, { force: true });
+      admin = await adminDir(path);
+    }
     if (await exists(path)) {
       // A checkout left by an earlier process is taken over only when the repository records it at this path.
       if (admin === null) throw new WorktreeHostError("exists", `${describe(worktree)} exists and is not a worktree of this repository`);
@@ -364,6 +374,19 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     return Object.freeze({ headSha: await headOf(path, admin), changed: staged !== "" });
   };
 
+  // True when git lists no tracked file as missing, so a refused or failed removal changed nothing.
+  const dropMarkerIfWhole = async (worktree: string): Promise<void> => {
+    try {
+      const path = await checkoutPath(worktree);
+      const admin = await adminDir(path);
+      if (admin === null || !(await exists(path))) return;
+      const missing = await inCheckout(path, admin, ["ls-files", "--deleted", "-z"]);
+      if (missing === "") await rm(`${path}.removing`, { force: true });
+    } catch {
+      // Unreadable: the marker stays, and the next open finishes the removal.
+    }
+  };
+
   const cleanup = async (): Promise<{ removed: readonly string[]; kept: readonly string[]; keptCopies: readonly string[] }> => {
     // First a fresh status for every unheld checkout, each tied to the lifecycle it was read in (rule 5b).
     // Every unheld one, also one already reported clean: a removal that failed earlier must not leave an old answer.
@@ -391,9 +414,15 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     for (const worktree of cleanupPlan(site().registry).remove) {
       const { epoch } = worktreeState(site().registry, worktree)!;
       try {
+        const path = await checkoutPath(worktree);
+        // Marked before the removal starts, so a removal cut short is finished by the next `open` and never read as a whole checkout.
+        await writeFile(`${path}.removing`, "removing\n");
         // No --force: git itself refuses a checkout with changed or untracked files.
-        await run(["worktree", "remove", "--", await checkoutPath(worktree)], repoDir);
+        await run(["worktree", "remove", "--", path], repoDir);
+        await rm(`${path}.removing`, { force: true });
       } catch {
+        // A refusal by git leaves the checkout whole: its marker goes. A removal cut short keeps it (files may already be gone).
+        await dropMarkerIfWhole(worktree);
         continue;
       }
       site().registry = retire(site().registry, worktree, epoch);

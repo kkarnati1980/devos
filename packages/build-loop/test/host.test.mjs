@@ -330,3 +330,25 @@ test("AT18 (Codex PR536-r1): only git's own `initializing` lock marks a half-mad
   const again = await createWorktreeHost({ repoDir, root }).open({ moduleId: "m1", agent: "builder-2", base });
   assert.equal(readFileSync(join(again.path, "work.txt"), "utf8"), "uncommitted\n");
 });
+
+test("AT22 (pre-review r5): a removal cut short is finished by the next open, never taken over half-empty and committed as deletions", async () => {
+  const { repoDir, host, base, root } = setup();
+  const one = await host.open({ moduleId: "m1", agent: "builder-1", base });
+  await host.release("m1", "builder-1");
+  rmSync(join(one.path, "a.txt")); // git deletes the files first and its record last
+  writeFileSync(`${one.path}.removing`, "removing\n"); // the host's own mark, written before the removal started
+  const second = createWorktreeHost({ repoDir, root });
+  const again = await second.open({ moduleId: "m1", agent: "builder-2", base });
+  assert.equal(readFileSync(join(again.path, "a.txt"), "utf8"), "one\n", "the checkout is made again whole");
+  assert.equal(existsSync(`${again.path}.removing`), false);
+  const made = await second.commit("m1", { agent: "builder-2", message: "x" });
+  assert.equal(made.changed, false, "no deletions are committed");
+});
+
+test("AT22 (pre-review r5): a clean cleanup leaves no removal mark behind", async () => {
+  const { host, base, root } = setup();
+  const one = await host.open({ moduleId: "m1", agent: "builder-1", base });
+  await host.release("m1", "builder-1");
+  await host.cleanup();
+  assert.equal(existsSync(`${one.path}.removing`), false);
+});
