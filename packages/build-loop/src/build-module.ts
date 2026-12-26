@@ -57,7 +57,6 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
   // A caller bug is a thrown bad_input, never a failed attempt the router would count (rule 29c).
   const fn = (v: unknown): boolean => typeof v === "function";
   const h = host as unknown as Record<string, unknown>;
-  // Each method is read from its descriptor: a getter would run caller code (rule 10b).
   // Each method is read once, from its descriptor, and the captured functions are the ones called later (rules 10b, 29c): a Proxy
   // (the host or its prototype) or a host changed after this check can neither run caller code nor swap a method.
   const picked: Record<string, (...args: never[]) => unknown> = {};
