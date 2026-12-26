@@ -411,9 +411,9 @@ test("AT-c16 (F1, design note \"Redact, don't refuse\"): every secret-like value
     // Pre-review: an earlier value start on the line must not hide that a later one has no value yet.
     [`Token: run deploy --token \\\n  ${value}\nnext\n`, `Token: ${M}\n  ${M}\nnext\n`, [1, 2]],
     [`Authorization: Bearer \\\n  ${value}\nnext\n`, `Authorization: ${M}\n  ${M}\nnext\n`, [1, 2]],
-    [`secrets: {password: >-\n  ${value}\nnext\n`, `${M}\n  ${M}\nnext\n`, [1, 2]], // a code line goes whole
+    [`secrets: {password: >-\n  ${value}\nnext\n`, `${M}\n  ${M}\n${M}\n`, [1, 2, 3]], // a code paragraph goes whole
     [`Password:\n\`\`\`text title=prod\n  ${value}\n\`\`\`\n`, `Password:\n${M}\n  ${M}\n\`\`\`\n`, [2, 3]],
-    [`password: \`\`\` text\n${value}\nnext\n`, `${M}\n${M}\nnext\n`, [1, 2]], // a code line goes whole
+    [`password: \`\`\` text\n${value}\nnext\n`, `${M}\n${M}\n${M}\n`, [1, 2, 3]], // a code paragraph goes whole
     [`password: | # prod\n  ${value}\nnext\n`, `password: ${M}\n  ${M}\nnext\n`, [1, 2]],
     [`Authorization: Bearer\n  ${value}\nnext\n`, `Authorization: ${M}\n  ${M}\nnext\n`, [1, 2]],
     [`password: | # the admin password for prod\n  ${value}\nnext\n`, `password: ${M}\n  ${M}\nnext\n`, [1, 2]],
@@ -662,7 +662,17 @@ test("AT-c16 (Codex PR533-r3, design note \"A code line goes whole\"): no mark a
   }
   // Pre-review of d62b2083: a code line takes the lines below it while its brackets are open, the line after a tag's `>`.
   for (const t of [`setPassword(\n  getUser(),\n  "${V}"\n)\n`, `setPassword(\r\n  user,\r\n  '${V}')\r\n`, `setPassword(\n  getUser(),\n\n  "${V}"\n)\n`, `<password\n  id="1">\n  ${V}\n</password>\n`]) assert.equal(redactRequirements(t).text.includes(V), false, JSON.stringify(t));
-  assert.deepEqual(redactRequirements(`setToken(\n  a,\n  b\n)\nx\n- next\nkept\n`), { text: `${M}\n  ${M}\n  ${M}\n${M}\nx\n- next\nkept\n`, lines: [1, 2, 3, 4] });
+  assert.deepEqual(redactRequirements(`setToken(\n  a,\n  b\n)\nx\n- next\nkept\n`), { text: `${M}\n  ${M}\n  ${M}\n${M}\n${M}\n- next\nkept\n`, lines: [1, 2, 3, 4, 5] }); // a code paragraph goes whole
+  // Codex PR535-r3 (design note "A code paragraph goes whole"): no bracket, arrow or comparison is counted any more; the
+  // whole paragraph goes, and an indented paragraph straight after it (a call split by a blank line) goes with it.
+  for (const [t, copy, lines] of [
+    [`resetToken()\nsetPassword(\n  getUser(),\n  "${V}"\n)\n\nnext\n`, `${M}\n${M}\n  ${M}\n  ${M}\n${M}\n\nnext\n`, [1, 2, 3, 4, 5]],
+    [`setPassword(\n  () => user,\n  "${V}"\n)\n\nnext\n`, `${M}\n  ${M}\n  ${M}\n${M}\n\nnext\n`, [1, 2, 3, 4]],
+    [`setToken(\n  a > b,\n  "${V}"\n)\n\nnext\n`, `${M}\n  ${M}\n  ${M}\n${M}\n\nnext\n`, [1, 2, 3, 4]],
+    [`setToken(a >= b,\n  x,\n  "${V}")\n`, `${M}\n  ${M}\n  ${M}\n`, [1, 2, 3]],
+    [`setPassword(\n  getUser(),\n  user\n)\n"${V}"\n\nnext\n`, `${M}\n  ${M}\n  ${M}\n${M}\n${M}\n\nnext\n`, [1, 2, 3, 4, 5]],
+    [`setPassword(\n  getUser(),\n\n  "${V}"\n)\n\nnext\n`, `${M}\n  ${M}\n\n  ${M}\n${M}\n\nnext\n`, [1, 2, 4, 5]],
+  ]) assert.deepEqual(redactRequirements(t), { text: copy, lines }, JSON.stringify(t));
   // A fence or a code line with no such name, and prose with a keyword but no code mark, keep every byte.
   for (const kept of ["```\nnpm run build\n```\n", "- Call render(view) twice\n- The session token is refreshed on login\n", "- <token>\n- Next item </b>\n".slice(10)]) assert.deepEqual(redactRequirements(kept), { text: kept, lines: [] }, kept);
   assert.deepEqual(redactRequirements("- <token>\n- Next item </b>\n"), { text: `- ${M}\n- Next item </b>\n`, lines: [1] });

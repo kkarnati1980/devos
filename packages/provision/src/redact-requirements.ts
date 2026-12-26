@@ -312,12 +312,17 @@ function codeLines(text: string): number[] {
   // A paragraph with a code line goes whole: from the blank line, list item or heading before it to the next one.
   const blank = (k: number): boolean => (reads[k] as string).trim() === "";
   const starts = (k: number): boolean => OWN_LINE_START.test((reads[k] as string).trimStart());
+  // A paragraph that opens with an indented line (not a list item) right after a paragraph that went whole, with only
+  // blank lines between, is that code's continuation (a call split by a blank line), so it goes whole too. No mark is
+  // counted: only the indent and the blank lines decide.
+  let prevWhole = false;
   for (let i = 0; i < lines.length; ) {
     if (blank(i)) { i++; continue; }
     let j = i;
-    let code = false;
+    let code: boolean = prevWhole && /^[^\S\n]/.test(reads[i] as string) && !starts(i);
     do { if (codeOutside[j]) code = true; j++; } while (j < lines.length && !blank(j) && !starts(j));
     if (code) for (let k = i; k < j; k++) out.add(k);
+    prevWhole = code;
     i = j;
   }
   // An unclosed fence runs to the end of the text, as in CommonMark.
