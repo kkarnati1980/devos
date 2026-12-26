@@ -198,7 +198,7 @@ export function createModuleBuilder(options: BuildModuleOptions): (request: Buil
       } catch {
         return stopped(headSha) ?? failed("runner_error", headSha);
       } finally {
-        await copy.remove();
+        await copy.remove().catch(() => undefined); // a failed snapshot removal never replaces the run's end (rules 26-27)
       }
       const afterTest = stopped(headSha);
       if (afterTest !== null) return afterTest;

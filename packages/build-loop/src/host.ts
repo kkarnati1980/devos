@@ -400,8 +400,8 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       const path = await checkoutPath(worktree);
       const admin = await adminDir(path);
       if (admin === null || !(await exists(path))) return;
+      await verify(path, admin); // first (rule 17): a removal that had only deleted the .git file keeps its marker
       const missing = await inCheckout(path, admin, ["ls-files", "--deleted", "-z"]);
-      await verify(path, admin); // a removal that had only deleted the .git file keeps its marker
       if (missing === "") await rm(await markerFor(worktree), { force: true });
     } catch {
       // Unreadable: the marker stays, and the next open finishes the removal.
