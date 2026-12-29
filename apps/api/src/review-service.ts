@@ -286,7 +286,12 @@ export class ReviewService {
         if (!deferred) await this.deps.log.endTasks().catch(() => 0);
       }
     });
-    return out ?? { deferMs: TURN_DEFER_MS };
+    if (out !== null) return out;
+    // Not the handler's deferral, but a deferral all the same: counted as `waited`, so the handler's thresholds stay the
+    // delivery number less what was not its own to count (pre-review low). A save that fails only brings them forward.
+    const w = (job.data as Partial<ReviewWorkerJob> | null)?.waited;
+    await job.save({ waited: (Number.isSafeInteger(w) && (w as number) > 0 ? (w as number) : 0) + 1 }).catch(() => {});
+    return { deferMs: TURN_DEFER_MS };
   }
 
   /** Asks the driver for the PR's next step; the caller has the PR's turn. Notices already said for this PR are not repeated. */

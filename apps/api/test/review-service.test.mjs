@@ -188,6 +188,7 @@ test("one PR at a time: answers, events and the tick wait for or skip a PR whose
   h.queue.jobs.set("twin", { data: h.queue.jobs.get(h.reviewKey()).data, state: "waiting", delivery: 0 });
   const twin = await h.queue.deliver("twin");
   assert.deepEqual([twin.state, twin.deferMs], ["delayed", TURN_DEFER_MS]);
+  assert.equal(h.queue.jobs.get("twin").data.waited, 1, "a turn deferral counts as waited, so the handler's thresholds do not run early");
   // A caller that still waits when the turn ends gets it.
   const waiting = h.service.prChanged(PR);
   release();
