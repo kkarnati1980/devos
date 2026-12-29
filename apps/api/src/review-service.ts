@@ -11,7 +11,7 @@ import { NOT_CALLED } from "./review-run.js";
 import type { NoticeInput } from "./notify.js";
 import type { DeadLetter, Delivered, KeyedJob, RunEvent } from "./run-engine-port.js";
 import { deliverReviewJob, retriedReviewJob } from "./review-queue.js";
-import { advanceAndNotify, type Advanced, type ReviewWorkerDeps, type ReviewWorkerJob } from "./review-worker.js";
+import { advanceAndNotify, deferForTurn, type Advanced, type ReviewWorkerDeps, type ReviewWorkerJob } from "./review-worker.js";
 
 /** What the service needs from M1.5's `KeyedQueue<ReviewWorkerJob>`. */
 export interface ReviewQueue {
@@ -244,13 +244,19 @@ export class ReviewService {
           // pause refused its send) would be ended by a bad request with nothing reviewed, so its job waits until the forge
           // names a commit that can be reviewed.
           // The log is read after the forge has answered, so what it says is as fresh as it can be when the job is added.
+          // The log is read and the job added in the PR's turn (Codex PR553-r1): a delivery that has the turn may still turn
+          // the run's event into a refused send. Whoever has the turn (that delivery, an event or answers), the run is checked
+          // again by the next tick.
           const asked = await this.requestOf(r.req).then((request) => ({ request }), (error: unknown) => ({ error }));
-          const waits = unsent(await this.run.store.lastEvent(r.runId));
-          if ("error" in asked && waits) throw asked.error;
-          const request = "error" in asked ? { base: "", head: r.req.head, contract: "", kind: "review" as const } : asked.request;
-          if (waits && !usable(request)) throw new ReviewServiceError("review-forge_bad_commit");
-          await this.addJob(r.req, r.jobKey, r.runId, request);
-          out.jobsChecked++;
+          const checked = await this.inTurn(prKey(r.req), 0, async () => {
+            const waits = unsent(await this.run.store.lastEvent(r.runId));
+            if ("error" in asked && waits) throw asked.error;
+            const request = "error" in asked ? { base: "", head: r.req.head, contract: "", kind: "review" as const } : asked.request;
+            if (waits && !usable(request)) throw new ReviewServiceError("review-forge_bad_commit");
+            await this.addJob(r.req, r.jobKey, r.runId, request);
+            return true;
+          });
+          if (checked) out.jobsChecked++;
         } catch (e) {
           out.failed.push(`job ${r.runId}:${codeOf(e)}`);
           notices.push(this.notice(r.req, `Review job not checked for pull request ${r.req.prNumber}`, `The scheduled check could not make sure that run ${r.runId} still has its job (${codeOf(e)}). The next check tries again.`));
@@ -262,7 +268,17 @@ export class ReviewService {
       }
       if (open.truncated) notices.push(this.notice(null, "More open review runs than one check reads", `The scheduled check read the oldest ${open.runs.length + open.failed.length} open review runs; the rest wait for a later check.`));
     });
-    await step("cards", async () => { out.cards = await syncReviewCards(this.feedback(advanceOnce)); });
+    await step("cards", async () => {
+      const cards = await syncReviewCards(this.feedback(advanceOnce));
+      out.cards = cards;
+      // What the sweep could not handle is caught inside it, so it is named here (3b decision 3, Codex PR553-r1).
+      for (const f of cards.failed) out.failed.push(`cards ${f.id}:${f.code}`);
+      if (cards.failed.length > 0) {
+        const list = cards.failed.map((f) => `${f.id} (${f.code})`).join(", ");
+        notices.push(this.notice(null, "Review cards not all handled", `The scheduled check could not handle these review cards or pull requests: ${list}. The next check tries again.`));
+      }
+      if (cards.truncated) notices.push(this.notice(null, "More decided review cards than one check reads", "The scheduled check stopped at its limit of decided review cards; the rest wait for a later check."));
+    });
     await step("pull requests", async () => {
       for (const pr of await this.forge("forge", () => this.deps.forge.openPrs())) await advanceOnce(pr);
     });
@@ -289,8 +305,8 @@ export class ReviewService {
     if (out !== null) return out;
     // Not the handler's deferral, but a deferral all the same: counted as `waited`, so the handler's thresholds stay the
     // delivery number less what was not its own to count (pre-review low). A save that fails only brings them forward.
-    const w = (job.data as Partial<ReviewWorkerJob> | null)?.waited;
-    await job.save({ waited: (Number.isSafeInteger(w) && (w as number) > 0 ? (w as number) : 0) + 1 }).catch(() => {});
+    // The delay notice is due by the same bound as the handler's own deferrals (Codex PR553-r1).
+    await deferForTurn({ save: (f) => job.save(f), feed: (n) => this.say(n) }, job.data, job.delivery).catch(() => 0);
     return { deferMs: TURN_DEFER_MS };
   }
 

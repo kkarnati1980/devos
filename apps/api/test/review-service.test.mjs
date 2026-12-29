@@ -155,6 +155,32 @@ test("a pause that refuses the send while the tick asks a failing forge keeps th
   assert.deepEqual([h.calls.length, h.runs.runs.get(runId).status], [1, "succeeded"]);
 });
 
+test("the tick reads a lost job's log only in its PR's turn: a delivery whose send claim is pending is never given a placeholder request", async () => {
+  const h = harness();
+  h.service.start();
+  await h.service.tick();
+  const key = h.reviewKey(), { runId } = h.queue.jobs.get(key).data;
+  const { commit } = h.deps.forge, claim = h.runs.claimSend.bind(h.runs);
+  let refuse;
+  h.runs.claimSend = () => new Promise((res) => { refuse = () => res("paused"); });
+  const delivery = h.queue.deliver(key);
+  await until(() => refuse !== undefined);
+  // Codex PR553-r1: Redis loses the active job and the forge fails at once, while the send claim is still pending.
+  h.queue.jobs.clear();
+  h.deps.forge.commit = async () => { throw new Error("down"); };
+  assert.deepEqual([(await h.service.tick()).failed, h.queue.jobs.size], [[], 0], "the delivery has the turn, so its job is not checked yet");
+  refuse();
+  await delivery.catch(() => {});
+  h.queue.jobs.clear();
+  assert.deepEqual([(await h.service.tick()).failed, h.queue.jobs.size], [[`job ${runId}:review-forge_failed`], 0]);
+  h.runs.claimSend = claim;
+  h.deps.forge.commit = commit;
+  await h.service.tick();
+  assert.deepEqual(h.queue.jobs.get(key).data.request, { base: sha("0"), head: sha("a"), contract: "docs/modules/M1.md", kind: "review" });
+  assert.equal((await h.queue.deliver(key)).state, "done");
+  assert.deepEqual([h.calls.length, h.runs.runs.get(runId).status], [1, "succeeded"]);
+});
+
 test("a lost job whose run may no longer call is added whatever the forge names, so the open row ends uncharged", async () => {
   const h = harness();
   h.service.start();
@@ -195,6 +221,38 @@ test("one PR at a time: answers, events and the tick wait for or skip a PR whose
   assert.equal((await running).state, "done");
   assert.equal((await waiting).next.step, "wait-ci");
   assert.equal(h.calls.length, 1);
+});
+
+test("three deliveries deferred for the PR's turn say the delay notice once, even when the next delivery succeeds", async () => {
+  let release;
+  const h = await started({});
+  h.answer = (r) => new Promise((res) => { release = () => res(pass(r.head)); });
+  const running = h.queue.deliver(h.reviewKey());
+  await until(() => h.calls.length === 1);
+  h.queue.jobs.set("twin", { data: h.queue.jobs.get(h.reviewKey()).data, state: "waiting", delivery: 0 });
+  const delayed = () => h.feed.filter((n) => /^Review delayed/.test(n.title));
+  for (const n of [1, 2]) {
+    assert.equal((await h.queue.deliver("twin")).state, "delayed");
+    assert.equal(delayed().length, 0, `no notice after ${n} turn waits`);
+  }
+  await h.queue.deliver("twin");
+  assert.equal(delayed().length, 1, "worker rule 5: the third non-pause deferral is said (Codex PR553-r1)");
+  assert.deepEqual([h.queue.jobs.get("twin").data.waited, h.queue.jobs.get("twin").data.delaySaid], [3, true]);
+  await h.queue.deliver("twin");
+  assert.equal(delayed().length, 1, "said once");
+  release();
+  assert.equal((await running).state, "done");
+});
+
+test("cards the sweep could not handle, and a sweep cut short, are named in the tick's result and its feed", async () => {
+  const h = await started({});
+  h.cardStore.list = async () => { throw Object.assign(new Error("secret text"), { code: "P1001" }); };
+  const out = await h.service.tick();
+  const failed = out.failed.filter((f) => f.startsWith("cards "));
+  assert.ok(failed.some((f) => f.startsWith(`cards ${DISPUTE_CARD_ACTION}:approved:`)), JSON.stringify(out.failed));
+  assert.ok(failed.some((f) => f.startsWith(`cards ${TIEBREAK_FAILED_ACTION}:rejected:`)));
+  assert.ok(h.feed.some((n) => n.title === "Review cards not all handled" && n.body.includes(`${DISPUTE_CARD_ACTION}:approved`)));
+  assert.ok(!JSON.stringify(h.feed).includes("secret text"));
 });
 
 test("a port that hangs ends at its deadline: the feed says which, the tick goes on, and the PR is asked again later", async () => {

@@ -51,7 +51,8 @@ export class FakeQueue {
   async retryDead(id, change) {
     const j = this.jobs.get(id);
     if (j?.state !== "failed") return false;
-    Object.assign(j, { data: change({ ...j.data }), state: "waiting" });
+    // Like KeyedQueue.retryDead (`resetAttemptsStarted`): the delivery number starts again (Codex PR553-r1 low).
+    Object.assign(j, { data: change({ ...j.data }), state: "waiting", delivery: 0 });
     return true;
   }
   async deadLetters() { return [...this.jobs].filter(([, j]) => j.state === "failed").map(([jobId, j]) => ({ jobId, runId: j.data.runId })); }

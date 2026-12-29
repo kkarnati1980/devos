@@ -201,7 +201,7 @@ function delayNotice(job: ReviewWorkerJob, reason: string): NoticeInput {
   return notice(job.req, `Review delayed for ${name}`, `Run ${job.runId} could not be finished yet (${code(reason)}) and keeps being tried. Trying again costs nothing.`);
 }
 
-async function defer(deps: ReviewWorkerDeps, job: ReviewWorkerJob, delivery: number, reason: string, extra: readonly NoticeInput[] = []): Promise<WorkerOutcome> {
+async function defer(deps: Pick<ReviewWorkerDeps, "save" | "feed">, job: ReviewWorkerJob, delivery: number, reason: string, extra: readonly NoticeInput[] = []): Promise<WorkerOutcome> {
   const out = [...extra];
   const name = Number.isSafeInteger(job.req.prNumber) ? `pull request ${job.req.prNumber}` : "a pull request";
   const fields: Pick<ReviewWorkerJob, "pauseSaid" | "delaySaid" | "paused" | "waited"> = { waited: count(job.waited) + 1 };
@@ -219,6 +219,22 @@ async function defer(deps: ReviewWorkerDeps, job: ReviewWorkerJob, delivery: num
   }
   try { await deps.save(fields); } catch { /* design note: a lost count only brings a notice or a settle forward */ }
   return { status: "deferred", reason, afterMs: deferMs(delivery), feedErrors: feedErrors + (await write(deps, out)) };
+}
+
+/**
+ * A delivery that never reached the handler because its PR's turn did not come in time (the service's own deferral). It is
+ * a non-pause deferral like any other: counted as `waited`, and the delay notice is due by the same bound (worker rule 5,
+ * Codex PR553-r1), so three turn waits in a row are said even if the next delivery succeeds. Returns the failed feed writes.
+ */
+export async function deferForTurn(deps: Pick<ReviewWorkerDeps, "save" | "feed">, raw: unknown, delivery: number): Promise<number> {
+  const job = raw as Partial<ReviewWorkerJob> | null;
+  const req = job?.req;
+  if (!job || !req || typeof req !== "object" || typeof job.runId !== "string") {
+    // A job that contradicts itself is the handler's to refuse; only the wait is counted.
+    try { await deps.save({ waited: count(job?.waited) + 1 }); } catch { /* design note: only brings a threshold forward */ }
+    return 0;
+  }
+  return (await defer(deps, job as ReviewWorkerJob, delivery, "review-service-busy")).feedErrors;
 }
 
 /**
