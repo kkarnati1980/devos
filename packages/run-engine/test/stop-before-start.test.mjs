@@ -287,6 +287,16 @@ test("AT16 an ending before the start is a write: a stop that commits while it i
   s3.finishOpenRun = async (...args) => { const r = await fin(...args); await s3.cancelProjectRuns("p1", "x"); return r; };
   const out3 = await run(s3, a3, deny());
   assert.deepEqual([out3.status, s3.runs.get("r1").status, s3.cards.length], ["failed", "failed", 1]);
+  // A retry: the row is still `failed` from the earlier attempt, so Archive's stop is its stage (pre-review of PR545-r3).
+  for (const stop of [undefined, "budget_exceeded"]) {
+    const s5 = storeWith(row({ status: "failed" })); const a5 = runtime();
+    await s5.appendEvent({ runId: "r1", seq: 1, ts: 0, type: "status", payload: { state: "started" } });
+    await s5.saveCheckpoint("r1", 0, { turn: 1, lastSeq: 1, costUsd: 0, tokens: 0, state: { ending: { step: "done", status: "failed", errorType: "rate_limited", message: "x", retryable: true, countsAsAttempt: true, reservationId: null, usd: 0, tokens: 0, usage: ZERO, costEstimated: false, provider: "anthropic", totalUsd: 0, seqBefore: 0 } } });
+    const ap5 = s5.appendEvent.bind(s5);
+    s5.appendEvent = async (e) => { await ap5(e); if (e.payload.state === "stopped") { await s5.cancelProjectRuns("p1", "x"); s5.stages.set("p1", "archived"); } };
+    const out5 = await run(s5, a5, deny(stop));
+    assert.deepEqual([out5.status, s5.cards.length, s5.paused.size, a5.started, a5.cancels], ["cancelled", 0, 0, 0, 1], `retry, ${stop ?? "policy"} deny`);
+  }
   // A crash after the row was ended and before that was saved: the next execute finishes the same ending.
   const s4 = storeWith(row()); const a4 = runtime();
   const fin4 = s4.finishOpenRun.bind(s4); let crash = true;

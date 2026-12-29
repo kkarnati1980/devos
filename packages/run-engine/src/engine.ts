@@ -562,12 +562,11 @@ export class RunEngine {
     if (e.step === "record" && e.claim) {
       // Design note "An ending is a write" (Codex PR545-r2): the row is ended before any side effect of this ending.
       const ended = await store.finishOpenRun(run.id, e.status, state.turn, `${e.errorType}:${e.message}`);
-      let stopped = false;
-      if (!ended) {
-        // Not open: a stop ended it first (then this ending is the stop's), or this ending's own write did, before a crash.
-        const row = await store.loadRun(run.id);
-        stopped = row?.status === "cancelled";
-      }
+      // Not open: a stop ended it first (then this ending is the stop's), this ending's own write did before a crash, or an
+      // earlier attempt left it ended (a retry, whose row `cancelProjectRuns` never touches): then the project's stage is the
+      // stop, read after this write (pre-review of PR545-r3). An Archive whose stage write lands after it is ordered after
+      // this ending, as a stop of an ended run.
+      const stopped = !ended && (await store.isRunStopped(run.id));
       if (stopped) {
         Object.assign(e, { status: "cancelled" as RunStatus, errorType: "cancelled" as RunErrorType, message: "cancelled", retryable: false, countsAsAttempt: false, quiet: true });
       }
