@@ -128,6 +128,49 @@ test("AT-MR7 (DEVOS-161) an abandoned run's open reservation is settled fail-clo
   assert.equal((await db.budgetReservation.findUnique({ where: { id: otherOpen } })).status, "reserved", "another run's reservation");
 });
 
+test("AT-MR9 (M1.5 AT16) a run that Archive cancelled is settled by the runner, or by the sweep, and stays cancelled", async () => {
+  const p = await project();
+  const reserve = (runId) => db.budgetReservation.create({ data: { projectId: p.id, runId, provider: "anthropic", reservedUsd: "0.500000", reservedTokens: 200_000 } });
+  const cancelled = { status: "cancelled", error: "cancelled:project-archived", endedAt: new Date(Date.now() - 1000) };
+  const check = async (runId) => {
+    const r = await db.run.findUnique({ where: { id: runId } });
+    assert.deepEqual([r.status, r.error, r.endedAt.getTime()], [cancelled.status, cancelled.error, cancelled.endedAt.getTime()]);
+    assert.deepEqual((await db.budgetReservation.findMany({ where: { runId } })).map((x) => [x.status, Number(x.actualUsd)]), [["reconciled", 0.5]]);
+    assert.equal((await db.costEntry.findMany({ where: { runId } })).length, 1);
+    assert.equal((await db.task.findUnique({ where: { id: r.taskId } })).status, "failed");
+  };
+  // The engine throws before it settles, after the cancel.
+  let live;
+  await assert.rejects(runEngineModelRunner(new PrismaAnalystRunRows(db, 5_000), {
+    execute: async (i) => { live = i.runId; await reserve(live); await db.run.update({ where: { id: live }, data: cancelled }); throw new Error("store down"); },
+  })({ prompt: "p", tag: "analyst_assist", projectId: p.id }), /store down/);
+  await check(live);
+  // The API process died: the sweep closes it once it is past its bound, and only once.
+  const sweeper = new PrismaAnalystRunSweeper(db, 5_000);
+  const task = await db.task.create({ data: { projectId: p.id, kind: "analysis", assignee: "agent", title: "Analyst assist", status: "running" } });
+  const dead = (await db.run.create({ data: { taskId: task.id, projectId: p.id, role: "analyst", model: ANALYST_MODEL, maxTurns: 2, maxSeconds: 90, maxCostUsd: "0.500000", createdAt: new Date(Date.now() - 3_600_000), ...cancelled } })).id;
+  await db.task.update({ where: { id: task.id }, data: { status: "failed" } });
+  assert.ok(!(await sweeper.staleRunIds(10_000)).includes(dead), "nothing is open: not listed");
+  await db.task.update({ where: { id: task.id }, data: { status: "running" } });
+  await reserve(dead);
+  assert.ok((await sweeper.staleRunIds(10_000)).includes(dead));
+  assert.equal(await sweeper.closeStale(dead), true);
+  assert.equal(await sweeper.closeStale(dead), false);
+  assert.ok(!(await sweeper.staleRunIds(10_000)).includes(dead));
+  await check(dead);
+  // It died before the run reserved anything: only the task is still open (PR521-r1).
+  const early = await db.task.create({ data: { projectId: p.id, kind: "analysis", assignee: "agent", title: "Analyst assist", status: "running" } });
+  const bare = (await db.run.create({ data: { taskId: early.id, projectId: p.id, role: "analyst", model: ANALYST_MODEL, maxTurns: 2, maxSeconds: 90, maxCostUsd: "0.500000", createdAt: new Date(Date.now() - 3_600_000), ...cancelled } })).id;
+  assert.ok((await sweeper.staleRunIds(10_000)).includes(bare));
+  assert.equal(await sweeper.closeStale(bare), true);
+  assert.equal(await sweeper.closeStale(bare), false);
+  assert.ok(!(await sweeper.staleRunIds(10_000)).includes(bare));
+  const after = await db.run.findUnique({ where: { id: bare } });
+  assert.deepEqual([after.status, after.error, after.endedAt.getTime()], [cancelled.status, cancelled.error, cancelled.endedAt.getTime()]);
+  assert.equal((await db.task.findUnique({ where: { id: early.id } })).status, "failed");
+  assert.equal(await db.costEntry.count({ where: { runId: bare } }), 0, "nothing was reserved, so nothing is charged");
+});
+
 test("AT-MR8 (DEVOS-171) a run left open past max_seconds + grace is closed stale, its task failed and its reservation settled fail-closed; fresh, closed and non-analyst runs are left alone", async () => {
   const p = await project();
   const sweeper = new PrismaAnalystRunSweeper(db, 5_000);
@@ -175,4 +218,9 @@ test("AT-MR8 (DEVOS-171) a run left open past max_seconds + grace is closed stal
     assert.equal((await db.budgetReservation.findUnique({ where: { id: x.res } })).status, "reserved", "untouched");
     assert.equal((await db.task.findUnique({ where: { id: x.task } })).status, "running", "untouched");
   }
+});
+
+test("AT-MR9 (Codex PR547-r1) the partial indexes behind the cancelled-run listing exist", async () => {
+  const rows = await db.$queryRaw`SELECT indexname FROM pg_indexes WHERE indexname IN ('budget_reservation_open_run_idx', 'task_running_idx', 'run_open_analyst_started_idx') ORDER BY indexname`;
+  assert.deepEqual(rows.map((r) => r.indexname), ["budget_reservation_open_run_idx", "run_open_analyst_started_idx", "task_running_idx"]);
 });

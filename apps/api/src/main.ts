@@ -5,11 +5,13 @@ import { loadConfig, loadTls, startupErrorCode } from "./config.js";
 import { stdoutSink } from "./http.js";
 import { TailscaleWhoisResolver } from "./identity.js";
 import { buildRuntime, type DbClient } from "./runtime.js";
+import type { ProjectRunCancel } from "./teardown-runtime.js";
 import type { LinearReader } from "./runner-watchdog-runtime.js";
 import type { DeadLetterQueue } from "./dead-letters.js";
 import { analystModelPass, buildAnalystEngine, type RunEngineModule } from "./analyst-adapter.js";
 import { ANALYST_MAX_SECONDS } from "./analyst-runner.js";
 import { readFileSync } from "node:fs";
+import { readStandardFiles } from "./standard-files.js";
 import { isolationStateConfig, readDefaultGateway, startIsolationStateServer } from "./isolation-state.js";
 
 async function main(): Promise<void> {
@@ -36,7 +38,9 @@ async function main(): Promise<void> {
       const isolationModuleName = "@devos/isolation";
       const applyUrl = new URL("../../../scripts/template/apply.mjs", import.meta.url).href;
       const [mod, iso, tpl] = await Promise.all([import(provisionModuleName), import(isolationModuleName), import(applyUrl)]);
-      return { mod, apply: tpl.apply, isolationHook: iso.isolationHook };
+      let standards: Record<string, string> | null;
+      try { standards = readStandardFiles(new URL("../../../", import.meta.url)); } catch { standards = null; }
+      return { mod, apply: tpl.apply, isolationHook: iso.isolationHook, standards };
     },
     loadLinearSync: async () => {
       // DEVOS-163: @devos/linear-sync's client, API and schedule, imported at runtime like @devos/teardown.
@@ -47,6 +51,12 @@ async function main(): Promise<void> {
       // DEVOS-244: @devos/teardown, imported at runtime like @devos/provision.
       const teardownModuleName = "@devos/teardown";
       return import(teardownModuleName);
+    },
+    loadRunCancel: async (db) => {
+      // M3.1 AT15: Archive ends the project's runs through M1.5's store, imported at runtime like @devos/db.
+      const runEngineName = "@devos/run-engine";
+      const { PrismaRunStore } = (await import(runEngineName)) as { PrismaRunStore: new (db: unknown) => ProjectRunCancel };
+      return new PrismaRunStore(db);
     },
     loadDb: async (url) => {
       // @devos/db is a declared dependency of @devos/api (PR14-r1); it is imported at runtime so the

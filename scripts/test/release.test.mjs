@@ -112,6 +112,15 @@ test("AT3 images: four targets, unprivileged runtime, no secret build argument, 
   for (const line of [".env", ".env.*", ".git", "**/node_modules"]) assert.ok(dockerignore.split("\n").includes(line), `.dockerignore has ${line}`);
 });
 
+test("S5 rule 23: the image holds the build standard's index and modules, which the provisioner commits to each project's repo", () => {
+  const ignore = dockerignore.split("\n");
+  const build = dockerfile.slice(dockerfile.indexOf("AS build"), dockerfile.indexOf("AS runtime"));
+  for (const path of ["docs/standards/index.md", "docs/standards/modules"]) {
+    assert.ok(ignore.indexOf(`!${path}`) > ignore.indexOf("docs"), `${path} is let through after docs is left out`);
+    assert.ok(build.split("\n").includes(`COPY ${path} ${path}`), path);
+  }
+});
+
 // R1 AT5: the health-sha server check against fake `tailscale` and `curl` on PATH.
 
 const CHECK = `${root}scripts/server/checks/health-sha.sh`;

@@ -14,6 +14,12 @@ export const OPEN_RUN_STATUSES: readonly RunStatus[] = Object.freeze(["queued", 
 export function assertRunId(runId: unknown): asserts runId is string {
   if (typeof runId !== "string" || runId.length === 0) throw new Error("run-id-required");
 }
+/** A run of a project in one of these stages never runs (M1.5 AT16). */
+export const STOPPED_STAGES: readonly string[] = Object.freeze(["archived", "purged"]);
+/** As `assertRunId`, for the write that ends a whole project's runs: a dropped predicate would end every project's. */
+export function assertProjectId(projectId: unknown): asserts projectId is string {
+  if (typeof projectId !== "string" || projectId.length === 0) throw new Error("project-id-required");
+}
 /** The largest value of a Postgres int4 column (run_telemetry's turn and token counts). */
 const INT4_MAX = 2_147_483_647;
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= INT4_MAX;
@@ -164,7 +170,15 @@ export interface RunStore {
    * with nothing written. A store failure rejects (the caller treats it as not claimed).
    */
   claimSend(event: RunEvent, owner: ClaimOwner): Promise<ClaimResult>;
-  markRunning(runId: string): Promise<void>;
+  /**
+   * Marks the run `running` (its first `startedAt` kept) unless its row is `cancelled`, in one conditional write. Resolves
+   * false when nothing was written: a stop from outside is never undone by a start (M1.5 AT16).
+   */
+  markRunning(runId: string): Promise<boolean>;
+  /**
+   * Ends the run. A row that is already `cancelled` keeps its status and error, and takes `turns` and this
+   * end time, so the end stays later than the run's errors (M1.5 AT16: a run that ends after a stop never hides the stop).
+   */
   finishRun(runId: string, status: RunStatus, turns: number, error?: string): Promise<void>;
   /**
    * Ends the run only while its row is open (`queued` or `running`), as one conditional write.
@@ -178,6 +192,13 @@ export interface RunStore {
    * `startedAt` kept). Resolves true when the row is open and now running, false when it was ended (or is missing).
    */
   markRunningIfOpen(runId: string): Promise<boolean>;
+  /**
+   * M1.5 AT16: ends every `queued` or `running` run of the project as `cancelled`, in one conditional write, and resolves
+   * how many. The process that executes a run sees it (`isRunStopped`) and stops the runtime. An ended run is left as it is.
+   */
+  cancelProjectRuns(projectId: string, why: string): Promise<number>;
+  /** M1.5 AT16: whether the run must not run: its row is `cancelled`, or its project is `archived` or `purged`. */
+  isRunStopped(runId: string): Promise<boolean>;
   isProjectPaused(projectId: string): Promise<boolean>;
   pauseProject(projectId: string): Promise<void>;
   raiseCard(card: CardRow): Promise<string>;
@@ -335,7 +356,26 @@ export class MemoryRunStore implements RunStore {
   }
   async markRunning(runId: string) {
     const r = this.runs.get(runId);
-    if (r) r.status = "running";
+    if (!r || r.status === "cancelled") return false;
+    r.status = "running";
+    return true;
+  }
+  /** Project stages for `isRunStopped` (a project without an entry is active). */
+  stages = new Map<string, string>();
+  async cancelProjectRuns(projectId: string, why: string) {
+    assertProjectId(projectId);
+    let n = 0;
+    for (const r of this.runs.values()) {
+      if (r.projectId !== projectId || !OPEN_RUN_STATUSES.includes(r.status)) continue;
+      r.status = "cancelled";
+      this.finished.set(r.id, { status: "cancelled", turns: r.turns, error: `cancelled:${why}` });
+      n += 1;
+    }
+    return n;
+  }
+  async isRunStopped(runId: string) {
+    const r = this.runs.get(runId);
+    return r !== undefined && (r.status === "cancelled" || STOPPED_STAGES.includes(this.stages.get(r.projectId) ?? ""));
   }
   async finishRun(runId: string, status: RunStatus, turns: number, error?: string) {
     if (this.failFinishTimes > 0) {
@@ -343,6 +383,11 @@ export class MemoryRunStore implements RunStore {
       throw new Error("store-down");
     }
     const r = this.runs.get(runId);
+    if (r?.status === "cancelled") {
+      r.turns = turns;
+      this.finished.set(runId, { status: "cancelled", error: this.finished.get(runId)?.error, turns });
+      return;
+    }
     if (r) Object.assign(r, { status, turns });
     this.finished.set(runId, { status, turns, error });
   }
