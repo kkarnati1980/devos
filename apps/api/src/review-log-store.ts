@@ -107,8 +107,9 @@ function entryOf(r: Row): LogEntry {
   const p = (r.payload && typeof r.payload === "object" ? r.payload : {}) as Record<string, unknown>;
   const raw: Record<string, unknown> = { kind: r.kind, round: r.round };
   if (r.kind === "round") Object.assign(raw, { head: p.head, runId: r.run_id, jobKey: r.job_key });
-  // The payload's attempt must agree with the `finding` column, which keeps each attempt's key apart (checked below).
-  else if (r.kind === "tiebreak") Object.assign(raw, { attempt: p.attempt, findings: p.findings, runId: r.run_id, jobKey: r.job_key });
+  // The payload's attempt must agree with the `finding` column, which keeps each attempt's key apart (checked below). A
+  // row from c2-b-2b-1's writer has no `attempt` in its payload: with `finding` = '' it is attempt 1 (Codex PR548-r1).
+  else if (r.kind === "tiebreak") Object.assign(raw, { attempt: p.attempt === undefined && r.finding === "" ? 1 : p.attempt, findings: p.findings, runId: r.run_id, jobKey: r.job_key });
   else if (r.kind === "ruling") raw.rulings = p.rulings;
   else Object.assign(raw, { finding: r.finding, response: p.response, builder: p.builder, decision: p.decision });
   try {

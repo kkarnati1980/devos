@@ -232,6 +232,25 @@ test("a new review round is taken only while the log under the lock still says r
   await assert.rejects(store.append(pr, { kind: "round", round: 2, head: h2, runId: await run(p, "queued"), jobKey: key() }), { code: "review-log-conflict" });
 });
 
+test("a first tie-break row written before attempts existed (payload without attempt) still reads as attempt 1 (Codex PR548-r1)", async () => {
+  const p = await project();
+  const pr = { projectId: p.id, prNumber: 13 };
+  const head = sha();
+  await store.append(pr, { kind: "round", round: 0, head, runId: await run(p, "succeeded"), jobKey: key() });
+  await verdict(p, head, 0, "CHANGES_REQUESTED", 1);
+  await store.append(pr, { kind: "response", round: 0, finding: "F1", response: "disputed" });
+  const k = key();
+  const runId = await run(p, "queued");
+  // c2-b-2b-1's writer stored `{findings}` only.
+  await db.$executeRaw`
+    INSERT INTO "review_log" ("project_id", "pr_number", "kind", "round", "finding", "job_key", "run_id", "payload")
+    VALUES (${p.id}::uuid, 13, 'tiebreak', 0, '', ${k}, ${runId}::uuid, ${JSON.stringify({ findings: ["F1"] })}::jsonb)`;
+  assert.equal(await store.runState(k), "active");
+  assert.equal((await store.history(pr, head, null)).rounds.length, 1);
+  // The same entry written again by the new writer is the existing row.
+  assert.equal(await store.append(pr, { kind: "tiebreak", round: 0, attempt: 1, findings: ["F1"], runId, jobKey: k }), "existing");
+});
+
 test("c2-b-2b-2: a later tie-break attempt has its own entry and decision, and only follows the attempt before it", async () => {
   const p = await project();
   const pr = { projectId: p.id, prNumber: 11 };

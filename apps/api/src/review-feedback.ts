@@ -9,7 +9,7 @@
 // Both only append to the log (idempotent: the same entry twice is one row) and then call `advance`, which adds no
 // second paid call for a decision that already has a run. Nothing here throws for one bad card or PR: each is reported.
 import { cardDecision, DISPUTE_CARD_ACTION, TIEBREAK_FAILED_ACTION, type PrRef } from "./review-driver.js";
-import { DEFAULT_CARD_WINDOW_MS, type Card, type ListFilter } from "./approvals.js";
+import type { Card, ListFilter } from "./approvals.js";
 import type { LogEntry } from "./review-log.js";
 
 export interface ReviewFeedbackDeps {
@@ -99,7 +99,7 @@ export interface SyncResult {
   advanced: number;
   /** Cards or PRs that could not be handled this tick, with a fixed code (ids only; never card text). */
   failed: { id: string; code: string }[];
-  /** True when a scan stopped at SYNC_SCAN_MAX before reaching cards too old to be decided in the window. */
+  /** True when a scan stopped at SYNC_SCAN_MAX with more cards left to read (the driver's own step still reads them). */
   truncated: boolean;
 }
 
@@ -124,12 +124,10 @@ export async function syncReviewCards(deps: ReviewFeedbackDeps): Promise<SyncRes
           out.failed.push({ id: `${action}:${status}`, code: errCode(e) });
           break;
         }
-        let tooOld = false;
         for (const card of page) {
           read++;
-          // Cards are listed newest first by creation, not by decision. A card is decided at most M2.3's card window
-          // after it was created, so once creation is older than both windows no later card can be recent.
-          if (now - card.createdAt.getTime() >= SYNC_WINDOW_MS + DEFAULT_CARD_WINDOW_MS) { tooOld = true; break; }
+          // Cards are listed newest first by creation, not by decision, and M2.3 expires a card by a separate step, so an
+          // old card can still be decided now (Codex PR548-r1): no creation age ends the scan; only SYNC_SCAN_MAX does.
           if (!card.decidedAt || now - card.decidedAt.getTime() >= SYNC_WINDOW_MS) continue;
           const t = parseReviewTarget(card.target);
           // The card's own project must be the target's: a target naming another project is never acted on.
@@ -150,7 +148,7 @@ export async function syncReviewCards(deps: ReviewFeedbackDeps): Promise<SyncRes
           }
           prs.set(`${t.pr.projectId}#${t.pr.prNumber}`, t.pr);
         }
-        if (tooOld || page.length < PAGE) break;
+        if (page.length < PAGE) break;
         if (read >= SYNC_SCAN_MAX) { out.truncated = true; break; }
         cursor = (page[page.length - 1] as Card).id;
       }
