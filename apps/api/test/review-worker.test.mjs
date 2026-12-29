@@ -455,7 +455,21 @@ test("pre-review of PR549-r1: a delay count that cannot be saved still says the 
   h.deps.run.slugOf = async () => { throw new Error("db"); };
   const data = makeJob();
   h.deps.save = async (f) => { if (f.deferrals !== undefined) throw new Error("queue store down"); Object.assign(data, f); };
-  for (let n = 1; n <= 4; n++) assert.equal((await handleReviewJob(h.deps, data, n)).status, "deferred");
-  assert.equal(h.feed.filter((f) => /could not be finished yet \(lookup_failed\)/.test(f.body)).length, 1);
+  const said = () => h.feed.filter((f) => /could not be finished yet \(lookup_failed\)/.test(f.body)).length;
+  for (let n = 1; n <= 2; n++) assert.equal((await handleReviewJob(h.deps, data, n)).status, "deferred");
+  assert.equal(said(), 0, "not before the delivery the notice is due");
+  assert.equal((await handleReviewJob(h.deps, data, 3)).status, "deferred");
+  assert.equal(said(), 1, "said at the delivery it is due");
+  assert.equal(h.calls.length, 0);
+});
+
+test("Codex PR549-r2: deliveries spent paused never let a count that cannot be saved withhold the delay notice", async () => {
+  const h = harness();
+  const data = makeJob();
+  h.deps.save = async (f) => { if (f.deferrals !== undefined) throw new Error("queue store down"); Object.assign(data, f); };
+  // Five deliveries spent paused leave the saved count at zero; the first non-pause deferral is delivery 6.
+  h.deps.run.slugOf = async () => { throw new Error("db"); };
+  for (let n = 6; n <= 8; n++) assert.equal((await handleReviewJob(h.deps, data, n)).status, "deferred");
+  assert.ok(h.feed.some((f) => /could not be finished yet \(lookup_failed\)/.test(f.body)), "the delay is said");
   assert.equal(h.calls.length, 0);
 });

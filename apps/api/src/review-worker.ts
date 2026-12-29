@@ -189,10 +189,12 @@ async function defer(deps: ReviewWorkerDeps, job: ReviewWorkerJob, delivery: num
     const n = (job.deferrals ?? 0) + 1;
     if (n === DEFER_NOTICE_AT) feedErrors = await write(deps, [notice(job.req, `Review delayed for ${name}`, `Run ${job.runId} could not be finished yet (${code(reason)}) and keeps being tried. Trying again costs nothing.`)]);
     // Counted in the job, so deliveries spent on a pause never use the notice up; a notice that was not written is not counted.
-    // A count that cannot be saved falls back on the delivery number, so the notice is still said (pre-review of PR549-r1).
+    // A count that cannot be saved never holds the notice back (design note "A count that cannot be saved never withholds
+    // its notice", Codex PR549-r2): the delivery number is an upper bound on the count, so from the delivery the notice is
+    // due it is said on every delivery whose save fails. It may come early, after deliveries spent paused, or more than once.
     if (feedErrors === 0 && n < DEFER_NOTICE_AT) {
       try { await deps.save({ deferrals: n }); } catch {
-        if (delivery === DEFER_NOTICE_AT) feedErrors = await write(deps, [notice(job.req, `Review delayed for ${name}`, `Run ${job.runId} could not be finished yet (${code(reason)}) and keeps being tried. Trying again costs nothing.`)]);
+        if (delivery >= DEFER_NOTICE_AT) feedErrors = await write(deps, [notice(job.req, `Review delayed for ${name}`, `Run ${job.runId} could not be finished yet (${code(reason)}) and keeps being tried. Trying again costs nothing.`)]);
       }
     } else if (feedErrors === 0) { try { await deps.save({ deferrals: n }); } catch { /* the notice was said */ } }
   }
