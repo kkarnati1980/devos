@@ -278,8 +278,10 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
 
   // Rule 17 at the one place every git command in a checkout goes through: the .git file is verified just before each command, so no
   // caller can run git in a checkout whose .git file changed since it was last verified (Codex PR554-r3; design note in M3.2.md).
-  const inCheckout = async (path: string, admin: string, args: readonly string[], encoding?: "utf8" | "latin1"): Promise<string> => {
+  // `gate` runs after the verification and just before git is spawned: the last point where a caller can still stop (rule 28c).
+  const inCheckout = async (path: string, admin: string, args: readonly string[], encoding?: "utf8" | "latin1", gate?: () => void): Promise<string> => {
     await verify(path, admin);
+    gate?.();
     return run([`--git-dir=${admin}`, `--work-tree=${path}`, ...args], path, {}, encoding);
   };
 
@@ -426,7 +428,16 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       await inCheckout(path, admin, ["reset", "--quiet"]).catch(() => undefined);
       throw error;
     }
-    if (staged !== "") await inCheckout(path, admin, ["commit", "--quiet", "--no-verify", "-m", message]);
+    if (staged !== "") {
+      try {
+        // Codex PR555-r1: the signal is read again after the checkout was verified, right before git commit is spawned.
+        await inCheckout(path, admin, ["commit", "--quiet", "--no-verify", "-m", message], undefined, cancelled);
+      } catch (error) {
+        // Only a stop that came before the commit unstages; any other failure leaves the index as it was.
+        if (error instanceof WorktreeHostError && error.code === "cancelled") await inCheckout(path, admin, ["reset", "--quiet"]).catch(() => undefined);
+        throw error;
+      }
+    }
     return Object.freeze({ headSha: await headOf(path, admin), changed: staged !== "" });
   };
 

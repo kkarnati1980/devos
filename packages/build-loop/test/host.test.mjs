@@ -260,6 +260,34 @@ test("AT24 (Codex PR523-r1): a commit whose signal is aborted, before or while i
   assert.equal(host.registry().entries["worktrees/m2"], undefined);
 });
 
+test("AT24 (Codex PR555-r1): a stop that comes once the staged files were read leaves no commit and nothing staged, whenever it lands", async () => {
+  // The interval between the last signal check and the spawn of `git commit` is a few file reads, so the stop is aimed at it by
+  // aborting as soon as the diff of the staged files has run, at several delays. Whatever the timing, the two outcomes are the only
+  // ones: a commit that went through whole, or a `cancelled` with the branch at its base and the index empty.
+  for (const delay of [0, 1, 2, 4]) {
+    const { dir, repoDir, root, base } = setup();
+    const spy = gitThat(dir, "true");
+    const host = createWorktreeHost({ repoDir, root, git: spy.git });
+    const one = await host.open({ moduleId: "m1", agent: "b", base });
+    writeFileSync(join(one.path, "b.txt"), "two\n");
+    const stop = new AbortController();
+    const watch = setInterval(() => {
+      if (spy.calls().some((c) => c.includes(" diff --cached "))) {
+        clearInterval(watch);
+        setTimeout(() => stop.abort(), delay);
+      }
+    }, 0);
+    const outcome = await host.commit("m1", { agent: "b", message: "x", signal: stop.signal }).then(() => "committed", (e) => e.code);
+    clearInterval(watch);
+    if (outcome === "cancelled") {
+      assert.equal(git(repoDir, "rev-parse", "build/m1"), base);
+      assert.equal(git(one.path, "diff", "--cached", "--name-only"), "");
+    } else {
+      assert.equal(outcome, "committed");
+    }
+  }
+});
+
 test("AT15 (Codex PR523-r3): only a named agent that holds the checkout can commit; a missing or malformed one never matches a free checkout", async () => {
   const { repoDir, host, base } = setup();
   const one = await host.open({ moduleId: "m1", agent: "b", base });
