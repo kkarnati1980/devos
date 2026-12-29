@@ -136,6 +136,35 @@ test("AT16 a killed worker's run stopped by any check before the start also canc
   assert.deepEqual([a.started, a.cancels], [0, 0]);
 });
 
+test("AT16 a caller's cancel before the start of a killed worker's run is the one cancel it gets (Codex PR544-r2)", async () => {
+  for (const at of ["markRunning", "the started event"]) {
+    const s = storeWith(row({ status: "running" })); const a = runtime();
+    await s.appendEvent({ runId: "r1", seq: 1, ts: 0, type: "status", payload: { state: "started" } }); // killed before any checkpoint
+    const engine = new RunEngine({ store: s, policy: policy(), adapterFor: () => a, stopPollMs: 60_000 });
+    const stop = async () => { await s.cancelProjectRuns("p1", "project-archived"); assert.equal(await engine.cancel("r1"), true); };
+    if (at === "markRunning") { const mark = s.markRunning.bind(s); s.markRunning = async (id) => { const ok = await mark(id); await stop(); return ok; }; }
+    else { const append = s.appendEvent.bind(s); s.appendEvent = async (e) => { await append(e); if (e.payload.state === "resumed" || e.payload.state === "started") await stop(); }; }
+    const out = await engine.execute({ runId: "r1", provider: "anthropic", prompt: "x", cwd: "." });
+    assert.equal(out.status, "cancelled", at);
+    assert.deepEqual([a.started, a.cancels], [0, 1], `${at}: one cancel in all, not one from cancel() and one more from the engine`);
+    assert.equal(await engine.cancel("r1"), false, "the run is no longer active");
+  }
+});
+
+test("AT16 max_seconds that runs out during the last stop read starts no runtime (Codex PR544-r2)", async () => {
+  let clock = 1_000_000;
+  const s = storeWith(row({ maxSeconds: 5 })); const a = runtime(); const p = policy();
+  const append = s.appendEvent.bind(s);
+  let began = false;
+  s.appendEvent = async (e) => { await append(e); if (e.payload.state === "started") began = true; };
+  const real = s.isRunStopped.bind(s);
+  s.isRunStopped = async (id) => { const r = await real(id); if (began) clock += 6_000; return r; }; // the read returns after the deadline
+  const out = await new RunEngine({ store: s, policy: p, adapterFor: () => a, stopPollMs: 60_000, now: () => clock }).execute({ runId: "r1", provider: "anthropic", prompt: "x", cwd: "." });
+  assert.deepEqual([out.status, out.errorType], ["limit_hit", "timeout"]);
+  assert.deepEqual([a.started, a.cancels], [0, 0], "no runtime starts after its wall-clock budget, and none to cancel");
+  assert.deepEqual(p.released, ["res-1"], "the reservation is freed");
+});
+
 test("AT16 as the worker wires it (ProbeGateAdapter): a stop before the runtime's start, and a runtime left by a killed worker", async () => {
   // The stop is seen while the started event is still being written.
   for (const stop of [(s) => s.cancelProjectRuns("p1", "x"), (s) => s.stages.set("p1", "archived")]) {

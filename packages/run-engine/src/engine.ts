@@ -130,7 +130,8 @@ function withinDeadline<T>(p: Promise<T>, ownMs: number, leftMs: number, label: 
 
 export class RunEngine {
   private readonly now: () => number;
-  private readonly active = new Map<string, { adapter: RunAdapter; reason: "cancelled" | "limit" | null }>();
+  /** `started`: the runtime's start was called. `sent`: a cancel before the start already went (one per run, Codex PR544-r2). */
+  private readonly active = new Map<string, { adapter: RunAdapter; reason: "cancelled" | "limit" | null; started: boolean; sent: boolean }>();
 
   constructor(private readonly opts: RunEngineOptions) {
     this.now = opts.now ?? Date.now;
@@ -141,6 +142,11 @@ export class RunEngine {
     const a = this.active.get(runId);
     if (!a) return false;
     a.reason = "cancelled";
+    // Before the start, at most one cancel goes for the run, whoever sends it (M1.5 behaviour 14, Codex PR544-r2).
+    if (!a.started) {
+      if (a.sent) return true;
+      a.sent = true;
+    }
     await a.adapter.cancel(runId);
     return true;
   }
@@ -297,7 +303,7 @@ export class RunEngine {
 
     // ---- run ----
     const adapter = this.opts.adapterFor(input.provider);
-    const slot = { adapter, reason: null as "cancelled" | "limit" | null };
+    const slot = { adapter, reason: null as "cancelled" | "limit" | null, started: false, sent: false };
     this.active.set(run.id, slot);
     const started = this.now();
     const deadline = started + run.maxSeconds * 1000;
@@ -322,7 +328,10 @@ export class RunEngine {
       if (slot.reason === null && (await store.isRunStopped(run.id))) slot.reason = "cancelled";
       // A cancel that came before the start ends the run here: an adapter need not remember it.
       if (slot.reason === "cancelled") throw new RunFailure("cancelled", "cancelled-before-start", false);
+      // max_seconds can run out during the checks above: then nothing starts (M1.5 behaviour 6, Codex PR544-r2).
+      if (this.now() >= deadline) throw new Timeout("start", true);
       startCalled = true;
+      slot.started = true;
       await withinDeadline(adapter.start(task, envelope), this.opts.startTimeoutMs ?? 30_000, left(), "start");
 
       const it = adapter.events()[Symbol.asyncIterator]();
@@ -390,7 +399,10 @@ export class RunEngine {
       // Only a runtime this attempt started can need stopping, and only one started has a result to wait for (M1.5 AT16):
       // a cancel for one never started would make the launcher refuse the queue's retry of the run (PR537-r1).
       if (startCalled && !(e instanceof RunFailure && e.type === "sandbox_error")) await adapter.cancel(run.id).catch(() => undefined);
-      else if (!startCalled && slot.reason === "cancelled") await cancelLeftover(); // stopped between the checks: PR544-r1
+      else if (!startCalled && slot.reason === "cancelled" && !slot.sent) {
+        slot.sent = true; // a caller's cancel() before the start is the one cancel (PR544-r2)
+        await cancelLeftover(); // stopped between the checks: PR544-r1
+      }
       result = startCalled ? await within(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, "result").catch(() => null) : null;
       if (streamError.type === "internal" && !(e instanceof RunFailure)) {
         // The store failed mid-run (the worker is as good as dead): settle the money, then rethrow so
