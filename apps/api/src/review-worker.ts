@@ -125,15 +125,26 @@ async function write(deps: Pick<ReviewWorkerDeps, "feed">, notices: readonly Not
  */
 export async function advanceAndNotify(deps: Pick<ReviewWorkerDeps, "driver" | "feed">, pr: PrRef, sayError = true): Promise<Advanced> {
   let next: AdvanceResult | { error: string };
+  // Refusals of the first ask that the second does not report again (Codex PR549-r1 (2)): said whatever the second ask
+  // answers, so a refused card is never dropped by asking once more.
+  let earlier: NoticeInput[] = [];
   try {
     next = await advance(deps.driver, pr);
-    // A card refused the first time is refused, and reported, again.
-    if (next.step === "kk-card" && next.decided.length > 0) next = await advance(deps.driver, pr);
+    if (next.step === "kk-card" && next.decided.length > 0) {
+      const first = next;
+      // A card refused the first time is refused, and reported, again, when the second ask still meets it; one the
+      // second ask raised or found is not said to be refused.
+      try { next = await advance(deps.driver, pr); } finally {
+        const again = new Set(next !== first && "step" in next && next.step === "kk-card" ? [...next.failed.map((f) => f.finding), ...next.raised, ...next.existing] : []);
+        earlier = noticesFor(pr, { ...first, failed: first.failed.filter((f) => !again.has(f.finding)) });
+      }
+    }
   } catch (e) {
     const c = (e as { code?: unknown } | null)?.code ?? (e as { message?: unknown } | null)?.message;
     next = { error: typeof c === "string" && /^review-[a-z_-]{1,60}$/.test(c) ? c : "review-driver_failed" };
   }
-  return { next, feedErrors: "error" in next && !sayError ? 0 : await write(deps, noticesFor(pr, next)) };
+  const now = "error" in next && !sayError ? [] : noticesFor(pr, next);
+  return { next, feedErrors: await write(deps, [...earlier, ...now]) };
 }
 
 /** The reason a job is refused before any call, or null. The job id is the decision (c2-b-1's key rule), and so is the request. */
@@ -178,7 +189,12 @@ async function defer(deps: ReviewWorkerDeps, job: ReviewWorkerJob, delivery: num
     const n = (job.deferrals ?? 0) + 1;
     if (n === DEFER_NOTICE_AT) feedErrors = await write(deps, [notice(job.req, `Review delayed for ${name}`, `Run ${job.runId} could not be finished yet (${code(reason)}) and keeps being tried. Trying again costs nothing.`)]);
     // Counted in the job, so deliveries spent on a pause never use the notice up; a notice that was not written is not counted.
-    if (feedErrors === 0) { try { await deps.save({ deferrals: n }); } catch { /* counted by the next delivery */ } }
+    // A count that cannot be saved falls back on the delivery number, so the notice is still said (pre-review of PR549-r1).
+    if (feedErrors === 0 && n < DEFER_NOTICE_AT) {
+      try { await deps.save({ deferrals: n }); } catch {
+        if (delivery === DEFER_NOTICE_AT) feedErrors = await write(deps, [notice(job.req, `Review delayed for ${name}`, `Run ${job.runId} could not be finished yet (${code(reason)}) and keeps being tried. Trying again costs nothing.`)]);
+      }
+    } else if (feedErrors === 0) { try { await deps.save({ deferrals: n }); } catch { /* the notice was said */ } }
   }
   return { status: "deferred", reason, afterMs: deferMs(delivery), feedErrors: feedErrors + (await write(deps, out)) };
 }
@@ -231,9 +247,13 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown, deli
     const a = await advanceAndNotify(deps, pr, false);
     if (!("error" in a.next)) return a;
     const n = (job.driverFailures ?? 0) + 1;
-    if (n >= DRIVER_TRIES) return { next: a.next, feedErrors: await write(deps, noticesFor(pr, a.next)) };
-    try { await deps.save({ driverFailures: n }); } catch { /* counted by the next delivery */ }
-    return { status: "deferred", reason: a.next.error, afterMs: deferMs(delivery), feedErrors: 0 };
+    if (n >= DRIVER_TRIES) return { next: a.next, feedErrors: a.feedErrors + (await write(deps, noticesFor(pr, a.next))) };
+    try { await deps.save({ driverFailures: n }); } catch {
+      // The count cannot be kept (Codex PR549-r1 (1)): the delivery number bounds the tries instead, so a save that keeps
+      // failing never holds an ended run's failure back for good. It may settle early after deliveries spent waiting.
+      if (delivery >= DRIVER_TRIES) return { next: a.next, feedErrors: a.feedErrors + (await write(deps, noticesFor(pr, a.next))) };
+    }
+    return { status: "deferred", reason: a.next.error, afterMs: deferMs(delivery), feedErrors: a.feedErrors };
   };
   if (result.status === "succeeded") {
     const a = await advanced();

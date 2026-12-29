@@ -402,3 +402,60 @@ test("KK's answer found by the driver acts at once: the step is asked again afte
   assert.deepEqual(out, { next: { step: "fix" }, feedErrors: 0 });
   assert.equal(h.advances.length, 2);
 });
+
+test("Codex PR549-r1 (1): a driver failure whose count cannot be saved is still settled once the deliveries reach the tries", async () => {
+  for (const answer of [undefined, async () => ({ status: "error", reason: "timeout" })]) {
+    const h = harness({ answer, history: Object.assign(new Error("x"), { code: "review-log-inconsistent" }) });
+    const data = makeJob();
+    h.deps.save = async (f) => { if (f.driverFailures !== undefined) throw new Error("queue store down"); Object.assign(data, f); };
+    let out;
+    for (let n = 1; n <= 10; n++) {
+      try { out = await handleReviewJob(h.deps, data, n); } catch (e) { out = e; }
+      if (out.status !== "deferred") { assert.equal(n, 3, "settled at delivery DRIVER_TRIES"); break; }
+    }
+    assert.notEqual(out.status, "deferred");
+    assert.match(h.feed[0].body, /driver stopped with review-log-inconsistent/);
+    if (answer) { assert.ok(unrecoverable(out)); assert.match(h.feed[1].body, /ended with review-timeout/); }
+    assert.equal(h.calls.length, 1);
+  }
+});
+
+test("Codex PR549-r1 (2): a card refused on the first ask is said when the second ask, after KK\'s answer, throws or refuses it again; not when it raised it", async () => {
+  const cr = { sha: HEAD, verdict: "CHANGES_REQUESTED", findings: [{ id: "F1", response: "disputed" }, { id: "F2", response: "disputed" }] };
+  const ruled = () => ({ head: HEAD, ci: null, rounds: [{ ...cr, sha: "d".repeat(40) }, cr], tieBreak: { round: 1, rulings: [
+    { finding: "F1", outcome: "upheld", builder: "disputing" }, { finding: "F2", outcome: "upheld", builder: "disputing" }] } });
+  const pr = { projectId: P, prNumber: 7 };
+  for (const second of ["raised", "throws", "refused"]) {
+    const h = harness({ history: ruled() });
+    // KK answered F1's card; F2 has none yet.
+    h.deps.driver.cards.list = async ({ target }) => (target.endsWith("finding F1") ? [{ id: "c", status: "approved", createdAt: new Date(0), decidedAt: new Date(1) }] : []);
+    h.deps.driver.recordKkDecision = async (_pr, d) => { h.history.tieBreak.rulings.find((r) => r.finding === d.finding).builder = "fixing"; };
+    let asks = 0;
+    h.deps.driver.cards.raiseCard = async () => {
+      asks += 1;
+      if (asks === 1 || second === "refused") throw Object.assign(new Error("x"), { code: "refused" });
+      return {};
+    };
+    if (second === "throws") {
+      const history = h.deps.driver.history;
+      let n = 0;
+      h.deps.driver.history = async (p) => { n += 1; if (n === 2) throw new Error("db"); return history(p); };
+    }
+    const out = await advanceAndNotify(h.deps, pr);
+    const refusals = h.feed.filter((f) => /^Disputed finding #[0-9a-f]{12}: refused\.$/.test(f.body));
+    // A card the second ask raised is not called refused; otherwise the refusal is said exactly once.
+    assert.equal(refusals.length, second === "raised" ? 0 : 1, `${second}: F2's refusal`);
+    if (second === "throws") assert.deepEqual(out.next, { error: "review-driver_failed" });
+    else assert.equal(out.next.step, "kk-card");
+  }
+});
+
+test("pre-review of PR549-r1: a delay count that cannot be saved still says the delay, at the delivery the notice is due", async () => {
+  const h = harness();
+  h.deps.run.slugOf = async () => { throw new Error("db"); };
+  const data = makeJob();
+  h.deps.save = async (f) => { if (f.deferrals !== undefined) throw new Error("queue store down"); Object.assign(data, f); };
+  for (let n = 1; n <= 4; n++) assert.equal((await handleReviewJob(h.deps, data, n)).status, "deferred");
+  assert.equal(h.feed.filter((f) => /could not be finished yet \(lookup_failed\)/.test(f.body)).length, 1);
+  assert.equal(h.calls.length, 0);
+});
