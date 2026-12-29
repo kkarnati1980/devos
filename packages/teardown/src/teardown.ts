@@ -244,7 +244,12 @@ export async function archiveProject(projectId: string, opts: ArchiveOptions): P
     const at = new Date((opts.now ?? Date.now)());
     const purgeAfter = new Date(at.getTime() + windowDays * DAY_MS);
     // M2.5-b5b decision 2: what the store wrote (the database clock in Postgres), never the app clock's guess.
-    return opts.store.markArchived(projectId, at, purgeAfter);
+    const archived = await opts.store.markArchived(projectId, at, purgeAfter);
+    // Codex PR544-r1: a run that opened after the first cancel (a retry of a failed run) is ended once the stage is
+    // written; from then on the stage alone stops every start (M1.5 behaviour 14). A failure of this second cancel is
+    // reported, not hidden: the project stays archived (nothing is undone) and the caller sees the error.
+    await opts.cancelRuns?.(projectId);
+    return archived;
   });
 }
 

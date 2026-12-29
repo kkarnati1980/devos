@@ -112,6 +112,30 @@ test("AT16 a run whose worker was killed is ended, and the runtime it left is ca
   assert.deepEqual([a.started, a.cancels], [0, 1]);
 });
 
+test("AT16 a killed worker's run stopped by any check before the start also cancels the runtime it left (Codex PR544-r1)", async () => {
+  const denyAfter = (hook) => ({ decided: 0, released: [], async decide() { await hook(); return { outcome: "deny", enforcedOutcome: "deny", reason: "x", reservationId: null }; }, async reconcile() {}, async release() {} });
+  const cases = {
+    "during an allowed decision": (s) => ({ p: policy(() => s.cancelProjectRuns("p1", "project-archived")) }),
+    "during a denied decision": (s) => ({ p: denyAfter(() => s.cancelProjectRuns("p1", "project-archived")) }),
+    "while the resumed event is written": (s) => {
+      const append = s.appendEvent.bind(s);
+      s.appendEvent = async (e) => { await append(e); if (e.payload.state === "resumed" || e.payload.state === "started") s.stages.set("p1", "archived"); };
+      return { p: policy(), o: { stopPollMs: 60_000 } };
+    },
+  };
+  for (const [name, setup] of Object.entries(cases)) {
+    const s = storeWith(row({ status: "running" })); const a = runtime();
+    await s.appendEvent({ runId: "r1", seq: 1, ts: 0, type: "status", payload: { state: "started" } }); // killed before any checkpoint
+    const { p, o } = setup(s);
+    assert.equal((await run(s, a, p, o)).status, "cancelled", name);
+    assert.deepEqual([a.started, a.cancels], [0, 1], `${name}: one cancel for the runtime the dead worker left`);
+  }
+  // A first delivery has no runtime to leave behind: no cancel.
+  const s = storeWith(row()); const a = runtime();
+  assert.equal((await run(s, a, policy(() => s.cancelProjectRuns("p1", "x")))).status, "cancelled");
+  assert.deepEqual([a.started, a.cancels], [0, 0]);
+});
+
 test("AT16 as the worker wires it (ProbeGateAdapter): a stop before the runtime's start, and a runtime left by a killed worker", async () => {
   // The stop is seen while the started event is still being written.
   for (const stop of [(s) => s.cancelProjectRuns("p1", "x"), (s) => s.stages.set("p1", "archived")]) {

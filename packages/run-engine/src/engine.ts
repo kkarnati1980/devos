@@ -153,6 +153,8 @@ export class RunEngine {
 
     const cp = await store.latestCheckpoint(run.id);
     let seq = await store.lastEventSeq(run.id);
+    // A run with events before this execute may have a runtime a killed worker left (M1.5 behaviour 14).
+    const delivered = seq > 0;
     const emit = async (type: RunEvent["type"], payload: Record<string, unknown>) => {
       const next = seq + 1;
       await store.appendEvent({ runId: run.id, seq: next, ts: this.now(), type, payload });
@@ -203,7 +205,15 @@ export class RunEngine {
     // recorded cost after the last checkpoint).
     state.costUsd = Math.max(state.costUsd, await store.runCostUsd(run.id));
 
+    // Every stop seen before this attempt starts its runtime ends a runtime a killed worker may have left: one bounded,
+    // best-effort cancel, whichever check sees the stop (Codex PR544-r1). The run then ends cancelled and is never retried,
+    // so the launcher's memory of this cancel cannot refuse a later start of it.
+    const cancelLeftover = async (): Promise<void> => {
+      if (!delivered) return;
+      await within((async () => this.opts.adapterFor(input.provider).cancel(run.id))(), this.opts.resultTimeoutMs ?? 15_000, "cancel").catch(() => undefined);
+    };
     const endStopped = async (): Promise<RunOutcome> => {
+      await cancelLeftover();
       const ending: Ending = {
         step: "record", status: "cancelled", errorType: "cancelled", message: "cancelled", retryable: false, countsAsAttempt: false,
         reservationId: null, usd: 0, tokens: 0, usage: ZERO_USAGE, costEstimated: false, provider: input.provider, totalUsd: state.costUsd, seqBefore: seq,
@@ -213,10 +223,7 @@ export class RunEngine {
       return this.finalize(run, state, ending, emit, checkpoint, () => seq);
     };
     // ---- stopped from outside before this execute (M1.5 AT16): never start, and end a runtime a killed worker left ----
-    if (await store.isRunStopped(run.id)) {
-      if (seq > 0) await within((async () => this.opts.adapterFor(input.provider).cancel(run.id))(), this.opts.resultTimeoutMs ?? 15_000, "cancel").catch(() => undefined);
-      return endStopped();
-    }
+    if (await store.isRunStopped(run.id)) return endStopped();
 
     if (await store.isProjectPaused(run.projectId)) {
       if (retried) {
@@ -383,6 +390,7 @@ export class RunEngine {
       // Only a runtime this attempt started can need stopping, and only one started has a result to wait for (M1.5 AT16):
       // a cancel for one never started would make the launcher refuse the queue's retry of the run (PR537-r1).
       if (startCalled && !(e instanceof RunFailure && e.type === "sandbox_error")) await adapter.cancel(run.id).catch(() => undefined);
+      else if (!startCalled && slot.reason === "cancelled") await cancelLeftover(); // stopped between the checks: PR544-r1
       result = startCalled ? await within(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, "result").catch(() => null) : null;
       if (streamError.type === "internal" && !(e instanceof RunFailure)) {
         // The store failed mid-run (the worker is as good as dead): settle the money, then rethrow so

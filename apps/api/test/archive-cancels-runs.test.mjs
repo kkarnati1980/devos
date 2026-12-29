@@ -61,3 +61,27 @@ test("AT15 a refused archive cancels nothing; a cancel that fails archives nothi
   await assert.rejects(archiveProject(A, { store, ops: [], authorize: async () => "allow", cancelRuns: async () => { throw new Error("db down"); } }), /db down/);
   assert.equal((await store.project(A)).stage, "building");
 });
+
+test("AT15 a run that opens after Archive's first cancel is ended once the stage is written (Codex PR544-r1)", async () => {
+  const runs = new MemoryRunStore();
+  runs.runs.set("a-retry", { ...runRow("a-retry", A), status: "failed" });
+  const store = new MemoryTeardownStore();
+  store.addProject({ id: A, slug: "acme", stage: "building" });
+  let calls = 0;
+  const cancelRuns = async (id) => {
+    calls += 1;
+    await runs.cancelProjectRuns(id, "project-archived");
+    if (calls === 1) runs.runs.get("a-retry").status = "running"; // the queue's retry of the failed run starts in the gap
+  };
+  await archiveProject(A, { store, ops: [], authorize: async () => "allow", cancelRuns });
+  assert.equal(calls, 2);
+  assert.equal(runs.runs.get("a-retry").status, "cancelled", "no open row of the archived project is left");
+  assert.equal((await store.project(A)).stage, "archived");
+  assert.equal(await runs.isRunStopped("a-retry"), true);
+  // A second cancel that fails is reported; the archive itself stands.
+  const store2 = new MemoryTeardownStore();
+  store2.addProject({ id: A, slug: "acme", stage: "building" });
+  let n = 0;
+  await assert.rejects(archiveProject(A, { store: store2, ops: [], authorize: async () => "allow", cancelRuns: async () => { n += 1; if (n === 2) throw new Error("db down"); } }), /db down/);
+  assert.equal((await store2.project(A)).stage, "archived");
+});
