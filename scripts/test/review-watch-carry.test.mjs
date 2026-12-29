@@ -570,6 +570,48 @@ test("AT11: a runner that fails and leaves a whole PASS, whose read then fails i
   assert.equal(fs.readFileSync(file, "utf8"), whole, "the file is untouched");
 });
 
+// Codex-style pre-review of PR543-r3 (medium): the verdict check on verdict_msg's own copy is a jq read too; its failure is final.
+test("AT11: a runner that fails and leaves a whole PASS, whose verdict check in the message step then fails in jq, gets the final error report (PR543 pre-review)", async () => {
+  const h1 = setup();
+  const file = path.join(dir, "verdicts", `${h1}.json`);
+  const whole = JSON.stringify({ sha: h1, verdict: "PASS", summary: "whole", findings: [] });
+  fs.writeFileSync(path.join(dir, "runner.sh"), `#!/usr/bin/env bash\necho "$2" >> "${dir}/runner.log"\nprintf '%s' '${whole}' > "${file}"\nexit 1\n`, { mode: 0o755 });
+  const bin = path.join(root, `jc${n}`);
+  fs.mkdirSync(bin, { recursive: true });
+  const jq = execFileSync("bash", ["-c", "command -v jq"], { encoding: "utf8" }).trim();
+  fs.writeFileSync(path.join(bin, "jq"), `#!/usr/bin/env bash\nif [[ "$*" == *"-e "* && "$*" == *"/vm."* && ! -e "${bin}/done" ]]; then : > "${bin}/done"; exit 5; fi\nexec ${jq} "$@"\n`, { mode: 0o755 });
+  const extra = { PATH: `${bin}:${process.env.PATH}` };
+  for (let i = 0; i < 3; i++) {
+    const r = await tick(h1, { extra });
+    assert.deepEqual(finals(h1).map((x) => x.state), ["error"], `one final status after tick ${i + 1}: ${r.out}`);
+  }
+  assert.ok(fs.existsSync(path.join(bin, "done")), "the jq check failed once");
+  assert.equal(about(h1).length, 1);
+  assert.match(about(h1)[0], /could not run/);
+  assert.equal(M.comments.some((c) => c.includes("— **PASS**")), false, "never a PASS comment");
+});
+
+// Codex PR543-r2 (medium): only a failed jq read is final. A one-time failure to move the prepared message (every jq read fine)
+// leaves the head pending, and the next tick publishes the stored PASS.
+test("AT11: a runner that fails and leaves a whole PASS, whose message cannot be moved once, is published as the PASS, not as a could-not-run report (Codex PR543-r2)", async () => {
+  const h1 = setup();
+  const file = path.join(dir, "verdicts", `${h1}.json`);
+  const whole = JSON.stringify({ sha: h1, verdict: "PASS", summary: "whole", findings: [] });
+  fs.writeFileSync(path.join(dir, "runner.sh"), `#!/usr/bin/env bash\necho "$2" >> "${dir}/runner.log"\nprintf '%s' '${whole}' > "${file}"\nexit 1\n`, { mode: 0o755 });
+  const bin = path.join(root, `mv${n}`);
+  fs.mkdirSync(bin, { recursive: true });
+  const mv = execFileSync("bash", ["-c", "command -v mv"], { encoding: "utf8" }).trim();
+  fs.writeFileSync(path.join(bin, "mv"), `#!/usr/bin/env bash\nif [[ "$*" == *".msg.tmp"* && ! -e "${bin}/done" ]]; then : > "${bin}/done"; exit 1; fi\nexec ${mv} "$@"\n`, { mode: 0o755 });
+  const extra = { PATH: `${bin}:${process.env.PATH}` };
+  const r = await tick(h1, { extra });
+  assert.ok(fs.existsSync(path.join(bin, "done")), `the message move failed once: ${r.out}`);
+  assert.deepEqual(finals(h1).map((x) => x.state), ["success"], r.out);
+  assert.equal(about(h1).length, 1);
+  assert.match(about(h1)[0], /\*\*PASS\*\*/);
+  assert.doesNotMatch(about(h1)[0], /could not run/);
+  assert.deepEqual(reviewed(), [h1], "not re-reviewed");
+});
+
 for (const [what, text] of [["missing", null], ["empty", ""], ["unparseable", '{"verdict":"PASS"']]) {
   test(`AT26: a first parent whose stored verdict is ${what} is not carried: the head is reviewed and the file is untouched`, async () => {
     const h1 = await passed();

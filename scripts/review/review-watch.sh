@@ -534,7 +534,7 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
   return 1
 }
 
-verdict_msg() {  # pr sha -> writes <sha>.msg and <sha>.state from the stored verdict and the records; publish calls it, and review_one once after a failed runner
+verdict_msg() {  # pr sha -> 0, 1 (not built yet, retried) or 3 (the copy of the verdict could not be read or is not whole); writes <sha>.msg and <sha>.state from the stored verdict and the records; publish calls it, and review_one once after a failed runner
   local sha="$2" label="PR$1-manual" contract=unknown v from vf="$TMP/vm.$2.json"
   if [[ -e "$STATE/$sha.label" ]]; then label="$(cat "$STATE/$sha.label")" || return 1; fi
   if [[ -e "$STATE/$sha.contract" ]]; then contract="$(cat "$STATE/$sha.contract")" || return 1; fi
@@ -542,21 +542,21 @@ verdict_msg() {  # pr sha -> writes <sha>.msg and <sha>.state from the stored ve
   # the same bytes even if a manual review rewrites the file while this runs. Nothing below reopens "$vf".
   cp "$VDIR/$sha.json" "$vf" || return 1
   # A copy that is not a whole verdict (a writer is mid-way) makes no message; the next tick publishes the stored one.
-  jq -e '.verdict == "PASS" or .verdict == "CHANGES_REQUESTED"' "$vf" >/dev/null 2>&1 || return 1
+  jq -e '.verdict == "PASS" or .verdict == "CHANGES_REQUESTED"' "$vf" >/dev/null 2>&1 || return 3
   # Codex PR529-r2 (medium): publish calls this function in an `||` list, where errexit is off (rule 5), so every read and write checks
   # its own status. Every value comes from the copy first; nothing is written until all of them are in hand, and each file
   # is written to a temp name and renamed, so a failed step leaves no message and no state and the next tick retries.
   local summary table="" parent="" nfind
-  v="$(jq -r .verdict "$vf")" || return 1
-  [[ "$v" == PASS || "$v" == CHANGES_REQUESTED ]] || return 1
-  from="$(jq -r '.carriedFrom // ""' "$vf")" || return 1
-  summary="$(jq -r .summary "$vf")" || return 1
-  nfind="$(jq '.findings | length' "$vf")" || return 1
-  [[ "$nfind" =~ ^[0-9]+$ ]] || return 1
+  v="$(jq -r .verdict "$vf")" || return 3
+  [[ "$v" == PASS || "$v" == CHANGES_REQUESTED ]] || return 3
+  from="$(jq -r '.carriedFrom // ""' "$vf")" || return 3
+  summary="$(jq -r .summary "$vf")" || return 3
+  nfind="$(jq '.findings | length' "$vf")" || return 3
+  [[ "$nfind" =~ ^[0-9]+$ ]] || return 3
   if (( nfind > 0 )); then
-    table="$(jq -r '.findings[] | "| \(.severity) | `\(.file):\(.line)` | \(.evidence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) | \(.consequence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) |"' "$vf")" || return 1
+    table="$(jq -r '.findings[] | "| \(.severity) | `\(.file):\(.line)` | \(.evidence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) | \(.consequence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) |"' "$vf")" || return 3
   fi
-  if [[ -n "$from" ]]; then parent="$(jq -r .mergeParent "$vf")" || return 1; fi
+  if [[ -n "$from" ]]; then parent="$(jq -r .mergeParent "$vf")" || return 3; fi
   # Codex PR529-r1-2 (medium) and its pre-review: a PR<n>-r<k> label belongs only to a verdict this watcher stored, decided from
   # the copied bytes and not from the caller: the copy is a carry (it has carriedFrom) or it is the one the watcher's own review
   # recorded (<sha>.reviewed). Any other verdict (a manual one that replaced the file, seen whole or after a half-written copy
@@ -799,9 +799,12 @@ review_one() {  # pr sha contract
   # as before v1.8.0, and is left untouched. If jq itself fails, the result is an error status, never a PASS.
   if (( ! ok )) && jq -e '.verdict == "PASS" or .verdict == "CHANGES_REQUESTED"' "$VDIR/$sha.json" >/dev/null 2>&1; then
     # The runner failed, but a verdict is stored: it is published (as manual), not hidden behind a could-not-run report.
-    # Codex PR543-r1 (medium): the message is built first, here, because publish also fails when a POST fails, and that case
-    # must stay pending. If jq fails on this whole verdict, nothing is published: the head gets the could-not-run report below.
-    if verdict_msg "$pr" "$sha"; then
+    # Codex PR543-r1, r2 (medium): the message is built first, here, because publish also fails when a POST fails, and that case
+    # must stay pending. verdict_msg returns 3 only when it cannot read the verdict (a jq read or check failed): then nothing is published and
+    # the head gets the could-not-run report below. Any other failure of it (a rename, a write) stays pending for the drain.
+    local vrc=0
+    verdict_msg "$pr" "$sha" || vrc=$?
+    if (( vrc != 3 )); then
       tried[$sha]=1; log "PR #$pr ${sha:0:7}: runner failed (exit $rc), but a verdict is stored; it is published"
       if publish "$pr" "$sha"; then rerun_cigate "$sha"; fi
       return 0
