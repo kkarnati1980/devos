@@ -508,8 +508,19 @@ already_commented() {  # pr sha -> 0 posted; 1 not on the PR; 2 cannot read the 
 publish() {  # pr sha -> 0 when comment and final status are both posted (retried on later ticks otherwise)
   local pr="$1" sha="$2" st desc
   if [[ ! -s "$STATE/$sha.msg" || ! -s "$STATE/$sha.state" ]]; then
+    # Codex PR543-r3 (and the Opus pre-review): a could-not-run report is final. Its state is stored first (by rename), then its message
+    # (by rename). Whichever of the two is missing is rebuilt here from the other, and verdict_msg never runs while either exists as a
+    # could-not-run record, so a stopped or failed write can never let a stored whole PASS replace the report.
+    local lbl="PR$pr-manual"; [[ -s "$STATE/$sha.label" ]] && { lbl="$(cat "$STATE/$sha.label")" || return 1; }
+    if [[ -s "$STATE/$sha.msg" && ! -s "$STATE/$sha.state" ]] && head -n1 "$STATE/$sha.msg" | grep -q ' — could not run (exit '; then
+      echo "error Codex review could not run ($lbl)" > "$STATE/$sha.state.tmp" && mv "$STATE/$sha.state.tmp" "$STATE/$sha.state" || return 1
+    elif [[ ! -s "$STATE/$sha.msg" && "$(cat "$STATE/$sha.state" 2>/dev/null)" == error* ]]; then
+      { printf '### Codex review %s — could not run (exit unknown)\n\n- **Commit:** `%s`\n\nThe review did not complete and its first report was lost before it was stored. It will not be retried again for this commit; push a new commit, or run the installer with RETRY_FAILED=1.\n' "$lbl" "$sha"; } > "$STATE/$sha.msg.tmp" \
+        && mv "$STATE/$sha.msg.tmp" "$STATE/$sha.msg" || return 1
+    else
     [[ -s "$VDIR/$sha.json" ]] || { log "PR #$pr ${sha:0:7}: nothing to publish"; return 1; }
     verdict_msg "$pr" "$sha" || { log "PR #$pr ${sha:0:7}: no message could be built from the stored verdict; retried next tick"; return 1; }
+    fi
   fi
   local seen=1
   if [[ ! -e "$STATE/$sha.commented" && -e "$STATE/$sha.comment-tried" ]]; then
@@ -835,8 +846,9 @@ review_one() {  # pr sha contract
   if (( ok )); then
     log "PR #$pr ${sha:0:7}: $(jq -r .verdict "$VDIR/$sha.json")"
   else
-    # State first, the message last and whole, as in verdict_msg.
-    echo "error Codex review could not run ($label)" > "$STATE/$sha.state"
+    # Codex PR543-r3: the state first (by rename: it is the one durable record that the run is a final error), then the message (by
+    # rename); publish rebuilds whichever is missing.
+    echo "error Codex review could not run ($label)" > "$STATE/$sha.state.tmp" && mv "$STATE/$sha.state.tmp" "$STATE/$sha.state" || log "PR #$pr ${sha:0:7}: error state not stored; publish rebuilds it from the message"
     {
       # Codex PR52-r2: the commit line makes a runner-failure report recognisable on a retry too (DEVOS-106).
       printf '### Codex review %s — could not run (exit %s)\n\n- **Commit:** `%s`\n- **Attempts:** %s of %s\n\nNo verdict was stored. Last lines of the runner log:\n\n```\n' "$label" "$rc" "$sha" "$fails" "$REVIEW_RETRY_MAX"

@@ -712,3 +712,60 @@ test("AT11: a published PASS whose label names another PR is not carried (Codex 
   const h2 = mergeMain();
   await assertReviewed(h1, h2);
 });
+
+// Codex PR543-r3 (medium): a could-not-run report is final. A tick that stopped between its two records must never leave a
+// stored whole PASS free to replace it (the message is stored first, the state last, and publish rebuilds a missing state).
+const seedReport = (sha, { msg, state }) => {
+  const w = path.join(dir, "watch");
+  fs.mkdirSync(w, { recursive: true });
+  fs.writeFileSync(path.join(w, `${sha}.pr`), "7\n");
+  fs.writeFileSync(path.join(w, `${sha}.label`), "PR7-r1\n");
+  fs.writeFileSync(path.join(w, `${sha}.contract`), "docs/modules/S1.md\n");
+  fs.writeFileSync(path.join(dir, "verdicts", `${sha}.json`), JSON.stringify({ sha, verdict: "PASS", summary: "ok", findings: [] }));
+  if (state) fs.writeFileSync(path.join(w, `${sha}.state`), "error Codex review could not run (PR7-r1)\n");
+  if (msg) fs.writeFileSync(path.join(w, `${sha}.msg`), `### Codex review PR7-r1 — could not run (exit 1)\n\n- **Commit:** \`${sha}\`\n\nNo verdict was stored.\n`);
+};
+for (const how of ["advances", "closes"]) {
+  test(`AT11: an error state with no message is never turned into a PASS from a stored verdict (Codex PR543-r3), PR ${how}`, async () => {
+    const h1 = setup();
+    seedReport(h1, { state: true });
+    const newer = how === "advances" ? commit("own.txt", "newer\n") : null;
+    for (let i = 0; i < 2; i++) {
+      const r = newer ? await tick(newer) : await closedTick();
+      assert.equal(r.code, 0, r.out);
+    }
+    assert.equal(M.statuses.filter((s) => s.sha === h1 && s.state === "success").length, 0, "no PASS status");
+    assert.equal(about(h1).filter((c) => /\*\*PASS\*\*/.test(c)).length, 0, "no PASS comment");
+    assert.deepEqual(finals(h1).map((s) => s.state), ["error"], "the report is published once, as an error");
+    assert.equal(about(h1).length, 1);
+    assert.match(about(h1)[0], /could not run/);
+  });
+}
+// The real path: the runner fails and leaves a whole PASS, jq fails once on it, and the report's message rename fails once.
+// The state is stored first, so the next tick rebuilds the message and publishes the error, never the PASS.
+test("AT11: a failed runner with a whole PASS whose report message could not be stored ends as one error report (Codex PR543-r3)", async () => {
+  const h1 = setup();
+  fs.appendFileSync(path.join(dir, "runner.sh"), "exit 1\n");
+  const bin = path.join(root, `fail${n}`);
+  fs.mkdirSync(bin, { recursive: true });
+  const real = (c) => execFileSync("bash", ["-c", `command -v ${c}`], { encoding: "utf8" }).trim();
+  fs.writeFileSync(path.join(bin, "jq"), `#!/usr/bin/env bash\nif [[ "$*" == *'.verdict == "PASS"'* && ! -e "${bin}/jq-done" ]]; then : > "${bin}/jq-done"; exit 5; fi\nexec ${real("jq")} "$@"\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "mv"), `#!/usr/bin/env bash\nif [[ "$*" == *'.msg.tmp'* && ! -e "${bin}/mv-done" ]]; then : > "${bin}/mv-done"; exit 1; fi\nexec ${real("mv")} "$@"\n`, { mode: 0o755 });
+  const extra = { PATH: `${bin}:${process.env.PATH}`, REVIEW_RETRY_MAX: "1" };
+  await tick(h1, { extra });
+  for (let i = 0; i < 2; i++) { const r = await closedTick(); assert.equal(r.code, 0, r.out); }
+  assert.ok(fs.existsSync(path.join(bin, "mv-done")), "the message rename was made to fail");
+  assert.equal(M.statuses.filter((s) => s.sha === h1 && s.state === "success").length, 0, "no PASS status");
+  assert.deepEqual(finals(h1).map((s) => s.state), ["error"]);
+  assert.equal(about(h1).length, 1);
+  assert.match(about(h1)[0], /could not run/);
+});
+test("AT11: a stored could-not-run message with no state is published as the error report (Codex PR543-r3)", async () => {
+  const h1 = setup();
+  seedReport(h1, { msg: true });
+  const r = await closedTick();
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(finals(h1).map((s) => s.state), ["error"]);
+  assert.equal(about(h1).length, 1);
+  assert.match(about(h1)[0], /could not run/);
+});
