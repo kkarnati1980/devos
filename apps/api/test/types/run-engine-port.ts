@@ -14,7 +14,11 @@ same<Same<Flat<Port.RunEvent>, Flat<Real.RunEvent>>>(true);
 same<Same<Flat<Port.ClaimOwner>, Flat<Real.ClaimOwner>>>(true);
 same<Same<Flat<Port.CodexPrice>, Flat<Real.CodexPrice>>>(true);
 same<Same<Flat<Port.RunRow>, Flat<Real.RunRow>>>(true);
+same<Same<Flat<Port.RunOutcome>, Flat<Real.RunOutcome>>>(true);
 same<Same<Flat<Port.TurnUsage>, Flat<Real.TurnUsage>>>(true);
 same<Same<Flat<Port.CostRow>, Flat<Real.CostRow>>>(true);
 // The real store can be given to the review run.
 export const store = (s: Real.RunStore): Port.RunStore => s;
+// The real settle function can be given to the job handler.
+export const settle: (o: Port.RunOutcome) => unknown = (o: Port.RunOutcome) => real.settleOutcome(o);
+declare const real: Pick<typeof Real, "settleOutcome">;
