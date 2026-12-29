@@ -549,6 +549,27 @@ for (const [what, text] of [["an empty", ""], ["a half-written", '{"verdict":"PA
   });
 }
 
+// Codex PR543-r1 (medium): a runner fails but leaves a whole PASS, and jq then fails reading it. The result is the final
+// could-not-run report, never a pending head that a later tick publishes as a PASS.
+test("AT11: a runner that fails and leaves a whole PASS, whose read then fails in jq, gets the final error report and is never published as a PASS (Codex PR543-r1)", async () => {
+  const h1 = setup();
+  const file = path.join(dir, "verdicts", `${h1}.json`);
+  const whole = JSON.stringify({ sha: h1, verdict: "PASS", summary: "whole", findings: [] });
+  fs.writeFileSync(path.join(dir, "runner.sh"), `#!/usr/bin/env bash\necho "$2" >> "${dir}/runner.log"\nprintf '%s' '${whole}' > "${file}"\nexit 1\n`, { mode: 0o755 });
+  const extra = failOnce().extra;   // default retries: the failure is still final at once, since a verdict file is left
+  for (let i = 0; i < 3; i++) {
+    const r = await tick(h1, { extra });
+    assert.equal(r.code, 0, r.out);
+    assert.deepEqual(finals(h1).map((x) => x.state), ["error"], `one final status after tick ${i + 1}: ${r.out}`);
+    assert.equal(about(h1).length, 1, "reported once");
+  }
+  assert.match(about(h1)[0], /could not run/);
+  assert.equal(M.statuses.some((x) => x.sha === h1 && x.state === "success"), false, "never a success status");
+  assert.equal(M.comments.some((c) => c.includes("— **PASS**")), false, "never a PASS comment");
+  assert.deepEqual(reviewed(), [h1], "not re-reviewed");
+  assert.equal(fs.readFileSync(file, "utf8"), whole, "the file is untouched");
+});
+
 for (const [what, text] of [["missing", null], ["empty", ""], ["unparseable", '{"verdict":"PASS"']]) {
   test(`AT26: a first parent whose stored verdict is ${what} is not carried: the head is reviewed and the file is untouched`, async () => {
     const h1 = await passed();

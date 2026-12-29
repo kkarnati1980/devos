@@ -305,6 +305,7 @@ Follow-up checklist (partial-verdict recovery, not in this PR):
 - [ ] `review-commit.sh` writes the verdict to a temp name and renames it, so a partial file cannot appear (not an owned file here).
 - [ ] (low) AT26 test gap: a conflict-resolved merge whose tree equals `merge-tree`'s own conflict output (markers included) must be reviewed; build it with `git commit-tree`, so the `merge-tree` exit-code check is exercised.
 - [ ] (low) AT26 test gap: an H1 whose stored verdict is a watcher-made CHANGES_REQUESTED (with a matching `.reviewed` hash) must be reviewed, not only one whose file was rewritten.
+- [ ] (low, PR543-r2 pre-review) `rerun_cigate` still reads a leftover verdict after the error report: require a success `.state` there. The report text "No verdict was stored" is untrue when a whole verdict is on disk.
 - [ ] (low) The could-not-run report for a half-written verdict says to run the installer with `RETRY_FAILED=1`, but `install-review-watch.sh` skips a SHA with a non-empty verdict file; fix the advice with the partial-verdict recovery.
 
 ## Pass rule

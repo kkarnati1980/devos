@@ -534,7 +534,7 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
   return 1
 }
 
-verdict_msg() {  # pr sha -> writes <sha>.msg and <sha>.state from the stored verdict and the records; only publish calls it
+verdict_msg() {  # pr sha -> writes <sha>.msg and <sha>.state from the stored verdict and the records; publish calls it, and review_one once after a failed runner
   local sha="$2" label="PR$1-manual" contract=unknown v from vf="$TMP/vm.$2.json"
   if [[ -e "$STATE/$sha.label" ]]; then label="$(cat "$STATE/$sha.label")" || return 1; fi
   if [[ -e "$STATE/$sha.contract" ]]; then contract="$(cat "$STATE/$sha.contract")" || return 1; fi
@@ -799,9 +799,14 @@ review_one() {  # pr sha contract
   # as before v1.8.0, and is left untouched. If jq itself fails, the result is an error status, never a PASS.
   if (( ! ok )) && jq -e '.verdict == "PASS" or .verdict == "CHANGES_REQUESTED"' "$VDIR/$sha.json" >/dev/null 2>&1; then
     # The runner failed, but a verdict is stored: it is published (as manual), not hidden behind a could-not-run report.
-    tried[$sha]=1; log "PR #$pr ${sha:0:7}: runner failed (exit $rc), but a verdict is stored; it is published"
-    if publish "$pr" "$sha"; then rerun_cigate "$sha"; fi
-    return 0
+    # Codex PR543-r1 (medium): the message is built first, here, because publish also fails when a POST fails, and that case
+    # must stay pending. If jq fails on this whole verdict, nothing is published: the head gets the could-not-run report below.
+    if verdict_msg "$pr" "$sha"; then
+      tried[$sha]=1; log "PR #$pr ${sha:0:7}: runner failed (exit $rc), but a verdict is stored; it is published"
+      if publish "$pr" "$sha"; then rerun_cigate "$sha"; fi
+      return 0
+    fi
+    log "PR #$pr ${sha:0:7}: runner failed (exit $rc) and the stored verdict could not be read; reported as a failed run"
   fi
   if (( ! ok )); then
     fails="$(cat "$STATE/$sha.fails" 2>/dev/null || true)"; [[ "$fails" =~ ^[0-9]{1,3}$ ]] || fails=0
