@@ -722,3 +722,57 @@ test("AT16 a stop committed after the last tick, then a plain adapter error from
   assert.deepEqual(ends(s), [["error", "cancelled"]]);
   assert.ok(cancels >= 1, "the runtime this attempt started is cancelled");
 });
+
+test("AT16 a killed worker's run stopped by any check before the start also cancels the runtime it left (Codex PR544-r1)", async () => {
+  const denyAfter = (hook) => ({ decided: 0, released: [], async decide() { await hook(); return { outcome: "deny", enforcedOutcome: "deny", reason: "x", reservationId: null }; }, async reconcile() {}, async release() {} });
+  const cases = {
+    "during an allowed decision": (s) => ({ p: policy(() => s.cancelProjectRuns("p1", "project-archived")) }),
+    "during a denied decision": (s) => ({ p: denyAfter(() => s.cancelProjectRuns("p1", "project-archived")) }),
+    "while the resumed event is written": (s) => {
+      const append = s.appendEvent.bind(s);
+      s.appendEvent = async (e) => { await append(e); if (e.payload.state === "resumed" || e.payload.state === "started") s.stages.set("p1", "archived"); };
+      return { p: policy(), o: { stopPollMs: 60_000 } };
+    },
+  };
+  for (const [name, setup] of Object.entries(cases)) {
+    const s = storeWith(row({ status: "running" })); const a = runtime();
+    await s.appendEvent({ runId: "r1", seq: 1, ts: 0, type: "status", payload: { state: "started" } }); // killed before any checkpoint
+    const { p, o } = setup(s);
+    assert.equal((await run(s, a, p, o)).status, "cancelled", name);
+    assert.deepEqual([a.started, a.cancels], [0, 1], `${name}: one cancel for the runtime the dead worker left`);
+  }
+  // A first delivery has no runtime to leave behind: no cancel.
+  const s = storeWith(row()); const a = runtime();
+  assert.equal((await run(s, a, policy(() => s.cancelProjectRuns("p1", "x")))).status, "cancelled");
+  assert.deepEqual([a.started, a.cancels], [0, 0]);
+});
+
+test("AT16 a caller's cancel before the start of a killed worker's run is the one cancel it gets (Codex PR544-r2)", async () => {
+  for (const at of ["markRunning", "the started event"]) {
+    const s = storeWith(row({ status: "running" })); const a = runtime();
+    await s.appendEvent({ runId: "r1", seq: 1, ts: 0, type: "status", payload: { state: "started" } }); // killed before any checkpoint
+    const engine = new RunEngine({ store: s, policy: policy(), adapterFor: () => a, stopPollMs: 60_000 });
+    const stop = async () => { await s.cancelProjectRuns("p1", "project-archived"); assert.equal(await engine.cancel("r1"), true); };
+    if (at === "markRunning") { const mark = s.markRunning.bind(s); s.markRunning = async (id) => { const ok = await mark(id); await stop(); return ok; }; }
+    else { const append = s.appendEvent.bind(s); s.appendEvent = async (e) => { await append(e); if (e.payload.state === "resumed" || e.payload.state === "started") await stop(); }; }
+    const out = await engine.execute({ runId: "r1", provider: "anthropic", prompt: "x", cwd: "." });
+    assert.equal(out.status, "cancelled", at);
+    assert.deepEqual([a.started, a.cancels], [0, 1], `${at}: one cancel in all, not one from cancel() and one more from the engine`);
+    assert.equal(await engine.cancel("r1"), false, "the run is no longer active");
+  }
+});
+
+test("AT16 max_seconds that runs out during the last stop read starts no runtime (Codex PR544-r2)", async () => {
+  let clock = 1_000_000;
+  const s = storeWith(row({ maxSeconds: 5 })); const a = runtime(); const p = policy();
+  const append = s.appendEvent.bind(s);
+  let began = false;
+  s.appendEvent = async (e) => { await append(e); if (e.payload.state === "started") began = true; };
+  const real = s.isRunStopped.bind(s);
+  s.isRunStopped = async (id) => { const r = await real(id); if (began) clock += 6_000; return r; }; // the read returns after the deadline
+  const out = await new RunEngine({ store: s, policy: p, adapterFor: () => a, stopPollMs: 60_000, now: () => clock }).execute({ runId: "r1", provider: "anthropic", prompt: "x", cwd: "." });
+  assert.deepEqual([out.status, out.errorType], ["limit_hit", "timeout"]);
+  assert.deepEqual([a.started, a.cancels], [0, 0], "no runtime starts after its wall-clock budget, and none to cancel");
+  assert.deepEqual(p.released, ["res-1"], "the reservation is freed");
+});
+

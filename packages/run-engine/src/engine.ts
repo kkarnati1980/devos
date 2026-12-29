@@ -157,6 +157,8 @@ type StopSlot = {
   stopped: boolean;
   tries: number;
   inflight: Promise<void> | null;
+  /** A cancel already went before this attempt called the start: one in all, whoever sends it (Codex PR544-r2). */
+  early: boolean;
 };
 
 function within<T>(p: Promise<T>, ms: number, label: string, deadlineCap = false): Promise<T> {
@@ -208,6 +210,12 @@ export class RunEngine {
     // not sent again; once the run is ending, nothing is sent past FINAL_CANCEL_TRIES, whoever asks (a caller included).
     if (up && a.stopped) return Promise.resolve();
     if (up && a.ending && a.tries >= FINAL_CANCEL_TRIES) return Promise.reject(new Error("cancel-tries-spent"));
+    // Before the start no runtime of this attempt exists; one bounded cancel goes for a runtime a killed worker left, and
+    // a second asker (a caller, or the engine's own check) sends nothing more (M1.5 behaviour 14, Codex PR544-r2).
+    if (!up && !a.starting) {
+      if (a.early) return Promise.resolve();
+      a.early = true;
+    }
     const before = up ? a.tries : 0; // cancels already sent to the runtime that is up
     if (up) a.tries += 1;
     const p = (async () => {
@@ -293,6 +301,8 @@ export class RunEngine {
 
     const cp = await store.latestCheckpoint(run.id);
     let seq = await store.lastEventSeq(run.id);
+    // A run with events before this execute may have a runtime a killed worker left (M1.5 behaviour 14).
+    const delivered = seq > 0;
     const emit = async (type: RunEvent["type"], payload: Record<string, unknown>) => {
       const next = seq + 1;
       await store.appendEvent({ runId: run.id, seq: next, ts: this.now(), type, payload });
@@ -343,7 +353,15 @@ export class RunEngine {
     // recorded cost after the last checkpoint).
     state.costUsd = Math.max(state.costUsd, await store.runCostUsd(run.id));
 
+    const adapter = this.opts.adapterFor(input.provider);
+    const slot: StopSlot = { adapter, reason: null, owed: false, starting: false, ending: false, asked: false, up: false, stopped: false, tries: 0, inflight: null, early: false };
+    // Every stop seen before this attempt starts its runtime ends a runtime a killed worker may have left: one bounded,
+    // best-effort cancel through the one sender, whichever check sees the stop (Codex PR544-r1) and whoever asks (PR544-r2).
+    const cancelLeftover = async (): Promise<void> => {
+      if (delivered) await this.attempt(run.id, slot);
+    };
     const endStopped = async (): Promise<RunOutcome> => {
+      await cancelLeftover();
       const ending: Ending = {
         step: "record", status: "cancelled", errorType: "cancelled", message: "cancelled", retryable: false, countsAsAttempt: false,
         reservationId: null, usd: 0, tokens: 0, usage: ZERO_USAGE, costEstimated: false, provider: input.provider, totalUsd: state.costUsd, seqBefore: seq,
@@ -353,10 +371,7 @@ export class RunEngine {
       return this.finalize(run, state, ending, emit, checkpoint, () => seq);
     };
     // ---- stopped from outside before this execute (M1.5 AT16): never start, and end a runtime a killed worker left ----
-    if (await store.isRunStopped(run.id)) {
-      if (seq > 0) await within((async () => this.opts.adapterFor(input.provider).cancel(run.id))(), this.opts.resultTimeoutMs ?? 15_000, "cancel").catch(() => undefined);
-      return endStopped();
-    }
+    if (await store.isRunStopped(run.id)) return endStopped();
 
     if (await store.isProjectPaused(run.projectId)) {
       if (retried) {
@@ -429,8 +444,6 @@ export class RunEngine {
     }
 
     // ---- run ----
-    const adapter = this.opts.adapterFor(input.provider);
-    const slot: StopSlot = { adapter, reason: null, owed: false, starting: false, ending: false, asked: false, up: false, stopped: false, tries: 0, inflight: null };
     this.active.set(run.id, slot);
     const endWatch = this.watchStop(run.id, slot);
     // A limit's cancel: the stop is owed from then on; bounded, and never the run's own failure (M1.5 AT17). The event loop
@@ -559,7 +572,7 @@ export class RunEngine {
       if (startCalled && !(e instanceof RunFailure && e.type === "sandbox_error")) {
         slot.owed = true; // the run is ending, so its runtime must stop
         if (!slot.stopped && slot.tries < FINAL_CANCEL_TRIES) await this.attempt(run.id, slot);
-      }
+      } else if (!startCalled && slot.reason === "cancelled") await cancelLeftover(); // stopped between the checks: PR544-r1
       // An adapter that was never started has no result to wait for.
       result = startCalled ? await within((async () => adapter.result())(), this.opts.resultTimeoutMs ?? 15_000, "result").catch(() => null) : null;
       // Rule 15: a run already ending on a limit or a cancel keeps that ending when its runtime cannot be reached. It was
