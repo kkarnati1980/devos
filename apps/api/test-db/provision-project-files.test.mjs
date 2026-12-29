@@ -55,8 +55,19 @@ test("AT-c14: a step that is not done, or a project that does not move, writes n
   const p = await project();
   await store.approveDoc((await draft(p, "# v1\n")).docId);
   await journal(p, { status: "failed", externalId: "e".repeat(40) });
+  // Codex PR539-r1: an approved version with no recorded commit refuses the move; the project stays in provisioning.
+  await assert.rejects(rows.markBuilding(p.id), /not recorded/);
+  assert.equal(String((await db.project.findUnique({ where: { id: p.id } })).stage), "provisioning");
+  // Recovery: once the step is done again, the next tick moves the project and writes the commit.
+  const back = "a".repeat(40);
+  await journal(p, { status: "done", externalId: back });
   await rows.markBuilding(p.id);
+  assert.equal(String((await db.project.findUnique({ where: { id: p.id } })).stage), "building");
+  assert.equal((await docs(p))[0].commitSha, back);
   assert.equal((await docs(p))[0].commitSha, null);
+  await db.provisionStep.deleteMany({ where: { projectId: p.id } });
+  await assert.rejects(rows.markBuilding(p.id), /not recorded/);
+  assert.equal(String((await db.project.findUnique({ where: { id: p.id } })).stage), "provisioning");
   const q = await project();
   await store.approveDoc((await draft(q, "# v1\n")).docId);
   await journal(q, { status: "done", externalId: "f".repeat(40) });

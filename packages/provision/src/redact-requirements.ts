@@ -215,8 +215,9 @@ const urlWithUserinfo = (token: string): boolean => { const t = token.replaceAll
  * twelve findings were a value in code (a quote, a call, an XML element, CDATA) that a rule judged by the marks around it
  * and missed. No rule judges them now. A line that holds a code mark (any bracket or quote, as read: `&lt;` is `<`) and a
  * name with a keyword, `pass`, `key` or `pw` anywhere in it is replaced whole, its indent and list marker kept, whatever
- * stands before or after the name; so is the next non-blank line (a value continued below a call or tag), unless it opens
- * a list item, a heading of `##` or deeper or the analyst's `Priority:` line: those are texts of their own. In a fenced code block that holds such a name anywhere,
+ * stands before or after the name; so is the rest of its paragraph (up to the next blank line, list item, heading of `##` or
+ * deeper or the analyst's `Priority:` line, which are texts of their own) and a following paragraph that opens with an
+ * indented line (a call split by a blank line). In a fenced code block that holds such a name anywhere,
  * every line between the fences goes. Cost, accepted: prose with a keyword and a quote or bracket (`The token page shows
  * “Expired”`, `See (token)`) is lost from the repo copy too; the stored text keeps it, and the commit names the line.
  */

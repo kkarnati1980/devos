@@ -283,13 +283,19 @@ export class PrismaProvisioningRows implements ProvisioningRows {
     // M2.4-d3a: the budget record. The move and its audit row commit together, and only the one move from
     // `provisioning` writes it, so a re-run or a second tick never records the budget twice.
     await this.db.$transaction(async (tx: any) => {
+      // S5-c2-c2-b (rule 23, Codex PR539-r1): the commit that holds the approved text comes from the step's journal row, read in this same
+      // transaction BEFORE the move. An approved version that has no commit yet and no done step with a commit refuses the move (the
+      // transaction rolls back and the project stays in `provisioning`), so a missing or overwritten row can never leave a building project
+      // without its requirements commit; the next sweep tick tries again. A commit is written once, never replaced.
+      const files: { status: unknown; externalId: string | null } | null = await tx.provisionStep.findUnique({ where: { projectId_key: { projectId, key: "github/project_files" } }, select: { status: true, externalId: true } });
+      const sha = files && String(files.status) === "done" && files.externalId ? files.externalId : null;
+      if (sha === null) {
+        const waiting = await tx.requirementsDoc.count({ where: { projectId, status: "approved", commitSha: null } });
+        if (waiting > 0) throw new Error("the approved requirements commit is not recorded yet; the project stays in provisioning");
+      }
       const moved = await tx.project.updateMany({ where: { id: projectId, stage: "provisioning", pausedAt: null, archivedAt: null }, data: { stage: "building" } });
       if (moved.count !== 1) return;
-      // S5-c2-c2-b: the commit that holds the approved text, from the step's journal row; written once, never replaced.
-      const files: { status: unknown; externalId: string | null } | null = await tx.provisionStep.findUnique({ where: { projectId_key: { projectId, key: "github/project_files" } }, select: { status: true, externalId: true } });
-      if (files && String(files.status) === "done" && files.externalId) {
-        await tx.requirementsDoc.updateMany({ where: { projectId, status: "approved", commitSha: null }, data: { commitSha: files.externalId } });
-      }
+      if (sha !== null) await tx.requirementsDoc.updateMany({ where: { projectId, status: "approved", commitSha: null }, data: { commitSha: sha } });
       const p: { capUsd: unknown } | null = await tx.project.findUnique({ where: { id: projectId }, select: { capUsd: true } });
       const cap = Number(p?.capUsd ?? Number.NaN);
       await tx.auditEvent.create({
