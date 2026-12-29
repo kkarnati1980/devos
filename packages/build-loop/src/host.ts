@@ -57,13 +57,17 @@ export interface OpenedWorktree {
   readonly reused: boolean;
   /** True when the branch tip holds commits that `base` does not (an earlier run's work); false for a fresh or empty branch. */
   readonly ownWork: boolean;
+  /** This claim (rule 28a). Given to `release`, it ends this claim only, never a later one of the same agent. */
+  readonly claim: number;
 }
 
 export interface WorktreeHost {
   open(request: { moduleId: string; agent: string; base: string; signal?: AbortSignal }): Promise<OpenedWorktree>;
-  addReader(moduleId: string, agent: string): Promise<void>;
+  /** Resolves to the reader's claim, for `release`. */
+  addReader(moduleId: string, agent: string): Promise<number>;
   commit(moduleId: string, request: { agent: string; message: string; signal?: AbortSignal }): Promise<{ headSha: string; changed: boolean }>;
-  release(moduleId: string, agent: string): Promise<void>;
+  /** Ends the one claim the agent holds; with `claim`, only when it is that claim (`not_open` otherwise). */
+  release(moduleId: string, agent: string, claim?: number): Promise<void>;
   cleanup(): Promise<{ removed: readonly string[]; kept: readonly string[]; keptCopies: readonly string[] }>;
   /** The files of one commit in a new directory with no `.git`; `remove` deletes that directory (rule 25). */
   exportCommit(headSha: string): Promise<{ path: string; remove: () => Promise<void> }>;
@@ -81,11 +85,12 @@ const MAX_OUTPUT = 16 * 1024 * 1024;
 interface Site {
   readonly root: string;
   registry: Worktrees;
-  /** Admin directories in which a git command of this process was killed since their locks were last cleared. */
-  readonly killedIn: Set<string>;
+  /** The token of each claim in the registry, by worktree and agent. The registry alone says who holds what. */
+  readonly claims: Map<string, number>;
   tail: Promise<unknown>;
 }
 const sites = new Map<string, Site>();
+let lastClaim = 0; // tokens are unique in the process
 
 function siteAt(root: string): Site {
   let real: string;
@@ -95,7 +100,7 @@ function siteAt(root: string): Site {
     throw new WorktreeHostError("bad_input", "root is not an existing directory");
   }
   let site = sites.get(real);
-  if (site === undefined) sites.set(real, (site = { root: real, registry: emptyRegistry(), killedIn: new Set(), tail: Promise.resolve() }));
+  if (site === undefined) sites.set(real, (site = { root: real, registry: emptyRegistry(), claims: new Map(), tail: Promise.resolve() }));
   return site;
 }
 
@@ -306,22 +311,23 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     });
 
   const inCheckout = (path: string, admin: string, args: readonly string[], encoding?: "utf8" | "latin1"): Promise<string> =>
-    run([`--git-dir=${admin}`, `--work-tree=${path}`, ...args], path, {}, encoding).catch((error: unknown) => {
-      if (cutShort.has(error as object)) site().killedIn.add(admin);
-      throw error;
-    });
+    run([`--git-dir=${admin}`, `--work-tree=${path}`, ...args], path, {}, encoding);
 
-  // A killed git leaves its lock files, and git then refuses every later commit of the module. Operations run one at a time and
-  // `run` settles only once its git has exited, so a lock left by a kill of this process is nobody's. Any other lock may belong to a
-  // git that outlived a crashed process: it is `busy` until it is older than any git call may last.
-  const clearLocks = async (admin: string, branch: string): Promise<void> => {
-    const ours = site().killedIn.has(admin);
-    for (const lock of [join(admin, "index.lock"), join(admin, "HEAD.lock"), join(await commonDir(), "refs", "heads", `${branch}.lock`)]) {
-      if (!(await exists(lock))) continue;
-      if (!ours && Date.now() - (await lstat(lock)).mtimeMs <= timeoutMs) throw new WorktreeHostError("busy", "another git command may still be using the checkout");
+  const branchLock = async (branch: string): Promise<string> => join(await commonDir(), "refs", "heads", `${branch}.lock`);
+
+  // Invariant I8, the only code that removes a git lock. A killed git leaves its locks, and git then refuses every later command that needs
+  // them. Whose lock it is cannot be known, so only its age counts: one older than any git call of this host may last is stale,
+  // a younger one is `busy`. That a command of this process was killed is no reason to skip the age.
+  const clearLocks = async (locks: readonly string[]): Promise<void> => {
+    for (const lock of locks) {
+      const info = await lstat(lock).catch((error: unknown) => {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; // none, or its git has just finished
+        throw error;
+      });
+      if (info === null) continue;
+      if (Date.now() - info.mtimeMs <= timeoutMs) throw new WorktreeHostError("busy", "another git command may still be using the checkout or its branch");
       await rm(lock, { force: true });
     }
-    site().killedIn.delete(admin);
   };
 
   // Rule 19: ignored files are work too (a run can write its own ignore rules), except installed dependencies.
@@ -358,14 +364,29 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     if (index.split("\0").some((line) => line.startsWith("160000 "))) throw new WorktreeHostError("unsupported", "submodules are not supported");
   };
 
-  // Recovery I8: a `git worktree add -b` that was killed before it made the branch can leave `refs/heads/<branch>.lock` behind. Journal recovery
-  // removes the checkout but not that lock, so every later open would retry against it. A lock older than the time limit is stale and is
-  // removed; a younger one may belong to a git command still running, so the open is refused as busy.
-  const clearBranchLock = async (branch: string): Promise<void> => {
-    const lock = join(await commonDir(), "refs", "heads", `${branch}.lock`);
-    if (!(await exists(lock))) return;
-    if (Date.now() - (await lstat(lock)).mtimeMs <= timeoutMs) throw new WorktreeHostError("busy", "another git command may still be creating the module branch");
-    await rm(lock, { force: true });
+  // Rule 28a: an agent has at most one claim on a checkout, as writer or as reader. The registry keeps one entry per agent and role
+  // and releases by agent, so a second claim would share the first one's release. Every claim is made here, and only here.
+  const holds = (worktree: string, agent: string): boolean => {
+    const state = worktreeState(site().registry, worktree);
+    return isWriter(site().registry, worktree, agent) || state?.readers.includes(agent) === true;
+  };
+  const refuseSecondClaim = (worktree: string, agent: string): void => {
+    if (holds(worktree, agent)) throw new WorktreeHostError("busy", `${describe(worktree)} is already held by that agent`);
+  };
+  const claimKey = (worktree: string, agent: string): string => `${worktree} ${agent}`; // neither can hold a space (rules 4a, 4b)
+  const take = (as: typeof assignWriter | typeof addReader, worktree: string, agent: string): number => {
+    refuseSecondClaim(worktree, agent);
+    site().registry = as(site().registry, worktree, agent);
+    site().claims.set(claimKey(worktree, agent), ++lastClaim);
+    return lastClaim;
+  };
+  const drop = (worktree: string, agent: string, claim: number | undefined): void => {
+    const next = release(site().registry, worktree, agent); // refuses an agent that holds nothing
+    if (claim !== undefined && site().claims.get(claimKey(worktree, agent)) !== claim) {
+      throw new WorktreeHostError("not_open", `that claim on ${describe(worktree)} has ended`);
+    }
+    site().registry = next;
+    site().claims.delete(claimKey(worktree, agent));
   };
 
   const headOf = async (path: string, admin: string): Promise<string> => (await inCheckout(path, admin, ["rev-parse", "--verify", "HEAD^{commit}"])).trim();
@@ -375,13 +396,8 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     const worktree = worktreeFor(moduleId);
     const branch = branchFor(moduleId);
     if (typeof base !== "string" || !SHA_RE.test(base)) throw new WorktreeHostError("bad_input", "base must be a full commit SHA");
-    // Rule 28a: a checkout held by this same agent is busy (another agent is refused by `assignWriter`): two runs never share one checkout, and
-    // the first release can never clear the second run's claim.
-    if (isWriter(site().registry, worktree, agent)) throw new WorktreeHostError("busy", `${describe(worktree)} already has a writer`);
-    // Rule 28a: an agent id that already reads this checkout cannot also write it: the registry releases the writer claim first, so the reader's
-    // release would clear the writer's claim and let a second writer in.
-    if (worktreeState(site().registry, worktree)?.readers.includes(agent) === true) throw new WorktreeHostError("busy", `${describe(worktree)} is already read by that agent`);
     // Asked first, so a refused writer never touches the disk. The claim is recorded at the end, by the same operation.
+    refuseSecondClaim(worktree, agent);
     assignWriter(site().registry, worktree, agent);
     const path = await checkoutPath(worktree);
     // A creation or removal that was cut short (time limit or a crash) is finished first, never taken over half-filled.
@@ -393,7 +409,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       if (admin === null) throw new WorktreeHostError("exists", `${describe(worktree)} exists and is not a worktree of this repository`);
     } else {
       if (admin !== null) throw new WorktreeHostError("exists", `${describe(worktree)} is still recorded but its directory is gone`);
-      await clearBranchLock(branch);
+      await clearLocks([await branchLock(branch)]); // a killed `worktree add -b` leaves it, and settling removes only the checkout
       reused = (await run(["for-each-ref", "--format=%(refname)", `refs/heads/${branch}`], repoDir)).split("\n").includes(`refs/heads/${branch}`);
       admin = await createCheckout(worktree, path, reused ? ["--", path, branch] : ["-b", branch, "--", path, base]);
     }
@@ -410,8 +426,8 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         throw new WorktreeHostError("git_failed", "the history of the module branch could not be read");
       }
     }
-    site().registry = assignWriter(site().registry, worktree, agent);
-    return Object.freeze({ path, worktree, branch, headSha, reused, ownWork });
+    const claim = take(assignWriter, worktree, agent);
+    return Object.freeze({ path, worktree, branch, headSha, reused, ownWork, claim });
   };
 
   const commit = async (moduleId: string, request: { agent: string; message: string; signal?: AbortSignal }): Promise<{ headSha: string; changed: boolean }> => {
@@ -431,7 +447,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       if (isAborted(signal)) throw new WorktreeHostError("cancelled", "the run was cancelled");
     };
     cancelled();
-    await clearLocks(admin, branchFor(moduleId));
+    await clearLocks([join(admin, "index.lock"), join(admin, "HEAD.lock"), await branchLock(branchFor(moduleId))]);
     await inCheckout(path, admin, ["add", "--all"]);
     let staged: string;
     try {
@@ -570,18 +586,13 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         if (worktreeState(site().registry, worktree) === null) throw new WorktreeHostError("not_open", `${describe(worktree)} is not open`);
         // A half-removed checkout is not there to be read, and the next open deletes it under a reader.
         if (await journal.pending(worktree)) throw new WorktreeHostError("busy", `${describe(worktree)} is being removed`);
-        // The same id cannot be both: see rule 28a in `openWorktree`.
-        if (isWriter(site().registry, worktree, agent)) throw new WorktreeHostError("busy", `${describe(worktree)} is written by that agent`);
-        site().registry = addReader(site().registry, worktree, agent);
+        return take(addReader, worktree, agent);
       }),
     commit: async (moduleId: string, request: { agent: string; message: string; signal?: AbortSignal }) => {
       const read = plainObject(request, ["agent", "message", "signal"], "bad_input", "commit request");
       return serial(() => commit(moduleId, read as unknown as typeof request), plainSignal(read.signal, "signal"));
     },
-    release: async (moduleId: string, agent: string) =>
-      serial(async () => {
-        site().registry = release(site().registry, worktreeFor(moduleId), agent);
-      }),
+    release: async (moduleId: string, agent: string, claim?: number) => serial(async () => drop(worktreeFor(moduleId), agent, claim)),
     cleanup: async () => serial(cleanup),
     registry: () => {
       try {

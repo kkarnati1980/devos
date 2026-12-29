@@ -562,6 +562,72 @@ test("AT18 (Codex PR538-r2): a stale branch lock left by a killed creation is cl
   const opened = await host.open({ moduleId: "m1", agent: "builder-1", base });
   assert.equal(existsSync(file), false);
   assert.equal(opened.branch, "build/m1");
+
+  // The real sequence: `worktree add -b` is killed while it holds the branch lock. Recovery and the lock's age together free the module.
+  const killed = setup();
+  const left = join(killed.repoDir, ".git", "refs", "heads", "build", "m1.lock");
+  const bad = gitThat(killed.dir, `case " $* " in *" worktree add "*) mkdir -p "${join(left, "..")}"; touch "${left}"; exec yes;; esac`);
+  await assert.rejects(createWorktreeHost({ ...killed, git: bad.git }).open({ moduleId: "m1", agent: "b", base: killed.base }), { code: "git_failed" });
+  await assert.rejects(killed.host.open({ moduleId: "m1", agent: "b", base: killed.base }), { code: "busy" });
+  assert.equal(existsSync(left), true, "a young lock is not touched");
+  utimesSync(left, old, old);
+  assert.equal((await killed.host.open({ moduleId: "m1", agent: "b", base: killed.base })).reused, false);
+  assert.equal(existsSync(left), false);
+});
+
+test("AT15 (Codex PR538-r3): a killed git command is never proof of whose a lock is: a fresh lock is kept whatever was killed before", async () => {
+  // A read-only command, then one that takes the index lock itself. The output limit kills them, so the time limit stays long.
+  for (const [victim, own] of [["ls-files", []], ["add --all", ["index.lock"]]]) {
+    const { dir, repoDir, root, base } = setup();
+    const admin = join(repoDir, ".git", "worktrees", "m1");
+    const once = join(dir, "once");
+    const bad = gitThat(dir, `case " $* " in *" ${victim} "*) if [ ! -e ${once} ]; then touch ${[once, ...own.map((l) => join(admin, l))].join(" ")}; exec yes; fi;; esac`);
+    const host = createWorktreeHost({ repoDir, root, git: bad.git });
+    const one = await host.open({ moduleId: "m1", agent: "b", base });
+    writeFileSync(join(one.path, "b.txt"), "two\n");
+    await assert.rejects(host.commit("m1", { agent: "b", message: "x" }), { code: "git_failed" });
+    assert.equal(existsSync(once), true);
+    const old = new Date(Date.now() - 10 * 60_000);
+    for (const lock of own) utimesSync(join(admin, lock), old, old);
+    for (const lock of [join(admin, "index.lock"), join(admin, "HEAD.lock"), join(repoDir, ".git", "refs", "heads", "build", "m1.lock")]) {
+      writeFileSync(lock, ""); // another git, working now
+      await assert.rejects(host.commit("m1", { agent: "b", message: "x" }), { code: "busy" });
+      assert.equal(existsSync(lock), true);
+      utimesSync(lock, old, old);
+      assert.equal((await host.commit("m1", { agent: "b", message: "x" })).headSha, git(repoDir, "rev-parse", "build/m1"));
+      assert.equal(existsSync(lock), false);
+    }
+    assert.equal(git(repoDir, "show", "build/m1:b.txt"), "two");
+  }
+});
+
+test("AT16 (Codex PR538-r3): an agent has one claim on a checkout, and a release ends only the claim it was given", async () => {
+  const { host, base } = setup();
+  const state = () => host.registry().entries["worktrees/m1"];
+  const writer = await host.open({ moduleId: "m1", agent: "b", base });
+  const reader = await host.addReader("m1", "r");
+  await assert.rejects(host.addReader("m1", "r"), { code: "busy" }); // it would share the first one's release
+  await host.release("m1", "b", writer.claim);
+  await assert.rejects(host.open({ moduleId: "m1", agent: "r", base }), { code: "busy" });
+  assert.deepEqual((await host.cleanup()).kept, ["worktrees/m1"], "still read");
+  await host.release("m1", "r", reader);
+
+  // The same agent comes back, in the other role and in the same one: a late release of an ended claim does not end the new one.
+  const second = await host.open({ moduleId: "m1", agent: "r", base });
+  await assert.rejects(host.release("m1", "r", reader), { code: "not_open" });
+  assert.equal(state().writer, "r");
+  await assert.rejects(host.open({ moduleId: "m1", agent: "b", base }), { code: "worktree_has_writer" });
+  await host.release("m1", "r", second.claim);
+  const third = await host.open({ moduleId: "m1", agent: "r", base });
+  for (const wrong of [second.claim, null, String(third.claim), {}]) await assert.rejects(host.release("m1", "r", wrong), { code: "not_open" });
+  assert.equal(state().writer, "r");
+  await host.release("m1", "r"); // without a token: the one claim the agent holds
+  await assert.rejects(host.release("m1", "r"), { code: "not_holder" });
+  const again = await host.addReader("m1", "r");
+  await assert.rejects(host.release("m1", "r", third.claim), { code: "not_open" });
+  assert.deepEqual((await host.cleanup()).kept, ["worktrees/m1"], "the reader's claim is intact");
+  await host.release("m1", "r", again);
+  assert.deepEqual((await host.cleanup()).removed, ["worktrees/m1"]);
 });
 
 test("AT15 (Codex PR538-r2): one agent id is never both reader and writer of a checkout, so a release cannot free the writer's claim", async () => {
