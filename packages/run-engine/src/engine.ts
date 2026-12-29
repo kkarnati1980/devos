@@ -140,7 +140,8 @@ const END_CANCEL_BACKOFF_MS = 250;
  * start has returned or failed, so a runtime may run; a cancel sent before that may find nothing to stop and proves nothing.
  * `stopped`: a cancel sent while `up` worked. `starting`: this attempt has called the start; before that no runtime of its own
  * exists, so the watch sends nothing (the read right before the start sees the stop, PR537-r1). `ending`: the run has left its
- * stream for the failure path or its end; from then on only the end of the run sends, so FINAL_CANCEL_TRIES bounds it.
+ * stream; from then on the watch sends nothing, and a late limit, the failure path and the end send only while fewer than
+ * FINAL_CANCEL_TRIES cancels have reached the runtime.
  * `asked`: a caller's cancel is among the owed stops; only that one is sent the moment the start returns (one the watch
  * saw waits for its next tick, so the turns up to the stop are read and charged, AT16). `tries`: cancels sent while `up`. `inflight`: the one cancel on its way; a
  * second asker waits for it instead of sending another.
