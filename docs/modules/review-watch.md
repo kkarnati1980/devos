@@ -304,6 +304,8 @@ Cases under AT11 and AT26 in `review-watch-carry.test.mjs`; no new acceptance ro
 
 **Codex PR546-r1 (1 medium; accepted), 29 Dec 2026:** same class, one more rule: a report record that exists but cannot be read is never read as "not a could-not-run report", in every reader: `publish` (below), `pending_report` (an unreadable state counts as pending), `owned_elsewhere` (an unreadable PR record leaves the head to the drain), `already_commented` (returns 2), and `review_one` (never calls `verdict_msg` over an existing state). `publish` reads the message head and the state once each, checks every read (and `grep`'s exit status: 0 match, 1 no match, 2+ error), and a failed read returns 1 so a later tick decides. Cases under AT11 (a failing `cat` of the state, a failing `head` of the message; each fails on the old script); no new acceptance row.
 
+**PR546-r1 follow-ups (low, checklist):** no regression test yet for `owned_elsewhere`, `already_commented` and the `review_one` guard; the guard tests for any state, not only `error*`; `next_round` still reads an unreadable `.pr` as "not this PR" (label only); `publish` does not check its final reads of message and state when both exist (GitHub rejects the empty body).
+
 Follow-up checklist (partial-verdict recovery, not in this PR):
 - [ ] Recover a head left pending by a partial verdict (set the file aside, report once), with the AT21 crash-interruption test, which must assert that the watcher really was stopped.
 - [ ] `review-commit.sh` writes the verdict to a temp name and renames it, so a partial file cannot appear (not an owned file here).
