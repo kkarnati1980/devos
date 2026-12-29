@@ -243,6 +243,7 @@ export class RunEngine {
           step: "record", status: "limit_hit", errorType: "budget_exceeded", message: "project-paused", retryable: false, countsAsAttempt: false,
           reservationId: null, usd: 0, tokens: 0, usage: ZERO_USAGE, costEstimated: false, provider: input.provider, totalUsd: state.costUsd, seqBefore: seq, quiet: true,
         };
+        await cancelLeftover(); // an ending before the start: a killed worker's runtime is cancelled (PR545-r1)
         state.state.ending = ending;
         await checkpoint();
         return this.finalize(run, state, ending, emit, checkpoint, () => seq);
@@ -256,6 +257,7 @@ export class RunEngine {
         step: "record", status: "limit_hit", errorType: "internal", message: "max-turns", retryable: false, countsAsAttempt: false,
         reservationId: null, usd: 0, tokens: 0, usage: ZERO_USAGE, costEstimated: false, provider: input.provider, totalUsd: state.costUsd, seqBefore: seq,
       };
+      await cancelLeftover(); // an ending before the start: a killed worker's runtime is cancelled (PR545-r1)
       state.state.ending = ending;
       await checkpoint();
       return this.finalize(run, state, ending, emit, checkpoint, () => seq);
@@ -406,9 +408,11 @@ export class RunEngine {
       // Only a runtime this attempt started can need stopping, and only one started has a result to wait for (M1.5 AT16):
       // a cancel for one never started would make the launcher refuse the queue's retry of the run (PR537-r1).
       if (startCalled && !(e instanceof RunFailure && e.type === "sandbox_error")) await adapter.cancel(run.id).catch(() => undefined);
-      else if (!startCalled && slot.reason === "cancelled" && !slot.sent) {
+      else if (!startCalled && !slot.sent && !(streamError.type === "internal" && !(e instanceof RunFailure))) {
+        // Every ending recorded before this attempt starts a runtime, a stop (PR544-r1) or max_seconds (PR545-r1), sends the
+        // one cancel for a runtime a killed worker left. A store failure is thrown on: the next execute sends it.
         slot.sent = true; // a caller's cancel() before the start is the one cancel (PR544-r2)
-        await cancelLeftover(); // stopped between the checks: PR544-r1
+        await cancelLeftover();
       }
       result = startCalled ? await within(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, "result").catch(() => null) : null;
       if (streamError.type === "internal" && !(e instanceof RunFailure)) {

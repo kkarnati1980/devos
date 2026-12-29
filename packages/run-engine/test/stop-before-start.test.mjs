@@ -199,6 +199,31 @@ test("AT16 a caller's cancel before the start is bounded: a cancel that never an
   assert.deepEqual([a.started, a.cancels], [0, 1]);
 });
 
+test("AT16 a killed worker's run that ends on a limit before the start also cancels the runtime it left, once (Codex PR545-r1)", async () => {
+  // max_seconds runs out during the checks before the start.
+  let clock = 1_000_000;
+  const s = storeWith(row({ status: "running", maxSeconds: 5 })); const a = runtime();
+  await s.appendEvent({ runId: "r1", seq: 1, ts: 0, type: "status", payload: { state: "started" } }); // killed before any checkpoint
+  const append = s.appendEvent.bind(s);
+  s.appendEvent = async (e) => { await append(e); if (e.payload.state === "resumed" || e.payload.state === "started") clock += 6_000; };
+  const out = await new RunEngine({ store: s, policy: policy(), adapterFor: () => a, stopPollMs: 60_000, now: () => clock }).execute({ runId: "r1", provider: "anthropic", prompt: "x", cwd: "." });
+  assert.deepEqual([out.status, out.errorType], ["limit_hit", "timeout"]);
+  assert.deepEqual([a.started, a.cancels], [0, 1]);
+  // A resumed run that already used its turns.
+  const s2 = storeWith(row({ status: "running", maxTurns: 1 })); const a2 = runtime();
+  await s2.appendEvent({ runId: "r1", seq: 1, ts: 0, type: "status", payload: { state: "started" } });
+  await s2.saveCheckpoint("r1", 0, { turn: 1, lastSeq: 1, costUsd: 0, tokens: 0, state: {} });
+  assert.equal((await run(s2, a2)).status, "limit_hit");
+  assert.deepEqual([a2.started, a2.cancels], [0, 1]);
+  // A first delivery that runs out of time before the start sends none.
+  let c3 = 1_000_000;
+  const s3 = storeWith(row({ maxSeconds: 5 })); const a3 = runtime();
+  const ap3 = s3.appendEvent.bind(s3);
+  s3.appendEvent = async (e) => { await ap3(e); if (e.payload.state === "started") c3 += 6_000; };
+  assert.equal((await new RunEngine({ store: s3, policy: policy(), adapterFor: () => a3, stopPollMs: 60_000, now: () => c3 }).execute({ runId: "r1", provider: "anthropic", prompt: "x", cwd: "." })).status, "limit_hit");
+  assert.deepEqual([a3.started, a3.cancels], [0, 0]);
+});
+
 test("AT16 as the worker wires it (ProbeGateAdapter): a stop before the runtime's start, and a runtime left by a killed worker", async () => {
   // The stop is seen while the started event is still being written.
   for (const stop of [(s) => s.cancelProjectRuns("p1", "x"), (s) => s.stages.set("p1", "archived")]) {
