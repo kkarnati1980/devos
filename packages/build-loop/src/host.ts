@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { realpathSync } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, open, opendir, readdir, readFile, realpath, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, opendir, readdir, readFile, realpath } from "node:fs/promises";
 import { isAbsolute, join, sep } from "node:path";
 import {
   addReader,
@@ -67,11 +67,7 @@ export interface WorktreeHost {
   commit(moduleId: string, request: { agent: string; message: string; signal?: AbortSignal }): Promise<{ headSha: string; changed: boolean }>;
   /** Ends the one claim the agent holds; with `claim`, only when it is that claim (`not_open` otherwise). */
   release(moduleId: string, agent: string, claim?: number): Promise<void>;
-  cleanup(): Promise<{ removed: readonly string[]; kept: readonly string[]; keptCopies: readonly string[] }>;
-  /** The files of one commit in a new directory with no `.git`; `remove` deletes that directory (rule 25). */
-  exportCommit(headSha: string): Promise<{ path: string; remove: () => Promise<void> }>;
-  /** Removes copies an earlier process left. Only at service start: no other host object may be using this root. */
-  removeLeftoverCopies(): Promise<{ kept: readonly string[] }>;
+  cleanup(): Promise<{ removed: readonly string[]; kept: readonly string[] }>;
   registry(): Worktrees;
 }
 
@@ -441,7 +437,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     return Object.freeze({ headSha: await headOf(path, admin), changed: staged !== "" });
   };
 
-  const cleanup = async (): Promise<{ removed: readonly string[]; kept: readonly string[]; keptCopies: readonly string[] }> => {
+  const cleanup = async (): Promise<{ removed: readonly string[]; kept: readonly string[] }> => {
     const removed: string[] = [];
     const before = cleanupPlan(site().registry);
     // One checkout at a time: a fresh status tied to the lifecycle it was read in (rule 5b), then at once its removal if rule 5
@@ -478,13 +474,9 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       site().registry = retire(site().registry, worktree, state.epoch);
       removed.push(worktree);
     }
-    const keptCopies = Object.freeze(await retryStuck());
     const { remove, keep } = cleanupPlan(site().registry);
-    return Object.freeze({ removed: Object.freeze(removed), kept: Object.freeze([...remove, ...keep].sort()), keptCopies });
+    return Object.freeze({ removed: Object.freeze(removed), kept: Object.freeze([...remove, ...keep].sort()) });
   };
-
-  // Copies of this object that could not be removed yet. It never touches a copy of another object (rule 25).
-  const stuck = new Set<string>();
 
   // A run can leave directories without write permission. `chmod` follows a link, so the very path it gets is checked
   // first. (Not by handle: a directory without read permission cannot be opened. The run has stopped, so nothing changes in between.)
@@ -509,65 +501,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     }
   };
 
-  /**
-   * True when the directory is gone. The bounded walk runs first (rule 28d, F3): a copy a sandbox filled is never removed
-   * by an unbounded recursive delete. A tree over the entry bound, or one the walk cannot read, is kept and reported.
-   */
-  const discard = async (dir: string): Promise<boolean> => {
-    try {
-      if (!(await exists(dir))) return true;
-      await makeWritable(Buffer.from(dir));
-    } catch {
-      return false;
-    }
-    return rm(dir, { recursive: true, force: true }).then(() => true, () => false);
-  };
-
-  const copyName = (dir: string): string => `snapshots/${dir.slice(dir.lastIndexOf(sep) + 1)}`;
-
-  const retryStuck = async (): Promise<string[]> => {
-    for (const dir of [...stuck]) if (await discard(dir)) stuck.delete(dir);
-    return [...stuck].map(copyName).sort();
-  };
-
-  const removeLeftoverCopies = async (): Promise<{ kept: readonly string[] }> => {
-    const base = await checkoutPath("snapshots");
-    if (!(await exists(base))) return Object.freeze({ kept: Object.freeze([]) });
-    for (const name of await readdir(base)) {
-      const dir = join(base, name);
-      if (name.startsWith("c-") && !(await discard(dir))) stuck.add(dir);
-    }
-    return Object.freeze({ kept: Object.freeze([...stuck].map(copyName).sort()) });
-  };
-
-  const exportCommit = async (headSha: string): Promise<{ path: string; remove: () => Promise<void> }> => {
-    if (typeof headSha !== "string" || !SHA_RE.test(headSha)) throw new WorktreeHostError("bad_input", "a commit is a full SHA");
-    const common = await commonDir();
-    const base = await checkoutPath("snapshots");
-    await mkdir(base, { recursive: true });
-    const scratch = await mkdtemp(join(base, "c-"));
-    // Files of another user may not be removable: `cleanup` tries again and reports them.
-    const remove = async () => {
-      if (!(await discard(scratch))) stuck.add(scratch);
-    };
-    const path = join(scratch, "tree");
-    try {
-      await chmod(scratch, 0o755);
-      await mkdir(path);
-      const at = [`--git-dir=${common}`, `--work-tree=${path}`];
-      const index = { GIT_INDEX_FILE: join(scratch, "index") };
-      await run([...at, "read-tree", headSha], path, index);
-      await run([...at, "checkout-index", "--all"], path, index);
-    } catch {
-      await remove();
-      throw new WorktreeHostError("git_failed", "the commit could not be exported");
-    }
-    return Object.freeze({ path, remove });
-  };
-
   return Object.freeze({
-    exportCommit: async (headSha: string) => typed(() => exportCommit(headSha)),
-    removeLeftoverCopies: async () => serial(removeLeftoverCopies),
     // Requests are read once, before they wait, so nothing in them can change between a check and its use (rule 29c).
     open: async (request: { moduleId: string; agent: string; base: string; signal?: AbortSignal }) => {
       const read = plainObject(request, ["moduleId", "agent", "base", "signal"], "bad_input", "open request");

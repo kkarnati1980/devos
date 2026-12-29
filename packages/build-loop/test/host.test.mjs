@@ -185,7 +185,7 @@ test("AT15 (rule 29a): host objects of one process share who holds a checkout, a
     await assert.rejects(other.open({ moduleId: "m1", agent: "c", base }), { code: "worktree_has_writer" });
     await assert.rejects(other.commit("m1", { agent: "c", message: "w" }), { code: "not_open" });
     await assert.rejects(other.release("m1", "c"), { code: "not_holder" });
-    assert.deepEqual(await other.cleanup(), { removed: [], kept: ["worktrees/m1"], keptCopies: [] });
+    assert.deepEqual(await other.cleanup(), { removed: [], kept: ["worktrees/m1"] });
   }
   assert.equal(git(repoDir, "rev-parse", "build/m1"), base);
   // Two hosts that open one free checkout at the same moment: exactly one gets it.
@@ -330,7 +330,6 @@ test("AT10 (Codex PR523-r3): hostile values at the host's entry points give the 
     await assert.rejects(host.release(h, "b"), { code: "bad_input" });
     await assert.rejects(host.release("m1", h, 1), { code: "bad_input" }); // Pre-review: a token never makes an unchecked agent into text
     await assert.rejects(host.addReader(h, "b"), { code: "bad_input" });
-    await assert.rejects(host.exportCommit(h), { code: "bad_input" });
   }
   assert.equal(ran, 0);
   const absent = createWorktreeHost({ repoDir, root: join(root, "absent") });
@@ -436,7 +435,7 @@ test("AT16: a removal cut off by the time limit after it deleted a file is kept,
   const host = createWorktreeHost({ repoDir, root, git: bad.git, timeoutMs: 1500 });
   const one = await host.open({ moduleId: "m1", agent: "b", base });
   await host.release("m1", "b");
-  assert.deepEqual(await host.cleanup(), { removed: [], kept: ["worktrees/m1"], keptCopies: [] });
+  assert.deepEqual(await host.cleanup(), { removed: [], kept: ["worktrees/m1"] });
   await assert.rejects(host.open({ moduleId: "m1", agent: "b", base }), { code: "exists" });
   await assert.rejects(host.commit("m1", { agent: "b", message: "x" }), { code: "not_open" });
   assert.equal(git(repoDir, "rev-parse", "build/m1"), base);
@@ -510,28 +509,4 @@ test("AT15 (Codex PR538-r2): one agent id is never both reader and writer of a c
   await host.release("m1", "builder-1");
   await host.addReader("m1", "reviewer-1");
   await assert.rejects(host.open({ moduleId: "m1", agent: "reviewer-1", base }), { code: "busy" });
-});
-
-test("AT16: a copy over the entry bound is kept and reported, not removed by an unbounded delete (PR555-r2)", async () => {
-  const { host, base } = setup();
-  const exported = await host.exportCommit(base);
-  const fill = join(exported.path, "fill");
-  mkdirSync(fill);
-  for (let i = 0; i <= 200_000; i++) writeFileSync(join(fill, `f${i}`), "");
-  await exported.remove();
-  assert.equal(existsSync(exported.path), true, "an oversized copy is kept");
-  assert.deepEqual((await host.cleanup()).keptCopies.map((n) => n.startsWith("snapshots/c-")), [true], "and reported by name");
-  rmSync(join(exported.path, ".."), { recursive: true, force: true });
-  assert.deepEqual((await host.cleanup()).keptCopies, [], "once it is gone by other means, nothing is reported");
-});
-
-test("AT16: a copy whose waiting paths pass the byte budget is kept too, with the entry count under its limit (PR555-r3)", async () => {
-  const { host, base } = setup();
-  const exported = await host.exportCommit(base);
-  const long = "d".repeat(240);
-  for (let i = 0; i < 70_000; i++) mkdirSync(join(exported.path, `${long}${i}`));
-  await exported.remove();
-  assert.equal(existsSync(exported.path), true, "kept");
-  assert.equal((await host.cleanup()).keptCopies.length, 1, "and reported");
-  rmSync(join(exported.path, ".."), { recursive: true, force: true });
 });
