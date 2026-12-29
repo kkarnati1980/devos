@@ -524,3 +524,14 @@ test("AT16: a copy over the entry bound is kept and reported, not removed by an 
   rmSync(join(exported.path, ".."), { recursive: true, force: true });
   assert.deepEqual((await host.cleanup()).keptCopies, [], "once it is gone by other means, nothing is reported");
 });
+
+test("AT16: a copy whose waiting paths pass the byte budget is kept too, with the entry count under its limit (PR555-r3)", async () => {
+  const { host, base } = setup();
+  const exported = await host.exportCommit(base);
+  const long = "d".repeat(240);
+  for (let i = 0; i < 70_000; i++) mkdirSync(join(exported.path, `${long}${i}`));
+  await exported.remove();
+  assert.equal(existsSync(exported.path), true, "kept");
+  assert.equal((await host.cleanup()).keptCopies.length, 1, "and reported");
+  rmSync(join(exported.path, ".."), { recursive: true, force: true });
+});

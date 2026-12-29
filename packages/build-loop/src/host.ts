@@ -488,15 +488,25 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
 
   // A run can leave directories without write permission. `chmod` follows a link, so the very path it gets is checked
   // first. (Not by handle: a directory without read permission cannot be opened. The run has stopped, so nothing changes in between.)
-  const makeWritable = async (dir: Buffer, count: { n: number } = { n: 0 }): Promise<void> => {
-    const info = await lstat(dir);
-    if (!info.isDirectory()) return;
-    // Only when owner bits are missing: chmod on a directory of another user fails, and such a tree may still be removable.
-    if ((info.mode & 0o700) !== 0o700) await chmod(dir, (info.mode & 0o7777) | 0o700);
-    // The directory is read to its end (handle closed) before the children are walked, so depth never holds one descriptor per level.
-    const children: Buffer[] = [];
-    for await (const item of entries(dir, count)) if (item.isDirectory) children.push(item.path);
-    for (const child of children) await makeWritable(child, count);
+  const makeWritable = async (root: Buffer, count: { n: number } = { n: 0 }): Promise<void> => {
+    // One walk shape for every walk of a sandbox-written tree (PR555-r3): an explicit stack, bounded in entries (rule 28d) and in
+    // the bytes of the paths waiting (F3), with one open directory at a time. Same budgets as `refuseNested`.
+    const pending: Buffer[] = [root];
+    let pendingBytes = root.length;
+    while (pending.length > 0) {
+      const dir = pending.pop()!;
+      pendingBytes -= dir.length;
+      const info = await lstat(dir);
+      if (!info.isDirectory()) continue;
+      // Only when owner bits are missing: chmod on a directory of another user fails, and such a tree may still be removable.
+      if ((info.mode & 0o700) !== 0o700) await chmod(dir, (info.mode & 0o7777) | 0o700);
+      for await (const item of entries(dir, count)) {
+        if (!item.isDirectory) continue;
+        pendingBytes += item.path.length;
+        if (pendingBytes > MAX_PENDING_BYTES) throw new WorktreeHostError("unsupported", "the checkout holds too many nested directories to check");
+        pending.push(item.path);
+      }
+    }
   };
 
   /**
