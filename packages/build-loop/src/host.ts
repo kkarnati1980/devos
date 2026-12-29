@@ -20,11 +20,10 @@ import {
   type Worktrees,
 } from "./index.js";
 import { isAborted, plainObject, plainSignal } from "./caller-data.js";
-import { createJournal } from "./journal.js";
 
-// M3.2-c1 (docs/modules/M3.2.md, rules 16–20): the host side of the worktree rules. With journal.ts
-// (its marks) it does all git work of this package. A sandboxed Builder run can write anything inside its checkout, so nothing read from a
-// checkout ever chooses what git runs or where git looks (rule 17).
+// M3.2-c1-a (docs/modules/M3.2.md, rules 16–20): the host side of the worktree rules. It does all git work of this
+// package. A sandboxed Builder run can write anything inside its checkout, so nothing read from a checkout ever chooses
+// what git runs or where git looks (rule 17). It repairs nothing and takes over nothing another process left: that is c1-b.
 
 export type WorktreeHostErrorCode = "bad_input" | "exists" | "not_open" | "tampered" | "unsupported" | "git_failed" | "busy" | "refused" | "cancelled";
 
@@ -85,6 +84,8 @@ const MAX_OUTPUT = 16 * 1024 * 1024;
 interface Site {
   readonly root: string;
   registry: Worktrees;
+  /** Worktrees whose creation or removal started and was not confirmed: what is on disk is nobody's work to continue. */
+  readonly unfinished: Set<string>;
   /** The token of each claim in the registry, by worktree and agent. The registry alone says who holds what. */
   readonly claims: Map<string, number>;
   tail: Promise<unknown>;
@@ -100,7 +101,7 @@ function siteAt(root: string): Site {
     throw new WorktreeHostError("bad_input", "root is not an existing directory");
   }
   let site = sites.get(real);
-  if (site === undefined) sites.set(real, (site = { root: real, registry: emptyRegistry(), claims: new Map(), tail: Promise.resolve() }));
+  if (site === undefined) sites.set(real, (site = { root: real, registry: emptyRegistry(), unfinished: new Set(), claims: new Map(), tail: Promise.resolve() }));
   return site;
 }
 
@@ -138,19 +139,12 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     "-c", "user.email=builder@devos.invalid",
   ];
 
-  const cutShort = new WeakSet<object>();
   const run = (args: readonly string[], cwd: string, extra: Record<string, string> = {}, encoding: "utf8" | "latin1" = "utf8"): Promise<string> =>
     new Promise((resolve, reject) => {
       execFile(git, [...fixed, ...args], { cwd, env: { ...env, ...extra }, timeout: timeoutMs, maxBuffer: MAX_OUTPUT, encoding, killSignal: "SIGKILL" }, (error, stdout) => {
         // The command line and stderr can hold file names chosen by a run, so neither is put in the error.
-        if (error) {
-          const failure = new WorktreeHostError("git_failed", `git ${args.find((a) => !a.startsWith("-")) ?? ""} failed`);
-          // A command cut off by the time limit, the output limit or a signal may have stopped half-way; one that ended by itself
-          // with an error did not. Node reports the output limit only by its code.
-          const { killed, signal, code } = error as { killed?: boolean; signal?: string | null; code?: unknown };
-          if (killed || signal || code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") cutShort.add(failure);
-          reject(failure);
-        } else resolve(stdout);
+        if (error) reject(new WorktreeHostError("git_failed", `git ${args.find((a) => !a.startsWith("-")) ?? ""} failed`));
+        else resolve(stdout);
       });
     });
 
@@ -259,76 +253,30 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   const onBranch = async (admin: string, branch: string): Promise<boolean> =>
     (await readFile(join(admin, "HEAD"), "utf8").catch(() => "")) === `ref: refs/heads/${branch}\n`;
 
-  // The host's own marks live outside every module's checkout path (`worktrees/<id>`), where no module id can reach them. A git
-  // lock is never read as a mark: a user can write any lock reason, so it proves nothing about what the directory holds.
-  const journal = createJournal({
-    markPath: (kind, worktree) => checkoutPath(`.${kind}/${worktree.slice(worktree.lastIndexOf("/") + 1)}`),
-    exists,
-    wasCutShort: (error) => cutShort.has(error as object),
-  });
-
-  /** Removes a marked checkout and its record. No git command runs inside it: it may be half-made or half-removed. */
-  const clear = async (worktree: string, path: string): Promise<void> => {
+  // A creation or removal that fails is left as it is on disk; until one is confirmed, `open` and `addReader` refuse the checkout.
+  const createCheckout = async (worktree: string, path: string, agent: string, args: readonly string[]): Promise<string> => {
+    site().unfinished.add(worktree);
+    await run(["worktree", "add", ...args], repoDir);
     const admin = await adminDir(path);
-    // The directory goes first and git's record only after it: a clearing that stops half-way keeps the record and the mark,
-    // so the module can still be opened again (a git child cut off by the time limit may still be writing: then it is busy).
-    if (!(await discard(path))) throw new WorktreeHostError("busy", `${describe(worktree)} is still being made or removed`);
-    // Only this one record is dropped (a locked one too), never another worktree's.
-    if (admin !== null) await run(["worktree", "remove", "--force", "--force", "--", path], repoDir);
-    // The checkout is gone, so its entry goes too (rule 5c), also when the creation that follows is refused.
-    const state = worktreeState(site().registry, worktree);
-    if (state !== null) site().registry = retire(markDirty(site().registry, worktree, false, state.epoch), worktree, state.epoch);
+    if (admin === null) throw new WorktreeHostError("git_failed", "git did not record the new worktree");
+    await verify(path, admin);
+    site().unfinished.delete(worktree);
+    // Known to the registry and free, so an `open` that fails after this point can be tried again.
+    site().registry = release(assignWriter(site().registry, worktree, agent), worktree, agent);
+    return admin;
   };
 
-  const createCheckout = (worktree: string, path: string, args: readonly string[]): Promise<string> =>
-    journal.during("creating", worktree, {
-      prove: async () => undefined, // `openWorktree` has just found neither a directory nor a record
-      act: () => run(["worktree", "add", ...args], repoDir),
-      confirm: async () => {
-        const admin = await adminDir(path);
-        if (admin === null) throw new WorktreeHostError("git_failed", "git did not record the new worktree");
-        await verify(path, admin);
-        return admin;
-      },
-      // So a checkout made by hand later is never read as a cut-short creation.
-      untouched: async () => !(await exists(path)) && (await adminDir(path)) === null,
-    });
-
   /** Called only for a checkout whose clean status was read just before, by the same operation. */
-  const removeCheckout = (worktree: string, path: string, admin: string): Promise<void> =>
-    journal.during("removing", worktree, {
-      prove: () => verify(path, admin), // rule 17: git runs a status inside the checkout before it removes it
-      act: () => run(["worktree", "remove", "--", path], repoDir), // no --force: git itself refuses changed or untracked files
-      confirm: async () => {
-        if ((await exists(path)) || (await adminDir(path)) !== null) throw new WorktreeHostError("git_failed", "git did not remove the worktree");
-      },
-      // Git deletes the files first and its record last. A refusal that left the record, the .git file and every tracked file removed nothing.
-      untouched: async () => {
-        if ((await adminDir(path)) !== admin) return false;
-        await verify(path, admin);
-        return (await inCheckout(path, admin, ["ls-files", "--deleted", "-z"])) === "";
-      },
-    });
+  const removeCheckout = async (worktree: string, path: string, admin: string): Promise<void> => {
+    await verify(path, admin); // rule 17: git runs a status inside the checkout before it removes it
+    site().unfinished.add(worktree);
+    await run(["worktree", "remove", "--", path], repoDir); // no --force: git itself refuses changed or untracked files
+    if ((await exists(path)) || (await adminDir(path)) !== null) throw new WorktreeHostError("git_failed", "git did not remove the worktree");
+    site().unfinished.delete(worktree);
+  };
 
   const inCheckout = (path: string, admin: string, args: readonly string[], encoding?: "utf8" | "latin1"): Promise<string> =>
     run([`--git-dir=${admin}`, `--work-tree=${path}`, ...args], path, {}, encoding);
-
-  const branchLock = async (branch: string): Promise<string> => join(await commonDir(), "refs", "heads", `${branch}.lock`);
-
-  // Invariant I8, the only code that removes a git lock. A killed git leaves its locks, and git then refuses every later command that needs
-  // them. Whose lock it is cannot be known, so only its age counts: one older than any git call of this host may last is stale,
-  // a younger one is `busy`. That a command of this process was killed is no reason to skip the age.
-  const clearLocks = async (locks: readonly string[]): Promise<void> => {
-    for (const lock of locks) {
-      const info = await lstat(lock).catch((error: unknown) => {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; // none, or its git has just finished
-        throw error;
-      });
-      if (info === null) continue;
-      if (Date.now() - info.mtimeMs <= timeoutMs) throw new WorktreeHostError("busy", "another git command may still be using the checkout or its branch");
-      await rm(lock, { force: true });
-    }
-  };
 
   // Rule 19: ignored files are work too (a run can write its own ignore rules), except installed dependencies.
   const isDirty = async (path: string, admin: string): Promise<boolean> => {
@@ -401,18 +349,18 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     refuseSecondClaim(worktree, agent);
     assignWriter(site().registry, worktree, agent);
     const path = await checkoutPath(worktree);
-    // A creation or removal that was cut short (time limit or a crash) is finished first, never taken over half-filled.
-    await journal.settle(worktree, () => clear(worktree, path));
     let admin = await adminDir(path);
     let reused = true;
     if (await exists(path)) {
-      // A checkout left by an earlier process is taken over only when the repository records it at this path.
+      // Only a checkout this process made, and did not leave half-made or half-removed, is opened again (rule 16).
+      if (worktreeState(site().registry, worktree) === null || site().unfinished.has(worktree)) {
+        throw new WorktreeHostError("exists", `${describe(worktree)} exists and is not a whole checkout of this process`);
+      }
       if (admin === null) throw new WorktreeHostError("exists", `${describe(worktree)} exists and is not a worktree of this repository`);
     } else {
       if (admin !== null) throw new WorktreeHostError("exists", `${describe(worktree)} is still recorded but its directory is gone`);
-      await clearLocks([await branchLock(branch)]); // a killed `worktree add -b` leaves it, and settling removes only the checkout
       reused = (await run(["for-each-ref", "--format=%(refname)", `refs/heads/${branch}`], repoDir)).split("\n").includes(`refs/heads/${branch}`);
-      admin = await createCheckout(worktree, path, reused ? ["--", path, branch] : ["-b", branch, "--", path, base]);
+      admin = await createCheckout(worktree, path, agent, reused ? ["--", path, branch] : ["-b", branch, "--", path, base]);
     }
     await verify(path, admin);
     if (!(await onBranch(admin, branch))) throw new WorktreeHostError("exists", `${describe(worktree)} is not on its module branch`);
@@ -448,7 +396,6 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       if (isAborted(signal)) throw new WorktreeHostError("cancelled", "the run was cancelled");
     };
     cancelled();
-    await clearLocks([join(admin, "index.lock"), join(admin, "HEAD.lock"), await branchLock(branchFor(moduleId))]);
     await inCheckout(path, admin, ["add", "--all"]);
     let staged: string;
     try {
@@ -500,7 +447,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       try {
         await removeCheckout(worktree, at.path, at.admin);
       } catch {
-        continue; // kept; the journal has already decided whether its mark stays
+        continue; // kept, and `unfinished` when the removal had started
       }
       site().registry = retire(site().registry, worktree, state.epoch);
       removed.push(worktree);
@@ -585,8 +532,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       serial(async () => {
         const worktree = worktreeFor(moduleId);
         if (worktreeState(site().registry, worktree) === null) throw new WorktreeHostError("not_open", `${describe(worktree)} is not open`);
-        // A half-removed checkout is not there to be read, and the next open deletes it under a reader.
-        if (await journal.pending(worktree)) throw new WorktreeHostError("busy", `${describe(worktree)} is being removed`);
+        if (site().unfinished.has(worktree)) throw new WorktreeHostError("exists", `${describe(worktree)} was left half-made or half-removed`);
         return take(addReader, worktree, agent);
       }),
     commit: async (moduleId: string, request: { agent: string; message: string; signal?: AbortSignal }) => {

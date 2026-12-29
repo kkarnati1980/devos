@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -153,7 +153,7 @@ test("AT17: nothing written inside a checkout makes the host run a program or lo
   assert.equal(existsSync(marker), false);
 });
 
-test("AT18: a later process takes over only a recorded checkout, and settings and hooks of the host run nothing", async () => {
+test("AT15 (rule 29a): host objects of one process share who holds a checkout, a released one is opened again with its work, and the host's hooks run nothing", async () => {
   const { dir, repoDir, root, base, host } = setup();
   const marker = join(dir, "ran");
   writeFileSync(join(repoDir, ".git", "hooks", "post-checkout"), `#!/bin/sh\ntouch ${marker}\n`, { mode: 0o755 });
@@ -178,14 +178,18 @@ test("AT18: a later process takes over only a recorded checkout, and settings an
   assert.deepEqual(race.map((r) => r.status).sort(), ["fulfilled", "rejected"]);
   assert.equal(race.find((r) => r.status === "rejected").reason.code, "busy");
 
-  // Released, it is taken over with its uncommitted work.
+  // Released, it is opened again with its uncommitted work.
   await host.release("m1", "b");
   const taken = await second.open({ moduleId: "m1", agent: "b", base });
   assert.equal(taken.reused, true);
   assert.equal(readFileSync(join(taken.path, "w.txt"), "utf8"), "kept\n");
   assert.equal((await second.commit("m1", { agent: "b", message: "w" })).changed, true);
 
-  // A process that was killed while it held a checkout leaves no claim behind: the next one takes over its work.
+  mkdirSync(join(root, "worktrees", "m2"));
+  await assert.rejects(second.open({ moduleId: "m2", agent: "b", base }), { code: "exists" });
+  assert.equal(second.registry().entries["worktrees/m2"], undefined);
+
+  // A checkout this process did not make is refused, recorded or not, and nothing in it changes (takeover is c1-b).
   const crash = `
     import { writeFileSync } from "node:fs";
     const { createWorktreeHost } = await import(process.argv[1]);
@@ -195,14 +199,10 @@ test("AT18: a later process takes over only a recorded checkout, and settings an
     process.kill(process.pid, "SIGKILL");`;
   const died = spawnSync(process.execPath, ["--input-type=module", "-e", crash, new URL("../dist/host.js", import.meta.url).href, repoDir, root, base]);
   assert.equal(died.signal, "SIGKILL", String(died.stderr));
-  const resumed = await second.open({ moduleId: "crashed", agent: "b", base });
-  assert.equal(resumed.reused, true);
-  assert.equal(readFileSync(join(resumed.path, "half.txt"), "utf8"), "half\n");
-  assert.equal((await second.commit("crashed", { agent: "b", message: "w" })).changed, true);
-
-  mkdirSync(join(root, "worktrees", "m2"));
-  await assert.rejects(second.open({ moduleId: "m2", agent: "b", base }), { code: "exists" });
-  assert.equal(second.registry().entries["worktrees/m2"], undefined);
+  await assert.rejects(second.open({ moduleId: "crashed", agent: "b", base }), { code: "exists" });
+  assert.equal(second.registry().entries["worktrees/crashed"], undefined);
+  assert.equal((await second.cleanup()).removed.length, 0);
+  assert.equal(readFileSync(join(root, "worktrees", "crashed", "half.txt"), "utf8"), "half\n");
   assert.equal(existsSync(marker), false);
 });
 
@@ -297,29 +297,6 @@ test("AT10 (Codex PR523-r3): hostile values at the host's entry points give the 
   await assert.rejects(absent.open({ moduleId: "m1", agent: "b", base }), { code: "bad_input" });
 });
 
-test("AT18: a checkout whose creation was cut short is made again, never taken over half-filled", async () => {
-  const { repoDir, host, base, root } = setup();
-  const one = await host.open({ moduleId: "m1", agent: "builder-1", base });
-  await host.release("m1", "builder-1");
-  rmSync(join(one.path, "a.txt")); // what a killed `worktree add` leaves
-  mkdirSync(join(root, ".creating"), { recursive: true });
-  writeFileSync(join(root, ".creating", "m1"), "creating\n"); // the host's own mark, written before `worktree add` started
-  const again = await createWorktreeHost({ repoDir, root }).open({ moduleId: "m1", agent: "builder-2", base });
-  assert.equal(readFileSync(join(again.path, "a.txt"), "utf8"), "one\n");
-  assert.equal(existsSync(join(root, ".creating", "m1")), false);
-});
-
-test("AT18 (Codex PR536-r2): a lock reading exactly `initializing` is a user's lock, not proof of a cut-short creation: its uncommitted work is kept", async () => {
-  const { repoDir, host, base, root } = setup();
-  const one = await host.open({ moduleId: "m1", agent: "builder-1", base });
-  writeFileSync(join(one.path, "work.txt"), "uncommitted\n");
-  await host.release("m1", "builder-1");
-  writeFileSync(join(repoDir, ".git", "worktrees", "m1", "locked"), "initializing");
-  const again = await createWorktreeHost({ repoDir, root }).open({ moduleId: "m1", agent: "builder-2", base });
-  assert.equal(readFileSync(join(again.path, "work.txt"), "utf8"), "uncommitted\n");
-  assert.equal(existsSync(join(root, ".creating", "m1")), false, "a finished creation leaves no mark");
-});
-
 test("AT16: a directory a run left read-only does not lose the checkout's record when cleanup runs", async () => {
   const { repoDir, host, base } = setup();
   const one = await host.open({ moduleId: "m1", agent: "builder-1", base });
@@ -333,85 +310,7 @@ test("AT16: a directory a run left read-only does not lose the checkout's record
   assert.equal((await host.open({ moduleId: "m1", agent: "builder-2", base })).reused, true);
 });
 
-test("AT18 (Codex PR536-r1): a user's lock reading `initializing dependencies` is not proof of a half-made checkout: its uncommitted work is kept", async () => {
-  const { repoDir, host, base, root } = setup();
-  const one = await host.open({ moduleId: "m1", agent: "builder-1", base });
-  writeFileSync(join(one.path, "work.txt"), "uncommitted\n");
-  await host.release("m1", "builder-1");
-  writeFileSync(join(repoDir, ".git", "worktrees", "m1", "locked"), "initializing dependencies");
-  const again = await createWorktreeHost({ repoDir, root }).open({ moduleId: "m1", agent: "builder-2", base });
-  assert.equal(readFileSync(join(again.path, "work.txt"), "utf8"), "uncommitted\n");
-});
-
-test("AT18 (pre-review r5): a removal cut short is finished by the next open, never taken over half-empty and committed as deletions", async () => {
-  const { repoDir, host, base, root } = setup();
-  const one = await host.open({ moduleId: "m1", agent: "builder-1", base });
-  await host.release("m1", "builder-1");
-  rmSync(join(one.path, "a.txt")); // git deletes the files first and its record last
-  mkdirSync(join(root, ".removing"), { recursive: true });
-  writeFileSync(join(root, ".removing", "m1"), "removing\n"); // the host's own mark, written before the removal started
-  const second = createWorktreeHost({ repoDir, root });
-  const again = await second.open({ moduleId: "m1", agent: "builder-2", base });
-  assert.equal(readFileSync(join(again.path, "a.txt"), "utf8"), "one\n", "the checkout is made again whole");
-  assert.equal(existsSync(join(root, ".removing", "m1")), false);
-  const made = await second.commit("m1", { agent: "builder-2", message: "x" });
-  assert.equal(made.changed, false, "no deletions are committed");
-});
-
-test("AT18 (pre-review r5): a clean cleanup leaves no removal mark behind", async () => {
-  const { host, base, root } = setup();
-  const one = await host.open({ moduleId: "m1", agent: "builder-1", base });
-  await host.release("m1", "builder-1");
-  await host.cleanup();
-  assert.equal(existsSync(join(root, ".removing", "m1")), false);
-});
-
-test("AT18 (pre-review r5): a module whose id ends in `.removing` is not another module's removal mark", async () => {
-  const { repoDir, host, base, root } = setup();
-  const one = await host.open({ moduleId: "m1", agent: "builder-1", base });
-  writeFileSync(join(one.path, "work.txt"), "uncommitted\n");
-  await host.release("m1", "builder-1");
-  await host.open({ moduleId: "m1.removing", agent: "builder-2", base });
-  const again = await createWorktreeHost({ repoDir, root }).open({ moduleId: "m1", agent: "builder-3", base });
-  assert.equal(readFileSync(join(again.path, "work.txt"), "utf8"), "uncommitted\n");
-});
-
-test("AT18 (pre-review r6): a removal cut off by the time limit keeps its mark even when only an ignored file was deleted, and the next open makes the checkout again", async () => {
-  const { dir, repoDir, root, base } = setup();
-  writeFileSync(join(repoDir, ".git", "info", "exclude"), "node_modules/\n");
-  const wrapper = join(dir, "slow-git.sh");
-  const real = execFileSync("which", ["git"]).toString().trim();
-  writeFileSync(
-    wrapper,
-    `#!/bin/sh\ncase " $* " in *" worktree remove "*) for a in "$@"; do last="$a"; done; rm -f "$last/node_modules/p/index.js"; sleep 5;; esac\nexec ${real} "$@"\n`,
-  );
-  chmodSync(wrapper, 0o755);
-  const first = createWorktreeHost({ repoDir, root });
-  const one = await first.open({ moduleId: "m1", agent: "builder-1", base });
-  mkdirSync(join(one.path, "node_modules", "p"), { recursive: true });
-  writeFileSync(join(one.path, "node_modules", "p", "index.js"), "x");
-  writeFileSync(join(one.path, "node_modules", "p", "package.json"), "{}");
-  await first.release("m1", "builder-1");
-  await createWorktreeHost({ repoDir, root, git: wrapper, timeoutMs: 800 }).cleanup();
-  assert.equal(existsSync(join(root, ".removing", "m1")), true, "a cut-off removal keeps its mark");
-  const again = await createWorktreeHost({ repoDir, root }).open({ moduleId: "m1", agent: "builder-2", base });
-  assert.equal(existsSync(join(again.path, "node_modules")), false, "the half-removed checkout is made again, not taken over");
-  assert.equal(readFileSync(join(again.path, "a.txt"), "utf8"), "one\n");
-});
-
-test("AT18 (pre-review PR536-r2b): a creation git itself refused leaves no mark, so a checkout made by hand later is kept", async () => {
-  const { repoDir, host, root } = setup();
-  await assert.rejects(host.open({ moduleId: "m1", agent: "builder-1", base: "f".repeat(40) }), { code: "git_failed" });
-  assert.equal(existsSync(join(root, ".creating", "m1")), false);
-  await host.release("m1", "builder-1").catch(() => undefined);
-  const path = join(root, "worktrees", "m1");
-  git(repoDir, "worktree", "add", "-b", "build/m1", "--", path);
-  writeFileSync(join(path, "hand.txt"), "work\n");
-  const again = await createWorktreeHost({ repoDir, root }).open({ moduleId: "m1", agent: "builder-2", base: git(repoDir, "rev-parse", "HEAD") });
-  assert.equal(readFileSync(join(again.path, "hand.txt"), "utf8"), "work\n");
-});
-
-// Design note, 27 Dec 2026 (I1–I4): a git that misbehaves at one step. `script` is shell run before the real git; $last is the last argument.
+// A git that misbehaves at one step. `script` is shell run before the real git; $last is the last argument.
 function gitThat(dir, script) {
   const log = join(dir, "git.log");
   const wrapper = join(dir, `git-${Math.random().toString(36).slice(2)}.sh`);
@@ -421,7 +320,7 @@ function gitThat(dir, script) {
   return { git: wrapper, calls: () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []) };
 }
 
-test("AT17 (Codex PR536-r3): after a removal that deleted the .git file and failed, no git command runs in the checkout and the next open makes it again", async () => {
+test("AT17 (Codex PR536-r3): after a removal that deleted the .git file and failed, no git command runs in the checkout and the checkout is refused, never opened half-removed", async () => {
   const { dir, repoDir, root, base } = setup();
   const bad = gitThat(dir, `case " $* " in *" worktree remove "*) rm -f "$last/.git" "$last/a.txt"; exit 1;; esac`);
   const host = createWorktreeHost({ repoDir, root, git: bad.git });
@@ -432,12 +331,9 @@ test("AT17 (Codex PR536-r3): after a removal that deleted the .git file and fail
   const removal = calls.findIndex((c) => c.includes(" worktree remove "));
   assert.ok(removal > 0);
   assert.deepEqual(calls.slice(removal + 1).filter((c) => c.includes("--work-tree=")), [], "nothing ran in the unverified checkout");
-  assert.equal(existsSync(join(root, ".removing", "m1")), true);
-  await assert.rejects(host.addReader("m1", "reviewer"), { code: "busy" }); // a half-removed checkout is not there to be read
-  const again = await createWorktreeHost({ repoDir, root }).open({ moduleId: "m1", agent: "b", base });
-  assert.equal(readFileSync(join(again.path, "a.txt"), "utf8"), "one\n");
-  assert.equal(again.path, one.path);
-  assert.equal(existsSync(join(root, ".removing", "m1")), false);
+  await assert.rejects(host.addReader("m1", "reviewer"), { code: "exists" }); // a half-removed checkout is not there to be read
+  for (const h of [host, createWorktreeHost({ repoDir, root })]) await assert.rejects(h.open({ moduleId: "m1", agent: "b", base }), { code: "exists" });
+  assert.equal(existsSync(one.path), true, "what is left stays for the owner to see");
 });
 
 test("AT17: a checkout whose .git file changes after its status was read is verified again, so its removal never starts", async () => {
@@ -448,11 +344,11 @@ test("AT17: a checkout whose .git file changes after its status was read is veri
   await host.release("m1", "b");
   assert.deepEqual((await host.cleanup()).kept, ["worktrees/m1"]);
   assert.equal(bad.calls().some((c) => c.includes(" worktree remove ")), false);
-  assert.equal(existsSync(join(root, ".removing", "m1")), false, "a step that may not start leaves no mark");
+  await assert.rejects(host.open({ moduleId: "m1", agent: "b", base }), { code: "tampered" });
   assert.equal(existsSync(join(one.path, "a.txt")), true);
 });
 
-test("AT18: a creation is complete only once the new checkout is verified; until then its mark stays and the next open makes it again", async () => {
+test("AT15: a creation is complete only once the new checkout is verified; a failed one is never opened half-made", async () => {
   // Fails after it wrote files · says it succeeded but left a changed .git file.
   for (const after of [`rm -f "$at/a.txt"; exit 1`, `echo x > "$at/.git"; exit 0`]) {
     const { dir, repoDir, root, base } = setup();
@@ -461,41 +357,22 @@ test("AT18: a creation is complete only once the new checkout is verified; until
     const host = createWorktreeHost({ repoDir, root, git: bad.git });
     await assert.rejects(host.open({ moduleId: "m1", agent: "b", base }), (e) => ["git_failed", "tampered"].includes(e.code));
     assert.equal(host.registry().entries["worktrees/m1"], undefined, "nothing is claimed");
-    assert.equal(existsSync(join(root, ".creating", "m1")), true);
-    const again = await createWorktreeHost({ repoDir, root }).open({ moduleId: "m1", agent: "b", base });
-    assert.equal(readFileSync(join(again.path, "a.txt"), "utf8"), "one\n");
-    assert.equal(existsSync(join(root, ".creating", "m1")), false);
+    for (const h of [host, createWorktreeHost({ repoDir, root })]) await assert.rejects(h.open({ moduleId: "m1", agent: "b", base }), { code: "exists" });
+    assert.equal(existsSync(at), true, "what was made stays for the owner to see");
   }
 });
 
-test("AT18: a mark that cannot be written starts nothing, and the error names no host path", async () => {
-  const { repoDir, root, base, host } = setup();
-  writeFileSync(join(root, ".creating"), "a file where the marks belong\n");
-  await assert.rejects(host.open({ moduleId: "m1", agent: "b", base }), (e) => e.code === "git_failed" && !e.message.includes(root));
-  assert.equal(existsSync(join(root, "worktrees", "m1")), false);
-  assert.equal(git(repoDir, "branch", "--list", "build/m1"), "");
-});
-
-test("AT15 (pre-review p1): a killed git leaves its locks behind, and the next commit still works; a lock of another process is waited out", async () => {
+test("AT16: a removal cut off by the time limit after it deleted a file is kept, and never opened or committed as deletions", async () => {
   const { dir, repoDir, root, base } = setup();
-  const admin = join(repoDir, ".git", "worktrees", "m1");
-  const refLock = join(repoDir, ".git", "refs", "heads", "build", "m1.lock");
-  const once = join(dir, "once");
-  const bad = gitThat(dir, `case " $* " in *" add --all "*) if [ ! -e ${once} ]; then touch ${once} ${admin}/index.lock ${admin}/HEAD.lock ${refLock}; exec sleep 30; fi;; esac`);
+  const bad = gitThat(dir, `case " $* " in *" worktree remove "*) rm -f "$last/a.txt"; exec sleep 30;; esac`);
   const host = createWorktreeHost({ repoDir, root, git: bad.git, timeoutMs: 1500 });
   const one = await host.open({ moduleId: "m1", agent: "b", base });
-  writeFileSync(join(one.path, "b.txt"), "two\n");
-  await assert.rejects(host.commit("m1", { agent: "b", message: "x" }), { code: "git_failed" });
-  assert.equal(existsSync(join(admin, "index.lock")), true, "the killed add left its lock");
-  assert.equal((await host.commit("m1", { agent: "b", message: "x" })).changed, true);
-  assert.equal(git(repoDir, "show", "build/m1:b.txt"), "two");
-
-  writeFileSync(join(one.path, "c.txt"), "three\n");
-  writeFileSync(join(admin, "index.lock"), "");
-  await assert.rejects(host.commit("m1", { agent: "b", message: "y" }), { code: "busy" });
-  assert.equal(existsSync(join(admin, "index.lock")), true, "a lock that may be in use is not touched");
-  utimesSync(join(admin, "index.lock"), new Date(0), new Date(0)); // left by a process that crashed long ago
-  assert.equal((await host.commit("m1", { agent: "b", message: "y" })).changed, true);
+  await host.release("m1", "b");
+  assert.deepEqual(await host.cleanup(), { removed: [], kept: ["worktrees/m1"], keptCopies: [] });
+  await assert.rejects(host.open({ moduleId: "m1", agent: "b", base }), { code: "exists" });
+  await assert.rejects(host.commit("m1", { agent: "b", message: "x" }), { code: "not_open" });
+  assert.equal(git(repoDir, "rev-parse", "build/m1"), base);
+  assert.equal(existsSync(one.path), true);
 });
 
 test("AT15 (pre-review p1): an unstage that fails never replaces the reason a commit was refused", async () => {
@@ -513,92 +390,6 @@ test("AT15 (pre-review p1): an unstage that fails never replaces the reason a co
   git(dep, "init", "--quiet");
   git(dep, "commit", "--quiet", "--allow-empty", "-m", "s");
   await assert.rejects(host.commit("late", { agent: "b", message: "x" }), { code: "unsupported" });
-});
-
-test("AT18 (pre-review p1): a removal stopped by the output limit was cut short, so its mark stays", async () => {
-  const { dir, repoDir, root, base } = setup();
-  const bad = gitThat(dir, `case " $* " in *" worktree remove "*) exec yes;; esac`);
-  const host = createWorktreeHost({ repoDir, root, git: bad.git });
-  await host.open({ moduleId: "m1", agent: "b", base });
-  await host.release("m1", "b");
-  assert.deepEqual((await host.cleanup()).kept, ["worktrees/m1"]);
-  assert.equal(existsSync(join(root, ".removing", "m1")), true);
-});
-
-test("AT18 (pre-review p1): a confirmed removal leaves no mark of either kind, and a cleared checkout leaves no registry entry", async () => {
-  const { dir, repoDir, root, base } = setup();
-  const refuse = join(dir, "refuse");
-  const bad = gitThat(dir, `case " $* " in *" worktree add "*) [ ! -e ${refuse} ] || exit 1;; esac`);
-  const host = createWorktreeHost({ repoDir, root, git: bad.git });
-  const mark = join(root, ".creating", "m1");
-  await host.open({ moduleId: "m1", agent: "b", base });
-  await host.release("m1", "b");
-  writeFileSync(mark, "creating\n");
-  assert.deepEqual((await host.cleanup()).removed, ["worktrees/m1"]);
-  assert.equal(existsSync(mark), false);
-  assert.equal(existsSync(join(root, ".removing", "m1")), false);
-
-  await host.open({ moduleId: "m1", agent: "b", base });
-  await host.release("m1", "b");
-  writeFileSync(mark, "creating\n");
-  writeFileSync(refuse, "");
-  await assert.rejects(host.open({ moduleId: "m1", agent: "b", base }), { code: "git_failed" });
-  assert.equal(host.registry().entries["worktrees/m1"], undefined);
-  assert.deepEqual((await host.cleanup()).kept, []);
-  rmSync(refuse);
-  assert.equal((await host.open({ moduleId: "m1", agent: "b", base })).reused, true);
-  assert.equal(host.registry().entries["worktrees/m1"].writer, "b");
-});
-
-test("AT18 (Codex PR538-r2): a stale branch lock left by a killed creation is cleared, and a fresh one is refused as busy", async () => {
-  const { repoDir, host, base } = setup();
-  const lock = join(repoDir, ".git", "refs", "heads", "build");
-  mkdirSync(lock, { recursive: true });
-  const file = join(lock, "m1.lock");
-  writeFileSync(file, "");
-  await assert.rejects(host.open({ moduleId: "m1", agent: "builder-1", base }), { code: "busy" });
-  const old = new Date(Date.now() - 10 * 60_000);
-  utimesSync(file, old, old);
-  const opened = await host.open({ moduleId: "m1", agent: "builder-1", base });
-  assert.equal(existsSync(file), false);
-  assert.equal(opened.branch, "build/m1");
-
-  // The real sequence: `worktree add -b` is killed while it holds the branch lock. Recovery and the lock's age together free the module.
-  const killed = setup();
-  const left = join(killed.repoDir, ".git", "refs", "heads", "build", "m1.lock");
-  const bad = gitThat(killed.dir, `case " $* " in *" worktree add "*) mkdir -p "${join(left, "..")}"; touch "${left}"; exec yes;; esac`);
-  await assert.rejects(createWorktreeHost({ ...killed, git: bad.git }).open({ moduleId: "m1", agent: "b", base: killed.base }), { code: "git_failed" });
-  await assert.rejects(killed.host.open({ moduleId: "m1", agent: "b", base: killed.base }), { code: "busy" });
-  assert.equal(existsSync(left), true, "a young lock is not touched");
-  utimesSync(left, old, old);
-  assert.equal((await killed.host.open({ moduleId: "m1", agent: "b", base: killed.base })).reused, false);
-  assert.equal(existsSync(left), false);
-});
-
-test("AT15 (Codex PR538-r3): a killed git command is never proof of whose a lock is: a fresh lock is kept whatever was killed before", async () => {
-  // A read-only command, then one that takes the index lock itself. The output limit kills them, so the time limit stays long.
-  for (const [victim, own] of [["ls-files", []], ["add --all", ["index.lock"]]]) {
-    const { dir, repoDir, root, base } = setup();
-    const admin = join(repoDir, ".git", "worktrees", "m1");
-    const once = join(dir, "once");
-    const bad = gitThat(dir, `case " $* " in *" ${victim} "*) if [ ! -e ${once} ]; then touch ${[once, ...own.map((l) => join(admin, l))].join(" ")}; exec yes; fi;; esac`);
-    const host = createWorktreeHost({ repoDir, root, git: bad.git });
-    const one = await host.open({ moduleId: "m1", agent: "b", base });
-    writeFileSync(join(one.path, "b.txt"), "two\n");
-    await assert.rejects(host.commit("m1", { agent: "b", message: "x" }), { code: "git_failed" });
-    assert.equal(existsSync(once), true);
-    const old = new Date(Date.now() - 10 * 60_000);
-    for (const lock of own) utimesSync(join(admin, lock), old, old);
-    for (const lock of [join(admin, "index.lock"), join(admin, "HEAD.lock"), join(repoDir, ".git", "refs", "heads", "build", "m1.lock")]) {
-      writeFileSync(lock, ""); // another git, working now
-      await assert.rejects(host.commit("m1", { agent: "b", message: "x" }), { code: "busy" });
-      assert.equal(existsSync(lock), true);
-      utimesSync(lock, old, old);
-      assert.equal((await host.commit("m1", { agent: "b", message: "x" })).headSha, git(repoDir, "rev-parse", "build/m1"));
-      assert.equal(existsSync(lock), false);
-    }
-    assert.equal(git(repoDir, "show", "build/m1:b.txt"), "two");
-  }
 });
 
 test("AT16 (Codex PR538-r3): an agent has one claim on a checkout, and a release ends only the claim it was given", async () => {
@@ -629,6 +420,16 @@ test("AT16 (Codex PR538-r3): an agent has one claim on a checkout, and a release
   assert.deepEqual((await host.cleanup()).kept, ["worktrees/m1"], "the reader's claim is intact");
   await host.release("m1", "r", again);
   assert.deepEqual((await host.cleanup()).removed, ["worktrees/m1"]);
+});
+
+test("AT15: an open that fails after its checkout was made whole does not lose it: the same process opens it again", async () => {
+  const { dir, repoDir, root, base } = setup();
+  const once = join(dir, "once");
+  const bad = gitThat(dir, `case " $* " in *" rev-parse --verify "*) [ -e ${once} ] || { touch ${once}; exit 1; };; esac`);
+  const host = createWorktreeHost({ repoDir, root, git: bad.git });
+  await assert.rejects(host.open({ moduleId: "m1", agent: "b", base }), { code: "git_failed" });
+  assert.equal(host.registry().entries["worktrees/m1"].writer, null, "nothing stays held");
+  assert.equal((await host.open({ moduleId: "m1", agent: "c", base })).headSha, base);
 });
 
 test("AT15 (Codex PR538-r2): one agent id is never both reader and writer of a checkout, so a release cannot free the writer's claim", async () => {
