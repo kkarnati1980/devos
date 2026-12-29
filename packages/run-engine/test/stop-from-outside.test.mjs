@@ -582,3 +582,32 @@ test("AT16 a stop seen while the runtime starts is kept after the row is restore
     assert.ok(Date.now() - t0 < 5_000, `not left to run to its deadline: ${early}`);
   }
 });
+
+test("AT16 AT16a a stop the watch saw during the start is sent to the runtime once it is up, and a failed last cancel is tried again (PR540-r2)", async () => {
+  // The watch sees Archive while the runtime starts; its early cancel works but finds nothing to stop; the row is then restored.
+  // The runtime comes up and fails as a sandbox does at once, and the first cancels of the runtime that is up fail.
+  for (const failUp of [0, 1, 2]) {
+    const s = storeWith(row({ maxSeconds: 30 })); let up = false; let seen = false; let triesUp = 0; let stopped = false;
+    s.isRunStopped = async () => { if (seen || a.starts === 0) return false; seen = true; return true; }; // stopped once, during the start
+    const a = {
+      name: "claude-agent-sdk", starts: 0,
+      async start() { a.starts += 1; await new Promise((r) => setTimeout(r, 80)); up = true; },
+      async cancel() { if (!up) return; triesUp += 1; if (triesUp <= failUp) throw new Error("launcher-down"); stopped = true; },
+      events() { throw new RunFailure("sandbox_error", "gone", false); },
+      async result() { return null; },
+    };
+    const out = await run(s, a, policy(), { stopPollMs: 5, resultTimeoutMs: 40 });
+    assert.equal(out.status, "cancelled", `failUp=${failUp}`);
+    assert.equal(stopped, true, `the runtime that is up was stopped: failUp=${failUp}`);
+    assert.equal(triesUp, failUp + 1, `one cancel per failure, then the one that worked: failUp=${failUp}`);
+  }
+});
+
+test("AT16a the end of a run sends its cancel again with backoff, at most 3 in all, when none works", async () => {
+  const s = storeWith(row({ maxSeconds: 0.05 })); const a = runtime(); let tried = 0;
+  a.start = async () => { a.started += 1; await new Promise(() => {}); };
+  a.cancel = async () => { tried += 1; throw new Error("launcher-down"); };
+  const out = await run(s, a, policy(), { stopPollMs: 5, resultTimeoutMs: 40 });
+  assert.equal(out.status, "limit_hit");
+  assert.equal(tried, 3, "bounded: three cancels in all, none worked");
+});

@@ -125,6 +125,9 @@ function failClosedUsd(result: { costUsd: number; costEstimated: boolean } | nul
   return usd;
 }
 
+/** How many cancels, in all, the end of a run sends to a started runtime that no cancel has stopped (rule 15). */
+const FINAL_CANCEL_TRIES = 3;
+
 function within<T>(p: Promise<T>, ms: number, label: string, deadlineCap = false): Promise<T> {
   let t: NodeJS.Timeout;
   return Promise.race([
@@ -385,7 +388,7 @@ export class RunEngine {
         return ok;
       });
     let startCalled = false;
-    let sentAgain = false; // the failure path's cancel followed one that had not worked
+    let endCancels = 0; // cancels the failure path sent to a started runtime; they count towards FINAL_CANCEL_TRIES
     const started = this.now();
     const deadline = started + run.maxSeconds * 1000;
     let limit: RunErrorType | null = null;
@@ -484,7 +487,7 @@ export class RunEngine {
       // Only a runtime this attempt started can need stopping. A cancel for one never started (the last read before the
       // start failed) would make the launcher refuse the queue's retry of the run (PR537-r1).
       if (startCalled && !(e instanceof RunFailure && e.type === "sandbox_error")) {
-        sentAgain = slot.failed; // one that worked, but on a runtime still starting, is no failure to follow up
+        endCancels += 1;
         await cancelRuntime();
       }
       // An adapter that was never started has no result to wait for.
@@ -503,8 +506,16 @@ export class RunEngine {
       }
     } finally {
       endWatch();
-      // Rule 15: no cancel has worked, whatever the runtime then reported: one more, best effort, unless that was sent above.
-      if (startCalled && slot.unstopped && !sentAgain) await cancelRuntime();
+      // Rule 15: no cancel has worked, whatever the runtime then reported: send it again until one works, at most
+      // FINAL_CANCEL_TRIES in all (counting the ones the failure path sent above), with backoff and jitter (ADR-0011 rule 9; a cancel is safe to
+      // repeat). Codex PR540-r2: one rejected or timed-out try is not the last.
+      if (startCalled && slot.unstopped) {
+        const ms = this.opts.stopPollMs ?? 2_000;
+        for (let i = endCancels; i < FINAL_CANCEL_TRIES; i++) {
+          if (i > 0) await new Promise((r) => setTimeout(r, ms * 2 ** (i - 1) * (1 + Math.random())));
+          if (await cancelRuntime()) break;
+        }
+      }
       this.active.delete(run.id);
     }
     // A stop since the last tick: the outcome agrees with the row. A read that keeps failing is a store error: the money is
