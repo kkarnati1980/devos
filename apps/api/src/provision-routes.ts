@@ -16,6 +16,7 @@ const CODE = /^[a-z][a-z0-9_-]{0,63}$/;
 export const STEP_ORDER = [
   "github/repo", "github/core", "coolify/project", "coolify/environment/", "coolify/port/",
   "coolify/deploy_key", "github/deploy_key", "github/deploy_compose", "coolify/application/", "vault/app_secret/",
+  "backup_schedule/nightly", "github/project_files",
 ];
 
 export interface StepRow { key: string; provider: string; kind: string; status: string; attempts: number; lastError: string | null; updatedAt: Date }

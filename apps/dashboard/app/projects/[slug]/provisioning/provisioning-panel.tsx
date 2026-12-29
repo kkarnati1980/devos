@@ -11,6 +11,7 @@ const CODE_TEXT: Record<string, string> = {
   policy_denied: "not allowed by policy",
   port_range_exhausted: "no free port left",
   compose_drift: "the deploy file was changed by hand",
+  no_stored_text: "the requirements you approved were not saved with this project, so it cannot be built. Trying again will not help: start a new project with the same spec",
 };
 
 export function stepText(s: ProvisionStepView): string {
