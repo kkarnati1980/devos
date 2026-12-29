@@ -165,6 +165,40 @@ test("AT16 max_seconds that runs out during the last stop read starts no runtime
   assert.deepEqual(p.released, ["res-1"], "the reservation is freed");
 });
 
+test("AT16 the start is a conditional write on the row: a stop that commits while it is made starts nothing (Codex PR544-r3)", async () => {
+  // The stop's UPDATE is ordered before the start's write by the row lock: modelled by Archive committing just before the
+  // engine's last markRunning. The project's stage is read after that write, so an archive that came first is seen too.
+  for (const stop of [(s) => s.cancelProjectRuns("p1", "project-archived"), (s) => s.stages.set("p1", "archived")]) {
+    const s = storeWith(row()); const a = runtime(); const p = policy();
+    let began = false;
+    const append = s.appendEvent.bind(s);
+    s.appendEvent = async (e) => { await append(e); if (e.payload.state === "started") began = true; };
+    const mark = s.markRunning.bind(s);
+    s.markRunning = async (id) => { if (began) await stop(s); return mark(id); };
+    const out = await run(s, a, p, { stopPollMs: 60_000 });
+    assert.equal(out.status, "cancelled");
+    assert.equal(a.started, 0);
+    assert.deepEqual(p.released, ["res-1"]);
+    assert.equal(s.runs.get("r1").status, "cancelled");
+  }
+});
+
+test("AT16 a caller's cancel before the start is bounded: a cancel that never answers rejects in resultTimeoutMs, and the run still ends (Codex PR544-r3)", async () => {
+  const s = storeWith(row({ status: "running" })); const a = runtime();
+  a.cancel = () => { a.cancels += 1; return new Promise(() => {}); };
+  await s.appendEvent({ runId: "r1", seq: 1, ts: 0, type: "status", payload: { state: "started" } }); // killed before any checkpoint
+  const engine = new RunEngine({ store: s, policy: policy(), adapterFor: () => a, stopPollMs: 60_000, resultTimeoutMs: 50 });
+  let asked;
+  const mark = s.markRunning.bind(s);
+  s.markRunning = async (id) => { const ok = await mark(id); await s.cancelProjectRuns("p1", "x"); asked ??= engine.cancel("r1"); return ok; };
+  const t0 = Date.now();
+  const out = await engine.execute({ runId: "r1", provider: "anthropic", prompt: "x", cwd: "." });
+  await assert.rejects(asked, /cancel/);
+  assert.ok(Date.now() - t0 < 2_000, "bounded");
+  assert.equal(out.status, "cancelled");
+  assert.deepEqual([a.started, a.cancels], [0, 1]);
+});
+
 test("AT16 as the worker wires it (ProbeGateAdapter): a stop before the runtime's start, and a runtime left by a killed worker", async () => {
   // The stop is seen while the started event is still being written.
   for (const stop of [(s) => s.cancelProjectRuns("p1", "x"), (s) => s.stages.set("p1", "archived")]) {

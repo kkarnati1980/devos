@@ -146,6 +146,9 @@ export class RunEngine {
     if (!a.started) {
       if (a.sent) return true;
       a.sent = true;
+      // That one cancel is bounded like every other cancel of the engine's (ADR-0011, Codex PR544-r3).
+      await within((async () => a.adapter.cancel(runId))(), this.opts.resultTimeoutMs ?? 15_000, "cancel");
+      return true;
     }
     await a.adapter.cancel(runId);
     return true;
@@ -325,7 +328,11 @@ export class RunEngine {
       // Every wait is bounded by the run's max_seconds deadline as well as its own timeout.
       const left = () => Math.max(1, deadline - this.now());
       // The last read before the runtime starts (PR521-r1). A read that fails starts nothing: the queue tries the run again.
-      if (slot.reason === null && (await store.isRunStopped(run.id))) slot.reason = "cancelled";
+      // Design note "The start is a write" (Codex PR544-r3): the start's authorisation is a conditional write on the run row
+      // (`markRunning` again), which a stop's UPDATE of the same row (`cancelProjectRuns`) is ordered before or after by the
+      // row lock, never a plain read that a stop can commit behind. A stop ordered before it ends the run here; one ordered
+      // after it is a stop of a running run (M3.1-c3-a-2). The project's stage is read after the write (Archive also ends the rows).
+      if (slot.reason === null && (!(await store.markRunning(run.id)) || (await store.isRunStopped(run.id)))) slot.reason = "cancelled";
       // A cancel that came before the start ends the run here: an adapter need not remember it.
       if (slot.reason === "cancelled") throw new RunFailure("cancelled", "cancelled-before-start", false);
       // max_seconds can run out during the checks above: then nothing starts (M1.5 behaviour 6, Codex PR544-r2).
