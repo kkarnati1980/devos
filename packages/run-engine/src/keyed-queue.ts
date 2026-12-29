@@ -3,7 +3,7 @@
 // coming back, an unexpected error nor a crash of the worker fails a job, so it only leaves the queue by its handler's word.
 import { DelayedError, Queue, Worker, type Job } from "bullmq";
 import { Redis } from "ioredis";
-import { deadline, type DeadLetter } from "./queue.js";
+import { backoffDelay, deadline, type DeadLetter } from "./queue.js";
 
 export interface KeyedJob<T> {
   id: string;
@@ -30,7 +30,10 @@ export interface KeyedQueueOptions {
   opTimeoutMs?: number;
   lockDurationMs?: number;
   stalledIntervalMs?: number;
-  /** The delay after a handler threw anything but `UnrecoverableError` (default 2 minutes). */
+  /**
+   * The base of the delay after a handler threw anything but `UnrecoverableError` (default 2 minutes): exponential per
+   * error, with full jitter, capped at ERROR_DEFER_MAX_MS (ADR-0011 §9, Codex PR552-r1).
+   */
   errorDeferMs?: number;
 }
 
@@ -39,8 +42,13 @@ export interface KeyedQueueOptions {
  * nothing about the job.
  */
 const MAX_STALLED = Number.MAX_SAFE_INTEGER;
-/** An unexpected error says nothing about the job either: only `UnrecoverableError` ends it. */
-const MAX_TRIES = 1_000_000;
+/**
+ * An unexpected error says nothing about the job either: only `UnrecoverableError` ends it. BullMQ needs a finite number,
+ * so this is the largest it can count to; at one try a second it is never reached (Codex PR552-r1).
+ */
+const MAX_TRIES = Number.MAX_SAFE_INTEGER;
+/** The longest delay after an unexpected error. */
+export const ERROR_DEFER_MAX_MS = 30 * 60_000;
 const MAX_DEFER_MS = 24 * 3600_000;
 const JOB = "job";
 /** Writes the job's data only while this delivery still holds the job's lock (BullMQ's own `updateData` does not ask). */
@@ -69,7 +77,7 @@ export class KeyedQueue<T extends object> {
   /** Adds the job. While the queue knows a job with this id, in any state, nothing changes: one id is one job. */
   async add(id: string, data: T): Promise<void> {
     await deadline(this.queue.add(JOB, data, {
-      jobId: id, attempts: MAX_TRIES, backoff: { type: "fixed", delay: this.opts.errorDeferMs ?? 120_000 }, removeOnComplete: 1000, removeOnFail: false,
+      jobId: id, attempts: MAX_TRIES, backoff: { type: "custom" }, removeOnComplete: 1000, removeOnFail: false,
       stackTraceLimit: 5, // with this many tries, one stack per throw would grow the job without end
     }), this.ms, "enqueue");
   }
@@ -109,7 +117,7 @@ export class KeyedQueue<T extends object> {
             return mine;
           },
         };
-        // Any throw but `UnrecoverableError`, one from Redis itself included, is BullMQ's ordinary retry after `errorDeferMs`.
+        // Any throw but `UnrecoverableError`, one from Redis itself included, is BullMQ's ordinary retry after the jittered backoff.
         const out = await handler(keyed);
         if ("done" in out) return null;
         // Saves the handler did not await are finished, and one that failed is tried once more, while the lock is held.
@@ -123,6 +131,8 @@ export class KeyedQueue<T extends object> {
         connection: this.client(),
         concurrency: this.opts.concurrency ?? 1,
         maxStalledCount: MAX_STALLED,
+        // Exponential with full jitter, so jobs that met the same outage do not come back together (ADR-0011 §9).
+        settings: { backoffStrategy: (attemptsMade: number) => Math.max(1, backoffDelay(attemptsMade, { baseMs: this.opts.errorDeferMs ?? 120_000, maxMs: ERROR_DEFER_MAX_MS })) },
         ...(this.opts.lockDurationMs ? { lockDuration: this.opts.lockDurationMs } : {}),
         ...(this.opts.stalledIntervalMs ? { stalledInterval: this.opts.stalledIntervalMs } : {}),
       },
@@ -148,7 +158,7 @@ export class KeyedQueue<T extends object> {
       const job = await this.queue.getJob(id);
       if (!job || !(await job.isFailed())) return false;
       await job.updateData(change({ ...(job.data as T) }));
-      await job.retry("failed");
+      await job.retry("failed", { resetAttemptsMade: true });
       return true;
     })(), this.ms, "retry");
   }
