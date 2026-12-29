@@ -259,6 +259,43 @@ test("AT16 a stop during a denied decision is a stop: no card, no pause", async 
   assert.deepEqual([s.cards.length, s.paused.size, a.started], [0, 0, 0]);
 });
 
+test("AT16 an ending before the start is a write: a stop that commits while it is made makes it the stop's (Codex PR545-r2)", async () => {
+  const deny = (stop) => ({ async decide() { return { outcome: "deny", enforcedOutcome: "deny", reason: "rule", stop, reservationId: null }; }, async reconcile() {}, async release() {} });
+  const onStopped = (s) => { const append = s.appendEvent.bind(s); s.appendEvent = async (e) => { await append(e); if (e.payload.state === "stopped") await s.cancelProjectRuns("p1", "project-archived"); }; };
+  for (const [name, stop] of [["a policy deny", undefined], ["a budget deny", "budget_exceeded"]]) {
+    // A killed worker's run: the stop commits while the deny's stopped event is written.
+    const s = storeWith(row({ status: "running" })); const a = runtime();
+    await s.appendEvent({ runId: "r1", seq: 1, ts: 0, type: "status", payload: { state: "started" } });
+    onStopped(s);
+    const out = await run(s, a, deny(stop));
+    assert.deepEqual([out.status, out.errorType], ["cancelled", "cancelled"], name);
+    assert.equal(s.runs.get("r1").status, "cancelled", `${name}: the outcome matches the row`);
+    assert.deepEqual([s.cards.length, s.paused.size, a.started, a.cancels], [0, 0, 0, 1], `${name}: no card, no pause, one cancel for the runtime left`);
+    assert.deepEqual(ends(s), [["error", "cancelled"]]);
+  }
+  // A max-turns ending of a resumed run: a stop that commits before its write makes it the stop's.
+  const s2 = storeWith(row({ status: "running", maxTurns: 1 })); const a2 = runtime();
+  await s2.appendEvent({ runId: "r1", seq: 1, ts: 0, type: "status", payload: { state: "started" } });
+  await s2.saveCheckpoint("r1", 0, { turn: 1, lastSeq: 1, costUsd: 0, tokens: 0, state: {} });
+  const save = s2.saveCheckpoint.bind(s2);
+  s2.saveCheckpoint = async (id, seq, d) => { await save(id, seq, d); if (d.state.ending?.claim) await s2.cancelProjectRuns("p1", "x"); };
+  assert.equal((await run(s2, a2)).status, "cancelled");
+  assert.deepEqual([a2.started, a2.cancels], [0, 1]);
+  // A deny whose write is first holds: the row and the outcome agree, and a later stop leaves the ended row as it is.
+  const s3 = storeWith(row()); const a3 = runtime();
+  const fin = s3.finishOpenRun.bind(s3);
+  s3.finishOpenRun = async (...args) => { const r = await fin(...args); await s3.cancelProjectRuns("p1", "x"); return r; };
+  const out3 = await run(s3, a3, deny());
+  assert.deepEqual([out3.status, s3.runs.get("r1").status, s3.cards.length], ["failed", "failed", 1]);
+  // A crash after the row was ended and before that was saved: the next execute finishes the same ending.
+  const s4 = storeWith(row()); const a4 = runtime();
+  const fin4 = s4.finishOpenRun.bind(s4); let crash = true;
+  s4.finishOpenRun = async (...args) => { const r = await fin4(...args); if (crash) { crash = false; throw new Error("worker-killed"); } return r; };
+  await assert.rejects(run(s4, a4, deny()), /worker-killed/);
+  const out4 = await run(s4, a4, deny());
+  assert.deepEqual([out4.status, s4.runs.get("r1").status, s4.cards.length], ["failed", "failed", 1]);
+});
+
 test("AT16 a retry of a failed run does not start once its project is archived", async () => {
   const s = storeWith(row()); let a = runtime();
   a.result = async () => ({ status: "failed", costUsd: 0, costEstimated: false, usage: ZERO, error: { type: "rate_limited", message: "x", retryable: true } });
