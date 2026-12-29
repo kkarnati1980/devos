@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # DevOS — review watcher: run the Codex review automatically on each new PR head (DEVOS-60)
-# Version: 1.7.0
+# Version: 1.8.0
+# v1.8.0 (DEVOS-296, decision 0042): a head that only merges main into a head this watcher already passed keeps that
+#   PASS without a paid review, when git proves it (try_carry). Any doubt or failure means a normal review.
 # a0b-3 (DEVOS-283, rule 23): the heartbeat is stateless and uses GitHub's clock (see heartbeat() below); no
 #   heartbeat file is read or written. The heartbeat POST's time limit is at most 60 s.
 # a0b-4 (DEVOS-283, rule 24): curl parses GitHub's headers (%{header_json}, curl 7.83+); status contexts are
@@ -83,6 +85,8 @@ REVIEW_RETRY_BASE="${REVIEW_RETRY_BASE:-600}"; [[ "$REVIEW_RETRY_BASE" =~ ^[1-9]
 REVIEW_RETRY_FAST="${REVIEW_RETRY_FAST:-120}"; [[ "$REVIEW_RETRY_FAST" =~ ^[0-9]{1,4}$ ]] || REVIEW_RETRY_FAST=120
 REVIEW_RETRY_CAP="${REVIEW_RETRY_CAP:-3600}";  [[ "$REVIEW_RETRY_CAP" =~ ^[1-9][0-9]{0,5}$ ]] || REVIEW_RETRY_CAP=3600
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >&2; }
+MIRROR="$DIR/mirror.git"   # DEVOS-296: bare objects only; PR code is never checked out or run here
+CARRY_REMOTE="${CARRY_REMOTE:-git@github.com:$REPO.git}"   # read with the review runner's read-only deploy key
 REVIEW_AUTHORS="${REVIEW_AUTHORS:-kkarnati1980}"   # space-separated GitHub logins whose PRs are reviewed
 trusted_pr() {  # one PR object on stdin -> 0 only when its head is in $REPO and its author is on REVIEW_AUTHORS
   jq -e --arg r "$REPO" --arg a " $REVIEW_AUTHORS " \
@@ -447,19 +451,61 @@ comment() {  # pr markdown-file
 }
 
 # Per-SHA state in $STATE:
-#   <sha>.pr / <sha>.label   PR number and review label, written when the review runs
-#   <sha>.msg                the comment to publish (verdict or could-not-run report)
+#   <sha>.pr / .label / .contract   PR number, review label and contract, written (record) before a verdict can be stored
+#   <sha>.msg                the comment to publish (could-not-run report, or built from the stored verdict by publish)
 #   <sha>.state              final status to publish: "<success|failure|error> <description>"
 #   <sha>.commented, <sha>.statused   publication steps that succeeded (each done exactly once)
 #   <sha>.published          both done; <sha>.done is the v1.0.x equivalent
 #   <sha>.fails, <sha>.retry_at   v1.5.0: failed attempts so far, and the epoch before which no retry runs
 #   <sha>.retry-closed       v1.5.0: the pending retry of a superseded SHA was closed with an error status
+# Codex PR529-r3 (medium): a publication is pending when <sha>.pr exists, <sha>.published does not, and there is a stored
+# verdict or a <sha>.msg. The message is only derived from these records, so publish can build it on any later tick.
+record() {  # pr sha label contract -> each non-empty value replaces its record whole; the PR number comes last
+  local sha="$2" kv old
+  # Codex PR530-r1 (medium): a record that already names another PR is never taken over, so a pending verdict stays with
+  # the PR it was reviewed for (behaviour 13). The caller sees the failure and does not publish under the other PR.
+  # A record without a stored verdict or message is a stale one from a stopped tick and is replaced.
+  if [[ -n "$1" && -s "$STATE/$sha.pr" ]] && pending_report "$sha"; then
+    old="$(cat "$STATE/$sha.pr")" || return 1; [[ "$old" == "$1" ]] || return 2
+  fi
+  for kv in "contract=$4" "label=$3" "pr=$1"; do
+    [[ -n "${kv#*=}" ]] || continue
+    echo "${kv#*=}" > "$STATE/$sha.${kv%%=*}.tmp" && mv "$STATE/$sha.${kv%%=*}.tmp" "$STATE/$sha.${kv%%=*}" || return 1
+  done
+}
+# Codex PR530-r2-1/2 (medium): 0 when <sha> has a pending publication (stored verdict or message) recorded for a PR other
+# than $2. The loop then leaves it to the drain, which publishes it to its own PR in the same tick.
+owned_elsewhere() {  # sha pr
+  local own
+  [[ -s "$STATE/$1.pr" ]] && pending_report "$1" || return 1
+  own="$(cat "$STATE/$1.pr" 2>/dev/null)" || return 0  # unreadable: left to the drain, which skips it until the record can be read
+  [[ "$own" != "$2" ]]
+}
+forget() { rm -f "${STATE:?}/${1:?}.pr" "${STATE:?}/${1:?}.label" "${STATE:?}/${1:?}.contract"; }  # sha: no verdict of ours was stored
+next_round() {  # pr -> 1 + this PR's heads that have a result; a record left by a stopped tick does not count
+  local f sha n=1
+  for f in "$STATE"/*.pr; do
+    [[ -f "$f" && "$(cat "$f")" == "$1" ]] || continue
+    sha="${f##*/}"; sha="${sha%.pr}"
+    if pending_report "$sha" || published "$sha"; then n=$((n + 1)); fi
+  done
+  echo "$n"
+}
 published() { [[ -e "$STATE/$1.published" || -e "$STATE/$1.done" ]]; }
+# DEVOS-296 (pre-review M1): 0 when <sha> has a result to publish: a stored verdict, a message, or an error state whose message was
+# lost (publish rebuilds it). Every pending check uses this one helper, so a lost message never makes a head look unreviewed.
+pending_report() {  # sha
+  [[ -s "$VDIR/$1.json" || -s "$STATE/$1.msg" ]] && return 0
+  # Codex PR546-r1 (Opus pre-review): a state that exists but cannot be read counts as pending (publish defers), never as "no report".
+  [[ -s "$STATE/$1.state" ]] || return 1
+  local st; st="$(cat "$STATE/$1.state" 2>/dev/null)" || return 0
+  [[ "$st" == error* ]]
+}
 already_commented() {  # pr sha -> 0 posted; 1 not on the PR; 2 cannot read the comments (do not POST this tick)
   # Only a comment by the watcher's own account counts (REVIEW_BOT_LOGIN, default the repo owner whose token posts),
   # so another user's copy of the first line can never stand in for the verdict.
   local pr="$1" sha="$2" head cs
-  head="$(head -n1 "$STATE/$sha.msg")"
+  head="$(head -n1 "$STATE/$sha.msg")" || return 2
   cs="$(gh_all "/repos/$REPO/issues/$pr/comments?per_page=100" '')" || return 2
   # Codex PR52-r5: gh_all stops at 30 pages; a list that reached the cap may be truncated, so it proves nothing.
   (( $(jq 'length' <<<"$cs") < 3000 )) || return 2
@@ -470,7 +516,29 @@ already_commented() {  # pr sha -> 0 posted; 1 not on the PR; 2 cannot read the 
 
 publish() {  # pr sha -> 0 when comment and final status are both posted (retried on later ticks otherwise)
   local pr="$1" sha="$2" st desc
-  [[ -s "$STATE/$sha.msg" && -s "$STATE/$sha.state" ]] || { log "PR #$pr ${sha:0:7}: nothing to publish"; return 1; }
+  if [[ ! -s "$STATE/$sha.msg" || ! -s "$STATE/$sha.state" ]]; then
+    # Codex PR543-r3 (and the Opus pre-review): a could-not-run report is final. Its state is stored first (by rename), then its message
+    # (by rename). Whichever of the two is missing is rebuilt here from the other, and verdict_msg never runs while either exists as a
+    # could-not-run record, so one stopped or failed write can never let a stored whole PASS replace the report (both renames failing in one tick is the documented limit; see the contract).
+    local lbl="PR$pr-manual"; [[ -s "$STATE/$sha.label" ]] && { lbl="$(cat "$STATE/$sha.label")" || return 1; }
+    # Codex PR546-r1 (medium): the records are read once, each read is checked, and a failed read defers publication to a later tick;
+    # it is never taken for "not a could-not-run report" (that would let a stored whole PASS replace the final report).
+    local has_msg=0 has_state=0 msg_head="" state_txt="" cnr=0
+    if [[ -s "$STATE/$sha.msg" ]]; then has_msg=1; msg_head="$(head -n1 "$STATE/$sha.msg")" || { log "PR #$pr ${sha:0:7}: report message unreadable; retried next tick"; return 1; }; fi
+    if [[ -s "$STATE/$sha.state" ]]; then has_state=1; state_txt="$(cat "$STATE/$sha.state")" || { log "PR #$pr ${sha:0:7}: report state unreadable; retried next tick"; return 1; }; fi
+    if [[ $has_msg -eq 1 ]]; then
+      [[ "$msg_head" == *' — could not run (exit '* ]] && cnr=1
+    fi
+    if [[ $has_msg -eq 1 && $has_state -eq 0 && $cnr -eq 1 ]]; then
+      echo "error Codex review could not run ($lbl)" > "$STATE/$sha.state.tmp" && mv "$STATE/$sha.state.tmp" "$STATE/$sha.state" || return 1
+    elif [[ $has_msg -eq 0 && $has_state -eq 1 && "$state_txt" == error* ]]; then
+      { printf '### Codex review %s — could not run (exit unknown)\n\n- **Commit:** `%s`\n\nThe review did not complete and its first report was lost before it was stored. It will not be retried again for this commit; push a new commit, or run the installer with RETRY_FAILED=1.\n' "$lbl" "$sha"; } > "$STATE/$sha.msg.tmp" \
+        && mv "$STATE/$sha.msg.tmp" "$STATE/$sha.msg" || return 1
+    else
+    [[ -s "$VDIR/$sha.json" ]] || { log "PR #$pr ${sha:0:7}: nothing to publish"; return 1; }
+    verdict_msg "$pr" "$sha" || { log "PR #$pr ${sha:0:7}: no message could be built from the stored verdict; retried next tick"; return 1; }
+    fi
+  fi
   local seen=1
   if [[ ! -e "$STATE/$sha.commented" && -e "$STATE/$sha.comment-tried" ]]; then
     set +e; already_commented "$pr" "$sha"; seen=$?; set -e
@@ -494,21 +562,144 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
   return 1
 }
 
-verdict_msg() {  # sha label contract -> writes <sha>.msg and <sha>.state from the stored verdict
-  local sha="$1" label="$2" contract="$3" v
-  v="$(jq -r .verdict "$VDIR/$sha.json")"
+verdict_msg() {  # pr sha -> 0, 1 (not built yet, retried) or 3 (the copy of the verdict could not be read or is not whole); writes <sha>.msg and <sha>.state from the stored verdict and the records; publish calls it, and review_one once after a failed runner
+  local sha="$2" label="PR$1-manual" contract=unknown v from vf="$TMP/vm.$2.json"
+  if [[ -e "$STATE/$sha.label" ]]; then label="$(cat "$STATE/$sha.label")" || return 1; fi
+  if [[ -e "$STATE/$sha.contract" ]]; then contract="$(cat "$STATE/$sha.contract")" || return 1; fi
+  # Codex PR520-r3 (high): one copy of the stored verdict, so the status, the verdict, the summary and the findings come from
+  # the same bytes even if a manual review rewrites the file while this runs. Nothing below reopens "$vf".
+  cp "$VDIR/$sha.json" "$vf" || return 1
+  # A copy that is not a whole verdict (a writer is mid-way) makes no message; the next tick publishes the stored one.
+  jq -e '.verdict == "PASS" or .verdict == "CHANGES_REQUESTED"' "$vf" >/dev/null 2>&1 || return 3
+  # Codex PR529-r2 (medium): publish calls this function in an `||` list, where errexit is off (rule 5), so every read and write checks
+  # its own status. Every value comes from the copy first; nothing is written until all of them are in hand, and each file
+  # is written to a temp name and renamed, so a failed step leaves no message and no state and the next tick retries.
+  local summary table="" parent="" nfind
+  v="$(jq -r .verdict "$vf")" || return 3
+  [[ "$v" == PASS || "$v" == CHANGES_REQUESTED ]] || return 3
+  from="$(jq -r '.carriedFrom // ""' "$vf")" || return 3
+  summary="$(jq -r .summary "$vf")" || return 3
+  nfind="$(jq '.findings | length' "$vf")" || return 3
+  [[ "$nfind" =~ ^[0-9]+$ ]] || return 3
+  if (( nfind > 0 )); then
+    table="$(jq -r '.findings[] | "| \(.severity) | `\(.file):\(.line)` | \(.evidence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) | \(.consequence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) |"' "$vf")" || return 3
+  fi
+  if [[ -n "$from" ]]; then parent="$(jq -r .mergeParent "$vf")" || return 3; fi
+  # Codex PR529-r1-2 (medium) and its pre-review: a PR<n>-r<k> label belongs only to a verdict this watcher stored, decided from
+  # the copied bytes and not from the caller: the copy is a carry (it has carriedFrom) or it is the one the watcher's own review
+  # recorded (<sha>.reviewed). Any other verdict (a manual one that replaced the file, seen whole or after a half-written copy
+  # on an earlier tick) is published as PR<n>-manual, and the label record is dropped.
+  local sum have
+  sum="$(sha256sum < "$vf")" || return 1
+  have=""
+  if [[ -e "$STATE/$sha.reviewed" ]]; then have="$(cat "$STATE/$sha.reviewed")" || return 1; fi
+  if [[ -z "$from" && "$sum" != "$have" ]]; then label="${label%-manual}"; label="${label%-r*}-manual"; rm -f "$STATE/$sha.label"; fi
   {
     printf '### Codex review %s — **%s**\n\n' "$label" "$v"
-    printf -- '- **Commit:** `%s`\n- **Contract:** `%s`\n- **Summary:** %s\n\n' "$sha" "$contract" "$(jq -r .summary "$VDIR/$sha.json")"
-    if [[ "$(jq '.findings | length' "$VDIR/$sha.json")" -gt 0 ]]; then
-      printf '| Severity | File:line | Evidence | Consequence |\n|---|---|---|---|\n'
-      jq -r '.findings[] | "| \(.severity) | `\(.file):\(.line)` | \(.evidence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) | \(.consequence | gsub("\\|"; "\\\\|") | gsub("\n"; " ")) |"' "$VDIR/$sha.json"
-      printf '\n'
+    printf -- '- **Commit:** `%s`\n- **Contract:** `%s`\n- **Summary:** %s\n\n' "$sha" "$contract" "$summary"
+    if (( nfind > 0 )); then
+      printf '| Severity | File:line | Evidence | Consequence |\n|---|---|---|---|\n%s\n\n' "$table"
+    fi
+    if [[ -n "$from" ]]; then
+      printf 'No new Codex review ran (decision 0042): this head only merges main (`%s`) into `%s`, which passed. Summary and findings are copied from that review.\n\n' "$parent" "$from"
     fi
     printf 'Merge gate (D1): green CI **and** a PASS on this exact SHA. Verdict stored on the server as `verdicts/%s.json`.\n' "$sha"
-  } | redact > "$STATE/$sha.msg"
-  if [[ "$v" == "PASS" ]]; then echo "success Codex PASS ($label)" > "$STATE/$sha.state"
-  else echo "failure Codex CHANGES_REQUESTED ($label)" > "$STATE/$sha.state"; fi
+  } | redact > "$STATE/$sha.msg.tmp" || { rm -f "$STATE/$sha.msg.tmp"; return 1; }
+  # DEVOS-296: the description starts "Codex PASS (PR<n>-r<k>)" as for a review, so every reader takes it unchanged.
+  if [[ "$v" == "PASS" ]]; then echo "success Codex PASS ($label)${from:+ carried from ${from:0:7} (clean merge of main)}" > "$STATE/$sha.state.tmp" || return 1
+  else echo "failure Codex CHANGES_REQUESTED ($label)" > "$STATE/$sha.state.tmp" || return 1; fi
+  # State first, then the message: the message is what makes a head publishable, so it comes last.
+  mv "$STATE/$sha.state.tmp" "$STATE/$sha.state" && mv "$STATE/$sha.msg.tmp" "$STATE/$sha.msg" || return 1
+}
+
+# DEVOS-296 (decision 0042): <sha> keeps the PASS of its first parent H1 only when all of these hold: two parents H1 and
+# M; H1 has a PASS this watcher reviewed (not itself carried) and published for this PR; M is in main; merging H1 and M
+# gives exactly <sha>'s tree with no conflict; and <sha> changes no file against main that H1 did not. The PR's base is
+# checked by the caller. It runs under `if`, where errexit is off, so every step returns on failure.
+passed_here() {  # pr sha -> 0 when this watcher reviewed <sha> for this PR, passed it and published that
+  local pr="$1" sha="$2"
+  [[ -s "$VDIR/$sha.json" && -e "$STATE/$sha.published" && "$(cat "$STATE/$sha.pr" 2>/dev/null)" == "$pr" ]] || return 1
+  # Codex PR530-r1: the label that was published must name this PR too (PR<n>-r<k>), not only the PR record.
+  [[ "$(cat "$STATE/$sha.label" 2>/dev/null)" == "PR${pr}-r"[0-9]* ]] || return 1
+  [[ "$(cat "$STATE/$sha.state" 2>/dev/null)" == "success Codex PASS ("* ]] || return 1
+  [[ -s "$STATE/$sha.reviewed" && "$(sha256sum < "$VDIR/$sha.json")" == "$(cat "$STATE/$sha.reviewed")" ]] || return 1
+  jq -e '.verdict == "PASS" and (has("carriedFrom") | not)' "$VDIR/$sha.json" >/dev/null 2>&1
+}
+# One budget for all carry work in a tick (all candidates together), so carry plus the one review stays inside the
+# service's limit. The key is the runner's read-only deploy key, never whatever else root holds.
+CARRY_BUDGET="${CARRY_BUDGET:-120}"; [[ "$CARRY_BUDGET" =~ ^[0-9]{1,3}$ ]] && (( 10#$CARRY_BUDGET <= 120 )) || CARRY_BUDGET=120
+carry_spent=0
+carry_left() { echo $(( 10#$CARRY_BUDGET - carry_spent - (SECONDS - carry_from) )); }
+mgit() {
+  local left; left="$(carry_left)"
+  (( left > 0 )) || return 1
+  GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -i ${DEVOS_SSH_KEY:-/root/.ssh/devos_ro} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new" \
+    timeout -k 5 "$left" git --git-dir="$MIRROR" "$@" 7>&- 8>&-
+}
+changed_files() {  # head outfile -> the files <head> changes since its merge base with main, NUL-ended and sorted
+  local base
+  base="$(mgit merge-base "$1" refs/carry/main)" || return 1
+  mgit diff --no-renames --name-only -z "$base" "$1" > "$TMP/carry.diff" || return 1
+  LC_ALL=C sort -z "$TMP/carry.diff" > "$2"
+}
+carry_one() {  # pr sha contract -> 0 carried (recorded and published); 1 review normally
+  local pr="$1" sha="$2" contract="$3" line h1 m tree want f label any=0
+  for f in "$STATE"/*.pr; do   # no PASS of this PR stored -> nothing to carry, and nothing is fetched
+    (( $(carry_left) > 0 )) || return 1
+    [[ -f "$f" && "$(cat "$f")" == "$pr" ]] || continue
+    f="${f##*/}"; passed_here "$pr" "${f%.pr}" && { any=1; break; }
+  done
+  (( any )) || return 1
+  (( $(carry_left) > 0 )) || return 1
+  [[ -d "$MIRROR" ]] || timeout "$(carry_left)" git init -q --bare "$MIRROR" >/dev/null 2>&1 || { log "PR #$pr: carry: cannot make the mirror"; return 1; }
+  mgit fetch -q --no-tags "$CARRY_REMOTE" +refs/heads/main:refs/carry/main "+refs/pull/$pr/head:refs/carry/head" >/dev/null 2>&1 \
+    || { log "PR #$pr ${sha:0:7}: carry: fetch failed; normal review"; return 1; }
+  [[ "$(mgit rev-parse --verify -q refs/carry/head)" == "$sha" ]] || return 1
+  line="$(mgit rev-list --parents -n 1 "$sha")" || return 1
+  [[ "$line" =~ ^$sha\ ([0-9a-f]{40})\ ([0-9a-f]{40})$ ]] || return 1
+  h1="${BASH_REMATCH[1]}"; m="${BASH_REMATCH[2]}"
+  passed_here "$pr" "$h1" || return 1
+  # Codex PR520-r2 (high): one immutable snapshot of H1's verdict. It is copied once, and the digest the watcher stored at
+  # review time and the PASS shape are checked on the copy, so a manual review that rewrites $VDIR/$h1.json later cannot
+  # change what is carried. Everything below reads the snapshot, never $VDIR/$h1.json.
+  cp "$VDIR/$h1.json" "$TMP/h1.snap" || return 1
+  [[ "$(sha256sum < "$TMP/h1.snap")" == "$(cat "$STATE/$h1.reviewed" 2>/dev/null)" ]] || return 1
+  jq -e '.verdict == "PASS" and (has("carriedFrom") | not)' "$TMP/h1.snap" >/dev/null 2>&1 || return 1
+  mgit merge-base --is-ancestor "$m" refs/carry/main || return 1
+  tree="$(mgit merge-tree --write-tree "$h1" "$m")" || return 1   # exit 1 = conflict
+  want="$(mgit rev-parse --verify -q "$sha^{tree}")" || return 1
+  [[ "${tree%%$'\n'*}" == "$want" ]] || return 1
+  changed_files "$sha" "$TMP/carry.new" && changed_files "$h1" "$TMP/carry.old" || return 1
+  LC_ALL=C comm -z -23 "$TMP/carry.new" "$TMP/carry.old" > "$TMP/carry.extra" || return 1
+  [[ ! -s "$TMP/carry.extra" ]] || return 1
+
+  label="PR${pr}-r$(next_round "$pr")"
+  jq --arg s "$sha" --arg h "$h1" --arg m "$m" --arg at "$(date -u +%FT%TZ)" '. + {sha: $s, carriedFrom: $h, mergeParent: $m, carriedAt: $at}' \
+    "$TMP/h1.snap" > "$TMP/carry.json" || return 1
+  # Codex PR520-r2 (medium): every write that takes time comes before the last budget check, and ln, the commit point,
+  # follows it at once. Label and PR first: if the tick dies after the verdict is stored, the next one publishes it under
+  # this label. A budget spent at any step removes those records again, so a normal review starts clean.
+  record "$pr" "$sha" "$label" "$contract" || { [[ $? -eq 2 ]] || forget "$sha"; return 1; }  # 2: another PR's pending records stay
+  cp "$TMP/carry.json" "$VDIR/$sha.json.tmp" || { rm -f "${VDIR:?}/${sha:?}.json.tmp"; forget "$sha"; return 1; }
+  if ! (( $(carry_left) > 0 )); then
+    rm -f "${VDIR:?}/${sha:?}.json.tmp"; forget "$sha"
+    log "PR #$pr ${sha:0:7}: carry: budget spent; normal review"; return 1
+  fi
+  # ln never replaces: a verdict a manual review stored while we were checking wins.
+  ln "$VDIR/$sha.json.tmp" "$VDIR/$sha.json" 2>/dev/null || { rm -f "${VDIR:?}/${sha:?}.json.tmp"; forget "$sha"; return 1; }
+  rm -f "$VDIR/$sha.json.tmp"
+  tried[$sha]=1
+  log "PR #$pr ${sha:0:7}: PASS carried from ${h1:0:7} (clean merge of main) as $label"
+  if publish "$pr" "$sha"; then rerun_cigate "$sha"; fi
+  return 0
+}
+
+try_carry() {  # pr sha contract -> carry_one, charged against the tick's carry budget
+  local rc=0
+  carry_from=$SECONDS
+  carry_one "$@" || rc=$?
+  carry_spent=$(( carry_spent + SECONDS - carry_from ))
+  return $rc
 }
 
 waiting=0           # PRs whose CI is not green yet (heartbeat)
@@ -540,20 +731,23 @@ for i in $(seq 0 $((count - 1))); do
   if published "$sha"; then log "PR #$pr ${sha:0:7}: already reviewed and published"; rerun_cigate "$sha"; continue; fi
 
   # Reviewed (or could not run) earlier, but publication is incomplete: publish again, never re-review.
-  if [[ -s "$STATE/$sha.msg" ]]; then
+  if [[ -s "$STATE/$sha.msg" ]] || { ! [[ -s "$VDIR/$sha.json" ]] && pending_report "$sha"; }; then
+    if owned_elsewhere "$sha" "$pr"; then log "PR #$pr ${sha:0:7}: pending publication belongs to PR #$(cat "$STATE/$sha.pr"); left to the drain"; continue; fi
     tried[$sha]=1
     if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication"; continue; fi
     if publish "$pr" "$sha"; then log "PR #$pr ${sha:0:7}: publication completed"; rerun_cigate "$sha"; fi
     continue
   fi
-  # A stored verdict without a message (e.g. from a manual run): build the message and publish it.
+  # A stored verdict without a message (e.g. from a manual run): build the message and publish it. An empty
+  # file is no verdict, as before v1.8.0. One that cannot be read as a verdict publishes nothing and is left untouched.
   if [[ -s "$VDIR/$sha.json" ]]; then
+    if owned_elsewhere "$sha" "$pr"; then log "PR #$pr ${sha:0:7}: pending publication belongs to PR #$(cat "$STATE/$sha.pr"); left to the drain"; continue; fi
     tried[$sha]=1
     if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD publish the stored verdict"; continue; fi
-    label="$(cat "$STATE/$sha.label" 2>/dev/null || echo "PR${pr}-manual")"
-    echo "$pr" > "$STATE/$sha.pr"   # recorded before publishing, so the drain can finish it later
-    verdict_msg "$sha" "$label" "${contract:-unknown}"
-    publish "$pr" "$sha" && log "PR #$pr ${sha:0:7}: stored verdict published"
+    # Recorded before publishing, so the drain can finish it later; a contract recorded with the review is kept.
+    known="$contract"; if [[ -s "$STATE/$sha.contract" ]]; then known=""; fi
+    record "$pr" "$sha" "" "$known" || { log "PR #$pr ${sha:0:7}: cannot record the PR number; retried next tick"; continue; }
+    if publish "$pr" "$sha"; then log "PR #$pr ${sha:0:7}: stored verdict published"; fi
     continue
   fi
 
@@ -576,6 +770,14 @@ for i in $(seq 0 $((count - 1))); do
     fi
   elif [[ $ci -ne 0 ]]; then log "PR #$pr ${sha:0:7}: CI not green yet"; waiting=$((waiting + 1)); continue; fi
 
+  # DEVOS-296: a clean merge of main over a passed head needs no review, so it never takes the tick's one review.
+  # Only a fully green head: one with the floor guard red is reviewed, so Codex can judge its hits (DEVOS-195).
+  if [[ $DRY -eq 0 && $ci -eq 0 ]] && jq -e ".[$i].base.ref == \"main\"" <<<"$prs" >/dev/null && try_carry "$pr" "$sha" "$contract" </dev/null; then continue; fi
+  # Codex PR520-r3 (medium): a verdict that appeared while the carry ran (a manual review won the race) is never reviewed over.
+  # It is published by the stored-verdict branch above on the next tick, under its own label.
+  # Its PR is recorded now, so the drain publishes it if this head is superseded first (PR529-r3).
+  if [[ $DRY -eq 0 && -s "$VDIR/$sha.json" ]]; then tried[$sha]=1; record "$pr" "$sha" "" "$contract" || true; log "PR #$pr ${sha:0:7}: a verdict was stored while the carry ran; it is published next, no review"; continue; fi
+
   # DEVOS-172: a head whose review could not run waits for its back-off. A value further ahead than the cap
   # (clock stepped back, or a bad file) never blocks it for longer than the cap.
   retry_at="$(cat "$STATE/$sha.retry_at" 2>/dev/null || true)"
@@ -595,19 +797,25 @@ for i in $(seq 0 $((count - 1))); do
 done
 
 review_one() {  # pr sha contract
-  local pr="$1" sha="$2" contract="$3" round=1 label rc f
-  for f in "$STATE"/*.pr; do
-    if [[ -f "$f" && "$(cat "$f")" == "$pr" ]]; then round=$((round + 1)); fi
-  done
-  label="PR${pr}-r${round}"
+  local pr="$1" sha="$2" contract="$3" label rc
+  label="PR${pr}-r$(next_round "$pr")"
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD review as $label against $contract"; return 0; fi
+  # Recorded before the runner can store a verdict, so a tick stopped at any later point leaves one the drain can publish (PR529-r3).
+  record "$pr" "$sha" "$label" "$contract" || { log "PR #$pr ${sha:0:7}: cannot record the review; not started, retried next tick"; return 0; }
+  # Codex PR520-r3 (the same rule as after the carry): a verdict stored since this head was queued is published, never reviewed over.
+  if [[ -s "$VDIR/$sha.json" ]]; then tried[$sha]=1; log "PR #$pr ${sha:0:7}: a verdict was stored while the head waited; it is published next, no review"; return 0; fi
 
   log "PR #$pr ${sha:0:7}: reviewing as $label against $contract"
   set_status "$sha" pending "Codex review $label running" || true
+  # Codex PR529-r1-1 (medium): set_status can take up to 30 s, so the stored-verdict check is repeated after it, right before the runner.
+  if [[ -s "$VDIR/$sha.json" ]]; then tried[$sha]=1; log "PR #$pr ${sha:0:7}: a verdict was stored while the status was set; it is published next, no review"; return 0; fi
   local started=$SECONDS elapsed
   set +e
   "$RUNNER" main "$sha" "$contract" "$label" > "$TMP/run.log" 2>&1 8>&-; rc=$?
   set -e
+  local ok=0 fails=0 wait
+  # Only this line makes a verdict carryable (behaviour 13) and keeps its PR<n>-r<k> label: a manual run's verdict never gets it.
+  if [[ $rc -eq 0 || $rc -eq 2 ]] && [[ -s "$VDIR/$sha.json" ]]; then ok=1; sha256sum < "$VDIR/$sha.json" > "$STATE/$sha.reviewed"; fi
   elapsed=$(( SECONDS - started ))
   redact < "$TMP/run.log" > "$TMP/run.safe"
   if grep -q "another review is running" "$TMP/run.safe"; then
@@ -615,13 +823,30 @@ review_one() {  # pr sha contract
     set_status "$sha" pending "Codex review queued (runner busy)" || true
     return 0
   fi
-  local ok=0 fails=0 wait
-  [[ $rc -eq 0 || $rc -eq 2 ]] && [[ -s "$VDIR/$sha.json" ]] && ok=1
+  # Codex PR530-r3: only a file that reads as a verdict is published here. Any other file takes the could-not-run path below,
+  # as before v1.8.0, and is left untouched. If jq itself fails, the result is an error status, never a PASS.
+  # PR546-r1 (Opus pre-review): never over an existing state record (a final could-not-run report whose read failed once).
+  if (( ! ok )) && [[ ! -s "$STATE/$sha.state" ]] && jq -e '.verdict == "PASS" or .verdict == "CHANGES_REQUESTED"' "$VDIR/$sha.json" >/dev/null 2>&1; then
+    # The runner failed, but a verdict is stored: it is published (as manual), not hidden behind a could-not-run report.
+    # Codex PR543-r1, r2 (medium): the message is built first, here, because publish also fails when a POST fails, and that case
+    # must stay pending. verdict_msg returns 3 only when it cannot read the verdict (a jq read or check failed): then nothing is published and
+    # the head gets the could-not-run report below. Any other failure of it (a rename, a write) stays pending for the drain.
+    local vrc=0
+    verdict_msg "$pr" "$sha" || vrc=$?
+    if (( vrc != 3 )); then
+      tried[$sha]=1; log "PR #$pr ${sha:0:7}: runner failed (exit $rc), but a verdict is stored; it is published"
+      if publish "$pr" "$sha"; then rerun_cigate "$sha"; fi
+      return 0
+    fi
+    log "PR #$pr ${sha:0:7}: runner failed (exit $rc) and the stored verdict could not be read; reported as a failed run"
+  fi
   if (( ! ok )); then
     fails="$(cat "$STATE/$sha.fails" 2>/dev/null || true)"; [[ "$fails" =~ ^[0-9]{1,3}$ ]] || fails=0
     fails=$((fails + 1))
-    if (( fails < REVIEW_RETRY_MAX && elapsed < REVIEW_RETRY_FAST )); then
+    # A file left behind means Codex ran, so the failure is final at once, like a slow one (no second paid review).
+    if (( fails < REVIEW_RETRY_MAX && elapsed < REVIEW_RETRY_FAST )) && [[ ! -s "$VDIR/$sha.json" ]]; then
       # DEVOS-172: not final yet. No comment, no .pr/.label (the round number is kept for the retry).
+      forget "$sha"
       wait=$(( REVIEW_RETRY_BASE << (fails - 1) )); (( wait <= REVIEW_RETRY_CAP )) || wait=$REVIEW_RETRY_CAP
       echo "$fails" > "$STATE/$sha.fails"
       echo "$(( $(date +%s) + wait ))" > "$STATE/$sha.retry_at"
@@ -636,19 +861,19 @@ review_one() {  # pr sha contract
     (( fails <= REVIEW_RETRY_MAX )) || fails=$REVIEW_RETRY_MAX  # report never reads "2 of 1" after a lowered max
   fi
   tried[$sha]=1
-  echo "$pr" > "$STATE/$sha.pr"
-  echo "$label" > "$STATE/$sha.label"
   if (( ok )); then
-    verdict_msg "$sha" "$label" "$contract"
     log "PR #$pr ${sha:0:7}: $(jq -r .verdict "$VDIR/$sha.json")"
   else
+    # Codex PR543-r3: the state first (by rename: it is the one durable record that the run is a final error), then the message (by
+    # rename); publish rebuilds whichever is missing.
+    echo "error Codex review could not run ($label)" > "$STATE/$sha.state.tmp" && mv "$STATE/$sha.state.tmp" "$STATE/$sha.state" || log "PR #$pr ${sha:0:7}: error state not stored; publish rebuilds it from the message"
     {
       # Codex PR52-r2: the commit line makes a runner-failure report recognisable on a retry too (DEVOS-106).
       printf '### Codex review %s — could not run (exit %s)\n\n- **Commit:** `%s`\n- **Attempts:** %s of %s\n\nNo verdict was stored. Last lines of the runner log:\n\n```\n' "$label" "$rc" "$sha" "$fails" "$REVIEW_RETRY_MAX"
       tail -n 15 "$TMP/run.safe"
       printf '```\nIt will not be retried again for this commit; push a new commit, or run the installer with RETRY_FAILED=1.\n'
-    } > "$STATE/$sha.msg"
-    echo "error Codex review could not run ($label)" > "$STATE/$sha.state"
+    } > "$STATE/$sha.msg.tmp"
+    mv "$STATE/$sha.msg.tmp" "$STATE/$sha.msg"
     log "PR #$pr ${sha:0:7}: runner failed (exit $rc)"
   fi
   if publish "$pr" "$sha"; then rerun_cigate "$sha"; fi
@@ -666,12 +891,14 @@ if (( ${#cands[@]} > 0 )); then
 fi
 
 # Drain: a SHA reviewed earlier whose comment or status never posted is published even if its PR has since
-# moved to a newer head or closed. The PR number comes from <sha>.pr, recorded when the review ran.
-for m in "$STATE"/*.msg; do
-  [[ -e "$m" ]] || continue
-  sha="$(basename "$m" .msg)"
+# moved to a newer head or closed. It goes through the PR records (<sha>.pr), not the messages: a stored verdict whose
+# message was never built is pending too, and publish builds it (PR529-r3).
+for f in "$STATE"/*.pr; do
+  [[ -e "$f" ]] || continue
+  sha="${f##*/}"; sha="${sha%.pr}"
   [[ -n "${tried[$sha]:-}" ]] && continue
   published "$sha" && continue
+  pending_report "$sha" || continue
   pr="$(cat "$STATE/$sha.pr" 2>/dev/null || true)"
   [[ "$pr" =~ ^[0-9]+$ ]] || { log "${sha:0:7}: pending publication has no PR number; skipped"; continue; }
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication (no longer the PR head)"; continue; fi
@@ -686,6 +913,7 @@ for f in "$STATE"/*.retry_at; do
   sha="$(basename "$f" .retry_at)"
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
   [[ -n "${heads[$sha]:-}" || -s "$STATE/$sha.msg" || -e "$STATE/$sha.retry-closed" ]] && continue
+  [[ -s "$STATE/$sha.pr" ]] && pending_report "$sha" && continue
   if [[ $DRY -eq 1 ]]; then log "${sha:0:7}: WOULD close the pending retry (no longer a PR head)"; continue; fi
   if set_status "$sha" error "Codex review could not run; not retried: no longer a PR head"; then
     : > "$STATE/$sha.retry-closed"; log "${sha:0:7}: pending retry closed (no longer a PR head)"

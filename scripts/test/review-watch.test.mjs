@@ -713,6 +713,26 @@ test("AT21 (pre-review 1): a slow failure (Codex may have run) is final at once;
   assert.ok(!M.statuses.some((x) => x.sha === sha2 && x.state === "success"), "never a PASS without a verdict (D1)");
 });
 
+test("AT21 (Codex PR529-r3, pre-review): a pending retry is still closed when a manual verdict was stored but no PR record is left", async () => {
+  reset();
+  M.green = true;
+  const old = "d".repeat(39) + "1";
+  const ws = path.join(dir, "watch");
+  M.prs = [{ number: 46, draft: false, user: { login: "kkarnati1980" }, head: { sha: old, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/M46.md" }];
+  await tick([], { REVIEW_RUNNER: "/bin/false" });
+  assert.ok(fs.existsSync(path.join(ws, `${old}.retry_at`)), "a non-final failure waits for a retry");
+  assert.ok(!fs.existsSync(path.join(ws, `${old}.pr`)), "the back-off keeps no PR record");
+  fs.mkdirSync(path.join(dir, "verdicts"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "verdicts", `${old}.json`), '{"verdict":"PASS","summary":"ok","findings":[]}');
+  M.prs = []; // the PR moved on before the next tick
+  const r = await tick([], { REVIEW_RUNNER: "/bin/false" });
+  assert.equal(r.code, 0, r.out);
+  const closes = () => M.statuses.filter((x) => x.sha === old && x.state === "error" && /no longer a PR head/.test(x.description));
+  assert.equal(closes().length, 1, "the stale retry status is closed, as before");
+  await tick([], { REVIEW_RUNNER: "/bin/false" });
+  assert.equal(closes().length, 1, "closed once");
+});
+
 test("AT21 (pre-review L2): a pending retry whose SHA is no longer a PR head is closed once; --dry-run writes nothing", async () => {
   reset();
   M.green = true;
