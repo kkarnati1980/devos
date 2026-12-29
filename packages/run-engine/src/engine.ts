@@ -83,15 +83,11 @@ interface Ending {
   /** A budget stop that only restates a pause already in force: no second pause, no second card. */
   quiet?: boolean;
   /**
-   * An ending before the start that is not a stop (design note "An ending is a write", Codex PR545-r2): its record step
-   * first ends the run row by `finishOpenRun`, one conditional write that the row lock orders against a stop's UPDATE.
-   * A row a stop ended first turns this ending into the stop's (`cancelled`, no pause, no card). Cleared once written.
+   * Required, so no ending can leave it out: null = this attempt called the start (c3-a-2's), or the row is already claimed.
+   * Otherwise the ending is one before the start and only `beforeStart` builds it: the record step first ends the row
+   * (`finishOpenRun`), then reads the stop. `delivered`: a killed worker may have left a runtime. `cancelOnEnd`: this ending ends it.
    */
-  claim?: boolean;
-  /** With `claim`: a runtime a killed worker may have left (the run had events before this execute). */
-  delivered?: boolean;
-  /** With `claim`: this ending, if it holds, ends a runtime a killed worker left (every claimed ending but a policy deny). */
-  cancelOnEnd?: boolean;
+  claim: { delivered: boolean; cancelOnEnd: boolean } | null;
 }
 
 const usageTokens = (u: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number } | undefined): number =>
@@ -224,24 +220,17 @@ export class RunEngine {
     // recorded cost after the last checkpoint).
     state.costUsd = Math.max(state.costUsd, await store.runCostUsd(run.id));
 
-    // Every stop seen before this attempt starts its runtime ends a runtime a killed worker may have left: one bounded,
-    // best-effort cancel, whichever check sees the stop (Codex PR544-r1). The run then ends cancelled and is never retried,
-    // so the launcher's memory of this cancel cannot refuse a later start of it.
-    const cancelLeftover = async (): Promise<void> => {
-      if (!delivered) return;
-      await within((async () => this.opts.adapterFor(input.provider).cancel(run.id))(), this.opts.resultTimeoutMs ?? 15_000, "cancel").catch(() => undefined);
-    };
-    const claimed = (cancelOnEnd: boolean): Pick<Ending, "claim" | "delivered" | "cancelOnEnd"> => ({ claim: true, delivered, cancelOnEnd });
-    const endStopped = async (): Promise<RunOutcome> => {
-      await cancelLeftover();
-      const ending: Ending = {
-        step: "record", status: "cancelled", errorType: "cancelled", message: "cancelled", retryable: false, countsAsAttempt: false,
-        reservationId: null, usd: 0, tokens: 0, usage: ZERO_USAGE, costEstimated: false, provider: input.provider, totalUsd: state.costUsd, seqBefore: seq,
-      };
+    // Every ending recorded before this attempt starts a runtime is built here, a stop included (design note "One way to end before the start").
+    const beforeStart = (o: Pick<Ending, "status" | "errorType" | "message"> & Partial<Ending>, keepRuntime = false, sent = false): Ending => ({
+      step: "record", retryable: false, countsAsAttempt: false, reservationId: null, usd: 0, tokens: 0, usage: ZERO_USAGE, costEstimated: false,
+      provider: input.provider, totalUsd: state.costUsd, seqBefore: seq, ...o, claim: { delivered: delivered && !sent, cancelOnEnd: !keepRuntime },
+    });
+    const endNow = async (ending: Ending): Promise<RunOutcome> => {
       state.state.ending = ending;
       await checkpoint();
       return this.finalize(run, state, ending, emit, checkpoint, () => seq);
     };
+    const endStopped = () => endNow(beforeStart({ status: "cancelled", errorType: "cancelled", message: "cancelled" }));
     // ---- stopped from outside before this execute (M1.5 AT16): never start, and end a runtime a killed worker left ----
     if (await store.isRunStopped(run.id)) return endStopped();
 
@@ -250,28 +239,16 @@ export class RunEngine {
         // A retry that meets a paused project would leave the run row at the failure it just
         // dropped, with no ending. End it as the budget stop it is (M1.5 rule 1a), without a
         // second pause or card, so every run row that left `queued` has a terminal ending.
-        const ending: Ending = {
-          step: "record", status: "limit_hit", errorType: "budget_exceeded", message: "project-paused", retryable: false, countsAsAttempt: false,
-          reservationId: null, usd: 0, tokens: 0, usage: ZERO_USAGE, costEstimated: false, provider: input.provider, totalUsd: state.costUsd, seqBefore: seq, quiet: true,
-          ...claimed(true), // an ending before the start: a killed worker's runtime is cancelled (PR545-r1), once the row is ours
-        };
-        state.state.ending = ending;
-        await checkpoint();
-        return this.finalize(run, state, ending, emit, checkpoint, () => seq);
+        return endNow(beforeStart({ status: "limit_hit", errorType: "budget_exceeded", message: "project-paused", quiet: true }));
       }
+      // `paused` ends nothing, so a stop that came first must not be answered with it.
+      if (await store.isRunStopped(run.id)) return endStopped();
       return { ...base, status: "paused", errorType: "budget_exceeded", costUsd: 0, turns: state.turn, lastSeq: seq };
     }
 
     // ---- a resumed run that already used its turns: end it, never start the runtime again ----
     if (state.turn >= run.maxTurns) {
-      const ending: Ending = {
-        step: "record", status: "limit_hit", errorType: "internal", message: "max-turns", retryable: false, countsAsAttempt: false,
-        reservationId: null, usd: 0, tokens: 0, usage: ZERO_USAGE, costEstimated: false, provider: input.provider, totalUsd: state.costUsd, seqBefore: seq,
-        ...claimed(true), // an ending before the start: a killed worker's runtime is cancelled (PR545-r1), once the row is ours
-      };
-      state.state.ending = ending;
-      await checkpoint();
-      return this.finalize(run, state, ending, emit, checkpoint, () => seq);
+      return endNow(beforeStart({ status: "limit_hit", errorType: "internal", message: "max-turns" }));
     }
 
     // ---- reserve (M1.7, fail-closed) ----
@@ -298,17 +275,7 @@ export class RunEngine {
       const type: RunErrorType = decision?.stop === "budget_exceeded" ? "budget_exceeded" : "policy_denied";
       const reason = decision?.reason ?? "policy-unavailable";
       await emit("status", { state: "stopped", reason });
-      const ending: Ending = {
-        step: "record", status: type === "budget_exceeded" ? "limit_hit" : "failed", errorType: type, message: reason, retryable: false, countsAsAttempt: false,
-        reservationId: null, usd: 0, tokens: 0, usage: ZERO_USAGE, costEstimated: false, provider: input.provider, totalUsd: state.costUsd, seqBefore: seq, reserveUsd,
-        // A budget stop is a terminal limit: a killed worker's runtime is cancelled (PR545-r2). A policy deny ends `failed`, which KK
-        // may re-queue, and the launcher would refuse a later start of an id it was told to cancel: no cancel there, unless a stop
-        // ended the row first and the deny becomes that stop (Codex PR545-r2).
-        ...claimed(type === "budget_exceeded"),
-      };
-      state.state.ending = ending;
-      await checkpoint();
-      return this.finalize(run, state, ending, emit, checkpoint, () => seq);
+      return endNow(beforeStart({ status: type === "budget_exceeded" ? "limit_hit" : "failed", errorType: type, message: reason, reserveUsd }, type === "policy_denied"));
     }
     const reservationId = decision.reservationId;
     if (reservationId) {
@@ -423,12 +390,6 @@ export class RunEngine {
       // Only a runtime this attempt started can need stopping, and only one started has a result to wait for (M1.5 AT16):
       // a cancel for one never started would make the launcher refuse the queue's retry of the run (PR537-r1).
       if (startCalled && !(e instanceof RunFailure && e.type === "sandbox_error")) await adapter.cancel(run.id).catch(() => undefined);
-      else if (!startCalled && !slot.sent && !(streamError.type === "internal" && !(e instanceof RunFailure))) {
-        // Every ending recorded before this attempt starts a runtime, a stop (PR544-r1) or max_seconds (PR545-r1), sends the
-        // one cancel for a runtime a killed worker left. A store failure is thrown on: the next execute sends it.
-        slot.sent = true; // a caller's cancel() before the start is the one cancel (PR544-r2)
-        await cancelLeftover();
-      }
       result = startCalled ? await within(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, "result").catch(() => null) : null;
       if (streamError.type === "internal" && !(e instanceof RunFailure)) {
         // The store failed mid-run (the worker is as good as dead): settle the money, then rethrow so
@@ -478,10 +439,9 @@ export class RunEngine {
     const retryable = status === "failed" && errorType !== undefined && RETRYABLE.has(errorType) && (result?.error?.retryable ?? true);
     const countsAsAttempt = errorType !== undefined && !NOT_AN_ATTEMPT.has(errorType) && status !== "limit_hit";
     state.costUsd += costUsd;
-    const ending: Ending = {
-      step: "settle", status, errorType, message, retryable, countsAsAttempt, reservationId, usd: costUsd, tokens: Math.ceil(tokensUsed),
-      usage, costEstimated, provider: input.provider, totalUsd: state.costUsd, seqBefore: seq,
-    };
+    const ending: Ending = startCalled
+      ? { step: "settle", status, errorType, message, retryable, countsAsAttempt, reservationId, usd: costUsd, tokens: Math.ceil(tokensUsed), usage, costEstimated, provider: input.provider, totalUsd: state.costUsd, seqBefore: seq, claim: null }
+      : beforeStart({ step: "settle", status, errorType, message, reservationId }, false, slot.sent);
     state.state.ending = ending;
     delete state.state.attempt;
     try {
@@ -561,20 +521,17 @@ export class RunEngine {
     }
     if (e.step === "record" && e.claim) {
       // Design note "An ending is a write" (Codex PR545-r2): the row is ended before any side effect of this ending.
-      const ended = await store.finishOpenRun(run.id, e.status, state.turn, `${e.errorType}:${e.message}`);
-      // Not open: a stop ended it first (then this ending is the stop's), this ending's own write did before a crash, or an
-      // earlier attempt left it ended (a retry, whose row `cancelProjectRuns` never touches): then the project's stage is the
-      // stop, read after this write (pre-review of PR545-r3). An Archive whose stage write lands after it is ordered after
-      // this ending, as a stop of an ended run.
-      const stopped = !ended && (await store.isRunStopped(run.id));
+      await store.finishOpenRun(run.id, e.status, state.turn, `${e.errorType}:${e.message}`);
+      // Always read after the write: Archive writes the stage before its second cancel, so an open row alone proves no stop.
+      const stopped = await store.isRunStopped(run.id);
       if (stopped) {
         Object.assign(e, { status: "cancelled" as RunStatus, errorType: "cancelled" as RunErrorType, message: "cancelled", retryable: false, countsAsAttempt: false, quiet: true });
       }
       // One bounded, best-effort cancel for a runtime a killed worker left: for the stop, and for an ending that holds and ends it.
-      if (e.delivered && (stopped || e.cancelOnEnd)) {
+      if (e.claim.delivered && (stopped || e.claim.cancelOnEnd)) {
         await within((async () => this.opts.adapterFor(e.provider).cancel(run.id))(), this.opts.resultTimeoutMs ?? 15_000, "cancel").catch(() => undefined);
       }
-      delete e.claim;
+      e.claim = null;
       await advance("record");
     }
     if (e.step === "record") {
