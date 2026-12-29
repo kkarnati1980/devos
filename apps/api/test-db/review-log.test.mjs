@@ -208,6 +208,11 @@ test("a round is logged only once the round before it has ended, and an older ro
   await verdict(p, h0, 0, "CHANGES_REQUESTED", 2);
   await store.append(pr, { kind: "response", round: 0, finding: "F1", response: "disputed" });
   await store.append(pr, { kind: "ruling", round: 0, rulings: [{ finding: "F1", outcome: "upheld" }] });
+  // Codex PR556-r1: the next round waits for the Builder's side on the upheld finding (decision 6).
+  assert.equal(await store.sidesPending(pr), true);
+  await assert.rejects(store.append(pr, next), { code: "review-log-conflict" });
+  await store.append(pr, { kind: "ruling_response", round: 0, finding: "F1", builder: "fixing" });
+  assert.equal(await store.sidesPending(pr), false);
   assert.equal(await store.append(pr, next), "inserted");
   await verdict(p, h1, 1, "CHANGES_REQUESTED", 1);
   await store.append(pr, { kind: "response", round: 1, finding: "F1", response: "disputed" });
