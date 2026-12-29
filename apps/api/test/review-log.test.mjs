@@ -260,3 +260,14 @@ test("Codex PR556-r1: no review round starts while the newest ruling has an uphe
   assert.equal(sidesPending([ruling, { kind: "round", round: 2, head: "c".repeat(40), runId: "r", jobKey: "k" }]), false, "a later round froze the sides");
   assert.equal(sidesPending([{ ...ruling, round: 0 }, { ...ruling, rulings: [{ finding: "F1", outcome: "dismissed" }] }]), false, "only the newest ruling");
 });
+
+test("Codex PR556-r1 (pre-review L1): the log refuses a review round while an upheld finding has no side, under its own rule", () => {
+  const base = disputedTwice();
+  base.entries.push(tb(1, 1, "F1", "F2"), { kind: "ruling", round: 1, rulings: [{ finding: "F1", outcome: "dismissed" }, { finding: "F2", outcome: "upheld" }] });
+  base.runs.tb1 = "succeeded";
+  const next = { kind: "round", round: 2, head: C, runId: "run2", jobKey: "k2" };
+  assert.equal(acc(base, next), false, "the Builder has not answered F2");
+  for (const side of [{ kind: "ruling_response", round: 1, finding: "F2", builder: "fixing" }, { kind: "kk_decision", round: 1, finding: "F2", decision: "fix" }]) {
+    assert.equal(acc({ ...base, entries: [...base.entries, side] }, next), true);
+  }
+});

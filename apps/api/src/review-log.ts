@@ -66,7 +66,8 @@ function keyOf(e: LogEntry): string {
  *   one with no verdict whose run is still open is not a round yet and must be the newest (one call per PR at a time).
  * - A round's findings are `F1..Fn` of its verdict; a finding the Builder has not disputed counts as accepted (the
  *   Builder fixes by default; only an explicit `disputed` response leads towards a tie-break).
- * - The tie-break is the newest `ruling`. An upheld finding's Builder side is its `ruling_response` (default `fixing`);
+ * - The tie-break is the newest `ruling`. An upheld finding's Builder side is its `ruling_response` (read as `fixing` while
+ *   missing; no review round starts until it is given, see `sidesPending`);
  *   KK's decision overrides it: `fix` makes it `fixing`, `dismiss` makes the ruling `dismissed`.
  * Throws ReviewLogError `review-log-inconsistent` when the log breaks one of these rules.
  */
@@ -142,7 +143,8 @@ export function historyFromLog(input: FoldInput): ReviewHistory {
 /**
  * Whether a new entry may join the log: the store asks this under the PR's lock, so a decision taken on an older read of
  * the history is refused before it costs anything. The log with the entry must still fold, and:
- * - A review round is logged only when the history, read now, asks for a review of that head. A dispute that landed after
+ * - A review round is logged only when the history, read now, asks for a review of that head, and no upheld finding of
+ *   the newest ruling waits for its Builder side or KK's decision (`sidesPending`). A dispute that landed after
  *   the driver read the history (now a tie-break's turn) refuses the round, so no 3rd review is bought instead (AT10).
  * - A tie-break names exactly the findings disputed now and its round has no ruling yet. Attempt n needs attempt n-1
  *   logged and ended. A dispute that landed later is refused before the paid call, not after it (decision 9).
