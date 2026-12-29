@@ -169,7 +169,7 @@ test("syncReviewCards writes KK's dispute decisions once (approve = fix, reject 
   assert.equal(r2.existing, 2);
 });
 
-test("syncReviewCards acts only on cards decided in its window, stops at cards too old to be, and reports failures without stopping", async () => {
+test("syncReviewCards acts only on cards decided in its window, whatever their age (Codex PR548-r1), and reports failures without stopping", async () => {
   const now = Date.now();
   const card = (id, target, decidedAt, createdAt = decidedAt - 1000) => ({ id, gate: "decision", action: DISPUTE_CARD_ACTION, target, reason: "r", costUsd: null, consequence: null, projectId: PR.projectId, status: "approved", decidedAt: new Date(decidedAt), decidedBy: "kk:test", confirmationHash: null, createdAt: new Date(createdAt) });
   const cards = [
@@ -177,7 +177,8 @@ test("syncReviewCards acts only on cards decided in its window, stops at cards t
     card("c-ok", disputeTarget({ ...PR, prNumber: 9 }, B, 1, "F1"), now - 1000),
     // Decided before the window: left to the driver's own kk-card step (it reads decided cards itself).
     card("c-old", disputeTarget({ ...PR, prNumber: 5 }, B, 1, "F1"), now - SYNC_WINDOW_MS - 1),
-    // Created too long ago to be decided in the window: the scan stops here and never reads the card after it.
+    // Created long ago but decided now (M2.3 expires cards by a separate step, so an old card can still be pending and
+    // then decided): it is in the window, and the scan goes on past it (Codex PR548-r1).
     card("c-ancient", disputeTarget({ ...PR, prNumber: 6 }, B, 1, "F1"), now - 1000, now - SYNC_WINDOW_MS - 8 * 24 * 3600 * 1000),
     card("c-after", disputeTarget({ ...PR, prNumber: 6 }, B, 1, "F2"), now - 1000),
   ];
@@ -194,15 +195,16 @@ test("syncReviewCards acts only on cards decided in its window, stops at cards t
     advance: async (pr) => { advanced.push(pr.prNumber); if (pr.prNumber === 9) throw new Error("boom"); },
   });
   const r = await syncReviewCards(deps);
-  assert.equal(r.recorded, 1);
-  assert.deepEqual(appendedPrs, [7, 9]);
+  assert.equal(r.recorded, 2);
+  assert.deepEqual(appendedPrs, [7, 9, 6, 6]);
   assert.deepEqual(r.failed, [
     { id: "c-new", code: "review-log-conflict" },
+    { id: "c-after", code: "review-log-conflict" },
     { id: `${TIEBREAK_FAILED_ACTION}:rejected`, code: "db_down" },
     { id: `${PR.projectId}#9`, code: "failed" },
   ]);
-  assert.deepEqual(advanced, [9]);
-  assert.equal(r.advanced, 0);
+  assert.deepEqual(advanced, [9, 6]);
+  assert.equal(r.advanced, 1);
   assert.equal(r.truncated, false);
 });
 

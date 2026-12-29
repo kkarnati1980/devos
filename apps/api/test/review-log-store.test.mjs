@@ -71,7 +71,9 @@ test("c2-b-2b-2: a tie-break row's attempt is checked and must agree with its fi
   const state = (finding, attempt) => new PrismaReviewLogStore(oneTiebreakRow(finding, { attempt, findings: ["F1"] })).runState(JOB);
   assert.equal(await state("", 1), "ended");
   assert.equal(await state("attempt-2", 2), "ended");
-  for (const [finding, attempt] of [["attempt-2", 3], ["", 2], ["attempt-2", 1], ["attempt-4", 4], ["", undefined]]) {
+  // A row from c2-b-2b-1's writer has no attempt in its payload: with finding '' it is attempt 1 (Codex PR548-r1).
+  assert.equal(await state("", undefined), "ended");
+  for (const [finding, attempt] of [["attempt-2", 3], ["", 2], ["attempt-2", 1], ["attempt-4", 4], ["attempt-2", undefined]]) {
     await assert.rejects(state(finding, attempt), { code: "review-log-inconsistent" }, `${finding}/${attempt}`);
   }
 });
