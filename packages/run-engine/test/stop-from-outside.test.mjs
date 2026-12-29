@@ -685,7 +685,7 @@ test("AT16a every cancel after the first to a started runtime waits, whichever p
     const out = await run(s, a, policy(), { stopPollMs: 60_000, resultTimeoutMs: 400 });
     assert.equal(out.status, "limit_hit");
     assert.equal(at.length, 3);
-    for (let i = 1; i < 3; i++) assert.ok(at[i] - at[i - 1] >= 250 * 2 ** (i - 1) - 2, `wait ${i}: ${at[i] - at[i - 1]}`);
+    for (let i = 1; i < 3; i++) assert.ok(at[i] - at[i - 1] >= 150 * 2 ** (i - 1) - 2, `wait ${i}: ${at[i] - at[i - 1]}`);
   }
   // A caller's cancels while the end of the run waits to send its 3rd: still 3 in all.
   {
@@ -706,4 +706,19 @@ test("AT16a every cancel after the first to a started runtime waits, whichever p
     await Promise.all(asks);
     assert.equal(cancels, 3, "never more than 3 cancels in all");
   }
+});
+
+test("AT16 a stop committed after the last tick, then a plain adapter error from the result, ends the run cancelled (PR542-r3)", async () => {
+  const s = storeWith(row()); let cancels = 0;
+  const a = {
+    name: "claude-agent-sdk",
+    async start() {},
+    async *events() {},
+    async cancel() { cancels += 1; },
+    async result() { await s.cancelProjectRuns("p1", "x"); throw new Error("launcher-down"); },
+  };
+  const out = await run(s, a, policy(), { stopPollMs: 60_000, resultTimeoutMs: 40 });
+  assert.equal(out.status, "cancelled");
+  assert.deepEqual(ends(s), [["error", "cancelled"]]);
+  assert.ok(cancels >= 1, "the runtime this attempt started is cancelled");
 });

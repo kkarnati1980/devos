@@ -132,7 +132,7 @@ function failClosedUsd(result: { costUsd: number; costEstimated: boolean } | nul
  */
 const FINAL_CANCEL_TRIES = 3;
 /** The wait before any cancel after the first to a runtime that is up (in `send`, whichever path asks): it doubles with each cancel already sent, up to 4 times this, plus up to as much again at random. Not `stopPollMs`: the end of a run is bounded by `resultTimeoutMs` per wait (AT17). */
-const END_CANCEL_BACKOFF_MS = 250;
+const END_CANCEL_BACKOFF_MS = 150;
 
 /**
  * One run's stop, as one record (design note "One stop, one sender"). `owed`: the runtime must be stopped, whoever decided
@@ -186,7 +186,7 @@ export class RunEngine {
     this.now = opts.now ?? Date.now;
   }
 
-  /** Cancel a running run. The adapter stops its runtime within 10 s; the run ends `cancelled`, unless a limit came first (it keeps that ending). Rejects within `resultTimeoutMs` (plus the wait between cancels, at most 2 s) when the adapter does not answer, and with `cancel-tries-spent` when the run is ending and 3 cancels have already reached its runtime; the stop stays owed and the engine sends it again while it may. */
+  /** Cancel a running run. The adapter stops its runtime within 10 s; the run ends `cancelled`, unless a limit came first (it keeps that ending). Rejects within `resultTimeoutMs` (plus the wait between cancels, at most 1.2 s) when the adapter does not answer, and with `cancel-tries-spent` when the run is ending and 3 cancels have already reached its runtime; the stop stays owed and the engine sends it again while it may. */
   async cancel(runId: string): Promise<boolean> {
     const a = this.active.get(runId);
     if (!a) return false;
@@ -211,7 +211,7 @@ export class RunEngine {
     const before = up ? a.tries : 0; // cancels already sent to the runtime that is up
     if (up) a.tries += 1;
     const p = (async () => {
-      // Every cancel after the first to a runtime that is up waits first: 250 ms doubling up to 1 s, plus up to as much again
+      // Every cancel after the first to a runtime that is up waits first: 150 ms doubling up to 600 ms, plus up to as much again
       // at random (ADR-0011 rule 9), whichever path sends it.
       if (before > 0) await new Promise((r) => setTimeout(r, END_CANCEL_BACKOFF_MS * 2 ** Math.min(before - 1, 2) * (1 + Math.random())));
       await within((async () => a.adapter.cancel(runId))(), this.opts.resultTimeoutMs ?? 15_000, "cancel");
@@ -564,7 +564,14 @@ export class RunEngine {
       result = startCalled ? await within((async () => adapter.result())(), this.opts.resultTimeoutMs ?? 15_000, "result").catch(() => null) : null;
       // Rule 15: a run already ending on a limit or a cancel keeps that ending when its runtime cannot be reached. It was
       // cancelled once more just above. Thrown on, the queue would run and pay for the whole run again.
-      const known = thrown instanceof AdapterError && slot.reason !== null;
+      let known = thrown instanceof AdapterError && slot.reason !== null;
+      // Codex PR542-r3: the adapter failed, not the store, so the row is read before the error goes on. A stop committed
+      // since the last tick is that run's ending (AT16), not an engine error the queue would deliver again.
+      if (!known && thrown instanceof AdapterError && startCalled && slot.reason === null && (await this.readStopped(run.id).catch(() => false))) {
+        slot.reason = "cancelled";
+        slot.owed = true;
+        known = true;
+      }
       if (streamError.type === "internal" && !(e instanceof RunFailure) && !known) {
         // The store failed mid-run (the worker is as good as dead): settle the money, then rethrow so
         // the queue retries and the next execute resumes from the last checkpoint.
