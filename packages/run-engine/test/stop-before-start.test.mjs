@@ -215,6 +215,18 @@ test("AT16 a killed worker's run that ends on a limit before the start also canc
   await s2.saveCheckpoint("r1", 0, { turn: 1, lastSeq: 1, costUsd: 0, tokens: 0, state: {} });
   assert.equal((await run(s2, a2)).status, "limit_hit");
   assert.deepEqual([a2.started, a2.cancels], [0, 1]);
+  // A budget stop: its max_cost_usd was spent before the worker died (PR545-r2).
+  const s4 = storeWith(row({ status: "running", maxCostUsd: 1 })); const a4 = runtime();
+  await s4.appendEvent({ runId: "r1", seq: 1, ts: 0, type: "status", payload: { state: "started" } });
+  await s4.saveCheckpoint("r1", 0, { turn: 1, lastSeq: 1, costUsd: 1, tokens: 0, state: {} });
+  assert.equal((await run(s4, a4)).status, "limit_hit");
+  assert.deepEqual([a4.started, a4.cancels], [0, 1]);
+  // A policy deny ends `failed`, which may be re-queued: no cancel, so the launcher never refuses that later start.
+  const s5 = storeWith(row({ status: "running" })); const a5 = runtime();
+  await s5.appendEvent({ runId: "r1", seq: 1, ts: 0, type: "status", payload: { state: "started" } });
+  const deny = { async decide() { return { outcome: "deny", enforcedOutcome: "deny", reason: "rule", reservationId: null }; }, async reconcile() {}, async release() {} };
+  assert.equal((await run(s5, a5, deny)).status, "failed");
+  assert.deepEqual([a5.started, a5.cancels], [0, 0]);
   // A first delivery that runs out of time before the start sends none.
   let c3 = 1_000_000;
   const s3 = storeWith(row({ maxSeconds: 5 })); const a3 = runtime();

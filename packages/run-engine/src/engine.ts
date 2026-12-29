@@ -291,6 +291,9 @@ export class RunEngine {
         step: "record", status: type === "budget_exceeded" ? "limit_hit" : "failed", errorType: type, message: reason, retryable: false, countsAsAttempt: false,
         reservationId: null, usd: 0, tokens: 0, usage: ZERO_USAGE, costEstimated: false, provider: input.provider, totalUsd: state.costUsd, seqBefore: seq, reserveUsd,
       };
+      // A budget stop is a terminal limit: a killed worker's runtime is cancelled (PR545-r2). A policy deny ends `failed`, which KK
+      // may re-queue, and the launcher would refuse a later start of an id it was told to cancel: no cancel there.
+      if (type === "budget_exceeded") await cancelLeftover();
       state.state.ending = ending;
       await checkpoint();
       return this.finalize(run, state, ending, emit, checkpoint, () => seq);
