@@ -549,3 +549,29 @@ test("AT18 (pre-review p1): a confirmed removal leaves no mark of either kind, a
   assert.equal((await host.open({ moduleId: "m1", agent: "b", base })).reused, true);
   assert.equal(host.registry().entries["worktrees/m1"].writer, "b");
 });
+
+test("AT18 (Codex PR538-r2): a stale branch lock left by a killed creation is cleared, and a fresh one is refused as busy", async () => {
+  const { repoDir, host, base } = setup();
+  const lock = join(repoDir, ".git", "refs", "heads", "build");
+  mkdirSync(lock, { recursive: true });
+  const file = join(lock, "m1.lock");
+  writeFileSync(file, "");
+  await assert.rejects(host.open({ moduleId: "m1", agent: "builder-1", base }), { code: "busy" });
+  const old = new Date(Date.now() - 10 * 60_000);
+  utimesSync(file, old, old);
+  const opened = await host.open({ moduleId: "m1", agent: "builder-1", base });
+  assert.equal(existsSync(file), false);
+  assert.equal(opened.branch, "build/m1");
+});
+
+test("AT15 (Codex PR538-r2): one agent id is never both reader and writer of a checkout, so a release cannot free the writer's claim", async () => {
+  const { host, base } = setup();
+  await host.open({ moduleId: "m1", agent: "builder-1", base });
+  await assert.rejects(host.addReader("m1", "builder-1"), { code: "busy" });
+  await host.addReader("m1", "reviewer-1");
+  await host.release("m1", "reviewer-1");
+  await assert.rejects(host.open({ moduleId: "m1", agent: "builder-2", base }), { code: "worktree_has_writer" });
+  await host.release("m1", "builder-1");
+  await host.addReader("m1", "reviewer-1");
+  await assert.rejects(host.open({ moduleId: "m1", agent: "reviewer-1", base }), { code: "busy" });
+});

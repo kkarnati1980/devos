@@ -358,6 +358,16 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     if (index.split("\0").some((line) => line.startsWith("160000 "))) throw new WorktreeHostError("unsupported", "submodules are not supported");
   };
 
+  // Recovery I8: a `git worktree add -b` that was killed before it made the branch can leave `refs/heads/<branch>.lock` behind. Journal recovery
+  // removes the checkout but not that lock, so every later open would retry against it. A lock older than the time limit is stale and is
+  // removed; a younger one may belong to a git command still running, so the open is refused as busy.
+  const clearBranchLock = async (branch: string): Promise<void> => {
+    const lock = join(await commonDir(), "refs", "heads", `${branch}.lock`);
+    if (!(await exists(lock))) return;
+    if (Date.now() - (await lstat(lock)).mtimeMs <= timeoutMs) throw new WorktreeHostError("busy", "another git command may still be creating the module branch");
+    await rm(lock, { force: true });
+  };
+
   const headOf = async (path: string, admin: string): Promise<string> => (await inCheckout(path, admin, ["rev-parse", "--verify", "HEAD^{commit}"])).trim();
 
   const openWorktree = async (request: { moduleId: string; agent: string; base: string }): Promise<OpenedWorktree> => {
@@ -368,6 +378,9 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     // Rule 28a: a checkout held by this same agent is busy (another agent is refused by `assignWriter`): two runs never share one checkout, and
     // the first release can never clear the second run's claim.
     if (isWriter(site().registry, worktree, agent)) throw new WorktreeHostError("busy", `${describe(worktree)} already has a writer`);
+    // Rule 28a: an agent id that already reads this checkout cannot also write it: the registry releases the writer claim first, so the reader's
+    // release would clear the writer's claim and let a second writer in.
+    if (worktreeState(site().registry, worktree)?.readers.includes(agent) === true) throw new WorktreeHostError("busy", `${describe(worktree)} is already read by that agent`);
     // Asked first, so a refused writer never touches the disk. The claim is recorded at the end, by the same operation.
     assignWriter(site().registry, worktree, agent);
     const path = await checkoutPath(worktree);
@@ -380,6 +393,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       if (admin === null) throw new WorktreeHostError("exists", `${describe(worktree)} exists and is not a worktree of this repository`);
     } else {
       if (admin !== null) throw new WorktreeHostError("exists", `${describe(worktree)} is still recorded but its directory is gone`);
+      await clearBranchLock(branch);
       reused = (await run(["for-each-ref", "--format=%(refname)", `refs/heads/${branch}`], repoDir)).split("\n").includes(`refs/heads/${branch}`);
       admin = await createCheckout(worktree, path, reused ? ["--", path, branch] : ["-b", branch, "--", path, base]);
     }
@@ -556,6 +570,8 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         if (worktreeState(site().registry, worktree) === null) throw new WorktreeHostError("not_open", `${describe(worktree)} is not open`);
         // A half-removed checkout is not there to be read, and the next open deletes it under a reader.
         if (await journal.pending(worktree)) throw new WorktreeHostError("busy", `${describe(worktree)} is being removed`);
+        // The same id cannot be both: see rule 28a in `openWorktree`.
+        if (isWriter(site().registry, worktree, agent)) throw new WorktreeHostError("busy", `${describe(worktree)} is written by that agent`);
         site().registry = addReader(site().registry, worktree, agent);
       }),
     commit: async (moduleId: string, request: { agent: string; message: string; signal?: AbortSignal }) => {
