@@ -463,7 +463,7 @@ test("pre-review of PR549-r1: a delay count that cannot be saved still says the 
   assert.equal(h.calls.length, 0);
 });
 
-test("Codex PR549-r2: deliveries spent paused never let a count that cannot be saved withhold the delay notice", async () => {
+test("Codex PR549-r2: a count that cannot be saved still says the delay when the first non-pause deferral comes after delivery 3 (as after pauses)", async () => {
   const h = harness();
   const data = makeJob();
   h.deps.save = async (f) => { if (f.deferrals !== undefined) throw new Error("queue store down"); Object.assign(data, f); };
