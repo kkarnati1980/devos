@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { MemoryRunStore, settleOutcome } from "@devos/run-engine";
 import { Approvals, MemoryApprovalStore } from "../dist/approvals.js";
 import { jobKeyOf } from "../dist/review-driver.js";
-import { accepts, historyFromLog, isOpen, runStateOf, verdictKey } from "../dist/review-log.js";
+import { accepts, historyFromLog, isOpen, runStateOf, sidesPending, verdictKey } from "../dist/review-log.js";
 import { checkEntry, requestFromLog } from "../dist/review-log-store.js";
 import { ReviewService } from "../dist/review-service.js";
 
@@ -95,6 +95,7 @@ export function harness(over = {}) {
       return runStateOf(hit.e, has, statuses().get(hit.e.runId));
     },
     prBusy: async (pr) => entries(pr).some((e) => e.runId && isOpen(statuses().get(e.runId))),
+    sidesPending: async (pr) => sidesPending(entries(pr)),
     startRun: async (req, k, l) => {
       const pr = { projectId: req.projectId, prNumber: req.prNumber };
       const twin = entries(pr).find((e) => e.jobKey === k);

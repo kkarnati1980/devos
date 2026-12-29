@@ -5,7 +5,7 @@
 // (ADR-0011 §9). Entries are never updated: the table rejects UPDATE and TRUNCATE by trigger.
 import { isDeepStrictEqual } from "node:util";
 import { REASON_CAP, type ReviewHistory } from "@devos/review";
-import { accepts, historyFromLog, runStateOf, verdictKey, ReviewLogError, type LogEntry, type RunState, type RunStatus, type StoredVerdict } from "./review-log.js";
+import { accepts, historyFromLog, runStateOf, sidesPending, verdictKey, ReviewLogError, type LogEntry, type RunState, type RunStatus, type StoredVerdict } from "./review-log.js";
 import { jobKeyOf, MAX_TIEBREAK_ATTEMPTS, type PrRef, type ReviewRunRequest } from "./review-driver.js";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -364,6 +364,12 @@ export class PrismaReviewLogStore {
             WHERE "project_id" = ${row.project_id}::uuid AND "pr_number" = ${row.pr_number} AND "kind" = 'ruling' AND "round" = ${e.round} LIMIT 1`;
       return runStateOf(e, stored.length > 0, runs.get(e.runId));
     });
+  }
+
+  /** The driver's `sidesPending` port: the newest ruling upheld a finding the Builder has not answered (see `sidesPending`). */
+  async sidesPending(prIn: PrRef): Promise<boolean> {
+    const pr = checkPr(prIn);
+    return this.tx(async (tx) => sidesPending((await readRows(tx, pr)).map(entryOf)));
   }
 
   /** c2-b-1's `prBusy` port: any review or tie-break run of this PR still queued or running. */

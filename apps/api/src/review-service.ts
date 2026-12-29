@@ -31,6 +31,7 @@ export interface ReviewLogPort {
   roundEntries(pr: PrRef, round: number): Promise<LogEntry[]>;
   runState(jobKey: string): Promise<RunState>;
   prBusy(pr: PrRef): Promise<boolean>;
+  sidesPending(pr: PrRef): Promise<boolean>;
   startRun(req: ReviewRunRequest, jobKey: string, limits: RunLimits): Promise<{ runId: string; started: boolean }>;
   openRuns(limit?: number): Promise<{ runs: OpenRun[]; failed: PrRef[]; truncated: boolean }>;
   endTasks(): Promise<number>;
@@ -151,6 +152,7 @@ export class ReviewService {
       },
       runState: (k) => log.runState(k),
       prBusy: (pr) => log.prBusy(pr),
+      sidesPending: (pr) => log.sidesPending(pr),
       enqueue: (req, jobKey) => this.enqueue(req, jobKey),
       recordKkDecision: (pr, d) => log.append(pr, { kind: "kk_decision", ...d }),
       cards: {

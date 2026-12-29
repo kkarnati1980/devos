@@ -157,7 +157,9 @@ export function accepts(
   const fold = (head: string, list: readonly LogEntry[]): ReviewHistory => historyFromLog({ head, ci: null, entries: list, verdicts, runs });
   try {
     fold(lastHead, [...entries, entry]);
-    if (entry.kind === "round") return nextStep(fold(entry.head, entries)) === "review";
+    // A review waits for the Builder's side on each finding the newest ruling upheld (design note "A ruling's sides are
+    // taken before the next round"): its round would freeze those sides unanswered.
+    if (entry.kind === "round") return nextStep(fold(entry.head, entries)) === "review" && !sidesPending(entries);
     if (entry.kind === "tiebreak") {
       if (entries.some((e) => e.kind === "ruling" && e.round === entry.round)) return false;
       const before = entries.find((e) => e.kind === "tiebreak" && e.round === entry.round && e.attempt === entry.attempt - 1);
@@ -174,6 +176,22 @@ export function accepts(
   } catch {
     return false;
   }
+}
+
+/**
+ * True when the newest ruling upheld a finding that has neither the Builder's side (`ruling_response`) nor KK's decision,
+ * and no round has been logged after the ruled one (a later round freezes the sides, so nothing is pending then). While it
+ * is true no review round may start: the default side `fixing` is taken only from the Builder's own answer, never from a
+ * review that started before the Builder had its turn (Codex PR556-r1).
+ */
+export function sidesPending(entries: readonly LogEntry[]): boolean {
+  let ruling: Extract<LogEntry, { kind: "ruling" }> | undefined;
+  for (const e of entries) if (e.kind === "ruling" && (ruling === undefined || e.round > ruling.round)) ruling = e;
+  if (ruling === undefined) return false;
+  const r = ruling;
+  if (entries.some((e) => e.kind === "round" && e.round > r.round)) return false;
+  const answered = new Set(entries.filter((e) => (e.kind === "ruling_response" || e.kind === "kk_decision") && e.round === r.round).map((e) => (e as { finding: string }).finding));
+  return r.rulings.some((x) => x.outcome === "upheld" && !answered.has(x.finding));
 }
 
 /** A run's decision, as c2-b-1's `runState` port reports it. */

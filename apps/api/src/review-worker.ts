@@ -93,6 +93,7 @@ const code = (c: string): string => (/^[a-z0-9_.-]{1,80}$/.test(c) ? c : "refuse
 const BLOCKED: Readonly<Record<string, string>> = {
   pr_busy: "another review of it is still running",
   ruling_cannot_decide: "the second reviewer's ruling could no longer decide anything",
+  sides_pending: "the builder has not yet said whether it fixes or disputes each finding the second reviewer upheld",
   kk_rejected: "KK decided against one more attempt by the second reviewer, so the pull request must be split or replaced",
   attempts_exhausted: "the second reviewer's last allowed attempt ended without a ruling, so the pull request must be split or replaced",
   run_ended: "the second reviewer's attempt ended without a ruling and KK decides whether to try once more",

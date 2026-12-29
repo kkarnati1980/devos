@@ -186,3 +186,29 @@ test("rulings survive the trip through a verdict value, which obeys parseVerdict
   }
   assert.throws(() => tieBreakDeps({}, { ...PR, kind: "review", head: sha("a"), round: 0 }), { code: "bad_input" });
 });
+
+test("Codex PR556-r1: a ruling stored after the head moved waits for the Builder's side before the new head is reviewed", async () => {
+  for (const side of ["disputing", "fixing"]) {
+    const h = await atTieBreak();
+    h.rule = () => ({ status: "rulings", usage: { model: "claude-opus", inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 }, rulings: [{ finding: "F1", outcome: "dismissed", reason: "allowed" }, { finding: "F3", outcome: "upheld", reason: "a real bug" }] });
+    // The Builder pushed c while Opus was still ruling on b.
+    h.forge.head = sha("c");
+    const jobs = h.keys().length;
+    assert.equal((await h.queue.deliver(h.key)).state, "done");
+    assert.equal(h.keys().length, jobs, "no review of c is enqueued before the Builder has had its turn");
+    assert.equal(h.calls.length, 2);
+    assert.ok(h.feed.some((n) => /has not yet said whether it fixes or disputes/.test(n.body)));
+    const waiting = await h.service.prChanged(PR);
+    assert.deepEqual([waiting.next.step, waiting.next.enqueued, waiting.next.blocked], ["review", false, "sides_pending"]);
+    await h.service.answers(PR, [{ kind: "ruling_response", round: 1, finding: "F3", builder: side }]);
+    if (side === "disputing") {
+      // D1/AT10: the dispute reaches KK, and nothing more is reviewed.
+      assert.equal((await h.cardStore.list({ action: DISPUTE_CARD_ACTION })).length, 1);
+      assert.equal(h.keys().length, jobs);
+    } else {
+      assert.equal(h.keys().length, jobs + 1);
+      const review = h.queue.jobs.get(h.keys().at(-1)).data;
+      assert.deepEqual([review.req.kind, review.req.head], ["review", sha("c")]);
+    }
+  }
+});
