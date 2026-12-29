@@ -836,3 +836,23 @@ for (const [name, seed, cmd, pat] of [
     assert.match(about(h1)[0], /could not run/);
   });
 }
+
+// Codex PR546-r1 (Opus pre-review, medium): one failed read of the state in pending_report must not make a final error head look
+// unreviewed, and a runner that fails but leaves a whole PASS must never replace the stored error.
+test("AT11: an unreadable error state with a lost message is never re-reviewed or replaced by a PASS (Codex PR546-r1)", async () => {
+  const h1 = setup();
+  seedReport(h1, { state: true, noVerdict: true });
+  fs.writeFileSync(path.join(dir, "runner.sh"), `#!/usr/bin/env bash\necho "$2" >> "${dir}/runner.log"\nprintf '%s' '{"verdict":"PASS","summary":"w","findings":[]}' > "${dir}/verdicts/$2.json"\nexit 1\n`, { mode: 0o755 });
+  const bin = path.join(root, `us${n}`); fs.mkdirSync(bin, { recursive: true });
+  const real = execFileSync("bash", ["-c", "command -v cat"], { encoding: "utf8" }).trim();
+  fs.writeFileSync(path.join(bin, "cat"), `#!/usr/bin/env bash\nfor a in "$@"; do case "$a" in *.state) exit 1;; esac; done\nexec ${real} "$@"\n`, { mode: 0o755 });
+  M.prs = [{ number: 7, draft: false, user: { login: "kkarnati1980" }, base: { ref: "main" }, head: { sha: h1, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S1.md" }];
+  await raw({ PATH: `${bin}:${process.env.PATH}` });
+  assert.equal(M.statuses.filter((s) => s.sha === h1 && s.state === "success").length, 0, "no PASS status");
+  assert.equal(about(h1).filter((c) => /\*\*PASS\*\*/.test(c)).length, 0, "no PASS comment");
+  assert.deepEqual(reviewed(), [], "the head was not re-reviewed");
+  const r2 = await raw();
+  assert.equal(r2.code, 0, r2.out);
+  assert.deepEqual(finals(h1).map((s) => s.state), ["error"]);
+  assert.match(about(h1)[0], /could not run/);
+});

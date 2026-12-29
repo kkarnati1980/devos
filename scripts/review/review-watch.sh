@@ -478,7 +478,7 @@ record() {  # pr sha label contract -> each non-empty value replaces its record 
 owned_elsewhere() {  # sha pr
   local own
   [[ -s "$STATE/$1.pr" ]] && pending_report "$1" || return 1
-  own="$(cat "$STATE/$1.pr" 2>/dev/null)" || return 1
+  own="$(cat "$STATE/$1.pr" 2>/dev/null)" || return 0  # unreadable: left to the drain, which skips it until the record can be read
   [[ "$own" != "$2" ]]
 }
 forget() { rm -f "${STATE:?}/${1:?}.pr" "${STATE:?}/${1:?}.label" "${STATE:?}/${1:?}.contract"; }  # sha: no verdict of ours was stored
@@ -496,13 +496,16 @@ published() { [[ -e "$STATE/$1.published" || -e "$STATE/$1.done" ]]; }
 # lost (publish rebuilds it). Every pending check uses this one helper, so a lost message never makes a head look unreviewed.
 pending_report() {  # sha
   [[ -s "$VDIR/$1.json" || -s "$STATE/$1.msg" ]] && return 0
-  [[ "$(cat "$STATE/$1.state" 2>/dev/null)" == error* ]]
+  # Codex PR546-r1 (Opus pre-review): a state that exists but cannot be read counts as pending (publish defers), never as "no report".
+  [[ -s "$STATE/$1.state" ]] || return 1
+  local st; st="$(cat "$STATE/$1.state" 2>/dev/null)" || return 0
+  [[ "$st" == error* ]]
 }
 already_commented() {  # pr sha -> 0 posted; 1 not on the PR; 2 cannot read the comments (do not POST this tick)
   # Only a comment by the watcher's own account counts (REVIEW_BOT_LOGIN, default the repo owner whose token posts),
   # so another user's copy of the first line can never stand in for the verdict.
   local pr="$1" sha="$2" head cs
-  head="$(head -n1 "$STATE/$sha.msg")"
+  head="$(head -n1 "$STATE/$sha.msg")" || return 2
   cs="$(gh_all "/repos/$REPO/issues/$pr/comments?per_page=100" '')" || return 2
   # Codex PR52-r5: gh_all stops at 30 pages; a list that reached the cap may be truncated, so it proves nothing.
   (( $(jq 'length' <<<"$cs") < 3000 )) || return 2
@@ -520,13 +523,11 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
     local lbl="PR$pr-manual"; [[ -s "$STATE/$sha.label" ]] && { lbl="$(cat "$STATE/$sha.label")" || return 1; }
     # Codex PR546-r1 (medium): the records are read once, each read is checked, and a failed read defers publication to a later tick;
     # it is never taken for "not a could-not-run report" (that would let a stored whole PASS replace the final report).
-    local has_msg=0 has_state=0 msg_head="" state_txt="" cnr=0 g=0
+    local has_msg=0 has_state=0 msg_head="" state_txt="" cnr=0
     if [[ -s "$STATE/$sha.msg" ]]; then has_msg=1; msg_head="$(head -n1 "$STATE/$sha.msg")" || { log "PR #$pr ${sha:0:7}: report message unreadable; retried next tick"; return 1; }; fi
     if [[ -s "$STATE/$sha.state" ]]; then has_state=1; state_txt="$(cat "$STATE/$sha.state")" || { log "PR #$pr ${sha:0:7}: report state unreadable; retried next tick"; return 1; }; fi
     if [[ $has_msg -eq 1 ]]; then
-      grep -q ' — could not run (exit ' <<<"$msg_head" || g=$?
-      [[ $g -le 1 ]] || { log "PR #$pr ${sha:0:7}: report message unreadable; retried next tick"; return 1; }
-      [[ $g -eq 0 ]] && cnr=1
+      [[ "$msg_head" == *' — could not run (exit '* ]] && cnr=1
     fi
     if [[ $has_msg -eq 1 && $has_state -eq 0 && $cnr -eq 1 ]]; then
       echo "error Codex review could not run ($lbl)" > "$STATE/$sha.state.tmp" && mv "$STATE/$sha.state.tmp" "$STATE/$sha.state" || return 1
@@ -824,7 +825,8 @@ review_one() {  # pr sha contract
   fi
   # Codex PR530-r3: only a file that reads as a verdict is published here. Any other file takes the could-not-run path below,
   # as before v1.8.0, and is left untouched. If jq itself fails, the result is an error status, never a PASS.
-  if (( ! ok )) && jq -e '.verdict == "PASS" or .verdict == "CHANGES_REQUESTED"' "$VDIR/$sha.json" >/dev/null 2>&1; then
+  # PR546-r1 (Opus pre-review): never over an existing state record (a final could-not-run report whose read failed once).
+  if (( ! ok )) && [[ ! -s "$STATE/$sha.state" ]] && jq -e '.verdict == "PASS" or .verdict == "CHANGES_REQUESTED"' "$VDIR/$sha.json" >/dev/null 2>&1; then
     # The runner failed, but a verdict is stored: it is published (as manual), not hidden behind a could-not-run report.
     # Codex PR543-r1, r2 (medium): the message is built first, here, because publish also fails when a POST fails, and that case
     # must stay pending. verdict_msg returns 3 only when it cannot read the verdict (a jq read or check failed): then nothing is published and
