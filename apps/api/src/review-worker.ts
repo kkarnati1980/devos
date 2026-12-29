@@ -21,10 +21,15 @@ export interface ReviewWorkerJob {
   saved?: { unstored: Unstored };
   /** Written by an earlier delivery (`save`): the feed already says that this run waits for a paused project. */
   pauseSaid?: boolean;
-  /** Written by earlier deliveries (`save`): how often the run was deferred for anything but a pause, up to DEFER_NOTICE_AT. */
-  deferrals?: number;
-  /** Written by earlier deliveries (`save`): how often the driver failed after this run had ended. */
-  driverFailures?: number;
+  /** Written by earlier deliveries (`save`): the feed already says that this run keeps being delayed. */
+  delaySaid?: boolean;
+  /**
+   * Written by earlier deliveries (`save`): how many deliveries were deferred for a pause. Design note "A lost save only
+   * brings a threshold forward": a save that fails leaves it too low, never too high.
+   */
+  paused?: number;
+  /** Written by earlier deliveries (`save`): how many deliveries were deferred for any reason but a driver failure. Too low, never too high. */
+  waited?: number;
   /** Set only by KK's dead-letter retry (c2-a: an ended run's refused verdict is stored on such a job alone). */
   storeRetry?: boolean;
 }
@@ -38,7 +43,7 @@ export interface ReviewWorkerDeps {
   /** The Opus tie-break run (c2-b-2b-3). Like `runReview` it must be safe to deliver again: at most one call per run, ever. */
   tieBreak(job: ReviewRunJob, req: ReviewRunRequest): Promise<TieBreakResult>;
   /** Merges these fields into this job's data (BullMQ `job.updateData`), so the next delivery carries them. */
-  save(fields: Pick<ReviewWorkerJob, "saved" | "pauseSaid" | "deferrals" | "driverFailures">): Promise<void>;
+  save(fields: Pick<ReviewWorkerJob, "saved" | "pauseSaid" | "delaySaid" | "paused" | "waited">): Promise<void>;
   /** M1.5's `settleOutcome`, given by the wiring (it is loaded at run time): it throws `UnrecoverableError` for a failed outcome. */
   settle(outcome: RunOutcome): unknown;
   /** M2.4's feed (kind `info`). A failed write is counted, never thrown. */
@@ -175,29 +180,34 @@ async function rowState(deps: ReviewWorkerDeps, job: ReviewWorkerJob): Promise<"
   } catch { return "unknown"; }
 }
 
+/**
+ * Design note "A lost save only brings a threshold forward" (Codex PR549-r1..r3): every delivery before this one was a
+ * deferral (a completed or failed job is never delivered again), and `delivery` counts every start. So the deliveries
+ * deferred for anything but a pause, this one included, are at most `delivery - paused`, and the driver failures, this
+ * one included, at most `delivery - waited`. Both saved counts only ever miss increments (a failed or stale save), never
+ * gain one, so each bound is never below the true count: a notice or a settle can come early, never late, however the
+ * saves fail and recover.
+ */
+const delayBound = (job: ReviewWorkerJob, delivery: number): number => delivery - Math.max(0, job.paused ?? 0);
+const driverBound = (job: ReviewWorkerJob, delivery: number): number => delivery - Math.max(0, job.waited ?? 0);
+
 async function defer(deps: ReviewWorkerDeps, job: ReviewWorkerJob, delivery: number, reason: string, extra: readonly NoticeInput[] = []): Promise<WorkerOutcome> {
   const out = [...extra];
   const name = Number.isSafeInteger(job.req.prNumber) ? `pull request ${job.req.prNumber}` : "a pull request";
+  const fields: Pick<ReviewWorkerJob, "pauseSaid" | "delaySaid" | "paused" | "waited"> = { waited: Math.max(0, job.waited ?? 0) + 1 };
   let feedErrors = 0;
   if (reason === "paused") {
+    fields.paused = Math.max(0, job.paused ?? 0) + 1;
     if (job.pauseSaid !== true) {
       feedErrors = await write(deps, [notice(job.req, `Review waits for ${name}`, `Run ${job.runId} was not started: the project is paused. It starts by itself after the project is resumed.`)]);
-      // Not remembered: it is said again, which is better than never.
-      if (feedErrors === 0) { try { await deps.save({ pauseSaid: true }); } catch { /* said again by the next delivery */ } }
+      // Not remembered when the save fails: it is said again, which is better than never.
+      if (feedErrors === 0) fields.pauseSaid = true;
     }
-  } else if ((job.deferrals ?? 0) < DEFER_NOTICE_AT) {
-    const n = (job.deferrals ?? 0) + 1;
-    if (n === DEFER_NOTICE_AT) feedErrors = await write(deps, [notice(job.req, `Review delayed for ${name}`, `Run ${job.runId} could not be finished yet (${code(reason)}) and keeps being tried. Trying again costs nothing.`)]);
-    // Counted in the job, so deliveries spent on a pause never use the notice up; a notice that was not written is not counted.
-    // A count that cannot be saved never holds the notice back (design note "A count that cannot be saved never withholds
-    // its notice", Codex PR549-r2): the delivery number is an upper bound on the count, so from the delivery the notice is
-    // due it is said on every delivery whose save fails. It may come early, after deliveries spent paused, or more than once.
-    if (feedErrors === 0 && n < DEFER_NOTICE_AT) {
-      try { await deps.save({ deferrals: n }); } catch {
-        if (delivery >= DEFER_NOTICE_AT) feedErrors = await write(deps, [notice(job.req, `Review delayed for ${name}`, `Run ${job.runId} could not be finished yet (${code(reason)}) and keeps being tried. Trying again costs nothing.`)]);
-      }
-    } else if (feedErrors === 0) { try { await deps.save({ deferrals: n }); } catch { /* the notice was said */ } }
+  } else if (job.delaySaid !== true && delayBound(job, delivery) >= DEFER_NOTICE_AT) {
+    feedErrors = await write(deps, [notice(job.req, `Review delayed for ${name}`, `Run ${job.runId} could not be finished yet (${code(reason)}) and keeps being tried. Trying again costs nothing.`)]);
+    if (feedErrors === 0) fields.delaySaid = true;
   }
+  try { await deps.save(fields); } catch { /* design note: a lost count only brings a notice or a settle forward */ }
   return { status: "deferred", reason, afterMs: deferMs(delivery), feedErrors: feedErrors + (await write(deps, out)) };
 }
 
@@ -248,13 +258,8 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown, deli
   const advanced = async (): Promise<Advanced | WorkerOutcome> => {
     const a = await advanceAndNotify(deps, pr, false);
     if (!("error" in a.next)) return a;
-    const n = (job.driverFailures ?? 0) + 1;
-    if (n >= DRIVER_TRIES) return { next: a.next, feedErrors: a.feedErrors + (await write(deps, noticesFor(pr, a.next))) };
-    try { await deps.save({ driverFailures: n }); } catch {
-      // The count cannot be kept (Codex PR549-r1 (1)): the delivery number bounds the tries instead, so a save that keeps
-      // failing never holds an ended run's failure back for good. It may settle early after deliveries spent waiting.
-      if (delivery >= DRIVER_TRIES) return { next: a.next, feedErrors: a.feedErrors + (await write(deps, noticesFor(pr, a.next))) };
-    }
+    // Nothing is saved for a driver failure: its count is the delivery number less the deliveries that waited.
+    if (driverBound(job, delivery) >= DRIVER_TRIES) return { next: a.next, feedErrors: a.feedErrors + (await write(deps, noticesFor(pr, a.next))) };
     return { status: "deferred", reason: a.next.error, afterMs: deferMs(delivery), feedErrors: a.feedErrors };
   };
   if (result.status === "succeeded") {

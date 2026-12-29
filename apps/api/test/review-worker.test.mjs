@@ -51,7 +51,7 @@ function harness({ answer = async () => ({ status: "verdict", verdict: PASS, usa
       cards: { list: async () => [], raiseCard: async () => ({}) },
     },
     tieBreak: tieBreak ?? (async () => { throw new Error("no tie-break expected"); }),
-    save: async (s) => { if (s.saved) h.saved.push(s.saved); else if (s.pauseSaid) h.flags.push(s); },
+    save: async (s) => { if (s.saved) h.saved.push(s.saved); else if (s.pauseSaid) h.flags.push({ pauseSaid: true }); },
     settle: settleOutcome,
     feed: async (n) => { h.feed.push(n); },
   };
@@ -403,11 +403,11 @@ test("KK's answer found by the driver acts at once: the step is asked again afte
   assert.equal(h.advances.length, 2);
 });
 
-test("Codex PR549-r1 (1): a driver failure whose count cannot be saved is still settled once the deliveries reach the tries", async () => {
+test("Codex PR549-r1 (1): with every save failing, a driver failure is still settled once the deliveries reach the tries", async () => {
   for (const answer of [undefined, async () => ({ status: "error", reason: "timeout" })]) {
     const h = harness({ answer, history: Object.assign(new Error("x"), { code: "review-log-inconsistent" }) });
     const data = makeJob();
-    h.deps.save = async (f) => { if (f.driverFailures !== undefined) throw new Error("queue store down"); Object.assign(data, f); };
+    h.deps.save = async () => { throw new Error("queue store down"); };
     let out;
     for (let n = 1; n <= 10; n++) {
       try { out = await handleReviewJob(h.deps, data, n); } catch (e) { out = e; }
@@ -454,7 +454,7 @@ test("pre-review of PR549-r1: a delay count that cannot be saved still says the 
   const h = harness();
   h.deps.run.slugOf = async () => { throw new Error("db"); };
   const data = makeJob();
-  h.deps.save = async (f) => { if (f.deferrals !== undefined) throw new Error("queue store down"); Object.assign(data, f); };
+  h.deps.save = async () => { throw new Error("queue store down"); };
   const said = () => h.feed.filter((f) => /could not be finished yet \(lookup_failed\)/.test(f.body)).length;
   for (let n = 1; n <= 2; n++) assert.equal((await handleReviewJob(h.deps, data, n)).status, "deferred");
   assert.equal(said(), 0, "not before the delivery the notice is due");
@@ -466,10 +466,52 @@ test("pre-review of PR549-r1: a delay count that cannot be saved still says the 
 test("Codex PR549-r2: a count that cannot be saved still says the delay when the first non-pause deferral comes after delivery 3 (as after pauses)", async () => {
   const h = harness();
   const data = makeJob();
-  h.deps.save = async (f) => { if (f.deferrals !== undefined) throw new Error("queue store down"); Object.assign(data, f); };
+  h.deps.save = async () => { throw new Error("queue store down"); };
   // Five deliveries spent paused leave the saved count at zero; the first non-pause deferral is delivery 6.
   h.deps.run.slugOf = async () => { throw new Error("db"); };
   for (let n = 6; n <= 8; n++) assert.equal((await handleReviewJob(h.deps, data, n)).status, "deferred");
   assert.ok(h.feed.some((f) => /could not be finished yet \(lookup_failed\)/.test(f.body)), "the delay is said");
   assert.equal(h.calls.length, 0);
+});
+
+// Design note "A lost save only brings a threshold forward" (Codex PR549-r3): a save that fails once and then recovers.
+const flaky = (data, failAt) => { let n = 0; return async (f) => { n += 1; if (failAt.includes(n)) throw new Error("queue store down"); Object.assign(data, f); }; };
+
+test("Codex PR549-r3: a save that fails on the first deferral and then recovers still says the delay by the third", async () => {
+  for (const failAt of [[1], [2], [1, 2]]) {
+    const h = harness();
+    h.deps.run.slugOf = async () => { throw new Error("db"); };
+    const data = makeJob();
+    h.deps.save = flaky(data, failAt);
+    const said = () => h.feed.filter((f) => /could not be finished yet \(lookup_failed\)/.test(f.body)).length;
+    for (let n = 1; n <= 3; n++) assert.equal((await handleReviewJob(h.deps, data, n)).status, "deferred");
+    assert.equal(said(), 1, `said by the third deferral (save failed at ${failAt})`);
+    for (let n = 4; n <= 6; n++) await handleReviewJob(h.deps, data, n);
+    assert.equal(said(), 1, "and once only once its flag is saved");
+  }
+});
+
+test("Codex PR549-r3: a driver is never tried a 4th time after 3 failures, whatever the saves did", async () => {
+  for (const failAt of [[], [1], [2], [1, 2, 3]]) {
+    const h = harness({ history: Object.assign(new Error("x"), { code: "review-log-inconsistent" }) });
+    const data = makeJob();
+    h.deps.save = flaky(data, failAt);
+    let out;
+    for (let n = 1; n <= 10; n++) {
+      try { out = await handleReviewJob(h.deps, data, n); } catch (e) { out = e; }
+      if (out.status !== "deferred") break;
+    }
+    assert.notEqual(out.status, "deferred");
+    assert.ok(h.advances.length <= 3, `at most 3 driver tries (save failed at ${failAt}), got ${h.advances.length}`);
+    assert.match(h.feed.at(-1).body, /driver stopped with review-log-inconsistent/);
+  }
+  // Deliveries that waited are not driver tries: after 2 deferrals for a failed lookup the driver still gets its 3.
+  const h = harness({ history: Object.assign(new Error("x"), { code: "review-log-inconsistent" }) });
+  const ok = h.deps.run.slugOf;
+  h.deps.run.slugOf = async () => { throw new Error("db"); };
+  const { data } = await deliver(h, 2);
+  h.deps.run.slugOf = ok;
+  const { out } = await deliver(h, 10, data, 3);
+  assert.notEqual(out.status, "deferred");
+  assert.equal(h.advances.length, 3);
 });
