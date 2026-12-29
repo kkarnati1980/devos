@@ -359,8 +359,20 @@ test("AT15: a creation is complete only once the new checkout is verified; a fai
     await assert.rejects(host.open({ moduleId: "m1", agent: "b", base }), (e) => ["git_failed", "tampered"].includes(e.code));
     assert.equal(host.registry().entries["worktrees/m1"], undefined, "nothing is claimed");
     for (const h of [host, createWorktreeHost({ repoDir, root })]) await assert.rejects(h.open({ moduleId: "m1", agent: "b", base }), { code: "exists" });
+    // Codex PR554-r1: a reader is refused the same way, not told the checkout was never opened.
+    await assert.rejects(host.addReader("m1", "r"), { code: "exists" });
     assert.equal(existsSync(at), true, "what was made stays for the owner to see");
   }
+});
+
+test("AT15 (Codex PR554-r1): addReader answers from the disk: exists for a checkout this process did not make, not_open when a failed creation left nothing", async () => {
+  const { dir, repoDir, root, base } = setup();
+  const host = createWorktreeHost({ repoDir, root });
+  await assert.rejects(host.addReader("m9", "r"), { code: "not_open" });
+  await assert.rejects(host.open({ moduleId: "m9", agent: "b", base: "0".repeat(40) }), { code: "git_failed" });
+  await assert.rejects(host.addReader("m9", "r"), { code: "not_open" }, "git refused and nothing is at the path");
+  mkdirSync(join(root, "worktrees", "m2"), { recursive: true });
+  await assert.rejects(host.addReader("m2", "r"), { code: "exists" }, "a directory this process did not make");
 });
 
 test("AT16: a removal cut off by the time limit after it deleted a file is kept, and never opened or committed as deletions", async () => {

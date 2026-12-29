@@ -77,6 +77,7 @@ export interface WorktreeHost {
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 const MAX_ENTRIES = 200_000;
+const MAX_PENDING_BYTES = 16 * 1024 * 1024; // paths waiting to be walked (Codex PR554-r1)
 const MAX_OUTPUT = 16 * 1024 * 1024;
 
 // Rule 29a: who holds a checkout is decided in one place for the whole process, keyed by the root's real path. Every host
@@ -295,13 +296,19 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     const top = Buffer.from(path);
     const skipped = new Set(listed.split("\0").filter((l) => /(^|\/)node_modules\/$/.test(l)).map((l) => `${top.toString("latin1")}${sep}${l.slice(0, -1)}`));
     const pending: Buffer[] = [top];
+    let pendingBytes = top.length; // Codex PR554-r1 (F3, rule 28d): the paths waiting are bounded in bytes too, not only in entries
     while (pending.length > 0) {
       const dir = pending.pop()!;
+      pendingBytes -= dir.length;
       for await (const item of entries(dir, seen)) {
         const name = item.name.toString();
         if (name.toLowerCase() === ".git") {
           if (dir !== top || name !== ".git") throw new WorktreeHostError("unsupported", "the checkout holds a nested repository");
-        } else if (item.isDirectory && !skipped.has(item.path.toString("latin1"))) pending.push(item.path);
+        } else if (item.isDirectory && !skipped.has(item.path.toString("latin1"))) {
+          pendingBytes += item.path.length;
+          if (pendingBytes > MAX_PENDING_BYTES) throw new WorktreeHostError("unsupported", "the checkout holds too many nested directories to check");
+          pending.push(item.path);
+        }
       }
     }
     await refuseSubmodules(path, admin);
@@ -532,8 +539,15 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     addReader: async (moduleId: string, agent: string) =>
       serial(async () => {
         const worktree = worktreeFor(moduleId);
-        if (worktreeState(site().registry, worktree) === null) throw new WorktreeHostError("not_open", `${describe(worktree)} is not open`);
-        if (site().unfinished.has(worktree)) throw new WorktreeHostError("exists", `${describe(worktree)} was left half-made or half-removed`);
+        // Rule 16 (Codex PR554-r1): `exists` when the path holds something this process did not make or left half-made or half-removed;
+        // `not_open` only when nothing is there (the disk decides, so a failed creation that left nothing is `not_open`).
+        if (worktreeState(site().registry, worktree) === null || site().unfinished.has(worktree)) {
+          const path = await checkoutPath(worktree);
+          if ((await exists(path)) || (await adminDir(path)) !== null) {
+            throw new WorktreeHostError("exists", `${describe(worktree)} was not made by this process, or was left half-made or half-removed`);
+          }
+          throw new WorktreeHostError("not_open", `${describe(worktree)} is not open`); // nothing is there, so no claim can be taken
+        }
         return take(addReader, worktree, agent);
       }),
     commit: async (moduleId: string, request: { agent: string; message: string; signal?: AbortSignal }) => {
