@@ -3,7 +3,7 @@
 // review-log.ts; every row it reads is checked again with the same rules as a write, so a row the fold cannot trust is
 // refused (`review-log-inconsistent`), never guessed. Each call is one transaction bounded by a statement timeout
 // (ADR-0011 §9). Entries are never updated: the table rejects UPDATE and TRUNCATE by trigger.
-import type { ReviewHistory } from "@devos/review";
+import { nextStep, type ReviewHistory } from "@devos/review";
 import { historyFromLog, runStateOf, verdictKey, ReviewLogError, type LogEntry, type RunState, type RunStatus, type StoredVerdict } from "./review-log.js";
 import type { PrRef } from "./review-driver.js";
 
@@ -114,8 +114,13 @@ const same = (a: LogEntry, b: LogEntry): boolean => JSON.stringify(a) === JSON.s
  * - A tie-break names exactly the findings disputed now, so a dispute that landed after the driver read the history is
  *   refused here, before the paid call, instead of making its ruling unstorable after it.
  * - No new answer to a round is taken once that round has a tie-break or a ruling.
+ * - A new round is taken only while `nextStep` on the locked log says `review` for its head (Codex PR541-r1).
  */
-function allowed(entry: LogEntry, entries: readonly LogEntry[], now: ReviewHistory): boolean {
+function allowed(entry: LogEntry, entries: readonly LogEntry[], now: ReviewHistory, stepOn: (head: string) => string): boolean {
+  // Codex PR541-r1 (AT10): a new review round is taken only if `nextStep` on the log under the lock, for that round's
+  // head, still says `review`. A dispute the Builder logged after the driver read its history makes the step `tie-break`
+  // (or `fix`), so a third paid review of two disputed rounds is refused here, not after it ran.
+  if (entry.kind === "round") return stepOn(entry.head) === "review";
   if (entry.kind === "tiebreak") {
     const r = now.rounds[entry.round];
     const disputed = (r?.findings ?? []).filter((f) => f.response === "disputed").map((f) => f.id).sort();
@@ -164,7 +169,7 @@ export class PrismaReviewLogStore {
         const lastHead = [...loaded.entries].reverse().find((e): e is Extract<LogEntry, { kind: "round" }> => e.kind === "round")?.head ?? "0".repeat(40);
         const fold = (entries: readonly LogEntry[]): ReviewHistory => historyFromLog({ head: lastHead, ci: null, entries, verdicts: loaded.verdicts, runs: loaded.runs });
         let ok: boolean;
-        try { ok = allowed(entry, loaded.entries, fold(loaded.entries)); fold([...loaded.entries, entry]); } catch { ok = false; }
+        try { ok = allowed(entry, loaded.entries, fold(loaded.entries), (head) => nextStep({ ...fold(loaded.entries), head })); fold([...loaded.entries, entry]); } catch { ok = false; }
         if (!ok) throw new ReviewLogError("review-log-conflict");
       }
       const ins: { id: string }[] = await tx.$queryRaw`

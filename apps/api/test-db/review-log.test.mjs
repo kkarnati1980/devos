@@ -139,7 +139,7 @@ test("runState: null before enqueue, active while open, stored once the verdict 
 
   const k1 = key();
   const r1 = await run(p, "failed");
-  await store.append(pr, { kind: "round", round: 1, head, runId: r1, jobKey: k1 });
+  await store.append(pr, { kind: "round", round: 1, head: sha(), runId: r1, jobKey: k1 }); // the Builder's fix: a new head
   assert.equal(await store.runState(k1), "ended");
 
   const kt = key();
@@ -211,4 +211,46 @@ test("a round is logged only once the round before it has ended, and an older ro
   await store.append(pr, { kind: "response", round: 1, finding: "F1", response: "disputed" });
   await store.append(pr, { kind: "ruling", round: 1, rulings: [{ finding: "F1", outcome: "upheld" }] });
   await assert.rejects(store.append(pr, { kind: "response", round: 0, finding: "F2", response: "disputed" }), { code: "review-log-conflict" });
+});
+
+test("a new review round is taken only while the log under the lock still says review: two disputed rounds never get a third review (AT10, Codex PR541-r1)", async () => {
+  const p = await project();
+  const pr = { projectId: p.id, prNumber: 8 };
+  const [h0, h1, h2] = [sha(), sha(), sha()];
+  await verdict(p, h0, 0, "CHANGES_REQUESTED", 1);
+  await verdict(p, h1, 1, "CHANGES_REQUESTED", 1);
+  await store.append(pr, { kind: "round", round: 0, head: h0, runId: await run(p, "succeeded"), jobKey: key() });
+  await store.append(pr, { kind: "round", round: 1, head: h1, runId: await run(p, "succeeded"), jobKey: key() });
+  await store.append(pr, { kind: "response", round: 0, finding: "F1", response: "disputed" });
+  // The same head reviewed again while its round still awaits the Builder is refused (the step is fix, not review).
+  await assert.rejects(store.append(pr, { kind: "round", round: 2, head: h1, runId: await run(p, "queued"), jobKey: key() }), { code: "review-log-conflict" });
+  // The driver read this history (one dispute) and chose review of h2; the second dispute lands before its round is logged.
+  await store.append(pr, { kind: "response", round: 1, finding: "F1", response: "disputed" });
+  await assert.rejects(store.append(pr, { kind: "round", round: 2, head: h2, runId: await run(p, "queued"), jobKey: key() }), { code: "review-log-conflict" });
+});
+
+test("a dispute and the third review's round appended at the same time: the round is taken first or refused whole, never half-written", async () => {
+  const p = await project();
+  for (let n = 0; n < 20; n++) {
+    const pr = { projectId: p.id, prNumber: 200 + n };
+    const [h0, h1, h2] = [sha(), sha(), sha()];
+    await verdict(p, h0, 0, "CHANGES_REQUESTED", 1);
+    await verdict(p, h1, 1, "CHANGES_REQUESTED", 1);
+    await store.append(pr, { kind: "round", round: 0, head: h0, runId: await run(p, "succeeded"), jobKey: key() });
+    await store.append(pr, { kind: "round", round: 1, head: h1, runId: await run(p, "succeeded"), jobKey: key() });
+    await store.append(pr, { kind: "response", round: 0, finding: "F1", response: "disputed" });
+    const runId = await run(p, "queued");
+    const out = await Promise.allSettled([
+      store.append(pr, { kind: "response", round: 1, finding: "F1", response: "disputed" }),
+      store.append(pr, { kind: "round", round: 2, head: h2, runId, jobKey: key() }),
+    ]);
+    // The dispute is the Builder's own answer and always lands. The round either came first (its review was legitimately
+    // started before the second dispute) or is refused with a conflict; it is never refused for another reason.
+    assert.equal(out[0].status, "fulfilled", `n=${n}`);
+    if (out[1].status === "rejected") {
+      assert.equal(out[1].reason.code, "review-log-conflict", `n=${n}`);
+      const [{ n: rows }] = await db.$queryRaw`SELECT count(*)::int AS n FROM "review_log" WHERE "project_id" = ${p.id}::uuid AND "pr_number" = ${pr.prNumber} AND "kind" = 'round'`;
+      assert.equal(rows, 2, `n=${n}: no third round was written`);
+    }
+  }
 });
