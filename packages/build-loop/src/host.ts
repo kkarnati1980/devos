@@ -276,8 +276,12 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     site().unfinished.delete(worktree);
   };
 
-  const inCheckout = (path: string, admin: string, args: readonly string[], encoding?: "utf8" | "latin1"): Promise<string> =>
-    run([`--git-dir=${admin}`, `--work-tree=${path}`, ...args], path, {}, encoding);
+  // Rule 17 at the one place every git command in a checkout goes through: the .git file is verified just before each command, so no
+  // caller can run git in a checkout whose .git file changed since it was last verified (Codex PR554-r3; design note in M3.2.md).
+  const inCheckout = async (path: string, admin: string, args: readonly string[], encoding?: "utf8" | "latin1"): Promise<string> => {
+    await verify(path, admin);
+    return run([`--git-dir=${admin}`, `--work-tree=${path}`, ...args], path, {}, encoding);
+  };
 
   // Rule 19: ignored files are work too (a run can write its own ignore rules), except installed dependencies.
   const isDirty = async (path: string, admin: string): Promise<boolean> => {

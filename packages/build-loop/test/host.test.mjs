@@ -370,6 +370,9 @@ test("AT17: a checkout whose .git file changes after its status was read is veri
   await host.release("m1", "b");
   assert.deepEqual((await host.cleanup()).kept, ["worktrees/m1"]);
   assert.equal(bad.calls().some((c) => c.includes(" worktree remove ")), false);
+  // Codex PR554-r3: after the status that was tampered with, no other git command runs in the checkout (the walk's `ls-files` included).
+  const inside = bad.calls().filter((c) => c.includes("--work-tree="));
+  assert.ok(inside[inside.length - 1].includes(" status "), "the last git command in the checkout is the status");
   await assert.rejects(host.open({ moduleId: "m1", agent: "b", base }), { code: "tampered" });
   assert.equal(existsSync(join(one.path, "a.txt")), true);
 });
