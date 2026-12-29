@@ -465,7 +465,7 @@ record() {  # pr sha label contract -> each non-empty value replaces its record 
   # Codex PR530-r1 (medium): a record that already names another PR is never taken over, so a pending verdict stays with
   # the PR it was reviewed for (behaviour 13). The caller sees the failure and does not publish under the other PR.
   # A record without a stored verdict or message is a stale one from a stopped tick and is replaced.
-  if [[ -n "$1" && -s "$STATE/$sha.pr" && ( -s "$VDIR/$sha.json" || -s "$STATE/$sha.msg" ) ]]; then
+  if [[ -n "$1" && -s "$STATE/$sha.pr" ]] && pending_report "$sha"; then
     old="$(cat "$STATE/$sha.pr")" || return 1; [[ "$old" == "$1" ]] || return 2
   fi
   for kv in "contract=$4" "label=$3" "pr=$1"; do
@@ -477,7 +477,7 @@ record() {  # pr sha label contract -> each non-empty value replaces its record 
 # than $2. The loop then leaves it to the drain, which publishes it to its own PR in the same tick.
 owned_elsewhere() {  # sha pr
   local own
-  [[ -s "$STATE/$1.pr" && ( -s "$VDIR/$1.json" || -s "$STATE/$1.msg" ) ]] || return 1
+  [[ -s "$STATE/$1.pr" ]] && pending_report "$1" || return 1
   own="$(cat "$STATE/$1.pr" 2>/dev/null)" || return 1
   [[ "$own" != "$2" ]]
 }
@@ -487,11 +487,17 @@ next_round() {  # pr -> 1 + this PR's heads that have a result; a record left by
   for f in "$STATE"/*.pr; do
     [[ -f "$f" && "$(cat "$f")" == "$1" ]] || continue
     sha="${f##*/}"; sha="${sha%.pr}"
-    if [[ -s "$VDIR/$sha.json" || -s "$STATE/$sha.msg" ]] || published "$sha"; then n=$((n + 1)); fi
+    if pending_report "$sha" || published "$sha"; then n=$((n + 1)); fi
   done
   echo "$n"
 }
 published() { [[ -e "$STATE/$1.published" || -e "$STATE/$1.done" ]]; }
+# DEVOS-296 (pre-review M1): 0 when <sha> has a result to publish: a stored verdict, a message, or an error state whose message was
+# lost (publish rebuilds it). Every pending check uses this one helper, so a lost message never makes a head look unreviewed.
+pending_report() {  # sha
+  [[ -s "$VDIR/$1.json" || -s "$STATE/$1.msg" ]] && return 0
+  [[ "$(cat "$STATE/$1.state" 2>/dev/null)" == error* ]]
+}
 already_commented() {  # pr sha -> 0 posted; 1 not on the PR; 2 cannot read the comments (do not POST this tick)
   # Only a comment by the watcher's own account counts (REVIEW_BOT_LOGIN, default the repo owner whose token posts),
   # so another user's copy of the first line can never stand in for the verdict.
@@ -714,7 +720,7 @@ for i in $(seq 0 $((count - 1))); do
   if published "$sha"; then log "PR #$pr ${sha:0:7}: already reviewed and published"; rerun_cigate "$sha"; continue; fi
 
   # Reviewed (or could not run) earlier, but publication is incomplete: publish again, never re-review.
-  if [[ -s "$STATE/$sha.msg" ]]; then
+  if [[ -s "$STATE/$sha.msg" ]] || { ! [[ -s "$VDIR/$sha.json" ]] && pending_report "$sha"; }; then
     if owned_elsewhere "$sha" "$pr"; then log "PR #$pr ${sha:0:7}: pending publication belongs to PR #$(cat "$STATE/$sha.pr"); left to the drain"; continue; fi
     tried[$sha]=1
     if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication"; continue; fi
@@ -880,7 +886,7 @@ for f in "$STATE"/*.pr; do
   sha="${f##*/}"; sha="${sha%.pr}"
   [[ -n "${tried[$sha]:-}" ]] && continue
   published "$sha" && continue
-  [[ -s "$STATE/$sha.msg" || -s "$VDIR/$sha.json" ]] || continue
+  pending_report "$sha" || continue
   pr="$(cat "$STATE/$sha.pr" 2>/dev/null || true)"
   [[ "$pr" =~ ^[0-9]+$ ]] || { log "${sha:0:7}: pending publication has no PR number; skipped"; continue; }
   if [[ $DRY -eq 1 ]]; then log "PR #$pr ${sha:0:7}: WOULD retry publication (no longer the PR head)"; continue; fi
@@ -894,7 +900,8 @@ for f in "$STATE"/*.retry_at; do
   [[ -e "$f" ]] || continue
   sha="$(basename "$f" .retry_at)"
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
-  [[ -n "${heads[$sha]:-}" || -s "$STATE/$sha.msg" || ( -s "$VDIR/$sha.json" && -s "$STATE/$sha.pr" ) || -e "$STATE/$sha.retry-closed" ]] && continue
+  [[ -n "${heads[$sha]:-}" || -s "$STATE/$sha.msg" || -e "$STATE/$sha.retry-closed" ]] && continue
+  [[ -s "$STATE/$sha.pr" ]] && pending_report "$sha" && continue
   if [[ $DRY -eq 1 ]]; then log "${sha:0:7}: WOULD close the pending retry (no longer a PR head)"; continue; fi
   if set_status "$sha" error "Codex review could not run; not retried: no longer a PR head"; then
     : > "$STATE/$sha.retry-closed"; log "${sha:0:7}: pending retry closed (no longer a PR head)"

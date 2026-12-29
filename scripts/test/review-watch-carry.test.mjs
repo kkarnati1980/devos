@@ -714,14 +714,14 @@ test("AT11: a published PASS whose label names another PR is not carried (Codex 
 });
 
 // Codex PR543-r3 (medium): a could-not-run report is final. A tick that stopped between its two records must never leave a
-// stored whole PASS free to replace it (the message is stored first, the state last, and publish rebuilds a missing state).
-const seedReport = (sha, { msg, state }) => {
+// stored whole PASS free to replace it (the state is stored first, the message second, and publish rebuilds whichever record is missing).
+const seedReport = (sha, { msg, state, noVerdict }) => {
   const w = path.join(dir, "watch");
   fs.mkdirSync(w, { recursive: true });
   fs.writeFileSync(path.join(w, `${sha}.pr`), "7\n");
   fs.writeFileSync(path.join(w, `${sha}.label`), "PR7-r1\n");
   fs.writeFileSync(path.join(w, `${sha}.contract`), "docs/modules/S1.md\n");
-  fs.writeFileSync(path.join(dir, "verdicts", `${sha}.json`), JSON.stringify({ sha, verdict: "PASS", summary: "ok", findings: [] }));
+  if (!noVerdict) fs.writeFileSync(path.join(dir, "verdicts", `${sha}.json`), JSON.stringify({ sha, verdict: "PASS", summary: "ok", findings: [] }));
   if (state) fs.writeFileSync(path.join(w, `${sha}.state`), "error Codex review could not run (PR7-r1)\n");
   if (msg) fs.writeFileSync(path.join(w, `${sha}.msg`), `### Codex review PR7-r1 — could not run (exit 1)\n\n- **Commit:** \`${sha}\`\n\nNo verdict was stored.\n`);
 };
@@ -769,3 +769,22 @@ test("AT11: a stored could-not-run message with no state is published as the err
   assert.equal(about(h1).length, 1);
   assert.match(about(h1)[0], /could not run/);
 });
+
+// Codex PR543-r3 / Opus pre-review M1: an error state whose message was lost, with no verdict stored, is a pending report on every
+// path (loop, drain, retry-close), so the head is never re-reviewed and the report is never overwritten or dropped.
+for (const how of ["stays the head", "advances", "closes"]) {
+  test(`AT11: a lost report message with no verdict is rebuilt and published once, never re-reviewed, PR ${how}`, async () => {
+    const h1 = setup();
+    seedReport(h1, { state: true, noVerdict: true });
+    const newer = how === "advances" ? commit("own.txt", "newer\n") : null;
+    for (let i = 0; i < 2; i++) {
+      const r = how === "stays the head" ? await tick(h1) : newer ? await tick(newer) : await closedTick();
+      assert.equal(r.code, 0, r.out);
+    }
+    assert.equal(M.statuses.filter((s) => s.sha === h1 && s.state === "success").length, 0, "no PASS status");
+    assert.deepEqual(finals(h1).map((s) => s.state), ["error"], "published once, as an error");
+    assert.equal(about(h1).length, 1);
+    assert.match(about(h1)[0], /could not run/);
+    assert.ok(!fs.existsSync(path.join(dir, "verdicts", `${h1}.json`)), "the head was not re-reviewed");
+  });
+}
