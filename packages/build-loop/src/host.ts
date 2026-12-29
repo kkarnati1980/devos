@@ -381,10 +381,11 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     return lastClaim;
   };
   const drop = (worktree: string, agent: string, claim: number | undefined): void => {
-    const next = release(site().registry, worktree, agent); // refuses an agent that holds nothing
+    // A token is judged first, so an ended claim is always `not_open` whether or not the agent holds another one (I10).
     if (claim !== undefined && site().claims.get(claimKey(worktree, agent)) !== claim) {
       throw new WorktreeHostError("not_open", `that claim on ${describe(worktree)} has ended`);
     }
+    const next = release(site().registry, worktree, agent); // refuses an agent that holds nothing
     site().registry = next;
     site().claims.delete(claimKey(worktree, agent));
   };

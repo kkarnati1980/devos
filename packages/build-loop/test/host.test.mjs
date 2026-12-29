@@ -608,6 +608,7 @@ test("AT16 (Codex PR538-r3): an agent has one claim on a checkout, and a release
   const reader = await host.addReader("m1", "r");
   await assert.rejects(host.addReader("m1", "r"), { code: "busy" }); // it would share the first one's release
   await host.release("m1", "b", writer.claim);
+  await assert.rejects(host.release("m1", "b", writer.claim), { code: "not_open" }); // PR538-r4: a repeated token release of an ended claim, with no other claim held
   await assert.rejects(host.open({ moduleId: "m1", agent: "r", base }), { code: "busy" });
   assert.deepEqual((await host.cleanup()).kept, ["worktrees/m1"], "still read");
   await host.release("m1", "r", reader);
