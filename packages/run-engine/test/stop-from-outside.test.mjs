@@ -545,3 +545,40 @@ test("AT16a a runtime that fails to report after a limit or a cancel ends the ru
   a.finish();
   await assert.rejects(out, /launcher-down/);
 });
+
+test("AT16 a stop the engine has seen is kept until a cancel works, even when the row is restored before the next poll (PR540-r1)", async () => {
+  const s = storeWith(row({ maxSeconds: 30 })); const a = runtime({ failCancels: 1 }); let seen = false;
+  s.isRunStopped = async () => { if (a.started === 0 || seen) return false; seen = true; return true; }; // stopped once after the start, then restored
+  const t0 = Date.now();
+  const out = await run(s, a, policy(), { stopPollMs: 5, resultTimeoutMs: 40 });
+  assert.equal(out.status, "cancelled");
+  assert.equal(a.cancels, 2, "the failed cancel was sent again and worked");
+  assert.ok(Date.now() - t0 < 5_000, "not left to run to its deadline");
+});
+
+test("AT16 the last read before the start cannot use up max_seconds and still start the runtime (PR540-r1, behaviour 6)", async () => {
+  const s = storeWith(row({ maxSeconds: 0.05 })); const a = runtime();
+  s.isRunStopped = async () => { await new Promise((r) => setTimeout(r, 150)); return false; };
+  const out = await run(s, a, policy(), { stopPollMs: 60_000, resultTimeoutMs: 40 });
+  assert.equal(a.started, 0, "no start after the deadline");
+  assert.equal(out.status, "limit_hit");
+});
+
+test("AT16 a stop seen while the runtime starts is kept after the row is restored, whether the early cancel was a no-op or failed (PR540-r1)", async () => {
+  for (const early of ["no-op", "rejects"]) {
+    const s = storeWith(row({ maxSeconds: 30 })); let up = false; let stopped = false; let seen = false; let cancelsUp = 0;
+    s.isRunStopped = async () => { if (seen || a.starts === 0) return false; seen = true; return true; }; // stopped once, during the start, then restored
+    const a = {
+      name: "claude-agent-sdk", starts: 0,
+      async start() { a.starts += 1; await new Promise((r) => setTimeout(r, 80)); up = true; },
+      async cancel() { if (!up) { if (early === "rejects") throw new Error("launcher-down"); return; } cancelsUp += 1; stopped = true; },
+      async *events() { while (!stopped) await new Promise((r) => setTimeout(r, 5)); },
+      async result() { return { status: "cancelled", costUsd: 0, costEstimated: false, usage: ZERO }; },
+    };
+    const t0 = Date.now();
+    const out = await run(s, a, policy(), { stopPollMs: 5, resultTimeoutMs: 40 });
+    assert.equal(out.status, "cancelled", early);
+    assert.ok(cancelsUp >= 1, `the runtime that is up was cancelled: ${early}`);
+    assert.ok(Date.now() - t0 < 5_000, `not left to run to its deadline: ${early}`);
+  }
+});

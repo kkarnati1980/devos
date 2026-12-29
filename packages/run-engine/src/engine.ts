@@ -187,14 +187,18 @@ export class RunEngine {
     const ms = this.opts.stopPollMs ?? 2_000;
     let over = false;
     let fails = 0; // in a row
+    let seen = false; // the watch has seen the stop: owed from then on, like a caller's cancel (PR540-r1)
     let timer: NodeJS.Timeout;
     const tick = async (): Promise<void> => {
       try {
         // A caller's cancel that has not worked on the runtime that is up is owed, whatever the row says (PR537-r4).
-        const owed = slot.owed && slot.unstopped && slot.up;
+        const owed = (slot.owed || seen) && slot.unstopped && slot.up;
         if ((owed || (await this.opts.store.isRunStopped(runId))) && !over && slot.reason !== "limit") {
           // One sent while the runtime was still starting may have found nothing to stop, so it is not the last one.
           const up = slot.up;
+          // Codex PR540-r1: a stop the watch has seen is owed from then on, also while the runtime is starting: if the row is restored
+          // before the next poll, the cancel is still sent again, at the next poll, until one has worked on the runtime that is up.
+          seen = true;
           await this.sendCancel(runId, false);
           if (up) return;
         }
@@ -405,6 +409,8 @@ export class RunEngine {
       if (slot.reason === null && (await store.isRunStopped(run.id))) slot.reason = "cancelled";
       // A cancel that came before the start ends the run here: an adapter need not remember it.
       if (slot.reason === "cancelled") throw new RunFailure("cancelled", "cancelled-before-start", false);
+      // Codex PR540-r1: a slow stop read may have used up max_seconds; nothing starts after the deadline (behaviour 6).
+      if (this.now() >= deadline) throw new Timeout("start", true);
       startCalled = true;
       await withinDeadline(ofAdapter(() => adapter.start(task, envelope)), this.opts.startTimeoutMs ?? 30_000, left(), "start");
       slot.up = true;
