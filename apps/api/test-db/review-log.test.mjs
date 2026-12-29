@@ -301,5 +301,6 @@ test("c2-b-2b-2: a dispute and the next review round logged at the same time nev
       store.append(pr, { kind: "round", round: 2, head: h2, runId, jobKey: key() }),
     ]);
     assert.deepEqual(out.map((o) => o.status).sort(), ["fulfilled", "rejected"]);
+    assert.equal(out.find((o) => o.status === "rejected").reason.code, "review-log-conflict", `n=${n}`); // refused for the race, never for another reason
   }
 });
