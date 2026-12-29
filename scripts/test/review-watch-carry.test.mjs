@@ -788,3 +788,26 @@ for (const how of ["stays the head", "advances", "closes"]) {
     assert.ok(!fs.existsSync(path.join(dir, "verdicts", `${h1}.json`)), "the head was not re-reviewed");
   });
 }
+
+// Opus pre-review (DEVOS-296, low 1): the other pending_report sites. owned_elsewhere, next_round and retry-close.
+const pr8 = (h) => { M.prs = [{ number: 8, draft: false, user: { login: "kkarnati1980" }, base: { ref: "main" }, head: { sha: h, repo: { full_name: "kkarnati1980/devos" } }, body: "Review-Contract: docs/modules/S1.md" }]; };
+const raw = (extra = {}) => new Promise((resolve) => execFile("bash", [WATCH], { env: { ...process.env, GITHUB_API: `http://127.0.0.1:${port}`, DEVOS_DIR: dir, REVIEW_RUNNER: path.join(dir, "runner.sh"), CARRY_REMOTE: remote, ...extra } }, (e, o, s) => resolve({ code: e ? e.code : 0, out: o + s })));
+for (const noVerdict of [true, false]) test(`AT11: an error state without a message stays with its own PR (noVerdict=${noVerdict})`, async () => {
+  const h1 = setup(); seedReport(h1, { state: true, noVerdict }); pr8(h1);
+  const r = await raw(); assert.equal(r.code, 0, r.out);
+  assert.equal((M.comments8 ?? []).length, 0, r.out); assert.equal(about(h1).length, 1);
+  assert.equal(fs.readFileSync(path.join(dir, "watch", `${h1}.pr`), "utf8").trim(), "7"); assert.deepEqual(reviewed(), []);
+});
+test("AT11: a round label is not reused after an error state without a message", async () => {
+  const h1 = setup(); seedReport(h1, { state: true, noVerdict: true });
+  const h2 = commit("own.txt", "newer\n"); const r = await tick(h2);
+  assert.match(finals(h2)[0].description, /PR7-r2/, r.out);
+});
+test("AT11: a retry whose report message cannot be stored is not closed early", async () => {
+  const h1 = setup(); seedReport(h1, { state: true, noVerdict: true });
+  fs.writeFileSync(path.join(dir, "watch", `${h1}.retry_at`), "1\n");
+  const bin = path.join(root, `xm${n}`); fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "mv"), `#!/usr/bin/env bash\n[[ "$*" == *.msg.tmp* ]] && exit 1\nexec /usr/bin/mv "$@"\n`, { mode: 0o755 });
+  M.prs = []; const r = await raw({ PATH: `${bin}:${process.env.PATH}` });
+  assert.equal(finals(h1).length, 0, r.out); await closedTick(); assert.equal(finals(h1).length, 1); assert.equal(about(h1).length, 1);
+});

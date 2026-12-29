@@ -516,7 +516,7 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
   if [[ ! -s "$STATE/$sha.msg" || ! -s "$STATE/$sha.state" ]]; then
     # Codex PR543-r3 (and the Opus pre-review): a could-not-run report is final. Its state is stored first (by rename), then its message
     # (by rename). Whichever of the two is missing is rebuilt here from the other, and verdict_msg never runs while either exists as a
-    # could-not-run record, so a stopped or failed write can never let a stored whole PASS replace the report.
+    # could-not-run record, so one stopped or failed write can never let a stored whole PASS replace the report (both renames failing in one tick is the documented limit; see the contract).
     local lbl="PR$pr-manual"; [[ -s "$STATE/$sha.label" ]] && { lbl="$(cat "$STATE/$sha.label")" || return 1; }
     if [[ -s "$STATE/$sha.msg" && ! -s "$STATE/$sha.state" ]] && head -n1 "$STATE/$sha.msg" | grep -q ' — could not run (exit '; then
       echo "error Codex review could not run ($lbl)" > "$STATE/$sha.state.tmp" && mv "$STATE/$sha.state.tmp" "$STATE/$sha.state" || return 1
