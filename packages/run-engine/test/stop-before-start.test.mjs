@@ -281,12 +281,36 @@ test("AT16 an ending before the start is a write: a stop that commits while it i
   s2.saveCheckpoint = async (id, seq, d) => { await save(id, seq, d); if (d.state.ending?.claim) await s2.cancelProjectRuns("p1", "x"); };
   assert.equal((await run(s2, a2)).status, "cancelled");
   assert.deepEqual([a2.started, a2.cancels], [0, 1]);
-  // A deny whose write is first holds: the row and the outcome agree, and a later stop leaves the ended row as it is.
-  const s3 = storeWith(row()); const a3 = runtime();
-  const fin = s3.finishOpenRun.bind(s3);
-  s3.finishOpenRun = async (...args) => { const r = await fin(...args); await s3.cancelProjectRuns("p1", "x"); return r; };
-  const out3 = await run(s3, a3, deny());
-  assert.deepEqual([out3.status, s3.runs.get("r1").status, s3.cards.length], ["failed", "failed", 1]);
+  // DEVOS-302 v4: a stop that commits during the bounded adapter cancel (a runtime a killed worker left) is read again before the error, card and pause.
+  for (const [name, stop] of [["budget", "budget_exceeded"]]) { // a policy deny sends no cancel in the claim step, so none to stop during (the redelivery case below covers it)
+    const s3 = storeWith(row({ status: "running" })); const a3 = runtime();
+    await s3.appendEvent({ runId: "r1", seq: 1, ts: 0, type: "status", payload: { state: "started" } });
+    const ca = a3.cancel.bind(a3); let hit = false;
+    a3.cancel = async (...args) => { const r = await ca(...args); if (!hit) { hit = true; await s3.cancelProjectRuns("p1", "x"); } return r; };
+    const out3 = await run(s3, a3, deny(stop));
+    assert.deepEqual([out3.status, s3.runs.get("r1").status, s3.cards.length, s3.paused.size], ["cancelled", "cancelled", 0, 0], `${name}: stop during the adapter cancel`);
+  }
+  // The same stop before a redelivered execute: the ending was checkpointed with its claim spent, the stop came after.
+  for (const stop6 of ["budget_exceeded", undefined]) {
+    const s6 = storeWith(row({ status: "running" })); const a6 = runtime();
+    await s6.appendEvent({ runId: "r1", seq: 1, ts: 0, type: "status", payload: { state: "started" } });
+    const sv = s6.saveCheckpoint.bind(s6); let crashed = false;
+    s6.saveCheckpoint = async (id, q, d) => { await sv(id, q, d); if (!crashed && d.state.ending && d.state.ending.claim === null && d.state.ending.pre) { crashed = true; await s6.cancelProjectRuns("p1", "x"); throw new Error("worker-killed"); } };
+    await assert.rejects(run(s6, a6, deny(stop6)), /worker-killed/);
+    const out6 = await run(s6, a6, deny(stop6));
+    assert.deepEqual([out6.status, s6.runs.get("r1").status, s6.cards.length, s6.paused.size, a6.cancels], ["cancelled", "cancelled", 0, 0, 1], `redelivery after a stop (${stop6 ?? "policy"} deny): one cancel for the runtime left`);
+  }
+  // A cancelled ending ends the row early; a crash right after that write resumes to one terminal event and no card.
+  {
+    const s7 = storeWith(row({ status: "running" })); const a7 = runtime();
+    await s7.appendEvent({ runId: "r1", seq: 1, ts: 0, type: "status", payload: { state: "started" } });
+    await s7.cancelProjectRuns("p1", "x");
+    const fin7 = s7.finishOpenRun.bind(s7); let c7 = true;
+    s7.finishOpenRun = async (...args) => { const r = await fin7(...args); if (c7) { c7 = false; throw new Error("worker-killed"); } return r; };
+    await assert.rejects(run(s7, a7, deny()), /worker-killed/);
+    const out7 = await run(s7, a7, deny());
+    assert.deepEqual([out7.status, s7.cards.length, ends(s7)], ["cancelled", 0, [["error", "cancelled"]]]);
+  }
   // A retry: the row is still `failed` from the earlier attempt, so Archive's stop is its stage (pre-review of PR545-r3).
   for (const stop of [undefined, "budget_exceeded"]) {
     const s5 = storeWith(row({ status: "failed" })); const a5 = runtime();
@@ -297,11 +321,12 @@ test("AT16 an ending before the start is a write: a stop that commits while it i
     const out5 = await run(s5, a5, deny(stop));
     assert.deepEqual([out5.status, s5.cards.length, s5.paused.size, a5.started, a5.cancels], ["cancelled", 0, 0, 0, 1], `retry, ${stop ?? "policy"} deny`);
   }
-  // A crash after the row was ended and before that was saved: the next execute finishes the same ending.
+  // DEVOS-302 v4: a failed ending does not end the row early. A crash in its record step leaves the row open (the stale sweep lists it); the next execute finishes the same ending.
   const s4 = storeWith(row()); const a4 = runtime();
-  const fin4 = s4.finishOpenRun.bind(s4); let crash = true;
-  s4.finishOpenRun = async (...args) => { const r = await fin4(...args); if (crash) { crash = false; throw new Error("worker-killed"); } return r; };
+  const re4 = s4.recordError.bind(s4); let crash = true;
+  s4.recordError = async (...args) => { const r = await re4(...args); if (crash) { crash = false; throw new Error("worker-killed"); } return r; };
   await assert.rejects(run(s4, a4, deny()), /worker-killed/);
+  assert.ok(["queued", "running"].includes(s4.runs.get("r1").status), "the row is still open");
   const out4 = await run(s4, a4, deny());
   assert.deepEqual([out4.status, s4.runs.get("r1").status, s4.cards.length], ["failed", "failed", 1]);
 });

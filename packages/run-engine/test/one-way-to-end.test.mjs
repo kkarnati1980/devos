@@ -25,3 +25,17 @@ test("stop during the paused read", async()=>{
   const out=await new RunEngine({store:s,policy:pol(allow),adapterFor:()=>a}).execute({runId:"r1",provider:"anthropic",prompt:"x",cwd:"."});
   assert.deepEqual([out.status,last(s),a.cancels],["cancelled",["cancelled"],1]);
 });
+// DEVOS-302 v4 (DEADLOCKS, Codex PR547-r3): a failed or limit_hit ending keeps the old order, so a crash after recordError leaves the row open.
+for (const [name,dec] of [["budget deny",{outcome:"deny",enforcedOutcome:"deny",reason:"b",stop:"budget_exceeded",reservationId:null}],["policy deny",{outcome:"deny",enforcedOutcome:"deny",reason:"p",reservationId:null}]]) test("crash between recordError and finishRun leaves the row open ("+name+")", async()=>{
+  const s=await mk(); const a=ad(); const order=[];
+  const fo=s.finishOpenRun.bind(s); s.finishOpenRun=async(...x)=>{order.push("finishOpenRun");return fo(...x);};
+  const re=s.recordError.bind(s); s.recordError=async(...x)=>{order.push("recordError");return re(...x);};
+  s.finishRun=async()=>{throw new Error("crash");};
+  await assert.rejects(new RunEngine({store:s,policy:pol(dec),adapterFor:()=>a}).execute({runId:"r1",provider:"anthropic",prompt:"x",cwd:"."}),/crash/);
+  assert.deepEqual([s.runs.get("r1").status,order,a.started],["running",["recordError"],0]);
+});
+test("a stop that came first still wins over a failed ending", async()=>{
+  const s=await mk(); const a=ad(); const ap=s.appendEvent.bind(s); s.appendEvent=async e=>{await ap(e); if(e.payload.state==="stopped") s.stages.set("p1","archived");};
+  const out=await new RunEngine({store:s,policy:pol({outcome:"deny",enforcedOutcome:"deny",reason:"p",reservationId:null}),adapterFor:()=>a}).execute({runId:"r1",provider:"anthropic",prompt:"x",cwd:"."});
+  assert.deepEqual([out.status,s.runs.get("r1").status,s.cards.length],["cancelled","cancelled",0]);
+});

@@ -88,6 +88,10 @@ interface Ending {
    * (`finishOpenRun`), then reads the stop. `delivered`: a killed worker may have left a runtime. `cancelOnEnd`: this ending ends it.
    */
   claim: { delivered: boolean; cancelOnEnd: boolean } | null;
+  /** Persisted with the ending: it was built before this attempt started a runtime, so a stop is read again before its side effects. */
+  pre?: boolean;
+  /** Persisted: a runtime a killed worker left was not cancelled by the claim step, so a stop read later owes it one cancel. */
+  cancelOwed?: boolean;
 }
 
 const usageTokens = (u: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number } | undefined): number =>
@@ -223,7 +227,7 @@ export class RunEngine {
     // Every ending recorded before this attempt starts a runtime is built here, a stop included (design note "One way to end before the start").
     const beforeStart = (o: Pick<Ending, "status" | "errorType" | "message"> & Partial<Ending>, keepRuntime = false, sent = false): Ending => ({
       step: "record", retryable: false, countsAsAttempt: false, reservationId: null, usd: 0, tokens: 0, usage: ZERO_USAGE, costEstimated: false,
-      provider: input.provider, totalUsd: state.costUsd, seqBefore: seq, ...o, claim: { delivered: delivered && !sent, cancelOnEnd: !keepRuntime },
+      provider: input.provider, totalUsd: state.costUsd, seqBefore: seq, ...o, claim: { delivered: delivered && !sent, cancelOnEnd: !keepRuntime }, pre: true,
     });
     const endNow = async (ending: Ending): Promise<RunOutcome> => {
       state.state.ending = ending;
@@ -520,19 +524,40 @@ export class RunEngine {
       await advance("record");
     }
     if (e.step === "record" && e.claim) {
-      // Design note "An ending is a write" (Codex PR545-r2): the row is ended before any side effect of this ending.
-      await store.finishOpenRun(run.id, e.status, state.turn, `${e.errorType}:${e.message}`);
+      // Design note "Only a stop ends the row early" (DEADLOCKS, DEVOS-302 v4): `finishOpenRun` commits the row, so a crash
+      // between it and the final `finishRun` would leave an ended row whose task still runs, which no sweep lists (Codex PR547-r3).
+      // Only an ending that is already a stop (a row Archive ended, which the stale sweep recovers) ends the row first. A
+      // `failed` or `limit_hit` ending keeps the old order: the row stays open until `finishRun`, which never overwrites `cancelled`.
+      if (e.status === "cancelled") await store.finishOpenRun(run.id, e.status, state.turn, `${e.errorType}:${e.message}`);
       // Always read after the write: Archive writes the stage before its second cancel, so an open row alone proves no stop.
-      const stopped = await store.isRunStopped(run.id);
+      const stopped = e.status === "cancelled" || await store.isRunStopped(run.id);
+      if (stopped && e.status !== "cancelled") await store.finishOpenRun(run.id, "cancelled", state.turn, "cancelled:cancelled");
       if (stopped) {
         Object.assign(e, { status: "cancelled" as RunStatus, errorType: "cancelled" as RunErrorType, message: "cancelled", retryable: false, countsAsAttempt: false, quiet: true });
       }
       // One bounded, best-effort cancel for a runtime a killed worker left: for the stop, and for an ending that holds and ends it.
-      if (e.claim.delivered && (stopped || e.claim.cancelOnEnd)) {
+      const cancelSent = e.claim.delivered && (stopped || e.claim.cancelOnEnd);
+      if (cancelSent) {
         await within((async () => this.opts.adapterFor(e.provider).cancel(run.id))(), this.opts.resultTimeoutMs ?? 15_000, "cancel").catch(() => undefined);
       }
+      e.cancelOwed = e.claim.delivered && !cancelSent;
       e.claim = null;
       await advance("record");
+    }
+    if (e.step === "record" && e.pre && e.status !== "cancelled" && !e.claim) {
+      // Design note "Only a stop ends the row early" (Opus pre-review r1, M1.5 behaviour 14): the row of a failed or limit_hit ending is
+      // still open here, so a stop can have come after the claim read, during the adapter cancel, or before a redelivered execute. It is read
+      // again on every entry to the record step, right before the error, pause and card: a stopped run gets none of them. A stop that commits
+      // between this read and `finishRun` is the one accepted race (no transaction spans it and the card); `finishRun` never overwrites `cancelled`.
+      if (await store.isRunStopped(run.id)) {
+        await store.finishOpenRun(run.id, "cancelled", state.turn, "cancelled:cancelled");
+        Object.assign(e, { status: "cancelled" as RunStatus, errorType: "cancelled" as RunErrorType, message: "cancelled", retryable: false, countsAsAttempt: false, quiet: true });
+        // A policy deny kept the runtime a killed worker left; the stop owes it its one cancel (M1.5 behaviour 14).
+        if (e.cancelOwed) {
+          e.cancelOwed = false;
+          await within((async () => this.opts.adapterFor(e.provider).cancel(run.id))(), this.opts.resultTimeoutMs ?? 15_000, "cancel").catch(() => undefined);
+        }
+      }
     }
     if (e.step === "record") {
       if (e.status !== "succeeded") {
