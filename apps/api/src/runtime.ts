@@ -142,8 +142,9 @@ export async function buildRuntime(
     /**
      * DEVOS-224: @devos/provision, S3's apply() and @devos/isolation's hook factory, imported at runtime like
      * @devos/db, so the API typechecks on its own. Absent or failing → the provisioning sweep is off (logged).
+     * `standards` (S5-c2-c2-b): the build standard's files; null → only the sweep is off, never the teardown.
      */
-    loadProvision?: () => Promise<{ mod: ProvisionModule; apply: ProvisionWiring["apply"]; isolationHook: (o: { store: PrismaIsolationStore }) => ProvisionWiring["afterStack"] }>;
+    loadProvision?: () => Promise<{ mod: ProvisionModule; apply: ProvisionWiring["apply"]; isolationHook: (o: { store: PrismaIsolationStore }) => ProvisionWiring["afterStack"]; standards: Readonly<Record<string, string>> | null }>;
     /** DEVOS-244: @devos/teardown, imported at runtime like @devos/provision. Absent or failing → the archive/restore routes answer 503. */
     loadTeardown?: () => Promise<TeardownRuntimeModule>;
     /** DEVOS-163: @devos/linear-sync for the scheduled sync, imported at runtime. Absent or failing → the sync is off. */
@@ -260,7 +261,8 @@ export async function buildRuntime(
   // settings; a load failure never stops the API.
   const log = (e: object) => stdoutSink({ ts: new Date().toISOString(), ...e });
   const loaded = opts.loadProvision ? await opts.loadProvision().catch(() => null) : null;
-  const sweep = loaded
+  const rows = new PrismaProvisioningRows(db, t);
+  const sweep = loaded?.standards
     ? buildProvisionSweep({
         mod: loaded.mod,
         apply: loaded.apply,
@@ -269,12 +271,13 @@ export async function buildRuntime(
         databaseUrl,
         vault,
         policy: engine as unknown as ProvisionWiring["policy"],
-        rows: new PrismaProvisioningRows(db, t),
+        rows,
+        projectFiles: { approvedText: (id) => rows.approvedText(id), standards: loaded.standards },
         raiseCard: (card) => approvalsCore.raiseCard(card),
         log,
         env,
       })
-    : { off: opts.loadProvision ? "provision-load-failed" : "provision-not-loaded" };
+    : { off: loaded ? "provision-standard-files-missing" : opts.loadProvision ? "provision-load-failed" : "provision-not-loaded" };
   const provisionSweep = "off" in sweep ? null : sweep;
   if ("off" in sweep) log({ level: "warn", msg: "provision-sweep-off", code: sweep.off });
   // DEVOS-163/247 (M2.6-b2b): @devos/linear-sync, used by the sync job and by every teardown (AT7).
