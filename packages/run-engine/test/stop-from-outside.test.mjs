@@ -612,3 +612,37 @@ test("AT16a the end of a run sends its cancel again with backoff, at most 3 in a
   assert.equal(out.status, "limit_hit");
   assert.equal(tried, 3, "bounded: three cancels in all, none worked");
 });
+
+test("AT16 a stop first seen by the last read, after the runtime failed as a sandbox does, still reaches the runtime (PR542-r1)", async () => {
+  const s = storeWith(row()); let cancels = 0; let go;
+  const gate = new Promise((r) => (go = r));
+  const a = {
+    name: "claude-agent-sdk",
+    async start() {},
+    async *events() { await gate; throw new RunFailure("sandbox_error", "gone", false); },
+    async cancel() { cancels += 1; },
+    async result() { return null; },
+  };
+  const out = run(s, a, policy(), { stopPollMs: 60_000, resultTimeoutMs: 40 });
+  await new Promise((r) => setTimeout(r, 20));
+  await s.cancelProjectRuns("p1", "x"); // between two polls of the watch
+  go();
+  assert.equal((await out).status, "cancelled");
+  assert.equal(cancels, 1, "the runtime this attempt started is cancelled");
+});
+
+test("AT16a AT17 after a limit, a slow result and cancels that reject at once stay within 3 cancels in all (PR542-r1)", async () => {
+  const s = storeWith(row({ maxTurns: 1 })); let cancels = 0;
+  const a = {
+    name: "claude-agent-sdk",
+    async start() {},
+    async *events() { yield { type: "usage", payload: { turn: 1, model: "m", inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 } }; await new Promise(() => {}); },
+    async cancel() { cancels += 1; throw new Error("launcher-down"); },
+    async result() { await new Promise((r) => setTimeout(r, 300)); throw new Error("launcher-down"); },
+  };
+  const t0 = Date.now();
+  const out = await run(s, a, policy(), { stopPollMs: 5, resultTimeoutMs: 400 });
+  assert.equal(out.status, "limit_hit");
+  assert.equal(cancels, 3, "the limit's, the failure path's and the end's, never more");
+  assert.ok(Date.now() - t0 < 5_000);
+});

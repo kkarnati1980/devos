@@ -428,9 +428,22 @@ export class RunEngine {
     const stopForLimit = (): Promise<boolean> => {
       slot.reason ??= "limit";
       slot.owed = true;
-      return this.attempt(run.id, slot);
+      return slot.tries < FINAL_CANCEL_TRIES ? this.attempt(run.id, slot) : Promise.resolve(false);
     };
     let startCalled = false;
+    // Rule 15, design note "One stop, one sender": a stop that is owed and that no cancel has made on the runtime is sent
+    // again, whatever the runtime then reported, until one works or FINAL_CANCEL_TRIES have been sent to it in all (every
+    // path's count). One still on its way is waited for first. Backoff and jitter (ADR-0011 rule 9; a cancel is safe to repeat).
+    const drainStop = async (): Promise<void> => {
+      if (!startCalled || !slot.owed) return;
+      slot.up = true;
+      for (;;) {
+        if (slot.inflight) await slot.inflight.catch(() => undefined);
+        if (slot.stopped || slot.tries >= FINAL_CANCEL_TRIES) return;
+        if (slot.tries > 0) await new Promise((r) => setTimeout(r, END_CANCEL_BACKOFF_MS * 2 ** (slot.tries - 1) * (1 + Math.random())));
+        await this.attempt(run.id, slot);
+      }
+    };
     const started = this.now();
     const deadline = started + run.maxSeconds * 1000;
     let limit: RunErrorType | null = null;
@@ -504,6 +517,7 @@ export class RunEngine {
           if (!(await stopForLimit())) break;
         }
       }
+      slot.ending = true; // the stream is left: from here only the failure path and the end send, within FINAL_CANCEL_TRIES (PR542-r1)
       result = await (limit ? within(ofAdapter(() => adapter.result()), this.opts.resultTimeoutMs ?? 15_000, "result") : withinDeadline(ofAdapter(() => adapter.result()), this.opts.resultTimeoutMs ?? 15_000, left(), "result")).catch(
         async (e) => {
           if (!(e instanceof Timeout) || limit || !(e.deadlineCap || this.now() >= deadline)) throw e;
@@ -530,7 +544,7 @@ export class RunEngine {
       slot.ending = true;
       if (startCalled && !(e instanceof RunFailure && e.type === "sandbox_error")) {
         slot.owed = true; // the run is ending, so its runtime must stop
-        if (!slot.stopped) await this.attempt(run.id, slot);
+        if (!slot.stopped && slot.tries < FINAL_CANCEL_TRIES) await this.attempt(run.id, slot);
       }
       // An adapter that was never started has no result to wait for.
       result = startCalled ? await within((async () => adapter.result())(), this.opts.resultTimeoutMs ?? 15_000, "result").catch(() => null) : null;
@@ -552,15 +566,7 @@ export class RunEngine {
       // again, whatever the runtime then reported, until one works or FINAL_CANCEL_TRIES have been sent to it in all (every
       // path's count). One still on its way is waited for first. Backoff and jitter (ADR-0011 rule 9; a cancel is safe to repeat).
       slot.ending = true;
-      if (startCalled && slot.owed) {
-        slot.up = true;
-        for (;;) {
-          if (slot.inflight) await slot.inflight.catch(() => undefined);
-          if (slot.stopped || slot.tries >= FINAL_CANCEL_TRIES) break;
-          if (slot.tries > 0) await new Promise((r) => setTimeout(r, END_CANCEL_BACKOFF_MS * 2 ** (slot.tries - 1) * (1 + Math.random())));
-          await this.attempt(run.id, slot);
-        }
-      }
+      await drainStop();
       this.active.delete(run.id);
     }
     // A stop since the last tick: the outcome agrees with the row. A read that keeps failing is a store error: the money is
@@ -574,7 +580,12 @@ export class RunEngine {
         await this.bestEffortSettle(run, state, reservationId, failClosedUsd(result, crashTokens, reserveUsd), crashTokens, result?.usage ?? ZERO_USAGE, input.provider, checkpoint);
         throw e;
       }
-      if (stopped) slot.reason = "cancelled";
+      if (stopped) {
+        slot.reason = "cancelled";
+        // Codex PR542-r1: a stop first seen by this last read still reaches a runtime this attempt started.
+        slot.owed = true;
+        await drainStop();
+      }
     }
 
     // ---- ending: outcome first, then settle → cost → record → event → finish ----
