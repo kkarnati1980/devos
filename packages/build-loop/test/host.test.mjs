@@ -111,7 +111,8 @@ test("AT17: nothing written inside a checkout makes the host run a program or lo
   git(sub, "commit", "--quiet", "-m", "s");
   git(sub, "config", "core.fsmonitor", `touch ${marker}`);
   await assert.rejects(host.commit("nest", { agent: "b", message: "x" }), { code: "unsupported" });
-  // A repository the walk skips is still refused from the index, and its entry does not stay staged.
+  // A repository inside node_modules is refused too, and no entry for it stays staged. (The check after `add` guards a repository made
+  // while the walk runs; that race cannot be set up deterministically, so only the walk-and-index refusal is asserted here.)
   const late = await host.open({ moduleId: "late", agent: "b", base });
   const dep = join(late.path, "node_modules", "dep");
   mkdirSync(dep, { recursive: true });
@@ -147,9 +148,22 @@ test("AT17: nothing written inside a checkout makes the host run a program or lo
   await assert.rejects(host.commit("twin", { agent: "b", message: "x" }), { code: "unsupported" });
   await host.release("twin", "b");
 
+  // Codex PR554-r2: git status omits a repository made inside a tracked directory whose files are unchanged. Cleanup applies the
+  // same nested-repository check as commit, so that checkout is kept with the repository's commits and not removed as clean.
+  const inner = await host.open({ moduleId: "inner", agent: "b", base });
+  mkdirSync(join(inner.path, "tracked"));
+  writeFileSync(join(inner.path, "tracked", "a"), "a\n");
+  await host.commit("inner", { agent: "b", message: "tracked dir" });
+  git(join(inner.path, "tracked"), "init", "--quiet");
+  git(join(inner.path, "tracked"), "-c", "user.email=a@b", "-c", "user.name=a", "commit", "--quiet", "--allow-empty", "-m", "inner work");
+  await host.release("inner", "b");
+  const kept = await host.cleanup();
+  assert.ok(kept.kept.includes("worktrees/inner"));
+  assert.equal(existsSync(join(inner.path, "tracked", ".git")), true);
+
   await host.release("nest", "b");
   await host.release("withdeps", "b");
-  assert.deepEqual((await host.cleanup()).kept, ["worktrees/evil", "worktrees/late", "worktrees/nest", "worktrees/twin"]);
+  assert.deepEqual((await host.cleanup()).kept, ["worktrees/evil", "worktrees/inner", "worktrees/late", "worktrees/nest", "worktrees/twin"]);
   assert.equal(existsSync(marker), false);
 });
 

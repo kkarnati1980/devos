@@ -445,6 +445,9 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
           // would then half-delete the checkout and lose its record. Restored first, so git sees what is really there.
           await makeWritable(Buffer.from(path));
           dirty = await isDirty(path, admin);
+          // Git status omits a repository made inside a tracked directory, so the check commit makes applies here too (Codex PR554-r2):
+          // a checkout that holds a nested repository is kept, never removed with that repository's commits.
+          if (!dirty) await refuseNested(path, admin);
           at = { path, admin };
         }
       } catch {
