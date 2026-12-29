@@ -2,14 +2,17 @@
 // from a PR's `review_log` entries and its stored verdicts to M3.4-a2's history shape, and the run-state rule. Nothing
 // here reads a database; the store (review-log-store.ts) loads the rows and calls these. Every result goes through
 // `parseHistory` before it is returned, so a log the fold cannot read is refused, never guessed.
-import { parseHistory, type ReviewHistory, type Round, type RoundFinding, type Ruling } from "@devos/review";
+import { nextStep, parseHistory, type ReviewHistory, type Round, type RoundFinding, type Ruling } from "@devos/review";
 
 /** One log entry as the store reads it. `round` is the 0-based M3.4 round (the ruled round for a tie-break). */
 export type LogEntry =
   /** A review run of this PR was enqueued for (head, round) as run `runId` with decision `jobKey`. */
   | { kind: "round"; round: number; head: string; runId: string; jobKey: string }
-  /** A tie-break run was enqueued for the disputed `findings` of round `round`, as run `runId` with decision `jobKey`. */
-  | { kind: "tiebreak"; round: number; findings: string[]; runId: string; jobKey: string }
+  /**
+   * Tie-break attempt `attempt` (1 = the first; each later one only after KK approved a `review.tiebreak-failed` card)
+   * was enqueued for the disputed `findings` of round `round`, as run `runId` with decision `jobKey`.
+   */
+  | { kind: "tiebreak"; round: number; attempt: number; findings: string[]; runId: string; jobKey: string }
   /** The Builder's answer to one finding of one round. */
   | { kind: "response"; round: number; finding: string; response: "accepted" | "disputed" }
   /** Opus's rulings on the disputed findings of round `round`. */
@@ -50,7 +53,8 @@ export const isOpen = (s: RunStatus | undefined): boolean => s !== undefined && 
 /** One entry per unique key: a second entry with the same key is a store bug (the table's unique index refuses it). */
 function keyOf(e: LogEntry): string {
   switch (e.kind) {
-    case "round": case "tiebreak": case "ruling": return `${e.kind}#${e.round}`;
+    case "round": case "ruling": return `${e.kind}#${e.round}`;
+    case "tiebreak": return `${e.kind}#${e.round}#${e.attempt}`;
     default: return `${e.kind}#${e.round}#${e.finding}`;
   }
 }
@@ -132,6 +136,43 @@ export function historyFromLog(input: FoldInput): ReviewHistory {
     return parseHistory({ head: input.head, ci: input.ci, rounds, tieBreak });
   } catch {
     throw new ReviewLogError("review-log-inconsistent");
+  }
+}
+
+/**
+ * Whether a new entry may join the log: the store asks this under the PR's lock, so a decision taken on an older read of
+ * the history is refused before it costs anything. The log with the entry must still fold, and:
+ * - A review round is logged only when the history, read now, asks for a review of that head. A dispute that landed after
+ *   the driver read the history (now a tie-break's turn) refuses the round, so no 3rd review is bought instead (AT10).
+ * - A tie-break names exactly the findings disputed now and its round has no ruling yet. Attempt n needs attempt n-1
+ *   logged and ended. A dispute that landed later is refused before the paid call, not after it (decision 9).
+ * - The Builder's answers to a round are frozen by that round's tie-break or ruling, and by the next round's entry: a
+ *   dispute that arrives once the PR has moved on could ask for a tie-break whose ruling decides nothing. Its side on a
+ *   ruling is frozen by the next round as well, so KK is never asked about a finding a running review may supersede.
+ */
+export function accepts(
+  entry: LogEntry, entries: readonly LogEntry[], verdicts: ReadonlyMap<string, StoredVerdict>, runs: ReadonlyMap<string, RunStatus>,
+): boolean {
+  const lastHead = entries.reduce<{ round: number; head: string }>((a, e) => (e.kind === "round" && e.round > a.round ? e : a), { round: -1, head: "0".repeat(40) }).head;
+  const fold = (head: string, list: readonly LogEntry[]): ReviewHistory => historyFromLog({ head, ci: null, entries: list, verdicts, runs });
+  try {
+    fold(lastHead, [...entries, entry]);
+    if (entry.kind === "round") return nextStep(fold(entry.head, entries)) === "review";
+    if (entry.kind === "tiebreak") {
+      if (entries.some((e) => e.kind === "ruling" && e.round === entry.round)) return false;
+      const before = entries.find((e) => e.kind === "tiebreak" && e.round === entry.round && e.attempt === entry.attempt - 1);
+      if (entry.attempt > 1 && (before?.kind !== "tiebreak" || isOpen(runs.get(before.runId)))) return false;
+      const disputed = (fold(lastHead, entries).rounds[entry.round]?.findings ?? []).filter((f) => f.response === "disputed").map((f) => f.id);
+      return disputed.length === entry.findings.length && disputed.every((f) => entry.findings.includes(f));
+    }
+    if (entry.kind === "response") {
+      return !entries.some((e) => ((e.kind === "tiebreak" || e.kind === "ruling") && e.round === entry.round) || (e.kind === "round" && e.round > entry.round));
+    }
+    // The Builder's side on a ruling is frozen by the next round too; KK's decision never is.
+    if (entry.kind === "ruling_response") return !entries.some((e) => e.kind === "round" && e.round > entry.round);
+    return true;
+  } catch {
+    return false;
   }
 }
 
