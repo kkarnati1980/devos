@@ -510,3 +510,19 @@ test("AT15 (Codex PR538-r2): one agent id is never both reader and writer of a c
   await host.addReader("m1", "reviewer-1");
   await assert.rejects(host.open({ moduleId: "m1", agent: "reviewer-1", base }), { code: "busy" });
 });
+
+test("AT17 (rule 28d): a checkout over the entry bound, or whose waiting paths pass the byte budget, is refused by commit and kept by cleanup", async () => {
+  const { host, base } = setup();
+  const one = await host.open({ moduleId: "wide", agent: "b", base });
+  const fill = join(one.path, "fill");
+  mkdirSync(fill);
+  for (let i = 0; i <= 200_000; i++) writeFileSync(join(fill, `f${i}`), "");
+  await assert.rejects(host.commit("wide", { agent: "b", message: "x" }), { code: "unsupported" });
+  await host.release("wide", "b");
+  assert.deepEqual((await host.cleanup()).removed, [], "kept, never removed");
+  rmSync(fill, { recursive: true, force: true });
+  const long = "d".repeat(240);
+  for (let i = 0; i < 70_000; i++) mkdirSync(join(one.path, `${long}${i}`));
+  await assert.rejects(host.commit("wide", { agent: "b", message: "x" }).catch((e) => { throw e; }), { code: /not_open|unsupported/ });
+  assert.deepEqual((await host.cleanup()).removed, [], "kept: the path budget is passed");
+});
