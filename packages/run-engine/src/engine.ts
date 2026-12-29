@@ -82,6 +82,16 @@ interface Ending {
   cardId?: string;
   /** A budget stop that only restates a pause already in force: no second pause, no second card. */
   quiet?: boolean;
+  /**
+   * Required, so no ending can leave it out: null = this attempt called the start (c3-a-2's), or the row is already claimed.
+   * Otherwise the ending is one before the start and only `beforeStart` builds it: the record step first ends the row
+   * (`finishOpenRun`), then reads the stop. `delivered`: a killed worker may have left a runtime. `cancelOnEnd`: this ending ends it.
+   */
+  claim: { delivered: boolean; cancelOnEnd: boolean } | null;
+  /** Persisted with the ending: it was built before this attempt started a runtime, so a stop is read again before its side effects. */
+  pre?: boolean;
+  /** Persisted: a runtime a killed worker left was not cancelled by the claim step, so a stop read later owes it one cancel. */
+  cancelOwed?: boolean;
 }
 
 const usageTokens = (u: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number } | undefined): number =>
@@ -130,7 +140,8 @@ function withinDeadline<T>(p: Promise<T>, ownMs: number, leftMs: number, label: 
 
 export class RunEngine {
   private readonly now: () => number;
-  private readonly active = new Map<string, { adapter: RunAdapter; reason: "cancelled" | "limit" | null }>();
+  /** `started`: the runtime's start was called. `sent`: a cancel before the start already went (one per run, Codex PR544-r2). */
+  private readonly active = new Map<string, { adapter: RunAdapter; reason: "cancelled" | "limit" | null; started: boolean; sent: boolean }>();
 
   constructor(private readonly opts: RunEngineOptions) {
     this.now = opts.now ?? Date.now;
@@ -141,6 +152,14 @@ export class RunEngine {
     const a = this.active.get(runId);
     if (!a) return false;
     a.reason = "cancelled";
+    // Before the start, at most one cancel goes for the run, whoever sends it (M1.5 behaviour 14, Codex PR544-r2).
+    if (!a.started) {
+      if (a.sent) return true;
+      a.sent = true;
+      // That one cancel is bounded like every other cancel of the engine's (ADR-0011, Codex PR544-r3).
+      await within((async () => a.adapter.cancel(runId))(), this.opts.resultTimeoutMs ?? 15_000, "cancel");
+      return true;
+    }
     await a.adapter.cancel(runId);
     return true;
   }
@@ -153,6 +172,8 @@ export class RunEngine {
 
     const cp = await store.latestCheckpoint(run.id);
     let seq = await store.lastEventSeq(run.id);
+    // A run with events before this execute may have a runtime a killed worker left (M1.5 behaviour 14).
+    const delivered = seq > 0;
     const emit = async (type: RunEvent["type"], payload: Record<string, unknown>) => {
       const next = seq + 1;
       await store.appendEvent({ runId: run.id, seq: next, ts: this.now(), type, payload });
@@ -203,31 +224,35 @@ export class RunEngine {
     // recorded cost after the last checkpoint).
     state.costUsd = Math.max(state.costUsd, await store.runCostUsd(run.id));
 
+    // Every ending recorded before this attempt starts a runtime is built here, a stop included (design note "One way to end before the start").
+    const beforeStart = (o: Pick<Ending, "status" | "errorType" | "message"> & Partial<Ending>, keepRuntime = false, sent = false): Ending => ({
+      step: "record", retryable: false, countsAsAttempt: false, reservationId: null, usd: 0, tokens: 0, usage: ZERO_USAGE, costEstimated: false,
+      provider: input.provider, totalUsd: state.costUsd, seqBefore: seq, ...o, claim: { delivered: delivered && !sent, cancelOnEnd: !keepRuntime }, pre: true,
+    });
+    const endNow = async (ending: Ending): Promise<RunOutcome> => {
+      state.state.ending = ending;
+      await checkpoint();
+      return this.finalize(run, state, ending, emit, checkpoint, () => seq);
+    };
+    const endStopped = () => endNow(beforeStart({ status: "cancelled", errorType: "cancelled", message: "cancelled" }));
+    // ---- stopped from outside before this execute (M1.5 AT16): never start, and end a runtime a killed worker left ----
+    if (await store.isRunStopped(run.id)) return endStopped();
+
     if (await store.isProjectPaused(run.projectId)) {
       if (retried) {
         // A retry that meets a paused project would leave the run row at the failure it just
         // dropped, with no ending. End it as the budget stop it is (M1.5 rule 1a), without a
         // second pause or card, so every run row that left `queued` has a terminal ending.
-        const ending: Ending = {
-          step: "record", status: "limit_hit", errorType: "budget_exceeded", message: "project-paused", retryable: false, countsAsAttempt: false,
-          reservationId: null, usd: 0, tokens: 0, usage: ZERO_USAGE, costEstimated: false, provider: input.provider, totalUsd: state.costUsd, seqBefore: seq, quiet: true,
-        };
-        state.state.ending = ending;
-        await checkpoint();
-        return this.finalize(run, state, ending, emit, checkpoint, () => seq);
+        return endNow(beforeStart({ status: "limit_hit", errorType: "budget_exceeded", message: "project-paused", quiet: true }));
       }
+      // `paused` ends nothing, so a stop that came first must not be answered with it.
+      if (await store.isRunStopped(run.id)) return endStopped();
       return { ...base, status: "paused", errorType: "budget_exceeded", costUsd: 0, turns: state.turn, lastSeq: seq };
     }
 
     // ---- a resumed run that already used its turns: end it, never start the runtime again ----
     if (state.turn >= run.maxTurns) {
-      const ending: Ending = {
-        step: "record", status: "limit_hit", errorType: "internal", message: "max-turns", retryable: false, countsAsAttempt: false,
-        reservationId: null, usd: 0, tokens: 0, usage: ZERO_USAGE, costEstimated: false, provider: input.provider, totalUsd: state.costUsd, seqBefore: seq,
-      };
-      state.state.ending = ending;
-      await checkpoint();
-      return this.finalize(run, state, ending, emit, checkpoint, () => seq);
+      return endNow(beforeStart({ status: "limit_hit", errorType: "internal", message: "max-turns" }));
     }
 
     // ---- reserve (M1.7, fail-closed) ----
@@ -249,16 +274,12 @@ export class RunEngine {
       decision = null; // decide rejected → deny (M1.7 interface)
     }
     if (!decision || decision.enforcedOutcome !== "allow") {
+      // A stop during the decision wins over the deny: no pause and no card for a run that was stopped.
+      if (await store.isRunStopped(run.id)) return endStopped();
       const type: RunErrorType = decision?.stop === "budget_exceeded" ? "budget_exceeded" : "policy_denied";
       const reason = decision?.reason ?? "policy-unavailable";
       await emit("status", { state: "stopped", reason });
-      const ending: Ending = {
-        step: "record", status: type === "budget_exceeded" ? "limit_hit" : "failed", errorType: type, message: reason, retryable: false, countsAsAttempt: false,
-        reservationId: null, usd: 0, tokens: 0, usage: ZERO_USAGE, costEstimated: false, provider: input.provider, totalUsd: state.costUsd, seqBefore: seq, reserveUsd,
-      };
-      state.state.ending = ending;
-      await checkpoint();
-      return this.finalize(run, state, ending, emit, checkpoint, () => seq);
+      return endNow(beforeStart({ status: type === "budget_exceeded" ? "limit_hit" : "failed", errorType: type, message: reason, reserveUsd }, type === "policy_denied"));
     }
     const reservationId = decision.reservationId;
     if (reservationId) {
@@ -273,23 +294,39 @@ export class RunEngine {
 
     // ---- run ----
     const adapter = this.opts.adapterFor(input.provider);
-    const slot = { adapter, reason: null as "cancelled" | "limit" | null };
+    const slot = { adapter, reason: null as "cancelled" | "limit" | null, started: false, sent: false };
     this.active.set(run.id, slot);
     const started = this.now();
     const deadline = started + run.maxSeconds * 1000;
     let limit: RunErrorType | null = null;
     let streamError: { type: RunErrorType; message: string } | null = null;
     let runTokens = 0;
+    let startCalled = false;
     const task: RunTask = {
       runId: run.id, taskId: run.taskId, projectId: run.projectId, role: run.role, model: run.model,
       provider: input.provider, prompt: input.prompt, cwd: input.cwd, tag: input.tag, resume: cp ? state : null,
     };
     let result;
     try {
-      await store.markRunning(run.id);
+      if (!(await store.markRunning(run.id))) {
+        slot.reason = "cancelled"; // stopped since the check above: the row stays cancelled
+        throw new RunFailure("cancelled", "cancelled-before-start", false);
+      }
       await emit("status", { state: cp ? "resumed" : "started", fromTurn: state.turn, adapter: adapter.name });
       // Every wait is bounded by the run's max_seconds deadline as well as its own timeout.
       const left = () => Math.max(1, deadline - this.now());
+      // The last read before the runtime starts (PR521-r1). A read that fails starts nothing: the queue tries the run again.
+      // Design note "The start is a write" (Codex PR544-r3): the start's authorisation is a conditional write on the run row
+      // (`markRunning` again), which a stop's UPDATE of the same row (`cancelProjectRuns`) is ordered before or after by the
+      // row lock, never a plain read that a stop can commit behind. A stop ordered before it ends the run here; one ordered
+      // after it is a stop of a running run (M3.1-c3-a-2). The project's stage is read after the write (Archive also ends the rows).
+      if (slot.reason === null && (!(await store.markRunning(run.id)) || (await store.isRunStopped(run.id)))) slot.reason = "cancelled";
+      // A cancel that came before the start ends the run here: an adapter need not remember it.
+      if (slot.reason === "cancelled") throw new RunFailure("cancelled", "cancelled-before-start", false);
+      // max_seconds can run out during the checks above: then nothing starts (M1.5 behaviour 6, Codex PR544-r2).
+      if (this.now() >= deadline) throw new Timeout("start", true);
+      startCalled = true;
+      slot.started = true;
       await withinDeadline(adapter.start(task, envelope), this.opts.startTimeoutMs ?? 30_000, left(), "start");
 
       const it = adapter.events()[Symbol.asyncIterator]();
@@ -354,8 +391,10 @@ export class RunEngine {
         limit = "timeout"; // the run's max_seconds, not just an adapter call, ran out
         slot.reason = "limit";
       }
-      if (!(e instanceof RunFailure && e.type === "sandbox_error")) await adapter.cancel(run.id).catch(() => undefined);
-      result = await within(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, "result").catch(() => null);
+      // Only a runtime this attempt started can need stopping, and only one started has a result to wait for (M1.5 AT16):
+      // a cancel for one never started would make the launcher refuse the queue's retry of the run (PR537-r1).
+      if (startCalled && !(e instanceof RunFailure && e.type === "sandbox_error")) await adapter.cancel(run.id).catch(() => undefined);
+      result = startCalled ? await within(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, "result").catch(() => null) : null;
       if (streamError.type === "internal" && !(e instanceof RunFailure)) {
         // The store failed mid-run (the worker is as good as dead): settle the money, then rethrow so
         // the queue retries and the next execute resumes from the last checkpoint.
@@ -404,10 +443,9 @@ export class RunEngine {
     const retryable = status === "failed" && errorType !== undefined && RETRYABLE.has(errorType) && (result?.error?.retryable ?? true);
     const countsAsAttempt = errorType !== undefined && !NOT_AN_ATTEMPT.has(errorType) && status !== "limit_hit";
     state.costUsd += costUsd;
-    const ending: Ending = {
-      step: "settle", status, errorType, message, retryable, countsAsAttempt, reservationId, usd: costUsd, tokens: Math.ceil(tokensUsed),
-      usage, costEstimated, provider: input.provider, totalUsd: state.costUsd, seqBefore: seq,
-    };
+    const ending: Ending = startCalled
+      ? { step: "settle", status, errorType, message, retryable, countsAsAttempt, reservationId, usd: costUsd, tokens: Math.ceil(tokensUsed), usage, costEstimated, provider: input.provider, totalUsd: state.costUsd, seqBefore: seq, claim: null }
+      : beforeStart({ step: "settle", status, errorType, message, reservationId }, false, slot.sent);
     state.state.ending = ending;
     delete state.state.attempt;
     try {
@@ -484,6 +522,42 @@ export class RunEngine {
     if (e.step === "cost") {
       if (e.reservationId || e.usd > 0 || e.tokens > 0) await store.addCost({ projectId: run.projectId, runId: run.id, provider: e.provider, model: run.model, role: run.role, ...e.usage, usd: e.usd });
       await advance("record");
+    }
+    if (e.step === "record" && e.claim) {
+      // Design note "Only a stop ends the row early" (DEADLOCKS, DEVOS-302 v4): `finishOpenRun` commits the row, so a crash
+      // between it and the final `finishRun` would leave an ended row whose task still runs, which no sweep lists (Codex PR547-r3).
+      // Only an ending that is already a stop (a row Archive ended, which the stale sweep recovers) ends the row first. A
+      // `failed` or `limit_hit` ending keeps the old order: the row stays open until `finishRun`, which never overwrites `cancelled`.
+      if (e.status === "cancelled") await store.finishOpenRun(run.id, e.status, state.turn, `${e.errorType}:${e.message}`);
+      // Always read after the write: Archive writes the stage before its second cancel, so an open row alone proves no stop.
+      const stopped = e.status === "cancelled" || await store.isRunStopped(run.id);
+      if (stopped && e.status !== "cancelled") await store.finishOpenRun(run.id, "cancelled", state.turn, "cancelled:cancelled");
+      if (stopped) {
+        Object.assign(e, { status: "cancelled" as RunStatus, errorType: "cancelled" as RunErrorType, message: "cancelled", retryable: false, countsAsAttempt: false, quiet: true });
+      }
+      // One bounded, best-effort cancel for a runtime a killed worker left: for the stop, and for an ending that holds and ends it.
+      const cancelSent = e.claim.delivered && (stopped || e.claim.cancelOnEnd);
+      if (cancelSent) {
+        await within((async () => this.opts.adapterFor(e.provider).cancel(run.id))(), this.opts.resultTimeoutMs ?? 15_000, "cancel").catch(() => undefined);
+      }
+      e.cancelOwed = e.claim.delivered && !cancelSent;
+      e.claim = null;
+      await advance("record");
+    }
+    if (e.step === "record" && e.pre && e.status !== "cancelled" && !e.claim) {
+      // Design note "Only a stop ends the row early" (Opus pre-review r1, M1.5 behaviour 14): the row of a failed or limit_hit ending is
+      // still open here, so a stop can have come after the claim read, during the adapter cancel, or before a redelivered execute. It is read
+      // again on every entry to the record step, right before the error, pause and card: a stopped run gets none of them. A stop that commits
+      // between this read and `finishRun` is the one accepted race (no transaction spans it and the card); `finishRun` never overwrites `cancelled`.
+      if (await store.isRunStopped(run.id)) {
+        await store.finishOpenRun(run.id, "cancelled", state.turn, "cancelled:cancelled");
+        Object.assign(e, { status: "cancelled" as RunStatus, errorType: "cancelled" as RunErrorType, message: "cancelled", retryable: false, countsAsAttempt: false, quiet: true });
+        // A policy deny kept the runtime a killed worker left; the stop owes it its one cancel (M1.5 behaviour 14).
+        if (e.cancelOwed) {
+          e.cancelOwed = false;
+          await within((async () => this.opts.adapterFor(e.provider).cancel(run.id))(), this.opts.resultTimeoutMs ?? 15_000, "cancel").catch(() => undefined);
+        }
+      }
     }
     if (e.step === "record") {
       if (e.status !== "succeeded") {

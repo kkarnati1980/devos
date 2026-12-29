@@ -215,7 +215,6 @@ export async function archiveProject(projectId: string, opts: ArchiveOptions): P
     const p = await loadProject(opts.store, projectId);
     if (p.stage === "archived" || p.stage === "purged") throw new TeardownError("already_archived", false, `project is already ${p.stage}`);
     await check(opts, "teardown.archive", projectId);
-    await opts.cancelRuns?.(projectId);
     // Pre-review finding 3: prove ownership of every resource before the first write, so a mismatch never
     // leaves the project half archived.
     const todo: { r: ActiveResource; ops: ResourceOps }[] = [];
@@ -233,6 +232,9 @@ export async function archiveProject(projectId: string, opts: ArchiveOptions): P
       if (!got.owned) throw new TeardownError("ownership_mismatch", false, `${describe(r)} no longer carries this project's marker; not touched`, pick(r));
       todo.push({ r, ops });
     }
+    // Ownership is proven: the first write is the end of the project's runs, before their stacks stop.
+    await opts.store.assertLockHeld(projectId);
+    await opts.cancelRuns?.(projectId);
     for (const { r, ops } of todo) {
       await opts.store.assertLockHeld(projectId);
       try {
@@ -244,7 +246,12 @@ export async function archiveProject(projectId: string, opts: ArchiveOptions): P
     const at = new Date((opts.now ?? Date.now)());
     const purgeAfter = new Date(at.getTime() + windowDays * DAY_MS);
     // M2.5-b5b decision 2: what the store wrote (the database clock in Postgres), never the app clock's guess.
-    return opts.store.markArchived(projectId, at, purgeAfter);
+    const archived = await opts.store.markArchived(projectId, at, purgeAfter);
+    // Codex PR544-r1: a run that opened after the first cancel (a retry of a failed run) is ended once the stage is
+    // written; from then on the stage alone stops every start (M1.5 behaviour 14). A failure of this second cancel is
+    // reported, not hidden: the project stays archived (nothing is undone) and the caller sees the error.
+    await opts.cancelRuns?.(projectId);
+    return archived;
   });
 }
 
