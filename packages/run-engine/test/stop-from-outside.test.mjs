@@ -522,14 +522,21 @@ test("AT16a a runtime that fails to report after a limit or a cancel ends the ru
     const o = await run(s, a, policy(), { now: () => t });
     assert.deepEqual([o.status, a.cancels, a.started], ["limit_hit", 1, 1]);
   }
-  // The store's own failure is never taken for the runtime's, whatever the run was ending on.
+  // The store's own failure is never taken for the runtime's, whatever the run was ending on. (At a limit no further event
+  // is read since PR542-r2, so the ending here is a stop the watch saw.)
   {
-    const s = storeWith(row({ maxTurns: 1 })); const a = runtime();
-    a.events = async function* () { yield { type: "usage", payload: turn }; yield { type: "text", payload: { text: "after the limit" } }; };
+    const s = storeWith(row()); const a = runtime(); let go;
+    const gate = new Promise((r) => (go = r));
+    a.events = async function* () { yield { type: "usage", payload: turn }; await gate; yield { type: "text", payload: { text: "after the stop" } }; };
+    a.cancel = async () => { a.cancels += 1; };
     const { appendEvent } = s;
     s.appendEvent = async (e) => { if (e.type === "text") throw new Error("store-down"); return appendEvent.call(s, e); };
-    await assert.rejects(run(s, a), /store-down/);
-    assert.ok(a.cancels >= 1, "the limit had been reached");
+    const out = run(s, a, policy(), { stopPollMs: 5 });
+    await until(() => a.started === 1);
+    await s.cancelProjectRuns("p1", "x");
+    await until(() => a.cancels >= 1);
+    go();
+    await assert.rejects(out, /store-down/);
   }
   // A cancel that never answers is bounded like every adapter call: the limit's, the failure path's and the end's are three
   // in all (design note "One stop, one sender"), never more.
@@ -645,4 +652,58 @@ test("AT16a AT17 after a limit, a slow result and cancels that reject at once st
   assert.equal(out.status, "limit_hit");
   assert.equal(cancels, 3, "the limit's, the failure path's and the end's, never more");
   assert.ok(Date.now() - t0 < 5_000);
+});
+
+test("AT17 at max_turns no further turn is read even when the cancel works and turns are still buffered (PR542-r2)", async () => {
+  const s = storeWith(row({ maxTurns: 1 })); let read = 0; let cancels = 0;
+  const usage = (turn) => ({ type: "usage", payload: { turn, model: "m", inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 } });
+  const a = {
+    name: "claude-agent-sdk",
+    async start() {},
+    async *events() { for (let t = 1; t <= 3; t++) { read = t; yield usage(t); } },
+    async cancel() { cancels += 1; },
+    async result() { return { status: "cancelled", costUsd: 0, costEstimated: false, usage: ZERO }; },
+  };
+  const out = await run(s, a, policy(), { stopPollMs: 60_000, resultTimeoutMs: 40 });
+  assert.equal(out.status, "limit_hit");
+  assert.equal(cancels, 1);
+  assert.equal(read, 1, "the buffered second turn is never read");
+  assert.equal(out.turns, 1);
+});
+
+test("AT16a every cancel after the first to a started runtime waits, whichever path sends it, and a caller's cancel never makes a 4th (PR542-r2)", async () => {
+  // A limit's cancel and the result both reject at once: the failure path's cancel and the end's still wait between them.
+  {
+    const s = storeWith(row({ maxTurns: 1 })); const at = [];
+    const a = {
+      name: "claude-agent-sdk",
+      async start() {},
+      async *events() { yield { type: "usage", payload: { turn: 1, model: "m", inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 } }; },
+      async cancel() { at.push(performance.now()); throw new Error("launcher-down"); },
+      async result() { throw new Error("launcher-down"); },
+    };
+    const out = await run(s, a, policy(), { stopPollMs: 60_000, resultTimeoutMs: 400 });
+    assert.equal(out.status, "limit_hit");
+    assert.equal(at.length, 3);
+    for (let i = 1; i < 3; i++) assert.ok(at[i] - at[i - 1] >= 250 * 2 ** (i - 1) - 2, `wait ${i}: ${at[i] - at[i - 1]}`);
+  }
+  // A caller's cancels while the end of the run waits to send its 3rd: still 3 in all.
+  {
+    const s = storeWith(row({ maxTurns: 1 })); let cancels = 0;
+    const a = {
+      name: "claude-agent-sdk",
+      async start() {},
+      async *events() { yield { type: "usage", payload: { turn: 1, model: "m", inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 } }; },
+      async cancel() { cancels += 1; throw new Error("launcher-down"); },
+      async result() { throw new Error("launcher-down"); },
+    };
+    const engine = new RunEngine({ store: s, policy: policy(), adapterFor: () => a, stopPollMs: 60_000, resultTimeoutMs: 400 });
+    const out = engine.execute({ runId: "r1", provider: "anthropic", prompt: "x", cwd: "." });
+    const asks = [];
+    while (cancels < 2) await new Promise((r) => setTimeout(r, 1));
+    for (let i = 0; i < 5; i++) { asks.push(engine.cancel("r1").catch(() => undefined)); await new Promise((r) => setTimeout(r, 20)); }
+    assert.equal((await out).status, "limit_hit");
+    await Promise.all(asks);
+    assert.equal(cancels, 3, "never more than 3 cancels in all");
+  }
 });

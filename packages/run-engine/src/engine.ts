@@ -131,7 +131,7 @@ function failClosedUsd(result: { costUsd: number; costEstimated: boolean } | nul
  * or the failure path. While the run runs, the watch may go on past it (rule 14); the end of the run never does.
  */
 const FINAL_CANCEL_TRIES = 3;
-/** The wait before the end of a run sends its cancel again: it doubles with each cancel already sent, plus up to as much again at random. Not `stopPollMs`: the end of a run is bounded by `resultTimeoutMs` per wait (AT17). */
+/** The wait before any cancel after the first to a runtime that is up (in `send`, whichever path asks): it doubles with each cancel already sent, up to 4 times this, plus up to as much again at random. Not `stopPollMs`: the end of a run is bounded by `resultTimeoutMs` per wait (AT17). */
 const END_CANCEL_BACKOFF_MS = 250;
 
 /**
@@ -186,7 +186,7 @@ export class RunEngine {
     this.now = opts.now ?? Date.now;
   }
 
-  /** Cancel a running run. The adapter stops its runtime within 10 s; the run ends `cancelled`, unless a limit came first (it keeps that ending). Rejects within `resultTimeoutMs` when the adapter does not answer; the stop stays owed and the engine sends it again. */
+  /** Cancel a running run. The adapter stops its runtime within 10 s; the run ends `cancelled`, unless a limit came first (it keeps that ending). Rejects within `resultTimeoutMs` (plus the wait between cancels, at most 2 s) when the adapter does not answer, and with `cancel-tries-spent` when the run is ending and 3 cancels have already reached its runtime; the stop stays owed and the engine sends it again while it may. */
   async cancel(runId: string): Promise<boolean> {
     const a = this.active.get(runId);
     if (!a) return false;
@@ -204,10 +204,19 @@ export class RunEngine {
   private send(runId: string, a: StopSlot): Promise<void> {
     if (a.inflight) return a.inflight;
     const up = a.up;
+    // Codex PR542-r2: the bound and the pacing are kept here, at the one sender, not by its callers. A stop already made is
+    // not sent again; once the run is ending, nothing is sent past FINAL_CANCEL_TRIES, whoever asks (a caller included).
+    if (up && a.stopped) return Promise.resolve();
+    if (up && a.ending && a.tries >= FINAL_CANCEL_TRIES) return Promise.reject(new Error("cancel-tries-spent"));
+    const before = up ? a.tries : 0; // cancels already sent to the runtime that is up
     if (up) a.tries += 1;
-    const p = within((async () => a.adapter.cancel(runId))(), this.opts.resultTimeoutMs ?? 15_000, "cancel").then(() => {
+    const p = (async () => {
+      // Every cancel after the first to a runtime that is up waits first: 250 ms doubling up to 1 s, plus up to as much again
+      // at random (ADR-0011 rule 9), whichever path sends it.
+      if (before > 0) await new Promise((r) => setTimeout(r, END_CANCEL_BACKOFF_MS * 2 ** Math.min(before - 1, 2) * (1 + Math.random())));
+      await within((async () => a.adapter.cancel(runId))(), this.opts.resultTimeoutMs ?? 15_000, "cancel");
       if (up) a.stopped = true;
-    });
+    })();
     a.inflight = p.finally(() => {
       a.inflight = null;
     });
@@ -424,8 +433,8 @@ export class RunEngine {
     const slot: StopSlot = { adapter, reason: null, owed: false, starting: false, ending: false, asked: false, up: false, stopped: false, tries: 0, inflight: null };
     this.active.set(run.id, slot);
     const endWatch = this.watchStop(run.id, slot);
-    // A limit's cancel: the stop is owed from then on; bounded, and never the run's own failure (M1.5 AT17). Resolves
-    // whether it worked: the event loop never waits on a runtime it could not stop.
+    // A limit's cancel: the stop is owed from then on; bounded, and never the run's own failure (M1.5 AT17). The event loop
+    // leaves after it, whether it worked or not; the end of the run sends it again if it did not.
     const stopForLimit = (): Promise<boolean> => {
       slot.reason ??= "limit";
       slot.owed = true;
@@ -438,10 +447,10 @@ export class RunEngine {
     const drainStop = async (): Promise<void> => {
       if (!startCalled || !slot.owed) return;
       slot.up = true;
+      // The wait between cancels and the bound are `send`'s own (PR542-r2), so a caller's cancel during that wait joins it.
       for (;;) {
         if (slot.inflight) await slot.inflight.catch(() => undefined);
         if (slot.stopped || slot.tries >= FINAL_CANCEL_TRIES) return;
-        if (slot.tries > 0) await new Promise((r) => setTimeout(r, END_CANCEL_BACKOFF_MS * 2 ** (slot.tries - 1) * (1 + Math.random())));
         await this.attempt(run.id, slot);
       }
     };
@@ -510,12 +519,16 @@ export class RunEngine {
           await checkpoint();
           if (state.turn >= run.maxTurns && !limit) {
             limit = "internal"; // turn limit → limit_hit (recorded below as max-turns)
-            if (!(await stopForLimit())) break;
+            // AT17, Codex PR542-r2: no further turn is read, whether the cancel worked or not (an adapter's queue can still
+            // hold buffered turns after its end).
+            await stopForLimit();
+            break;
           }
         }
         if (this.now() > deadline && !limit) {
           limit = "timeout";
-          if (!(await stopForLimit())) break;
+          await stopForLimit();
+          break; // nothing is read past max_seconds either
         }
       }
       slot.ending = true; // the stream is left: from here only the failure path and the end send, within FINAL_CANCEL_TRIES (PR542-r1)
