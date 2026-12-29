@@ -215,7 +215,6 @@ export async function archiveProject(projectId: string, opts: ArchiveOptions): P
     const p = await loadProject(opts.store, projectId);
     if (p.stage === "archived" || p.stage === "purged") throw new TeardownError("already_archived", false, `project is already ${p.stage}`);
     await check(opts, "teardown.archive", projectId);
-    await opts.cancelRuns?.(projectId);
     // Pre-review finding 3: prove ownership of every resource before the first write, so a mismatch never
     // leaves the project half archived.
     const todo: { r: ActiveResource; ops: ResourceOps }[] = [];
@@ -233,6 +232,8 @@ export async function archiveProject(projectId: string, opts: ArchiveOptions): P
       if (!got.owned) throw new TeardownError("ownership_mismatch", false, `${describe(r)} no longer carries this project's marker; not touched`, pick(r));
       todo.push({ r, ops });
     }
+    // The runs are Archive's first write, so they are ended only once every resource's ownership is proven (Codex PR545-r3).
+    await opts.cancelRuns?.(projectId);
     for (const { r, ops } of todo) {
       await opts.store.assertLockHeld(projectId);
       try {

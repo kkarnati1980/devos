@@ -306,6 +306,20 @@ test("AT16 an ending before the start is a write: a stop that commits while it i
   assert.deepEqual([out4.status, s4.runs.get("r1").status, s4.cards.length], ["failed", "failed", 1]);
 });
 
+test("AT16 max_seconds before the start is a claimed ending too: a stop that ends the row first makes it the stop's (Codex PR545-r3)", async () => {
+  let clock = 1_000_000;
+  const s = storeWith(row({ status: "running", maxSeconds: 5 })); const a = runtime();
+  await s.appendEvent({ runId: "r1", seq: 1, ts: 0, type: "status", payload: { state: "started" } }); // killed before any checkpoint
+  const append = s.appendEvent.bind(s);
+  s.appendEvent = async (e) => { await append(e); if (e.payload.state === "resumed" || e.payload.state === "started") clock += 6_000; };
+  const save = s.saveCheckpoint.bind(s);
+  s.saveCheckpoint = async (id, seq, d) => { await save(id, seq, d); if (d.state.ending?.claim) await s.cancelProjectRuns("p1", "x"); };
+  const out = await new RunEngine({ store: s, policy: policy(), adapterFor: () => a, stopPollMs: 60_000, now: () => clock }).execute({ runId: "r1", provider: "anthropic", prompt: "x", cwd: "." });
+  assert.deepEqual([out.status, s.runs.get("r1").status], ["cancelled", "cancelled"]);
+  assert.deepEqual([a.started, a.cancels], [0, 1], "one cancel for the runtime left, not a second");
+  assert.deepEqual(ends(s), [["error", "cancelled"]]);
+});
+
 test("AT16 a retry of a failed run does not start once its project is archived", async () => {
   const s = storeWith(row()); let a = runtime();
   a.result = async () => ({ status: "failed", costUsd: 0, costEstimated: false, usage: ZERO, error: { type: "rate_limited", message: "x", retryable: true } });

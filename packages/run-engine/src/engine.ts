@@ -481,6 +481,9 @@ export class RunEngine {
     const ending: Ending = {
       step: "settle", status, errorType, message, retryable, countsAsAttempt, reservationId, usd: costUsd, tokens: Math.ceil(tokensUsed),
       usage, costEstimated, provider: input.provider, totalUsd: state.costUsd, seqBefore: seq,
+      // An ending before the runtime's start (max_seconds during the last checks) is a write too (Codex PR545-r3): a stop that
+      // ends the row first makes it the stop's. Its one cancel for a left runtime went above, so the claim sends none again.
+      ...(!startCalled && status !== "cancelled" ? { claim: true, delivered: delivered && !slot.sent, cancelOnEnd: false } : {}),
     };
     state.state.ending = ending;
     delete state.state.attempt;
