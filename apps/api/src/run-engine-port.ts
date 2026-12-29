@@ -19,6 +19,11 @@ export interface RunRow {
   id: string; taskId: string; projectId: string; role: string; model: string; attempt: number; status: RunStatus;
   maxTurns: number; maxSeconds: number; maxCostUsd: number; turns: number;
 }
+/** How one run ended, as M1.5's `settleOutcome` reads it. */
+export interface RunOutcome {
+  runId: string; status: RunStatus | "paused"; errorType?: RunErrorType; retryable: boolean; countsAsAttempt: boolean; costUsd: number;
+  costEstimated: boolean; turns: number; lastSeq: number; cardId?: string;
+}
 export interface TurnUsage {
   turn: number; model: string; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number;
   contextTokens: number; toolName?: string; toolResultBytes?: number; tag?: string;
