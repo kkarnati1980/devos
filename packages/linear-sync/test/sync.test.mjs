@@ -324,6 +324,15 @@ test("DEVOS-162: tasks of kind `analysis` are never created, updated or adopted 
   assert.equal(L.writes.length, 0, "a second sync writes nothing");
 });
 
+test("M3.4-c2-b-2b-3a: a review run's task is bookkeeping too: it is never created in Linear, and its title never appears there", async () => {
+  const L = fakeLinear(); const plan = throwaway();
+  plan.tasks.push({ id: u(44), moduleId: null, title: "Review of pull request 31", kind: "review", assignee: "agent", status: "running", linearIssue: null });
+  await syncProject(plan, L.api, memoryStore(plan));
+  assert.ok(L.issues.length > 0);
+  assert.ok(!L.issues.some((i) => i.title === "Review of pull request 31" || (i.description ?? "").includes(u(44))));
+  assert.equal(plan.tasks.at(-1).linearIssue, null);
+});
+
 test("DEVOS-162: an analysis task with a stored id and a marked Linear issue is neither updated, moved nor adopted", async () => {
   const L = fakeLinear(); const plan = throwaway(); const store = memoryStore(plan);
   await syncProject(plan, L.api, store);
