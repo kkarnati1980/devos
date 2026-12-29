@@ -511,3 +511,16 @@ test("AT15 (Codex PR538-r2): one agent id is never both reader and writer of a c
   await host.addReader("m1", "reviewer-1");
   await assert.rejects(host.open({ moduleId: "m1", agent: "reviewer-1", base }), { code: "busy" });
 });
+
+test("AT16: a copy over the entry bound is kept and reported, not removed by an unbounded delete (PR555-r2)", async () => {
+  const { host, base } = setup();
+  const exported = await host.exportCommit(base);
+  const fill = join(exported.path, "fill");
+  mkdirSync(fill);
+  for (let i = 0; i <= 200_000; i++) writeFileSync(join(fill, `f${i}`), "");
+  await exported.remove();
+  assert.equal(existsSync(exported.path), true, "an oversized copy is kept");
+  assert.deepEqual((await host.cleanup()).keptCopies.map((n) => n.startsWith("snapshots/c-")), [true], "and reported by name");
+  rmSync(join(exported.path, ".."), { recursive: true, force: true });
+  assert.deepEqual((await host.cleanup()).keptCopies, [], "once it is gone by other means, nothing is reported");
+});

@@ -489,19 +489,28 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   // A run can leave directories without write permission. `chmod` follows a link, so the very path it gets is checked
   // first. (Not by handle: a directory without read permission cannot be opened. The run has stopped, so nothing changes in between.)
   const makeWritable = async (dir: Buffer, count: { n: number } = { n: 0 }): Promise<void> => {
-    if (!(await lstat(dir)).isDirectory()) return;
-    await chmod(dir, ((await lstat(dir)).mode & 0o7777) | 0o700); // only the owner bits that are missing
-    for await (const item of entries(dir, count)) {
-      if (item.isDirectory) await makeWritable(item.path, count);
-    }
+    const info = await lstat(dir);
+    if (!info.isDirectory()) return;
+    // Only when owner bits are missing: chmod on a directory of another user fails, and such a tree may still be removable.
+    if ((info.mode & 0o700) !== 0o700) await chmod(dir, (info.mode & 0o7777) | 0o700);
+    // The directory is read to its end (handle closed) before the children are walked, so depth never holds one descriptor per level.
+    const children: Buffer[] = [];
+    for await (const item of entries(dir, count)) if (item.isDirectory) children.push(item.path);
+    for (const child of children) await makeWritable(child, count);
   };
 
-  /** True when the directory is gone. */
+  /**
+   * True when the directory is gone. The bounded walk runs first (rule 28d, F3): a copy a sandbox filled is never removed
+   * by an unbounded recursive delete. A tree over the entry bound, or one the walk cannot read, is kept and reported.
+   */
   const discard = async (dir: string): Promise<boolean> => {
-    const gone = () => rm(dir, { recursive: true, force: true }).then(() => true, () => false);
-    if (await gone()) return true;
-    await makeWritable(Buffer.from(dir)).catch(() => undefined);
-    return gone();
+    try {
+      if (!(await exists(dir))) return true;
+      await makeWritable(Buffer.from(dir));
+    } catch {
+      return false;
+    }
+    return rm(dir, { recursive: true, force: true }).then(() => true, () => false);
   };
 
   const copyName = (dir: string): string => `snapshots/${dir.slice(dir.lastIndexOf(sep) + 1)}`;
