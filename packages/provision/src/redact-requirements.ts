@@ -220,7 +220,8 @@ const urlWithUserinfo = (token: string): boolean => { const t = token.replaceAll
  * every line between the fences goes. Cost, accepted: prose with a keyword and a quote or bracket (`The token page shows
  * “Expired”`, `See (token)`) is lost from the repo copy too; the stored text keeps it, and the commit names the line.
  */
-const CODE_MARK = /[()<>[\]{}"'`“”‘’«»„‚‹›「」]/u;
+// Full-width and CJK brackets and quotes too (pre-review of 447b7fa9: `- token（demo42）`).
+const CODE_MARK = /[()<>[\]{}"'`“”‘’«»„‚‹›「」（）［］｛｝＜＞＂＇【】〔〕〈〉《》『』〝〞]/u;
 /**
  * An apostrophe of English prose is no code mark: after a letter, before `s`, `t`, `d`, `m`, `re`, `ve` or `ll` that no
  * letter or digit follows (`token's`, `isn’t`). Any other `'` or `’` is one (`PASSWORD'example'`, `r'demo42'`, `'s3cret`).

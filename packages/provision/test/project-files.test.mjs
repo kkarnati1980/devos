@@ -686,6 +686,15 @@ test("AT-c16 (Codex PR533-r3, design note \"A code line goes whole\"): no mark a
   assert.deepEqual(redactRequirements("- <token>\n- Next item </b>\n"), { text: `- ${M}\n- Next item </b>\n`, lines: [1] });
 });
 
+test("AT-c16 (pre-review of 447b7fa9): a value in full-width or CJK brackets or quotes is a code mark too", () => {
+  const V = ["demo", "42"].join("");
+  for (const [o, c] of [["（", "）"], ["【", "】"], ["［", "］"], ["『", "』"], ["＂", "＂"]]) {
+    const r = redactRequirements(`- API token${o}${V}${c}\n- Keep\n`);
+    assert.equal(r.text.includes(V), false, o);
+    assert.ok(r.text.endsWith("- Keep\n"), o);
+  }
+});
+
 test("AT-c16 (Codex PR518-r2): the repo copy of a text the store accepts is never too long for the selection", () => {
   const limit = (file) => Number(/export const MAX_REQUIREMENTS_TEXT = ([0-9_]+);/.exec(readFileSync(new URL(file, import.meta.url), "utf8"))[1].replaceAll("_", ""));
   assert.equal(limit("../../selector/src/prompts.ts"), MAX_COPY);
