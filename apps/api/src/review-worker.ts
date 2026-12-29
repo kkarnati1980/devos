@@ -3,7 +3,7 @@
 // turns its answer into what the queue does with the job, asks the step driver for the PR's next step, and writes what a
 // person should see to the feed. It adds no decision and never calls the review service itself.
 import { createHash } from "node:crypto";
-import { advance, jobKeyOf, type AdvanceResult, type DriverDeps, type PrRef, type ReviewRunRequest } from "./review-driver.js";
+import { advance, jobKeyOf, PR_NOT_OPEN, type AdvanceResult, type DriverDeps, type PrRef, type ReviewRunRequest } from "./review-driver.js";
 import { INTERRUPTED, RESUME_LEASE_MS, runReview, storeVerdict, type ReviewRunDeps, type ReviewRunJob, type ReviewRunResult } from "./review-run.js";
 import type { NoticeInput } from "./notify.js";
 import type { RunErrorType, RunOutcome } from "./run-engine-port.js";
@@ -50,7 +50,9 @@ export interface ReviewWorkerDeps {
   feed(notice: NoticeInput): Promise<void>;
 }
 
-export interface Advanced { next: AdvanceResult | { error: string }; feedErrors: number }
+/** `closed`: the pull request is no longer open, so it has no next step. */
+export type Next = AdvanceResult | { step: "closed" } | { error: string };
+export interface Advanced { next: Next; feedErrors: number }
 
 /**
  * A job that is done returns; a run that ended in an error throws BullMQ's `UnrecoverableError` (KK's dead-letter view).
@@ -99,7 +101,7 @@ const BLOCKED: Readonly<Record<string, string>> = {
   run_ended: "the second reviewer's attempt ended without a ruling and KK decides whether to try once more",
 };
 
-function noticesFor(pr: PrRef, next: AdvanceResult | { error: string }): NoticeInput[] {
+function noticesFor(pr: PrRef, next: Next): NoticeInput[] {
   const name = `pull request ${pr.prNumber}`;
   if ("error" in next) return [notice(pr, `Review step could not be decided for ${name}`, `The review driver stopped with ${next.error}. The next review event or the scheduled check tries again.`)];
   const out: NoticeInput[] = [];
@@ -129,7 +131,7 @@ async function write(deps: Pick<ReviewWorkerDeps, "feed">, notices: readonly Not
  * so it acts now. Never throws: the driver's failure is a result.
  */
 export async function advanceAndNotify(deps: Pick<ReviewWorkerDeps, "driver" | "feed">, pr: PrRef, sayError = true): Promise<Advanced> {
-  let next: AdvanceResult | { error: string };
+  let next: Next;
   // Refusals of the first ask that the second does not report again (Codex PR549-r1 (2)): said whatever the second ask
   // answers, so a refused card is never dropped by asking once more.
   let earlier: NoticeInput[] = [];
@@ -146,7 +148,7 @@ export async function advanceAndNotify(deps: Pick<ReviewWorkerDeps, "driver" | "
     }
   } catch (e) {
     const c = (e as { code?: unknown } | null)?.code ?? (e as { message?: unknown } | null)?.message;
-    next = { error: typeof c === "string" && /^review-[a-z_-]{1,60}$/.test(c) ? c : "review-driver_failed" };
+    next = c === PR_NOT_OPEN ? { step: "closed" } : { error: typeof c === "string" && /^review-[a-z_-]{1,60}$/.test(c) ? c : "review-driver_failed" };
   }
   const now = "error" in next && !sayError ? [] : noticesFor(pr, next);
   return { next, feedErrors: await write(deps, [...earlier, ...now]) };
@@ -199,7 +201,7 @@ function delayNotice(job: ReviewWorkerJob, reason: string): NoticeInput {
   return notice(job.req, `Review delayed for ${name}`, `Run ${job.runId} could not be finished yet (${code(reason)}) and keeps being tried. Trying again costs nothing.`);
 }
 
-async function defer(deps: ReviewWorkerDeps, job: ReviewWorkerJob, delivery: number, reason: string, extra: readonly NoticeInput[] = []): Promise<WorkerOutcome> {
+async function defer(deps: Pick<ReviewWorkerDeps, "save" | "feed">, job: ReviewWorkerJob, delivery: number, reason: string, extra: readonly NoticeInput[] = []): Promise<WorkerOutcome> {
   const out = [...extra];
   const name = Number.isSafeInteger(job.req.prNumber) ? `pull request ${job.req.prNumber}` : "a pull request";
   const fields: Pick<ReviewWorkerJob, "pauseSaid" | "delaySaid" | "paused" | "waited"> = { waited: count(job.waited) + 1 };
@@ -217,6 +219,22 @@ async function defer(deps: ReviewWorkerDeps, job: ReviewWorkerJob, delivery: num
   }
   try { await deps.save(fields); } catch { /* design note: a lost count only brings a notice or a settle forward */ }
   return { status: "deferred", reason, afterMs: deferMs(delivery), feedErrors: feedErrors + (await write(deps, out)) };
+}
+
+/**
+ * A delivery that never reached the handler because its PR's turn did not come in time (the service's own deferral). It is
+ * a non-pause deferral like any other: counted as `waited`, and the delay notice is due by the same bound (worker rule 5,
+ * Codex PR553-r1), so three turn waits in a row are said even if the next delivery succeeds. Returns the failed feed writes.
+ */
+export async function deferForTurn(deps: Pick<ReviewWorkerDeps, "save" | "feed">, raw: unknown, delivery: number): Promise<number> {
+  const job = raw as Partial<ReviewWorkerJob> | null;
+  const req = job?.req;
+  if (!job || !req || typeof req !== "object" || typeof job.runId !== "string") {
+    // A job that contradicts itself is the handler's to refuse; only the wait is counted.
+    try { await deps.save({ waited: count(job?.waited) + 1 }); } catch { /* design note: only brings a threshold forward */ }
+    return 0;
+  }
+  return (await defer(deps, job as ReviewWorkerJob, delivery, "review-service-busy")).feedErrors;
 }
 
 /**

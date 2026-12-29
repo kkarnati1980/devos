@@ -57,8 +57,10 @@ test("AT17: an unexpected error only delays the job; a failure for good is a dea
   const q = make();
   const seen = [];
   await q.add("a", { runId: "r9", tries: 3 });
+  const deliveries = [];
   q.start(async (job) => {
     seen.push({ ...job.data });
+    deliveries.push(job.delivery);
     if (seen.length < 4) throw new Error("db down");
     if (!job.data.retry) throw new UnrecoverableError("run-timeout");
     return { done: true };
@@ -71,6 +73,7 @@ test("AT17: an unexpected error only delays the job; a failure for good is a dea
   assert.equal(await q.retryDead("a", ({ tries, ...d }) => ({ ...d, retry: true })), true);
   await until(() => q.queue.getJob("a").then((j) => j.isCompleted()));
   assert.deepEqual(seen.at(-1), { runId: "r9", retry: true });
+  assert.deepEqual(deliveries, [1, 2, 3, 4, 1], "KK's retry starts the delivery count again");
   assert.equal(await q.retryDead("a", (d) => d), false, "a finished job is not a dead letter");
 });
 

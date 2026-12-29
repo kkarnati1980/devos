@@ -36,6 +36,23 @@ test("runState reads the run row before the result, so a result stored as the ru
   }
 });
 
+test("history reads the run rows before the verdicts, so a verdict stored as its run ends is never read as an error round", async () => {
+  // The writer commits (verdict stored, run ended) right after the store's first read of either.
+  let committed = false;
+  const tx = {
+    async $queryRaw(strings) {
+      const sql = strings.join("?");
+      if (sql.includes("set_config")) return [{}];
+      if (sql.includes("review_verdict")) { const out = committed ? [{ sha: A, round: 1, verdict: "pass", n: 0 }] : []; committed = true; return out; }
+      if (sql.includes("FROM \"run\"")) { const out = [{ id: RUN, status: committed ? "succeeded" : "running" }]; committed = true; return out; }
+      if (sql.includes("FROM \"review_log\"")) return [{ kind: "round", round: 0, finding: "", job_key: JOB, run_id: RUN, payload: { head: A } }];
+      throw new Error(`unexpected query ${sql}`);
+    },
+  };
+  const h = await new PrismaReviewLogStore({ $transaction: (fn) => fn(tx) }).history({ projectId: PROJECT, prNumber: 1 }, A, null);
+  assert.deepEqual(h.rounds.map((r) => r.verdict), ["PASS"]);
+});
+
 test("bad inputs are refused before any query: job key, PR, head and CI result", async () => {
   const db = { $transaction: () => { throw new Error("no query expected"); } };
   const s = new PrismaReviewLogStore(db);
