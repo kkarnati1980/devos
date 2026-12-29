@@ -288,6 +288,7 @@ test("AT10 (Codex PR523-r3): hostile values at the host's entry points give the 
     await assert.rejects(host.commit("m1", h), { code: h === boom ? "not_open" : "bad_input" });
     await assert.rejects(host.commit(h, { agent: "b", message: "x" }), { code: "bad_input" });
     await assert.rejects(host.release(h, "b"), { code: "bad_input" });
+    await assert.rejects(host.release("m1", h, 1), { code: "bad_input" }); // Pre-review: a token never makes an unchecked agent into text
     await assert.rejects(host.addReader(h, "b"), { code: "bad_input" });
     await assert.rejects(host.exportCommit(h), { code: "bad_input" });
   }

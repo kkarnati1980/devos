@@ -330,7 +330,8 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   };
   const drop = (worktree: string, agent: string, claim: number | undefined): void => {
     // A token is judged first, so an ended claim is always `not_open` whether or not the agent holds another one (I10).
-    if (claim !== undefined && site().claims.get(claimKey(worktree, agent)) !== claim) {
+    // The key is built only from text: any other agent goes straight to the registry, which refuses it (rules 11, 29c, AT10).
+    if (claim !== undefined && typeof agent === "string" && site().claims.get(claimKey(worktree, agent)) !== claim) {
       throw new WorktreeHostError("not_open", `that claim on ${describe(worktree)} has ended`);
     }
     const next = release(site().registry, worktree, agent); // refuses an agent that holds nothing
