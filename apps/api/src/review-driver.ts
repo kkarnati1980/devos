@@ -43,6 +43,12 @@ export interface DriverDeps {
    * on a round that is no longer the newest, which `nextStep` never reads).
    */
   prBusy(pr: PrRef): Promise<boolean>;
+  /**
+   * True when the newest ruling upheld a finding the Builder has not answered (`sidesPending` in review-log.ts). A review
+   * then waits (`sides_pending`). Optional for the driver's own tests; the log refuses such a round under its lock anyway,
+   * so a caller without it gets a `review-log-conflict` from `enqueue`, never a frozen side.
+   */
+  sidesPending?(pr: PrRef): Promise<boolean>;
   /** Enqueues one run; the queue keys the job on `jobKey`, so a twin enqueued in a race is one job. */
   enqueue(req: ReviewRunRequest, jobKey: string): Promise<void>;
   /**
@@ -66,6 +72,8 @@ export type AdvanceResult =
   | { step: "review" | "tie-break"; enqueued: boolean; jobKey: string }
   /** Another run of this PR is queued or running: nothing is enqueued until it ends (one call per PR at a time). */
   | { step: "review" | "tie-break"; enqueued: false; jobKey: string; blocked: "pr_busy" | "ruling_cannot_decide" }
+  /** The newest ruling upheld a finding the Builder has not answered yet: its review waits for the answer (not an error). */
+  | { step: "review"; enqueued: false; jobKey: string; blocked: "sides_pending" }
   /**
    * KK rejected one more tie-break attempt (`kk_rejected`), or the last allowed attempt ended without a ruling
    * (`attempts_exhausted`): the PR stays blocked until it is split or replaced, and nothing more is paid for.
@@ -232,6 +240,8 @@ export async function advance(deps: DriverDeps, prIn: PrRef): Promise<AdvanceRes
     }
     if (state !== null) return { step, enqueued: false, jobKey };
     if (busy) return { step, enqueued: false, jobKey, blocked: "pr_busy" };
+    // Asked last: an answer that lands after this read only frees the PR, and the log refuses the round under its lock.
+    if (step === "review" && deps.sidesPending !== undefined && (await deps.sidesPending(pr))) return { step, enqueued: false, jobKey, blocked: "sides_pending" };
     if (step === "tie-break" && !tieBreakCanDecide(h, req.tieBreak?.round ?? -1)) {
       // a2 reads a ruling only on the newest round that ran, with no newer head reviewed since: a paid call on any other
       // round would decide nothing. A verdict stored late for an older round can lead here (a late dispute is refused by the log); it is refused, never

@@ -13,10 +13,10 @@ export type LogEntry =
    * was enqueued for the disputed `findings` of round `round`, as run `runId` with decision `jobKey`.
    */
   | { kind: "tiebreak"; round: number; attempt: number; findings: string[]; runId: string; jobKey: string }
-  /** The Builder's answer to one finding of one round. */
-  | { kind: "response"; round: number; finding: string; response: "accepted" | "disputed" }
-  /** Opus's rulings on the disputed findings of round `round`. */
-  | { kind: "ruling"; round: number; rulings: { finding: string; outcome: "upheld" | "dismissed" }[] }
+  /** The Builder's answer to one finding of one round, with its reason for a dispute (D1: Opus reads both sides). */
+  | { kind: "response"; round: number; finding: string; response: "accepted" | "disputed"; reason?: string }
+  /** Opus's rulings on the disputed findings of round `round`, each with its reason. */
+  | { kind: "ruling"; round: number; rulings: { finding: string; outcome: "upheld" | "dismissed"; reason?: string }[] }
   /** The Builder's side on one upheld finding of a ruling. */
   | { kind: "ruling_response"; round: number; finding: string; builder: "fixing" | "disputing" }
   /** KK's answer on a `review.dispute` card: `fix` (the reviewer is right) or `dismiss` (the Builder is right). */
@@ -66,7 +66,8 @@ function keyOf(e: LogEntry): string {
  *   one with no verdict whose run is still open is not a round yet and must be the newest (one call per PR at a time).
  * - A round's findings are `F1..Fn` of its verdict; a finding the Builder has not disputed counts as accepted (the
  *   Builder fixes by default; only an explicit `disputed` response leads towards a tie-break).
- * - The tie-break is the newest `ruling`. An upheld finding's Builder side is its `ruling_response` (default `fixing`);
+ * - The tie-break is the newest `ruling`. An upheld finding's Builder side is its `ruling_response` (read as `fixing` while
+ *   missing; no review round starts until it is given, see `sidesPending`);
  *   KK's decision overrides it: `fix` makes it `fixing`, `dismiss` makes the ruling `dismissed`.
  * Throws ReviewLogError `review-log-inconsistent` when the log breaks one of these rules.
  */
@@ -142,7 +143,8 @@ export function historyFromLog(input: FoldInput): ReviewHistory {
 /**
  * Whether a new entry may join the log: the store asks this under the PR's lock, so a decision taken on an older read of
  * the history is refused before it costs anything. The log with the entry must still fold, and:
- * - A review round is logged only when the history, read now, asks for a review of that head. A dispute that landed after
+ * - A review round is logged only when the history, read now, asks for a review of that head, and no upheld finding of
+ *   the newest ruling waits for its Builder side or KK's decision (`sidesPending`). A dispute that landed after
  *   the driver read the history (now a tie-break's turn) refuses the round, so no 3rd review is bought instead (AT10).
  * - A tie-break names exactly the findings disputed now and its round has no ruling yet. Attempt n needs attempt n-1
  *   logged and ended. A dispute that landed later is refused before the paid call, not after it (decision 9).
@@ -157,7 +159,9 @@ export function accepts(
   const fold = (head: string, list: readonly LogEntry[]): ReviewHistory => historyFromLog({ head, ci: null, entries: list, verdicts, runs });
   try {
     fold(lastHead, [...entries, entry]);
-    if (entry.kind === "round") return nextStep(fold(entry.head, entries)) === "review";
+    // A review waits for the Builder's side on each finding the newest ruling upheld (design note "A ruling's sides are
+    // taken before the next round"): its round would freeze those sides unanswered.
+    if (entry.kind === "round") return nextStep(fold(entry.head, entries)) === "review" && !sidesPending(entries);
     if (entry.kind === "tiebreak") {
       if (entries.some((e) => e.kind === "ruling" && e.round === entry.round)) return false;
       const before = entries.find((e) => e.kind === "tiebreak" && e.round === entry.round && e.attempt === entry.attempt - 1);
@@ -174,6 +178,22 @@ export function accepts(
   } catch {
     return false;
   }
+}
+
+/**
+ * True when the newest ruling upheld a finding that has neither the Builder's side (`ruling_response`) nor KK's decision,
+ * and no round has been logged after the ruled one (a later round freezes the sides, so nothing is pending then). While it
+ * is true no review round may start: the default side `fixing` is taken only from the Builder's own answer, never from a
+ * review that started before the Builder had its turn (Codex PR556-r1).
+ */
+export function sidesPending(entries: readonly LogEntry[]): boolean {
+  let ruling: Extract<LogEntry, { kind: "ruling" }> | undefined;
+  for (const e of entries) if (e.kind === "ruling" && (ruling === undefined || e.round > ruling.round)) ruling = e;
+  if (ruling === undefined) return false;
+  const r = ruling;
+  if (entries.some((e) => e.kind === "round" && e.round > r.round)) return false;
+  const answered = new Set(entries.filter((e) => (e.kind === "ruling_response" || e.kind === "kk_decision") && e.round === r.round).map((e) => (e as { finding: string }).finding));
+  return r.rulings.some((x) => x.outcome === "upheld" && !answered.has(x.finding));
 }
 
 /** A run's decision, as c2-b-1's `runState` port reports it. */

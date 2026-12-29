@@ -1,7 +1,7 @@
 // M3.4-c2-a (docs/modules/M3.4.md, design note "A review is a run, and the run records how it ended"): one review
 // call is one M1.5 run. The run row records how the call ended: a stored verdict with its tagged tokens and cost, or a
 // final `error` the queue dead-letters. Nothing here retries a call (decision 8: a review costs money).
-import { DRAIN_MS, REVIEW_TIMEOUT_MS, ReviewError, parseReviewRequest, runReviewJob, type ReviewCallResult, type ReviewJobCommit, type ReviewJobDeps, type ReviewJobOutcome, type ReviewRequest, type ReviewUsage } from "@devos/review";
+import { DRAIN_MS, MAX_TOKENS, REVIEW_TIMEOUT_MS, ReviewError, parseReviewRequest, runReviewJob, type ReviewCallResult, type ReviewJobCommit, type ReviewJobDeps, type ReviewJobOutcome, type ReviewRequest, type ReviewUsage } from "@devos/review";
 import type { ClaimResult, CodexPrice, RunErrorType, RunEvent, RunRow, RunStore } from "./run-engine-port.js";
 import { randomUUID } from "node:crypto";
 import { types } from "node:util";
@@ -16,6 +16,8 @@ export function reviewTag(kind: ReviewCallKind): "review" | "standard_selection"
   throw new ReviewError("bad_input", "unknown review kind");
 }
 
+export type ReviewPrice = CodexPrice & { cacheWrite?: number };
+
 export interface ReviewRunDeps extends Omit<ReviewJobDeps, "call"> {
   /**
    * Design note "A call is sent only inside its marker's deadline" (Codex PR411-r1 (1)) and PR413-r3 (a): the one review
@@ -28,8 +30,12 @@ export interface ReviewRunDeps extends Omit<ReviewJobDeps, "call"> {
   /** The delivery's own monotonic clock in milliseconds, which times the marker's deadline (default `performance.now`; tests move it). */
   clock?: () => number;
   store: RunStore;
-  /** Price per model (USD per million tokens), as M1.5's Codex adapter. */
-  prices: Readonly<Record<string, CodexPrice>>;
+  /** c2-b-2b-3c-2: the kind these ports answer (default `review`). A job of another kind is refused before the marker. */
+  kind?: "review" | "tie-break";
+  /** Who is paid, as `cost_entry.provider` names it (default `openai`). */
+  provider?: "openai" | "anthropic";
+  /** Price per model (USD per million tokens), as M1.5's Codex adapter; `cacheWrite` (default: the input price) is Claude's. */
+  prices: Readonly<Record<string, ReviewPrice>>;
   /** Charged when the reply has no price for its model, or when a call that reached the service ended without usage. */
   estimateUsd: number;
   /**
@@ -137,18 +143,18 @@ export const MAX_USD = 999_999.99;
 /** The smallest USD amount cost_entry.usd stores as non-zero (one micro-dollar): anything smaller would be written as 0. */
 export const MIN_USD = 0.000001;
 
-function costOf(u: ReviewUsage, prices: Readonly<Record<string, CodexPrice>>, estimateUsd: number): number {
+function costOf(u: ReviewUsage, prices: Readonly<Record<string, ReviewPrice>>, estimateUsd: number): number {
   // A price map that throws when read (a getter, a Proxy) is the worker's bad configuration: charged the estimate, never
   // a throw after the paid call.
   try { return priceOf(u, prices, estimateUsd); } catch { return estimateUsd; }
 }
 
-function priceOf(u: ReviewUsage, prices: Readonly<Record<string, CodexPrice>>, estimateUsd: number): number {
+function priceOf(u: ReviewUsage, prices: Readonly<Record<string, ReviewPrice>>, estimateUsd: number): number {
   const p = prices && typeof prices === "object" && Object.prototype.hasOwnProperty.call(prices, u.model) ? prices[u.model] : undefined;
   const ok = (n: unknown): boolean => typeof n === "number" && Number.isFinite(n) && n >= 0;
   // A missing or malformed price never makes a review free or negative: the fixed estimate is charged instead.
-  if (!p || !ok(p.input) || !ok(p.cachedInput) || !ok(p.output)) return estimateUsd;
-  const usd = (u.inputTokens * p.input + u.cacheReadTokens * p.cachedInput + u.outputTokens * p.output) / 1_000_000;
+  if (!p || !ok(p.input) || !ok(p.cachedInput) || !ok(p.output) || !(p.cacheWrite === undefined || ok(p.cacheWrite))) return estimateUsd;
+  const usd = (u.inputTokens * p.input + u.cacheReadTokens * p.cachedInput + u.cacheWriteTokens * (p.cacheWrite ?? p.input) + u.outputTokens * p.output) / 1_000_000;
   // Design note "Every value written is one the store holds": a priced review is never free, and a cost the
   // cost_entry.usd column (Decimal(12,6)) cannot hold is charged the estimate instead of failing the write.
   return Number.isFinite(usd) && usd >= MIN_USD && usd <= MAX_USD ? usd : estimateUsd;
@@ -377,7 +383,7 @@ async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st:
     if (!u) next = "cost";
     else if (!(await step(() => store.addTelemetryOnce(runId, {
       turn: 1, model: u.model, inputTokens: u.inputTokens, outputTokens: u.outputTokens,
-      cacheReadTokens: u.cacheReadTokens, cacheWriteTokens: u.cacheWriteTokens, contextTokens: u.inputTokens + u.cacheReadTokens, tag: bill.tag,
+      cacheReadTokens: u.cacheReadTokens, cacheWriteTokens: u.cacheWriteTokens, contextTokens: Math.min(u.inputTokens + u.cacheReadTokens + u.cacheWriteTokens, MAX_TOKENS), tag: bill.tag,
     }), "cost", TELEMETRY_DONE))) return null;
   }
   if (next === "cost") {
@@ -389,7 +395,7 @@ async function settle(deps: ReviewRunDeps, runId: string, projectId: string, st:
       // stalled worker's) is never charged twice. Design note "Each write is done once by the store" (a), Codex PR408-r3
       // (1): the check and the insert are one store step (M1.5 `addCostOnce`), so no interleaving of deliveries writes two.
       await store.addCostOnce({
-        projectId, runId, provider: "openai", model: u ? u.model : "unknown", role: "reviewer",
+        projectId, runId, provider: deps.provider ?? "openai", model: u ? u.model : "unknown", role: "reviewer",
         inputTokens: u ? u.inputTokens : 0, outputTokens: u ? u.outputTokens : 0, cacheReadTokens: u ? u.cacheReadTokens : 0, cacheWriteTokens: u ? u.cacheWriteTokens : 0,
         usd: bill.usd,
       });
@@ -501,7 +507,7 @@ async function attempt(deps: ReviewRunDeps, job: ReviewRunJob, row: RunRow, prev
   // The kind is checked before the lookup, so a refused kind is final even while the lookup fails.
   let tag: Tag;
   try { tag = reviewTag(kind); } catch { return refuse(deps, runId, row.projectId, first, "bad_kind"); }
-  if (kind !== "review") return refuse(deps, runId, row.projectId, first, "kind_not_supported");
+  if (kind !== (deps.kind ?? "review")) return refuse(deps, runId, row.projectId, first, "kind_not_supported");
   let slug: string;
   try { slug = await deps.slugOf(projectId); } catch { return { status: "lookup_failed" }; }
   // Codex PR403-r2: a pause that lands while the lookup is pending is honoured; the check is repeated right before the

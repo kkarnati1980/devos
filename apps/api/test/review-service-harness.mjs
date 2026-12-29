@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { MemoryRunStore, settleOutcome } from "@devos/run-engine";
 import { Approvals, MemoryApprovalStore } from "../dist/approvals.js";
 import { jobKeyOf } from "../dist/review-driver.js";
-import { accepts, historyFromLog, isOpen, runStateOf, verdictKey } from "../dist/review-log.js";
+import { accepts, historyFromLog, isOpen, runStateOf, sidesPending, verdictKey } from "../dist/review-log.js";
 import { checkEntry, requestFromLog } from "../dist/review-log-store.js";
 import { ReviewService } from "../dist/review-service.js";
 
@@ -65,7 +65,8 @@ export function harness(over = {}) {
   const approvals = new Approvals({ store: cardStore, grants: { issueGrant: async () => "g", revokeGrant: async () => {} }, notifier: null, verifyKkSession: () => true });
   const h = {
     runs, cardStore, queue: over.queue ?? new FakeQueue(), entries: new Map(), verdicts: new Map(), calls: [], feed: [], tasks: new Map(),
-    open: [PR], forge: { head: sha("a"), ci: null }, answer: (r) => pass(r.head), ended: 0, order: [],
+    open: [PR], forge: { head: sha("a"), ci: null }, answer: (r) => pass(r.head), ended: 0, order: [], ruled: [],
+    rule: (r) => ({ status: "rulings", usage: { ...U, model: "claude-opus" }, rulings: r.disputes.map((d) => ({ finding: d.finding, outcome: "upheld", reason: `because ${d.finding}` })) }),
   };
   const entries = (pr) => h.entries.get(keyOf(pr)) ?? [];
   const statuses = () => new Map([...runs.runs].map(([id, r]) => [id, r.status]));
@@ -86,6 +87,7 @@ export function harness(over = {}) {
       try { return list.map((e) => add(pr, e)); } catch (e) { if (before) h.entries.set(keyOf(pr), before); else h.entries.delete(keyOf(pr)); throw e; }
     },
     history: async (pr, head, ci) => { h.order.push(`history ${pr.prNumber}`); return historyFromLog({ head, ci, entries: entries(pr), verdicts: stored(), runs: statuses() }); },
+    roundEntries: async (pr, round) => entries(pr).filter((e) => e.round === round),
     runState: async (k) => {
       const hit = allRuns().find((x) => x.e.jobKey === k);
       if (!hit) return null;
@@ -93,6 +95,7 @@ export function harness(over = {}) {
       return runStateOf(hit.e, has, statuses().get(hit.e.runId));
     },
     prBusy: async (pr) => entries(pr).some((e) => e.runId && isOpen(statuses().get(e.runId))),
+    sidesPending: async (pr) => sidesPending(entries(pr)),
     startRun: async (req, k, l) => {
       const pr = { projectId: req.projectId, prNumber: req.prNumber };
       const twin = entries(pr).find((e) => e.jobKey === k);
@@ -140,7 +143,15 @@ export function harness(over = {}) {
       verdictAt: async (_p, head, round) => h.verdicts.get(verdictKey(head, round)) ?? null,
       ...(over.run ?? {}),
     },
-    tieBreak: over.tieBreak ?? (async () => { throw new Error("no tie-break expected"); }),
+    tieBreak: {
+      prices: {}, estimateUsd: 0.5,
+      call: async (r, o) => {
+        if (!(await o.beforeSend())) return { status: "error", reason: "not_sent" };
+        h.ruled.push(r);
+        return h.rule(r);
+      },
+      ...(over.tieBreak ?? {}),
+    },
     feed: async (n) => { h.feed.push(n); },
     limits: { review: LIMITS, "tie-break": LIMITS },
     tickMs: 3_600_000, turnWaitMs: 200, portTimeoutMs: 300,

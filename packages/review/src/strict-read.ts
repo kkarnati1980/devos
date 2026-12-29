@@ -37,6 +37,10 @@ export function readExact(raw: unknown, keys: readonly string[], what: string): 
   return keys.map((k) => m.get(k));
 }
 
+const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+/** Text Postgres can keep: its text and jsonb types refuse NUL and unpaired surrogates. */
+export const storable = (t: unknown): boolean => typeof t === "string" && !t.includes("\u0000") && !LONE_SURROGATE.test(t);
+
 const VERDICT_KEYS = ["verdict", "sha", "summary", "findings"] as const;
 const FINDING_KEYS = ["severity", "file", "line", "evidence", "consequence"] as const;
 const MAX_FINDINGS = 100;
