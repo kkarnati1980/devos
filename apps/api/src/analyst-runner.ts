@@ -218,22 +218,39 @@ export class PrismaAnalystRunSweeper {
   }
 
   /**
-   * Ids of open (queued/running) analyst runs past `max_seconds` + grace, oldest first. A cancelled run (M1.5 AT16: Archive
-   * ends the row first) is listed while it still holds an open reservation, or while its task still runs: the API process may
-   * have died before the run reserved anything (PR521-r1).
+   * Ids of analyst runs the sweep must close, oldest first, at most `limit`. Two bounded listings, merged:
+   * (1) open (queued/running) runs past `max_seconds` + grace, exactly the predicate of `run_open_analyst_started_idx`
+   * (DEVOS-187), unchanged; (2) a cancelled run (M1.5 AT16: Archive ends the row first) that still holds an open
+   * reservation or whose task still runs (PR521-r1: the API process may have died before the run reserved anything).
+   * Listing (2) starts from the open reservations and the running tasks (partial indexes `budget_reservation_open_run_idx`
+   * and `task_running_idx`) and reaches `run` through its keys, not by scanning the run history (PR547-r1).
    */
   staleRunIds(limit: number = ANALYST_SWEEP_BATCH, now: number = Date.now()): Promise<string[]> {
     const graceSecs = this.graceMs / 1000;
+    const n = Math.max(1, Math.floor(limit));
     return this.tx(async (tx) => {
-      const rows = (await tx.$queryRaw`
-        SELECT id::text AS id FROM run
-        WHERE role = 'analyst'::role AND (status IN ('queued'::run_status, 'running'::run_status)
-            OR (status = 'cancelled'::run_status AND (EXISTS (SELECT 1 FROM budget_reservation b WHERE b.run_id = run.id AND b.status = 'reserved'::budget_status)
-              OR EXISTS (SELECT 1 FROM task t WHERE t.id = run.task_id AND t.status = 'running'::task_status))))
+      const open = (await tx.$queryRaw`
+        SELECT id::text AS id, COALESCE(started_at, created_at) AS at FROM run
+        WHERE role = 'analyst'::role AND status IN ('queued'::run_status, 'running'::run_status)
           AND COALESCE(started_at, created_at) + make_interval(secs => max_seconds + ${graceSecs}::float8) < ${new Date(now)}::timestamptz
         ORDER BY COALESCE(started_at, created_at), id
-        LIMIT ${Math.max(1, Math.floor(limit))}::int`) as { id: string }[];
-      return rows.map((r) => r.id);
+        LIMIT ${n}::int`) as { id: string; at: Date }[];
+      // One IN over a UNION, not two OR-ed IN lists: Postgres then drives the lookup into `run` by primary key and
+      // `run_task_id_idx` from the two small sets, instead of scanning `run` with hashed filters (PR547-r2, EXPLAIN-checked).
+      const cancelled = (await tx.$queryRaw`
+        SELECT r.id::text AS id, COALESCE(r.started_at, r.created_at) AS at FROM run r
+        WHERE r.id IN (
+            SELECT b.run_id FROM budget_reservation b WHERE b.status = 'reserved'::budget_status
+            UNION
+            SELECT r2.id FROM task t JOIN run r2 ON r2.task_id = t.id WHERE t.status = 'running'::task_status)
+          AND r.role = 'analyst'::role AND r.status = 'cancelled'::run_status
+          AND COALESCE(r.started_at, r.created_at) + make_interval(secs => r.max_seconds + ${graceSecs}::float8) < ${new Date(now)}::timestamptz
+        ORDER BY COALESCE(r.started_at, r.created_at), r.id
+        LIMIT ${n}::int`) as { id: string; at: Date }[];
+      return [...open, ...cancelled]
+        .sort((a, b) => new Date(a.at).getTime() - new Date(b.at).getTime() || (a.id < b.id ? -1 : 1))
+        .slice(0, n)
+        .map((r) => r.id);
     });
   }
 

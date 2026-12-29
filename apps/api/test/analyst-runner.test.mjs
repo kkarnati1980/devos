@@ -10,7 +10,7 @@ import { ClaudeAgentSdkAdapter, MemoryRunStore, RunEngine } from "@devos/run-eng
 import { MemoryRequirementsStore } from "@devos/analyst";
 import { Approvals, MemoryApprovalStore } from "../dist/approvals.js";
 import { requirementsServices } from "../dist/runtime.js";
-import { runEngineModelRunner, ANALYST_MODEL, ANALYST_MAX_OUTPUT_BYTES, AnalystRunSweepJob, ANALYST_SWEEP_BATCH, ANALYST_SWEEP_MS, liveAnalystRuns } from "../dist/analyst-runner.js";
+import { runEngineModelRunner, ANALYST_MODEL, ANALYST_MAX_OUTPUT_BYTES, AnalystRunSweepJob, ANALYST_SWEEP_BATCH, ANALYST_SWEEP_MS, liveAnalystRuns, PrismaAnalystRunSweeper } from "../dist/analyst-runner.js";
 
 const P1 = "4b7d1c1e-2f6a-4a8e-9d55-0c1f2a3b4c5d";
 // The overview paragraph is not yet a requirement, so the model pass is called (the M2.2-d1 PL6 fixture).
@@ -343,4 +343,21 @@ test("AT-MR8b (DEVOS-171, Codex PR102-r2) a run this process is executing is nev
   const job = new AnalystRunSweepJob(sweeper, () => {}, ANALYST_SWEEP_MS, new Set(["r-live"]), () => 1_700_000_000_000);
   assert.equal(await job.tick(), 1);
   assert.deepEqual(calls, [["list", 1_700_000_000_000], ["close", "r-dead", 1_700_000_000_000]]);
+});
+
+test("AT-MR9 (Codex PR547-r1) the stale listing keeps the indexed open-run predicate; cancelled runs are listed from open reservations and running tasks only", async () => {
+  const sql = [];
+  const tx = { $queryRaw: async (strings) => { const q = strings.join("?"); sql.push(q); return q.includes("set_config") ? [] : q.includes("'cancelled'") ? [{ id: "c", at: new Date(2000) }] : [{ id: "o", at: new Date(1000) }]; } };
+  const sweeper = new PrismaAnalystRunSweeper({ $transaction: (fn) => fn(tx) }, 1000);
+  assert.deepEqual(await sweeper.staleRunIds(5), ["o", "c"], "merged oldest first");
+  assert.deepEqual(await sweeper.staleRunIds(1), ["o"], "cut to the limit after the merge");
+  sql.length = 0; await sweeper.staleRunIds(5);
+  const [open, cancelled] = sql.filter((q) => !q.includes("set_config"));
+  // listing 1: exactly the predicate of run_open_analyst_started_idx (role analyst, status queued/running), no cancelled
+  assert.match(open, /role = 'analyst'::role AND status IN \('queued'::run_status, 'running'::run_status\)/);
+  assert.ok(!open.includes("cancelled") && !open.includes("budget_reservation") && !open.includes("task t"), "the indexed listing is unchanged");
+  // listing 2: driven by the open reservations and the running tasks (partial indexes), never by run history alone
+  assert.match(cancelled, /UNION/);
+  assert.match(cancelled, /b\.status = 'reserved'::budget_status/);
+  assert.match(cancelled, /t\.status = 'running'::task_status/);
 });

@@ -219,3 +219,8 @@ test("AT-MR8 (DEVOS-171) a run left open past max_seconds + grace is closed stal
     assert.equal((await db.task.findUnique({ where: { id: x.task } })).status, "running", "untouched");
   }
 });
+
+test("AT-MR9 (Codex PR547-r1) the partial indexes behind the cancelled-run listing exist", async () => {
+  const rows = await db.$queryRaw`SELECT indexname FROM pg_indexes WHERE indexname IN ('budget_reservation_open_run_idx', 'task_running_idx', 'run_open_analyst_started_idx') ORDER BY indexname`;
+  assert.deepEqual(rows.map((r) => r.indexname), ["budget_reservation_open_run_idx", "run_open_analyst_started_idx", "task_running_idx"]);
+});
