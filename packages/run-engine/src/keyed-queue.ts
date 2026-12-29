@@ -152,13 +152,17 @@ export class KeyedQueue<T extends object> {
     }));
   }
 
-  /** KK's retry of one failed job: `change` gives the data it runs with. False when there is no such failed job. */
+  /**
+   * KK's retry of one failed job: `change` gives the data it runs with, and its next delivery is delivery 1 again. False
+   * when there is no such failed job.
+   */
   async retryDead(id: string, change: (data: T) => T): Promise<boolean> {
     return deadline((async () => {
       const job = await this.queue.getJob(id);
       if (!job || !(await job.isFailed())) return false;
       await job.updateData(change({ ...(job.data as T) }));
-      await job.retry("failed", { resetAttemptsMade: true });
+      // Both counters restart: the handler counts deliveries from this retry (M3.4 c2-b-2b-3b-i).
+      await job.retry("failed", { resetAttemptsMade: true, resetAttemptsStarted: true });
       return true;
     })(), this.ms, "retry");
   }

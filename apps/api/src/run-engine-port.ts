@@ -33,6 +33,11 @@ export interface CostRow {
   outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; usd: number;
 }
 
+/** One delivery of a `KeyedQueue` job, and what it decided; what each field promises is stated in M1.5's `keyed-queue.ts`. */
+export interface KeyedJob<T> { id: string; readonly data: Readonly<T>; delivery: number; save(fields: Partial<T>): Promise<void> }
+export type Delivered = { done: true } | { deferMs: number };
+export interface DeadLetter { jobId: string; runId: string; reason: string; attemptsMade: number; failedAt: number | null }
+
 /** The calls of M1.5's `RunStore` that the review run makes; what each promises is stated there. */
 export interface RunStore {
   loadRun(runId: string): Promise<RunRow | null>;
