@@ -111,8 +111,7 @@ test("AT17: nothing written inside a checkout makes the host run a program or lo
   git(sub, "commit", "--quiet", "-m", "s");
   git(sub, "config", "core.fsmonitor", `touch ${marker}`);
   await assert.rejects(host.commit("nest", { agent: "b", message: "x" }), { code: "unsupported" });
-  // A repository inside node_modules is refused too, and no entry for it stays staged. (The check after `add` guards a repository made
-  // while the walk runs; that race cannot be set up deterministically, so only the walk-and-index refusal is asserted here.)
+  // A repository inside node_modules is refused too, and no entry for it stays staged. (The race after the walk is the next test.)
   const late = await host.open({ moduleId: "late", agent: "b", base });
   const dep = join(late.path, "node_modules", "dep");
   mkdirSync(dep, { recursive: true });
@@ -349,6 +348,18 @@ test("AT17 (Codex PR536-r3): after a removal that deleted the .git file and fail
   await assert.rejects(host.addReader("m1", "reviewer"), { code: "exists" }); // a half-removed checkout is not there to be read
   for (const h of [host, createWorktreeHost({ repoDir, root })]) await assert.rejects(h.open({ moduleId: "m1", agent: "b", base }), { code: "exists" });
   assert.equal(existsSync(one.path), true, "what is left stays for the owner to see");
+});
+
+test("AT17 (Codex PR554-r2): a repository made after the walk, as `add` runs, is refused from the index and does not stay staged", async () => {
+  const { dir, repoDir, root, base } = setup();
+  const bad = gitThat(dir, `case " $* " in *" add --all "*) git init -q dep; git -C dep -c user.name=t -c user.email=t@e commit -q --allow-empty -m s;; esac`);
+  const host = createWorktreeHost({ repoDir, root, git: bad.git });
+  const one = await host.open({ moduleId: "race", agent: "b", base });
+  writeFileSync(join(one.path, "changed.txt"), "c\n");
+  const before = git(one.path, "rev-parse", "HEAD");
+  await assert.rejects(host.commit("race", { agent: "b", message: "x" }), { code: "unsupported" });
+  assert.equal(git(one.path, "ls-files", "--stage", "dep"), "");
+  assert.equal(git(one.path, "rev-parse", "HEAD"), before);
 });
 
 test("AT17: a checkout whose .git file changes after its status was read is verified again, so its removal never starts", async () => {
