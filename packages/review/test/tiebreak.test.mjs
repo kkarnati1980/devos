@@ -125,9 +125,10 @@ test("the shared exchange is internal: the package index never exports it (pre-r
   assert.equal(typeof idx.requestTieBreak, "function");
 });
 
-test("a dispute keeps any line the stored verdict can hold (pre-review L1)", () => {
-  const r = parseTieBreakRequest({ ...REQ, disputes: [{ ...D("F1"), line: 3_000_000_000 }] });
-  assert.equal(r.disputes[0].line, 3_000_000_000);
+test("a dispute keeps any line the stored verdict can hold, and no line it cannot (pre-review L1, Codex PR556-r1 low)", () => {
+  const r = parseTieBreakRequest({ ...REQ, disputes: [{ ...D("F1"), line: 2_147_483_647 }] });
+  assert.equal(r.disputes[0].line, 2_147_483_647);
+  assert.throws(() => parseTieBreakRequest({ ...REQ, disputes: [{ ...D("F1"), line: 2_147_483_648 }] }), (e) => e.code === "bad_input");
 });
 
 test("the shared exchange's rules hold for a tie-break: the wire deadline, the send claim, one whole answer, and a late paid answer keeps its usage", async () => {

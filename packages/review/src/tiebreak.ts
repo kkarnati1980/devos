@@ -38,12 +38,15 @@ export type TieBreakCallResult =
 /** The text rules of a verdict (`parseVerdict`), so whatever a stored verdict holds can be disputed, and whatever Opus says can be stored. */
 const text = (v: unknown, cap: number): v is string => typeof v === "string" && v.trim() !== "" && v.length <= cap && storable(v);
 
+/** `parseVerdict`'s bound on a finding's line (a Postgres integer), so a dispute holds only what a verdict can (Codex PR556-r1 low). */
+const PG_INT_MAX = 2_147_483_647;
+
 function readDispute(raw: unknown, i: number): Dispute {
   const [finding, severity, file, line, evidence, consequence, reason] = readExact(raw, ["finding", "severity", "file", "line", "evidence", "consequence", "reason"], `dispute ${i + 1}`);
   if (typeof finding !== "string" || !FINDING_RE.test(finding)) throw new ReviewError("bad_input", `dispute ${i + 1}: bad finding id`);
   if (typeof severity !== "string" || !SEVERITIES.includes(severity)) throw new ReviewError("bad_input", `dispute ${i + 1}: bad severity`);
   if (!text(file, CAPS.file)) throw new ReviewError("bad_input", `dispute ${i + 1}: bad file`);
-  if (typeof line !== "number" || !Number.isSafeInteger(line) || line < 0 || Object.is(line, -0)) throw new ReviewError("bad_input", `dispute ${i + 1}: bad line`);
+  if (typeof line !== "number" || !Number.isSafeInteger(line) || line < 0 || Object.is(line, -0) || line > PG_INT_MAX) throw new ReviewError("bad_input", `dispute ${i + 1}: bad line (0..${PG_INT_MAX}, as a verdict)`);
   if (!text(evidence, CAPS.evidence) || !text(consequence, CAPS.consequence)) throw new ReviewError("bad_input", `dispute ${i + 1}: bad evidence or consequence`);
   if (!text(reason, REASON_CAP)) throw new ReviewError("bad_input", `dispute ${i + 1}: the Builder's reason must be 1..${REASON_CAP} characters`);
   return { finding, severity: severity as Severity, file, line, evidence, consequence, reason };
