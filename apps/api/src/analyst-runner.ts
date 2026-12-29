@@ -247,7 +247,10 @@ export class PrismaAnalystRunSweeper {
           AND COALESCE(r.started_at, r.created_at) + make_interval(secs => r.max_seconds + ${graceSecs}::float8) < ${new Date(now)}::timestamptz
         ORDER BY COALESCE(r.started_at, r.created_at), r.id
         LIMIT ${n}::int`) as { id: string; at: Date }[];
+      // A run cancelled between the two statements can be in both lists: keep it once (PR547-r2, low).
+      const seen = new Set<string>();
       return [...open, ...cancelled]
+        .filter((r) => !seen.has(r.id) && !!seen.add(r.id))
         .sort((a, b) => new Date(a.at).getTime() - new Date(b.at).getTime() || (a.id < b.id ? -1 : 1))
         .slice(0, n)
         .map((r) => r.id);

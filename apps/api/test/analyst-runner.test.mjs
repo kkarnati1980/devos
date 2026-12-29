@@ -351,6 +351,8 @@ test("AT-MR9 (Codex PR547-r1) the stale listing keeps the indexed open-run predi
   const sweeper = new PrismaAnalystRunSweeper({ $transaction: (fn) => fn(tx) }, 1000);
   assert.deepEqual(await sweeper.staleRunIds(5), ["o", "c"], "merged oldest first");
   assert.deepEqual(await sweeper.staleRunIds(1), ["o"], "cut to the limit after the merge");
+  const both = new PrismaAnalystRunSweeper({ $transaction: (fn) => fn({ $queryRaw: async (st) => (st.join("?").includes("set_config") ? [] : [{ id: "same", at: new Date(1) }]) }) }, 1000);
+  assert.deepEqual(await both.staleRunIds(5), ["same"], "a run in both lists is kept once");
   sql.length = 0; await sweeper.staleRunIds(5);
   const [open, cancelled] = sql.filter((q) => !q.includes("set_config"));
   // listing 1: exactly the predicate of run_open_analyst_started_idx (role analyst, status queued/running), no cancelled
