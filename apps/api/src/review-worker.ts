@@ -140,7 +140,7 @@ export async function advanceAndNotify(deps: Pick<ReviewWorkerDeps, "driver" | "
       // A card refused the first time is refused, and reported, again, when the second ask still meets it; one the
       // second ask raised or found is not said to be refused.
       try { next = await advance(deps.driver, pr); } finally {
-        const again = new Set(next !== first && "step" in next && next.step === "kk-card" ? [...next.failed.map((f) => f.finding), ...next.raised, ...next.existing] : []);
+        const again = new Set(next !== first && "step" in next && next.step === "kk-card" ? [...next.failed.map((f) => f.finding), ...next.raised, ...next.existing, ...next.decided] : []);
         earlier = noticesFor(pr, { ...first, failed: first.failed.filter((f) => !again.has(f.finding)) });
       }
     }
@@ -193,6 +193,12 @@ const count = (v: unknown): number => (typeof v === "number" && Number.isSafeInt
 const delayBound = (job: ReviewWorkerJob, delivery: number): number => delivery - count(job.paused);
 const driverBound = (job: ReviewWorkerJob, delivery: number): number => delivery - count(job.waited);
 
+/** The one delay notice, for a deferral of any kind but a pause (worker rule 5). */
+function delayNotice(job: ReviewWorkerJob, reason: string): NoticeInput {
+  const name = Number.isSafeInteger(job.req.prNumber) ? `pull request ${job.req.prNumber}` : "a pull request";
+  return notice(job.req, `Review delayed for ${name}`, `Run ${job.runId} could not be finished yet (${code(reason)}) and keeps being tried. Trying again costs nothing.`);
+}
+
 async function defer(deps: ReviewWorkerDeps, job: ReviewWorkerJob, delivery: number, reason: string, extra: readonly NoticeInput[] = []): Promise<WorkerOutcome> {
   const out = [...extra];
   const name = Number.isSafeInteger(job.req.prNumber) ? `pull request ${job.req.prNumber}` : "a pull request";
@@ -206,7 +212,7 @@ async function defer(deps: ReviewWorkerDeps, job: ReviewWorkerJob, delivery: num
       if (feedErrors === 0) fields.pauseSaid = true;
     }
   } else if (job.delaySaid !== true && delayBound(job, delivery) >= DEFER_NOTICE_AT) {
-    feedErrors = await write(deps, [notice(job.req, `Review delayed for ${name}`, `Run ${job.runId} could not be finished yet (${code(reason)}) and keeps being tried. Trying again costs nothing.`)]);
+    feedErrors = await write(deps, [delayNotice(job, reason)]);
     if (feedErrors === 0) fields.delaySaid = true;
   }
   try { await deps.save(fields); } catch { /* design note: a lost count only brings a notice or a settle forward */ }
@@ -260,9 +266,15 @@ export async function handleReviewJob(deps: ReviewWorkerDeps, raw: unknown, deli
   const advanced = async (): Promise<Advanced | WorkerOutcome> => {
     const a = await advanceAndNotify(deps, pr, false);
     if (!("error" in a.next)) return a;
-    // Nothing is saved for a driver failure: its count is the delivery number less the deliveries that waited.
+    // Nothing is counted for a driver failure: its count is the delivery number less the deliveries that waited.
     if (driverBound(job, delivery) >= DRIVER_TRIES) return { next: a.next, feedErrors: a.feedErrors + (await write(deps, noticesFor(pr, a.next))) };
-    return { status: "deferred", reason: a.next.error, afterMs: deferMs(delivery), feedErrors: a.feedErrors };
+    // A driver failure is a non-pause deferral too, so the delay notice is due by the same bound (Codex PR551-r1).
+    let said = 0;
+    if (job.delaySaid !== true && delayBound(job, delivery) >= DEFER_NOTICE_AT) {
+      said = await write(deps, [delayNotice(job, a.next.error)]);
+      if (said === 0) { try { await deps.save({ delaySaid: true }); } catch { /* said again by the next delivery */ } }
+    }
+    return { status: "deferred", reason: a.next.error, afterMs: deferMs(delivery), feedErrors: a.feedErrors + said };
   };
   if (result.status === "succeeded") {
     const a = await advanced();

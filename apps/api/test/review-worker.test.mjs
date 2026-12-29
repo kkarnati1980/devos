@@ -537,3 +537,21 @@ test("Codex PR549-r3: a driver is never tried a 4th time after 3 failures, whate
   assert.notEqual(out.status, "deferred");
   assert.equal(h.advances.length, 3);
 });
+
+test("Codex PR551-r1: a driver failure that is the third non-pause deferral says the delay, once, even if the driver then recovers", async () => {
+  const h = harness({ history: Object.assign(new Error("x"), { code: "review-log-inconsistent" }) });
+  const real = h.deps.run.slugOf;
+  h.deps.run.slugOf = async () => { throw new Error("db"); };
+  const { data } = await deliver(h, 2);
+  h.deps.run.slugOf = real;
+  const delayed = () => h.feed.filter((f) => /^Review delayed/.test(f.title));
+  assert.equal(delayed().length, 0);
+  const third = await deliver(h, 1, data, 3);
+  assert.equal(third.out.status, "deferred");
+  assert.equal(delayed().length, 1, "said at the third non-pause deferral, a driver failure");
+  assert.match(delayed()[0].body, /review-log-inconsistent/);
+  h.history = PASSED;
+  const { out } = await deliver(h, 1, third.data, 4);
+  assert.equal(out.status, "succeeded");
+  assert.equal(delayed().length, 1, "once");
+});
