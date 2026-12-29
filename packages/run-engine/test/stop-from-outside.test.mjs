@@ -176,6 +176,22 @@ test("AT16 a direct cancel while the runtime starts reaches it once it is up, ho
   }
 });
 
+test("AT16 a caller's cancel that fails or hangs is sent again by the engine, with no second call and no stopped row (PR537-r4)", async () => {
+  for (const how of ["rejects", "hangs"]) {
+    const s = storeWith(row({ maxSeconds: 30 })); const a = runtime(); let tried = 0; const real = a.cancel;
+    a.cancel = async () => { if (++tried === 1) { if (how === "rejects") throw new Error("launcher-down"); await new Promise(() => {}); } return real(); };
+    const engine = new RunEngine({ store: s, policy: policy(), adapterFor: () => a, stopPollMs: 5, resultTimeoutMs: 40 });
+    const out = engine.execute({ runId: "r1", provider: "anthropic", prompt: "x", cwd: "." });
+    await until(() => a.started === 1);
+    await assert.rejects(engine.cancel("r1"), how === "hangs" ? /cancel/ : /launcher-down|cancel/);
+    const t0 = Date.now();
+    assert.equal((await out).status, "cancelled", how);
+    assert.ok(Date.now() - t0 < 5_000, `not left to run to its deadline: ${how}`);
+    assert.equal(a.cancels, 1, how);
+    assert.equal(s.runs.get("r1").status, "cancelled", how);
+  }
+});
+
 test("AT16a no ending is recorded over a runtime that may run: a failed last cancel is followed by one more, whichever path sent it", async () => {
   // PR521-r3: the start never answers, the run's time is up, and the first cancel fails.
   for (const how of ["rejects", "hangs"]) {
