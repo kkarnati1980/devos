@@ -203,6 +203,21 @@ export class RunEngine {
     // recorded cost after the last checkpoint).
     state.costUsd = Math.max(state.costUsd, await store.runCostUsd(run.id));
 
+    const endStopped = async (): Promise<RunOutcome> => {
+      const ending: Ending = {
+        step: "record", status: "cancelled", errorType: "cancelled", message: "cancelled", retryable: false, countsAsAttempt: false,
+        reservationId: null, usd: 0, tokens: 0, usage: ZERO_USAGE, costEstimated: false, provider: input.provider, totalUsd: state.costUsd, seqBefore: seq,
+      };
+      state.state.ending = ending;
+      await checkpoint();
+      return this.finalize(run, state, ending, emit, checkpoint, () => seq);
+    };
+    // ---- stopped from outside before this execute (M1.5 AT16): never start, and end a runtime a killed worker left ----
+    if (await store.isRunStopped(run.id)) {
+      if (seq > 0) await within((async () => this.opts.adapterFor(input.provider).cancel(run.id))(), this.opts.resultTimeoutMs ?? 15_000, "cancel").catch(() => undefined);
+      return endStopped();
+    }
+
     if (await store.isProjectPaused(run.projectId)) {
       if (retried) {
         // A retry that meets a paused project would leave the run row at the failure it just
@@ -249,6 +264,8 @@ export class RunEngine {
       decision = null; // decide rejected → deny (M1.7 interface)
     }
     if (!decision || decision.enforcedOutcome !== "allow") {
+      // A stop during the decision wins over the deny: no pause and no card for a run that was stopped.
+      if (await store.isRunStopped(run.id)) return endStopped();
       const type: RunErrorType = decision?.stop === "budget_exceeded" ? "budget_exceeded" : "policy_denied";
       const reason = decision?.reason ?? "policy-unavailable";
       await emit("status", { state: "stopped", reason });
@@ -280,16 +297,25 @@ export class RunEngine {
     let limit: RunErrorType | null = null;
     let streamError: { type: RunErrorType; message: string } | null = null;
     let runTokens = 0;
+    let startCalled = false;
     const task: RunTask = {
       runId: run.id, taskId: run.taskId, projectId: run.projectId, role: run.role, model: run.model,
       provider: input.provider, prompt: input.prompt, cwd: input.cwd, tag: input.tag, resume: cp ? state : null,
     };
     let result;
     try {
-      await store.markRunning(run.id);
+      if (!(await store.markRunning(run.id))) {
+        slot.reason = "cancelled"; // stopped since the check above: the row stays cancelled
+        throw new RunFailure("cancelled", "cancelled-before-start", false);
+      }
       await emit("status", { state: cp ? "resumed" : "started", fromTurn: state.turn, adapter: adapter.name });
       // Every wait is bounded by the run's max_seconds deadline as well as its own timeout.
       const left = () => Math.max(1, deadline - this.now());
+      // The last read before the runtime starts (PR521-r1). A read that fails starts nothing: the queue tries the run again.
+      if (slot.reason === null && (await store.isRunStopped(run.id))) slot.reason = "cancelled";
+      // A cancel that came before the start ends the run here: an adapter need not remember it.
+      if (slot.reason === "cancelled") throw new RunFailure("cancelled", "cancelled-before-start", false);
+      startCalled = true;
       await withinDeadline(adapter.start(task, envelope), this.opts.startTimeoutMs ?? 30_000, left(), "start");
 
       const it = adapter.events()[Symbol.asyncIterator]();
@@ -354,8 +380,10 @@ export class RunEngine {
         limit = "timeout"; // the run's max_seconds, not just an adapter call, ran out
         slot.reason = "limit";
       }
-      if (!(e instanceof RunFailure && e.type === "sandbox_error")) await adapter.cancel(run.id).catch(() => undefined);
-      result = await within(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, "result").catch(() => null);
+      // Only a runtime this attempt started can need stopping, and only one started has a result to wait for (M1.5 AT16):
+      // a cancel for one never started would make the launcher refuse the queue's retry of the run (PR537-r1).
+      if (startCalled && !(e instanceof RunFailure && e.type === "sandbox_error")) await adapter.cancel(run.id).catch(() => undefined);
+      result = startCalled ? await within(adapter.result(), this.opts.resultTimeoutMs ?? 15_000, "result").catch(() => null) : null;
       if (streamError.type === "internal" && !(e instanceof RunFailure)) {
         // The store failed mid-run (the worker is as good as dead): settle the money, then rethrow so
         // the queue retries and the next execute resumes from the last checkpoint.
