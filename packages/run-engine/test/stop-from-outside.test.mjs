@@ -531,12 +531,13 @@ test("AT16a a runtime that fails to report after a limit or a cancel ends the ru
     await assert.rejects(run(s, a), /store-down/);
     assert.ok(a.cancels >= 1, "the limit had been reached");
   }
-  // A cancel that never answers is bounded like every adapter call.
+  // A cancel that never answers is bounded like every adapter call: the limit's, the failure path's and the end's are three
+  // in all (design note "One stop, one sender"), never more.
   {
     const s = storeWith(row({ maxTurns: 1 })); const a = broken(turn);
     a.cancel = () => { a.cancels += 1; return new Promise(() => {}); };
     assert.equal((await run(s, a, policy(), { resultTimeoutMs: 50 })).status, "limit_hit");
-    assert.equal(a.cancels, 2);
+    assert.equal(a.cancels, 3);
   }
   // With no such reason a failed report is still the engine's error, so the queue retries it.
   const s = storeWith(row()); const a = broken();
