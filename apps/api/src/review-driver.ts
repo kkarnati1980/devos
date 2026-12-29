@@ -55,6 +55,12 @@ export interface DriverDeps {
   cards: { list(f: ListFilter): Promise<{ items: Card[] } | Card[]>; raiseCard(input: CardInput): Promise<Card> };
 }
 
+/**
+ * The code the `history` port throws for a pull request that is closed or merged (c2-b-2b-3b): nothing is started or asked
+ * for it. `advanceAndNotify` reports it as the step `closed`, not as a failure.
+ */
+export const PR_NOT_OPEN = "review-pr_not_open";
+
 export type AdvanceResult =
   | { step: Exclude<NextStep, "review" | "tie-break" | "kk-card"> }
   | { step: "review" | "tie-break"; enqueued: boolean; jobKey: string }

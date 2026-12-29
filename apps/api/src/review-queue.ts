@@ -3,7 +3,7 @@
 // queue's job into the handler's input and the handler's answer into what the queue does next, puts an ADR-0011
 // deadline on every outbound port the handler awaits for the job's own bookkeeping, and gives KK's dead-letter retry its
 // data. It adds no decision. The scheduled tick, the per-PR serial order and the Opus port are later parts (3b-ii, 3c).
-import type { Delivered, KeyedJob } from "@devos/run-engine";
+import type { Delivered, KeyedJob } from "./run-engine-port.js";
 import { handleReviewJob, type ReviewWorkerDeps, type ReviewWorkerJob } from "./review-worker.js";
 
 /** The fields one delivery may save into its job (the handler's `save`). */
