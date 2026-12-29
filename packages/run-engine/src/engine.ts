@@ -146,16 +146,22 @@ function withinDeadline<T>(p: Promise<T>, ownMs: number, leftMs: number, label: 
 
 export class RunEngine {
   private readonly now: () => number;
-  private readonly active = new Map<string, { adapter: RunAdapter; reason: "cancelled" | "limit" | null; unstopped: boolean; failed: boolean; up: boolean }>();
+  private readonly active = new Map<string, { adapter: RunAdapter; reason: "cancelled" | "limit" | null; unstopped: boolean; failed: boolean; up: boolean; direct: boolean }>();
 
   constructor(private readonly opts: RunEngineOptions) {
     this.now = opts.now ?? Date.now;
   }
 
   /** Cancel a running run. The adapter stops its runtime within 10 s; the run ends `cancelled`, unless a limit came first (it keeps that ending). Rejects within `resultTimeoutMs` when the adapter does not answer. */
-  async cancel(runId: string): Promise<boolean> {
+  cancel(runId: string): Promise<boolean> {
+    return this.sendCancel(runId, true);
+  }
+
+  /** `direct`: asked for by a caller, not by the stop watch, which sends its own again once the runtime is up. */
+  private async sendCancel(runId: string, direct: boolean): Promise<boolean> {
     const a = this.active.get(runId);
     if (!a) return false;
+    if (direct && !a.up) a.direct = true;
     a.reason ??= "cancelled"; // a limit that came first keeps its ending (behaviour 14, PR537-r1)
     // Not stopped until a cancel has worked: one that failed, hangs or is still on its way when the run ends is not a stop,
     // and execute then sends one more (rule 15).
@@ -173,7 +179,7 @@ export class RunEngine {
    * `stopPollMs` and then cancels itself. A failed read or a failed cancel is tried again, less and less often (ADR-0011 rule 9); a run that is
    * already ending on a limit is left to it. The returned function ends the watch.
    */
-  private watchStop(runId: string, slot: { reason: "cancelled" | "limit" | null; unstopped: boolean; failed: boolean; up: boolean }): () => void {
+  private watchStop(runId: string, slot: { reason: "cancelled" | "limit" | null; unstopped: boolean; failed: boolean; up: boolean; direct: boolean }): () => void {
     const ms = this.opts.stopPollMs ?? 2_000;
     let over = false;
     let fails = 0; // in a row
@@ -183,7 +189,7 @@ export class RunEngine {
         if ((await this.opts.store.isRunStopped(runId)) && !over && slot.reason !== "limit") {
           // One sent while the runtime was still starting may have found nothing to stop, so it is not the last one.
           const up = slot.up;
-          await this.cancel(runId);
+          await this.sendCancel(runId, false);
           if (up) return;
         }
         fails = 0;
@@ -358,7 +364,7 @@ export class RunEngine {
 
     // ---- run ----
     const adapter = this.opts.adapterFor(input.provider);
-    const slot = { adapter, reason: null as "cancelled" | "limit" | null, unstopped: false, failed: false, up: false }; // `failed`: a cancel sent to the started runtime has not worked
+    const slot = { adapter, reason: null as "cancelled" | "limit" | null, unstopped: false, failed: false, up: false, direct: false }; // `direct`: a caller's cancel came before the runtime was up. `failed`: a cancel sent to the started runtime has not worked
     this.active.set(run.id, slot);
     const endWatch = this.watchStop(run.id, slot);
     // Bounded, and never the run's own failure (M1.5 AT17): a cancel that fails must not turn a limit into a retried error.
@@ -396,6 +402,9 @@ export class RunEngine {
       startCalled = true;
       await withinDeadline(ofAdapter(() => adapter.start(task, envelope)), this.opts.startTimeoutMs ?? 30_000, left(), "start");
       slot.up = true;
+      // A caller's cancel sent while the runtime was starting may have found nothing to stop, and the watch sends another only
+      // for a stopped row: send it again now (behaviour 14, PR537-r3). One that fails ends the run here, cancelled.
+      if (slot.direct && slot.unstopped && !(await cancelRuntime())) throw new RunFailure("cancelled", "cancelled-during-start", false);
 
       const it = await ofAdapter(async () => { const i = adapter.events()[Symbol.asyncIterator](); return { next: () => i.next() }; });
       for (;;) {

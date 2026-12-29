@@ -40,6 +40,9 @@ test("AT16 cancelProjectRuns ends only the project's open runs and reports how m
   for (const bad of [undefined, null, "", 7]) {
     await assert.rejects(s.cancelProjectRuns(bad, "x"), /project-id-required/);
     await assert.rejects(never.cancelProjectRuns(bad, "x"), /project-id-required/);
+    // PR537-r3: an updateMany drops an undefined id, so a start or a finish without one is refused before any write.
+    await assert.rejects(never.markRunning(bad), /run-id-required/);
+    await assert.rejects(never.finishRun(bad, "succeeded", 0), /run-id-required/);
   }
 });
 
@@ -140,6 +143,35 @@ test("AT16 a stop while the runtime starts reaches it, however long its cancels 
       assert.ok(stopped, `the runtime is stopped: ${what}`);
       assert.deepEqual(spent, [0.3], what);
       assert.ok(turn > 0 && out.turns > 0, `its turns are read: ${what}`);
+    }
+  }
+});
+
+test("AT16 a direct cancel while the runtime starts reaches it once it is up, however its first cancels go (PR537-r3)", async () => {
+  for (const early of ["works", "fails"]) {
+    for (const later of ["works", "fails-once"]) {
+      const s = storeWith(row({ maxSeconds: 30 })); let up = false; let stopped = false; let tried = 0; let after = 0; let engine;
+      const a = {
+        name: "claude-agent-sdk",
+        async start() { await engine.cancel("r1").catch(() => {}); up = true; },
+        async cancel() {
+          tried += 1;
+          if (!up) { if (early === "fails") throw new Error("launcher-down"); return; }
+          after += 1;
+          if (later === "fails-once" && after === 1) throw new Error("launcher-down");
+          stopped = true;
+        },
+        async *events() { while (!stopped) await new Promise((r) => setTimeout(r, 5)); },
+        async result() { return { status: "cancelled", costUsd: 0, costEstimated: false, usage: ZERO }; },
+      };
+      engine = new RunEngine({ store: s, policy: policy(), adapterFor: () => a, stopPollMs: 60_000, resultTimeoutMs: 40 });
+      const what = `early cancel ${early}, then ${later}`;
+      const t0 = Date.now();
+      const out = await engine.execute({ runId: "r1", provider: "anthropic", prompt: "x", cwd: "." });
+      assert.equal(out.status, "cancelled", what);
+      assert.ok(stopped, `the runtime is stopped: ${what}`);
+      assert.ok(Date.now() - t0 < 5_000, `not left to run to its deadline: ${what}`);
+      assert.deepEqual(ends(s), [["error", "cancelled"]], what);
     }
   }
 });

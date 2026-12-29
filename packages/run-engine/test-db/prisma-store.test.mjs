@@ -127,6 +127,9 @@ test("DB: finishOpenRun ends only an open row, in one conditional write, and rep
   for (const bad of [undefined, ""]) {
     await assert.rejects(store.finishOpenRun(bad, "cancelled", 0), /run-id-required/);
     await assert.rejects(store.markRunningIfOpen(bad), /run-id-required/);
+    // PR537-r3: markRunning and finishRun are conditional updateMany calls too.
+    await assert.rejects(store.markRunning(bad), /run-id-required/);
+    await assert.rejects(store.finishRun(bad, "succeeded", 0), /run-id-required/);
   }
   assert.equal((await db.run.findUnique({ where: { id: other.runId } })).status, "running");
 

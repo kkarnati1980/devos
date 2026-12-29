@@ -201,17 +201,22 @@ export class PrismaRunStore implements RunStore {
     }, READ_COMMITTED);
   }
 
-  markRunning(runId: string): Promise<boolean> {
+  async markRunning(runId: string): Promise<boolean> {
+    // updateMany drops an undefined id from its WHERE: refused before any write, so no other run is touched (PR537-r3).
+    assertRunId(runId);
     return this.tx(async (tx) => {
       const r = await tx.run.updateMany({ where: { id: runId, status: { not: "cancelled" } }, data: { status: "running" } });
       if (r.count > 1) throw new Error("conditional-update-matched-many");
       if (r.count === 0) return false;
-      await tx.run.updateMany({ where: { id: runId, startedAt: null }, data: { startedAt: new Date() } });
+      // Only the row just marked running gets its first start time: never one cancelled since.
+      const t = await tx.run.updateMany({ where: { id: runId, status: "running", startedAt: null }, data: { startedAt: new Date() } });
+      if (t.count > 1) throw new Error("conditional-update-matched-many");
       return true;
     });
   }
 
-  finishRun(runId: string, status: RunStatus, turns: number, error?: string): Promise<void> {
+  async finishRun(runId: string, status: RunStatus, turns: number, error?: string): Promise<void> {
+    assertRunId(runId);
     return this.tx(async (tx) => {
       const r = await tx.run.updateMany({ where: { id: runId, status: { not: "cancelled" } }, data: { status, turns, endedAt: new Date(), error: error ?? null } });
       if (r.count > 1) throw new Error("conditional-update-matched-many");
