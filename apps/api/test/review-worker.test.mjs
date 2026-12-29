@@ -505,6 +505,28 @@ test("Codex PR549-r3: a driver is never tried a 4th time after 3 failures, whate
     assert.ok(h.advances.length <= 3, `at most 3 driver tries (save failed at ${failAt}), got ${h.advances.length}`);
     assert.match(h.feed.at(-1).body, /driver stopped with review-log-inconsistent/);
   }
+  // The waited count is the one a driver failure relies on: lost on the first or both deferrals, the tries still stop by 3.
+  for (const failAt of [[1], [2], [1, 2]]) {
+    const g = harness({ history: Object.assign(new Error("x"), { code: "review-log-inconsistent" }) });
+    const real = g.deps.run.slugOf;
+    g.deps.run.slugOf = async () => { throw new Error("db"); };
+    const data = makeJob();
+    g.deps.save = flaky(data, failAt);
+    for (let n = 1; n <= 2; n++) assert.equal((await handleReviewJob(g.deps, data, n)).status, "deferred");
+    g.deps.run.slugOf = real;
+    let out;
+    for (let n = 3; n <= 12; n++) {
+      try { out = await handleReviewJob(g.deps, data, n); } catch (e) { out = e; }
+      if (out.status !== "deferred") break;
+    }
+    assert.notEqual(out.status, "deferred");
+    assert.ok(g.advances.length >= 1 && g.advances.length <= 3, `1 to 3 driver tries (waited lost at ${failAt}), got ${g.advances.length}`);
+  }
+  // A saved count that is not a number is read as 0.
+  const bad = harness({ history: Object.assign(new Error("x"), { code: "review-log-inconsistent" }) });
+  const { out: o } = await deliver(bad, 10, makeJob({ waited: "x", paused: "y" }));
+  assert.notEqual(o.status, "deferred");
+  assert.equal(bad.advances.length, 3);
   // Deliveries that waited are not driver tries: after 2 deferrals for a failed lookup the driver still gets its 3.
   const h = harness({ history: Object.assign(new Error("x"), { code: "review-log-inconsistent" }) });
   const ok = h.deps.run.slugOf;

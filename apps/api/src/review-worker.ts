@@ -188,16 +188,18 @@ async function rowState(deps: ReviewWorkerDeps, job: ReviewWorkerJob): Promise<"
  * gain one, so each bound is never below the true count: a notice or a settle can come early, never late, however the
  * saves fail and recover.
  */
-const delayBound = (job: ReviewWorkerJob, delivery: number): number => delivery - Math.max(0, job.paused ?? 0);
-const driverBound = (job: ReviewWorkerJob, delivery: number): number => delivery - Math.max(0, job.waited ?? 0);
+/** A saved count that is not a plain count is read as 0: that too only brings a threshold forward. */
+const count = (v: unknown): number => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : 0);
+const delayBound = (job: ReviewWorkerJob, delivery: number): number => delivery - count(job.paused);
+const driverBound = (job: ReviewWorkerJob, delivery: number): number => delivery - count(job.waited);
 
 async function defer(deps: ReviewWorkerDeps, job: ReviewWorkerJob, delivery: number, reason: string, extra: readonly NoticeInput[] = []): Promise<WorkerOutcome> {
   const out = [...extra];
   const name = Number.isSafeInteger(job.req.prNumber) ? `pull request ${job.req.prNumber}` : "a pull request";
-  const fields: Pick<ReviewWorkerJob, "pauseSaid" | "delaySaid" | "paused" | "waited"> = { waited: Math.max(0, job.waited ?? 0) + 1 };
+  const fields: Pick<ReviewWorkerJob, "pauseSaid" | "delaySaid" | "paused" | "waited"> = { waited: count(job.waited) + 1 };
   let feedErrors = 0;
   if (reason === "paused") {
-    fields.paused = Math.max(0, job.paused ?? 0) + 1;
+    fields.paused = count(job.paused) + 1;
     if (job.pauseSaid !== true) {
       feedErrors = await write(deps, [notice(job.req, `Review waits for ${name}`, `Run ${job.runId} was not started: the project is paused. It starts by itself after the project is resumed.`)]);
       // Not remembered when the save fails: it is said again, which is better than never.
