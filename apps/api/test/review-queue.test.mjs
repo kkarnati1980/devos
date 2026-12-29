@@ -73,6 +73,9 @@ test("a run that ends is done; a paused project defers for the handler's delay a
   assert.deepEqual(await deliverReviewJob(h.deps, next, MS), { done: true });
   assert.equal(h.calls.length, 1);
   assert.equal(h.feed.length, 1, "the pause was said once");
+  // A twin delivery of the finished run (the handler's `already_finished`) is done too, with no second call.
+  assert.deepEqual(await deliverReviewJob(h.deps, keyedJob(job.data, 3), MS), { done: true });
+  assert.equal(h.calls.length, 1);
 });
 
 test("a failure for good reaches the queue as UnrecoverableError (its dead letters), never as done", async () => {
