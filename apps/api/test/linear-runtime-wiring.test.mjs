@@ -65,7 +65,7 @@ const provisionModule = () => ({
   githubScanner: () => ({ name: "github", scan: async () => [] }), coolifyScanner: () => ({ name: "coolify", scan: async () => [] }),
 });
 
-async function runtime(env, L, T, standards = null) {
+async function runtime(env, L, T, extra = {}, standards = null) {
   const db = { $transaction: async (fn) => fn({ $queryRaw: async () => [] }) };
   return buildRuntime({ ...ENV, DEVOS_VAULT_KEY: randomBytes(32).toString("base64"), ...env }, {
     outboundTimeoutMs: 500,
@@ -73,7 +73,9 @@ async function runtime(env, L, T, standards = null) {
     loadDb: async () => db,
     loadProvision: async () => ({ mod: provisionModule(), apply: async () => ({}), isolationHook: () => async () => {}, standards }),
     loadTeardown: async () => T.mod,
+    loadRunCancel: async () => ({ cancelProjectRuns: async () => 0 }),
     loadLinearSync: async () => L.mod,
+    ...extra,
   });
 }
 
@@ -154,11 +156,26 @@ test("linearKeyReader reads linear_api_key by name; an empty key is the fixed no
   assert.deepEqual(names, ["linear_api_key", "linear_api_key"]);
 });
 
+test("M3.1 AT15 wiring: Archive gets M1.5's cancel as cancelRuns; without the run engine the routes are off", async () => {
+  const L = fakeLinearSync(); const T = fakeTeardown();
+  const cancelled = [];
+  const seen = [];
+  const mod = { ...T.mod, archiveProject: async (id, o) => { seen.push(o.cancelRuns); await o.cancelRuns(id); return { archivedAt: new Date(0), purgeAfter: new Date(1) }; } };
+  const rt = await runtime({}, L, { mod }, { loadRunCancel: async () => ({ cancelProjectRuns: async (...a) => (cancelled.push(a), 2) }) });
+  await rt.teardown.actions.archive({}, PID, 30);
+  assert.equal(typeof seen[0], "function");
+  assert.deepEqual(cancelled, [[PID, "project-archived"]]);
+  for (const loadRunCancel of [undefined, async () => { throw new Error("no module"); }]) {
+    const off = await runtime({}, L, T, { loadRunCancel });
+    assert.equal(off.teardown.actions, null, "Archive never runs without the cancel");
+  }
+});
+
 test("S5 rule 23: without the build standard's files only the provisioning sweep is off; with them it is on", async () => {
   const L = fakeLinearSync(); const T = fakeTeardown();
   const none = await runtime({}, L, T);
   assert.equal(none.provisionSweep, null);
   assert.ok(none.teardown.actions && none.teardownSweep, "archive, restore and purge go on");
-  const rt = await runtime({}, L, T, { "docs/standards/index.md": "x\n" });
+  const rt = await runtime({}, L, T, {}, { "docs/standards/index.md": "x\n" });
   assert.ok(rt.provisionSweep);
 });
