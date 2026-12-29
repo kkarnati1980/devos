@@ -23,7 +23,10 @@ function harness(history) {
     prBusy: async () => [...keys.values()].includes("active"),
     enqueue: async (req, key) => { queued.push({ req, key }); keys.set(key, "active"); },
     cards: { list: (f) => store.list(f), raiseCard: (c) => approvals.raiseCard(c) },
+    recordKkDecision: async (pr, d) => { kk.push({ pr, d }); },
   };
+  const kk = [];
+  deps.__kk = kk;
   deps.__keys = keys;
   return { deps, queued, store, keys };
 }
@@ -64,7 +67,7 @@ test("AT10: an upheld finding the Builder still disputes raises one decision car
   };
   const { deps, queued, store } = harness(h);
   const out = await advance(deps, PR);
-  assert.deepEqual(out, { step: "kk-card", raised: ["F2"], existing: [], failed: [] });
+  assert.deepEqual(out, { step: "kk-card", raised: ["F2"], existing: [], decided: [], failed: [] });
   const cards = [...store.cards.values()];
   assert.equal(cards.length, 1);
   assert.equal(cards[0].action, DISPUTE_CARD_ACTION);
@@ -73,14 +76,16 @@ test("AT10: an upheld finding the Builder still disputes raises one decision car
   assert.equal(cards[0].projectId, PR.projectId);
   assert.equal(cards[0].status, "pending");
   // Advancing again (a webhook twin, the next tick) finds the card and raises none, also after KK decided it.
-  assert.deepEqual(await advance(deps, PR), { step: "kk-card", raised: [], existing: ["F2"], failed: [] });
+  assert.deepEqual(await advance(deps, PR), { step: "kk-card", raised: [], existing: ["F2"], decided: [], failed: [] });
   cards[0].status = "rejected";
-  assert.deepEqual(await advance(deps, PR), { step: "kk-card", raised: [], existing: ["F2"], failed: [] });
+  // c2-b-2b-2: a decided card is written into the log by the step itself (reject = dismiss), never raised again.
+  assert.deepEqual(await advance(deps, PR), { step: "kk-card", raised: [], existing: [], decided: ["F2"], failed: [] });
+  assert.deepEqual(deps.__kk.at(-1), { pr: PR, d: { round: 1, finding: "F2", decision: "dismiss" } });
   assert.equal(store.cards.size, 1);
   // An expired card means KK never decided: the question is asked again, once.
   cards[0].status = "expired";
-  assert.deepEqual(await advance(deps, PR), { step: "kk-card", raised: ["F2"], existing: [], failed: [] });
-  assert.deepEqual(await advance(deps, PR), { step: "kk-card", raised: [], existing: ["F2"], failed: [] });
+  assert.deepEqual(await advance(deps, PR), { step: "kk-card", raised: ["F2"], existing: [], decided: [], failed: [] });
+  assert.deepEqual(await advance(deps, PR), { step: "kk-card", raised: [], existing: ["F2"], decided: [], failed: [] });
   assert.equal(store.cards.size, 2);
   assert.equal(queued.length, 0);
 });
@@ -138,7 +143,7 @@ test("a later dispute on a reused finding id (a new window, another ruled round)
     tieBreak: { round: 1, rulings: [{ finding: "F2", outcome: "upheld", builder: "disputing" }] },
   };
   const x = harness(first);
-  assert.deepEqual(await advance(x.deps, PR), { step: "kk-card", raised: ["F2"], existing: [], failed: [] });
+  assert.deepEqual(await advance(x.deps, PR), { step: "kk-card", raised: ["F2"], existing: [], decided: [], failed: [] });
   // KK decided, the fix passed, then two more disputed rounds and a new tie-break upholding another "F2".
   const later = {
     head: D, ci: null,
@@ -146,9 +151,9 @@ test("a later dispute on a reused finding id (a new window, another ruled round)
     tieBreak: { round: 4, rulings: [{ finding: "F2", outcome: "upheld", builder: "disputing" }] },
   };
   x.deps.history = async () => structuredClone(later);
-  assert.deepEqual(await advance(x.deps, PR), { step: "kk-card", raised: ["F2"], existing: [], failed: [] });
+  assert.deepEqual(await advance(x.deps, PR), { step: "kk-card", raised: ["F2"], existing: [], decided: [], failed: [] });
   assert.equal(x.store.cards.size, 2);
-  assert.deepEqual(await advance(x.deps, PR), { step: "kk-card", raised: [], existing: ["F2"], failed: [] });
+  assert.deepEqual(await advance(x.deps, PR), { step: "kk-card", raised: [], existing: ["F2"], decided: [], failed: [] });
 });
 
 test("a re-review after an all-dismissed tie-break carries the settled findings", async () => {
@@ -176,7 +181,7 @@ test("a refused card never stops the cards after it, and is reported", async () 
   const x = harness(h);
   const raise = x.deps.cards.raiseCard;
   x.deps.cards.raiseCard = async (c) => { if (c.target.endsWith("F2")) throw Object.assign(new Error("no"), { code: "card-contains-secret" }); return raise(c); };
-  assert.deepEqual(await advance(x.deps, PR), { step: "kk-card", raised: ["F3"], existing: [], failed: [{ finding: "F2", code: "card-contains-secret" }] });
+  assert.deepEqual(await advance(x.deps, PR), { step: "kk-card", raised: ["F3"], existing: [], decided: [], failed: [{ finding: "F2", code: "card-contains-secret" }] });
   assert.equal(x.store.cards.size, 1);
 });
 
