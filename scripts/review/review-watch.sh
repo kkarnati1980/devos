@@ -518,9 +518,19 @@ publish() {  # pr sha -> 0 when comment and final status are both posted (retrie
     # (by rename). Whichever of the two is missing is rebuilt here from the other, and verdict_msg never runs while either exists as a
     # could-not-run record, so one stopped or failed write can never let a stored whole PASS replace the report (both renames failing in one tick is the documented limit; see the contract).
     local lbl="PR$pr-manual"; [[ -s "$STATE/$sha.label" ]] && { lbl="$(cat "$STATE/$sha.label")" || return 1; }
-    if [[ -s "$STATE/$sha.msg" && ! -s "$STATE/$sha.state" ]] && head -n1 "$STATE/$sha.msg" | grep -q ' — could not run (exit '; then
+    # Codex PR546-r1 (medium): the records are read once, each read is checked, and a failed read defers publication to a later tick;
+    # it is never taken for "not a could-not-run report" (that would let a stored whole PASS replace the final report).
+    local has_msg=0 has_state=0 msg_head="" state_txt="" cnr=0 g=0
+    if [[ -s "$STATE/$sha.msg" ]]; then has_msg=1; msg_head="$(head -n1 "$STATE/$sha.msg")" || { log "PR #$pr ${sha:0:7}: report message unreadable; retried next tick"; return 1; }; fi
+    if [[ -s "$STATE/$sha.state" ]]; then has_state=1; state_txt="$(cat "$STATE/$sha.state")" || { log "PR #$pr ${sha:0:7}: report state unreadable; retried next tick"; return 1; }; fi
+    if [[ $has_msg -eq 1 ]]; then
+      grep -q ' — could not run (exit ' <<<"$msg_head" || g=$?
+      [[ $g -le 1 ]] || { log "PR #$pr ${sha:0:7}: report message unreadable; retried next tick"; return 1; }
+      [[ $g -eq 0 ]] && cnr=1
+    fi
+    if [[ $has_msg -eq 1 && $has_state -eq 0 && $cnr -eq 1 ]]; then
       echo "error Codex review could not run ($lbl)" > "$STATE/$sha.state.tmp" && mv "$STATE/$sha.state.tmp" "$STATE/$sha.state" || return 1
-    elif [[ ! -s "$STATE/$sha.msg" && "$(cat "$STATE/$sha.state" 2>/dev/null)" == error* ]]; then
+    elif [[ $has_msg -eq 0 && $has_state -eq 1 && "$state_txt" == error* ]]; then
       { printf '### Codex review %s — could not run (exit unknown)\n\n- **Commit:** `%s`\n\nThe review did not complete and its first report was lost before it was stored. It will not be retried again for this commit; push a new commit, or run the installer with RETRY_FAILED=1.\n' "$lbl" "$sha"; } > "$STATE/$sha.msg.tmp" \
         && mv "$STATE/$sha.msg.tmp" "$STATE/$sha.msg" || return 1
     else

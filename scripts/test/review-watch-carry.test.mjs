@@ -811,3 +811,28 @@ test("AT11: a retry whose report message cannot be stored is not closed early", 
   M.prs = []; const r = await raw({ PATH: `${bin}:${process.env.PATH}` });
   assert.equal(finals(h1).length, 0, r.out); await closedTick(); assert.equal(finals(h1).length, 1); assert.equal(about(h1).length, 1);
 });
+
+// Codex PR546-r1 (medium): a failed read of an existing report record defers publication; it never lets a stored whole PASS
+// replace the final could-not-run report. The first tick has a command that fails on the record; the second reads it normally.
+for (const [name, seed, cmd, pat] of [
+  ["the error state", { state: true }, "cat", "*.state"],
+  ["the report message", { msg: true }, "head", "*.msg"],
+]) {
+  test(`AT11: an unreadable ${name} defers publication, then the report is published as the error (Codex PR546-r1)`, async () => {
+    const h1 = setup();
+    seedReport(h1, seed);
+    const bin = path.join(root, `rd${n}`); fs.mkdirSync(bin, { recursive: true });
+    const real = execFileSync("bash", ["-c", `command -v ${cmd}`], { encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(bin, cmd), `#!/usr/bin/env bash\nfor a in "$@"; do case "$a" in ${pat}) exit 1;; esac; done\nexec ${real} "$@"\n`, { mode: 0o755 });
+    M.prs = [];
+    const r1 = await raw({ PATH: `${bin}:${process.env.PATH}` });
+    assert.equal(M.statuses.filter((s) => s.sha === h1 && s.state === "success").length, 0, "no PASS on the failing tick: " + r1.out);
+    assert.equal(about(h1).filter((c) => /\*\*PASS\*\*/.test(c)).length, 0, "no PASS comment");
+    assert.equal(finals(h1).length, 0, "nothing final was published yet");
+    const r2 = await closedTick();
+    assert.equal(r2.code, 0, r2.out);
+    assert.deepEqual(finals(h1).map((s) => s.state), ["error"]);
+    assert.equal(about(h1).length, 1);
+    assert.match(about(h1)[0], /could not run/);
+  });
+}
