@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import dns from "node:dns/promises";
 import type { ClientRequest, IncomingMessage } from "node:http";
 import https from "node:https";
-import { MAX_INPUT, NotStarted, readJsonText, readRulingsText, reviewGuidelinesSection, type ReviewUsage, type RunOptions, type TieBreakRequest } from "@devos/review";
+import { ByteBox, MAX_INPUT, NotStarted, readJsonText, readRulingsText, reviewGuidelinesSection, type ReviewUsage, type RunOptions, type TieBreakRequest } from "@devos/review";
 import { MODEL_HOST, resolveModelHost } from "@devos/sandbox";
 import type { ReviewedCommit } from "./commit.js";
 import { writeOnceOpen } from "./connect.js";
@@ -125,17 +125,17 @@ function send(open: NonNullable<OpusOptions["open"]>, address: string, key: stri
       res.on("error", fail);
       // A refusal's text is never read, and a redirect is never followed.
       if (status !== 200) return finish(() => reject(REFUSED.has(status) ? new NotStarted(`provider_${status}`) : new Error("opus-failed")));
-      const chunks: Buffer[] = [];
+      const box = new ByteBox(MAX_BODY_BYTES);
       let size = 0;
       res.on("data", (c: Buffer) => {
         size += c.length;
         if (size > MAX_BODY_BYTES) return fail();
-        chunks.push(c);
+        box.add(c);
       });
       res.on("end", () => finish(() => {
         if (!res.complete) return reject(new Error("opus-failed"));
         // Fatal, like the socket and commit readers: malformed bytes are a failed call, never replacement characters in a stored ruling (PR558-r3).
-        try { resolve(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(chunks, size))); } catch { reject(new Error("opus-failed")); }
+        try { resolve(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(box.bytes())); } catch { reject(new Error("opus-failed")); }
       }));
     });
     // A connection that fails before this cost nothing.

@@ -49,6 +49,11 @@ test("one request with no tools, the key only in its header, to the checked addr
   assert.equal(c.headers["x-api-key"], KEY);
 });
 
+test("Codex PR560-r1: a reply in tiny pieces is read whole, kept in one buffer", async () => {
+  const pieces = (res) => { const b = Buffer.from(JSON.stringify(reply())); res.setHeader("content-length", String(b.length)); for (let i = 0; i < b.length; i += 3) res.write(b.subarray(i, i + 3)); res.end(); };
+  assert.deepEqual(await ask(pieces), { usage: USAGE, rulings: RULINGS });
+});
+
 test("an answer in one code fence is read; any other text, a cut answer or a repeated member is null with its usage", async () => {
   const good = JSON.stringify({ rulings: RULINGS });
   assert.deepEqual((await ask(said("```json\n" + good + "\n```"))).rulings, RULINGS);

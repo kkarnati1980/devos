@@ -3,6 +3,7 @@
 // that covers everything the program started.
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import type { Readable } from "node:stream";
+import { ByteBox } from "@devos/review";
 
 export interface ProcessOptions {
   /** The whole environment; the service's own is never passed on. */
@@ -31,7 +32,7 @@ export function runProcess(bin: string, args: readonly string[], o: ProcessOptio
     let child: ChildProcessByStdio<null, Readable, null>;
     // An argument list that is too long, or holds a NUL, is thrown rather than reported as an event.
     try { child = spawn(bin, [...args], { cwd: o.cwd, env: o.env, detached: true, stdio: ["ignore", "pipe", "ignore"] }); } catch { return resolve(none("spawn_failed")); }
-    const chunks: Buffer[] = [];
+    const box = new ByteBox(o.maxBytes);
     let size = 0;
     let end: ProcessEnd = "exit";
     let kill: NodeJS.Timeout | undefined;
@@ -60,7 +61,7 @@ export function runProcess(bin: string, args: readonly string[], o: ProcessOptio
       if (end !== "exit") return;
       size += c.length;
       if (size > o.maxBytes) return stop("too_large");
-      chunks.push(c);
+      box.add(c);
     });
     child.once("error", () => { if (child.pid === undefined) finish(none("spawn_failed")); });
     // `close` waits for the pipe, which something the program started may still hold. The group is killed, and a holder that
@@ -69,6 +70,6 @@ export function runProcess(bin: string, args: readonly string[], o: ProcessOptio
       group("SIGKILL");
       drop = setTimeout(() => { if (end === "exit") end = "timeout"; child.stdout.destroy(); }, o.graceMs ?? 2_000);
     });
-    child.once("close", (code) => finish(end === "exit" ? { end, code, stdout: Buffer.concat(chunks, size) } : none(end)));
+    child.once("close", (code) => finish(end === "exit" ? { end, code, stdout: Buffer.from(box.bytes()) } : none(end)));
   });
 }

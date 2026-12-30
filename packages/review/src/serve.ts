@@ -1,6 +1,7 @@
 // M3.4-c3-a (docs/modules/M3.4.md, design note "The host service answers once and says when nothing started"): the socket
 // side of the host review service. It reads one request, decides whether the paid call may start, runs it through an
 // injected runner and writes one answer. It holds no key and starts no process; the runners (c3-b) do.
+import { ByteBox } from "./byte-box.js";
 import { createServer, type Server, type Socket } from "node:net";
 import { performance } from "node:perf_hooks";
 import { DEADLINE_PASSED, parseReviewRequest, parseUsage, requestExpired, type ReviewRequest, type ReviewUsage } from "./client.js";
@@ -142,7 +143,7 @@ export function createReviewServer(o: ServeOptions): Server {
 
   return createServer((sock: Socket) => {
     const gone = new AbortController();
-    const chunks: Buffer[] = [];
+    const box = new ByteBox(MAX_REQUEST_BYTES);
     let size = 0;
     let taken = false;
     // One timer for the whole line, so a client that sends a byte now and then cannot hold a connection.
@@ -166,12 +167,12 @@ export function createReviewServer(o: ServeOptions): Server {
         log({ kind: "unknown", head: "", outcome: "bad_request", ms: 0 });
         return reply(JSON.stringify({ ok: false, error: "bad_request" }));
       }
-      chunks.push(c);
+      box.add(c);
       if (nl === -1) return;
       taken = true;
       clearTimeout(timer);
       // A client that left right after its line may not be seen as gone yet; the runner's own `mayStart` then is false.
-      void serve(Buffer.concat(chunks).subarray(0, size - 1), gone.signal).then(reply, leave);
+      void serve(box.bytes().subarray(0, size - 1), gone.signal).then(reply, leave);
     });
     // c1's client never ends its side before it has the answer, so an ended stream is a client that has gone: its run is
     // stopped, since nobody would read what it costs.

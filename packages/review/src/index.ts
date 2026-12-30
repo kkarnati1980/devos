@@ -10,3 +10,4 @@ export * from "./rule-pack.js";
 export { readJsonText, type JsonBounds } from "./json-text.js";
 export * from "./tiebreak.js";
 export * from "./serve.js";
+export { ByteBox } from "./byte-box.js";
