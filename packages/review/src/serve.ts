@@ -3,6 +3,7 @@
 // injected runner and writes one answer. It holds no key and starts no process; the runners (c3-b) do.
 import { createServer, type Server, type Socket } from "node:net";
 import { performance } from "node:perf_hooks";
+import { OneBuffer } from "./bytes.js";
 import { DEADLINE_PASSED, parseReviewRequest, parseUsage, requestExpired, type ReviewRequest, type ReviewUsage } from "./client.js";
 import { readJsonText } from "./json-text.js";
 import { readExact } from "./strict-read.js";
@@ -143,8 +144,9 @@ export function createReviewServer(o: ServeOptions): Server {
 
   return createServer((sock: Socket) => {
     const gone = new AbortController();
-    const chunks: Buffer[] = [];
-    let size = 0;
+    // Design note "The reply has one buffer" (Codex PR559-r1): the request line is one growing buffer, never one object per
+    // chunk, so what it costs depends on its length alone.
+    const line = new OneBuffer(MAX_REQUEST_BYTES);
     let taken = false;
     // Design note "A client leaves once, and its run hears it first" (Codex PR558-r3): every way a connection ends goes
     // through `leave`, which stops the run before it closes the socket, so no `mayStart` can say yes after the service has
@@ -161,19 +163,17 @@ export function createReviewServer(o: ServeOptions): Server {
     sock.on("data", (c: Buffer) => {
       if (taken) return void leave(); // nothing may follow the line
       const nl = c.indexOf(0x0a);
-      size += c.length;
-      if (size > MAX_REQUEST_BYTES || (nl !== -1 && nl !== c.length - 1)) {
+      if ((nl !== -1 && nl !== c.length - 1) || !line.push(c)) {
         taken = true;
         clearTimeout(timer);
         log({ kind: "unknown", head: "", outcome: "bad_request", ms: 0 });
         return reply(JSON.stringify({ ok: false, error: "bad_request" }));
       }
-      chunks.push(c);
       if (nl === -1) return;
       taken = true;
       clearTimeout(timer);
       // A client that left right after its line may not be seen as gone yet; the runner's own `mayStart` then is false.
-      void serve(Buffer.concat(chunks).subarray(0, size - 1), gone.signal).then(reply, leave);
+      void serve(line.bytes().subarray(0, line.size - 1), gone.signal).then(reply, leave);
     });
     // c1's client never ends its side before it has the answer, so an ended stream is a client that has gone: its run is
     // stopped, since nobody would read what it costs.

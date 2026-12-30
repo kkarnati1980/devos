@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import dns from "node:dns/promises";
 import type { ClientRequest, IncomingMessage } from "node:http";
 import https from "node:https";
-import { MAX_INPUT, NotStarted, readJsonText, readRulingsText, reviewGuidelinesSection, type ReviewUsage, type RunOptions, type TieBreakRequest } from "@devos/review";
+import { MAX_INPUT, NotStarted, OneBuffer, readJsonText, readRulingsText, reviewGuidelinesSection, type ReviewUsage, type RunOptions, type TieBreakRequest } from "@devos/review";
 import { MODEL_HOST, resolveModelHost } from "@devos/sandbox";
 import type { ReviewedCommit } from "./commit.js";
 import { writeOnceOpen } from "./connect.js";
@@ -127,17 +127,13 @@ function send(open: NonNullable<OpusOptions["open"]>, address: string, key: stri
       res.on("error", fail);
       // A refusal's text is never read, and a redirect is never followed.
       if (status !== 200) return finish(() => reject(REFUSED.has(status) ? new NotStarted(`provider_${status}`) : new Error("opus-failed")));
-      const chunks: Buffer[] = [];
-      let size = 0;
-      res.on("data", (c: Buffer) => {
-        size += c.length;
-        if (size > MAX_BODY_BYTES) return fail();
-        chunks.push(c);
-      });
+      // Design note "The reply has one buffer" (Codex PR559-r1): one growing buffer, never one object per chunk.
+      const reply = new OneBuffer(MAX_BODY_BYTES);
+      res.on("data", (c: Buffer) => { if (!reply.push(c)) fail(); });
       // Bytes that are not UTF-8 are a bad body, never replaced (Codex PR558-r3): the same fatal decoding as the socket's.
       res.on("end", () => finish(() => {
         if (!res.complete) return reject(new Error("opus-failed"));
-        try { resolve(UTF8.decode(Buffer.concat(chunks, size))); } catch { reject(new Error("opus-bad-body")); }
+        try { resolve(UTF8.decode(reply.bytes())); } catch { reject(new Error("opus-bad-body")); }
       }));
     });
     // A connection that fails before this cost nothing.

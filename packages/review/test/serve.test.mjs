@@ -6,7 +6,7 @@ import { Socket, createConnection } from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-const { NotStarted, createReviewServer, requestReview, requestTieBreak, MAX_REQUEST_BYTES } = await import("../dist/index.js");
+const { NotStarted, OneBuffer, createReviewServer, requestReview, requestTieBreak, MAX_REQUEST_BYTES } = await import("../dist/index.js");
 
 const HEAD = "a".repeat(40);
 const REQ = { projectSlug: "demo-app", base: "b".repeat(40), head: HEAD, contract: "docs/modules/M1.md", kind: "review" };
@@ -218,4 +218,30 @@ test("why nothing was started goes to the log as a fixed code, never to the clie
   for (const contract of [REQ.contract, "docs/modules/M2.md"]) assert.deepEqual(await requestReview(s.path, { ...REQ, contract }, { deadlineAt: later() }), error("not_sent"));
   assert.deepEqual(s.logs.map(({ ms, ...l }) => l), ["fetch_failed", "not_started"].map((why) => ({ kind: "review", head: HEAD, outcome: "deadline_passed", why })));
   await s.close();
+});
+
+test("Codex PR559-r1: a request line cut into tiny writes is read through one buffer, and one byte past the cap is refused", async () => {
+  const real = OneBuffer.prototype.push;
+  let pushes = 0;
+  OneBuffer.prototype.push = function (c) { pushes += 1; return real.call(this, c); };
+  try {
+    const s = await service();
+    const bytes = Buffer.from(`${JSON.stringify(REQ)}\n`);
+    const answer = await new Promise((resolve) => {
+      const c = createConnection(s.path);
+      let out = "";
+      c.on("data", (d) => { out += d; });
+      c.on("close", () => resolve(out));
+      c.on("error", () => {});
+      c.on("connect", async () => { for (let i = 0; i < bytes.length; i += 7) { c.write(bytes.subarray(i, i + 7)); await wait(0); } });
+    });
+    assert.equal(JSON.parse(answer).ok, true);
+    assert.deepEqual(s.runs, [REQ]);
+    assert.ok(pushes > 1, "the line went through the one buffer");
+    assert.equal(await raw(s.path, Buffer.alloc(MAX_REQUEST_BYTES + 1, 0x20)), '{"ok":false,"error":"bad_request"}\n');
+    assert.equal(s.runs.length, 1);
+    await s.close();
+  } finally {
+    OneBuffer.prototype.push = real;
+  }
 });

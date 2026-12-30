@@ -8,7 +8,7 @@ import net from "node:net";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createReviewServer, requestTieBreak, reviewGuidelinesSection } from "@devos/review";
+import { OneBuffer, createReviewServer, requestTieBreak, reviewGuidelinesSection } from "@devos/review";
 const { MAX_ANSWER_TOKENS, askOpus, tieBreakPrompt, writeOnceOpen } = await import("../dist/index.js");
 
 const KEY = "fake-provider-key-0123456789"; // not a key
@@ -194,4 +194,26 @@ test("through the real service and client: rulings, unreadable rulings with thei
   assert.deepEqual(await call((res) => { res.statusCode = 500; res.end(); }), { status: "error", reason: "service_error" });
   await new Promise((r) => server.close(r));
   rmSync(dir, { recursive: true });
+});
+
+test("Codex PR559-r1: a reply cut into tiny chunks is read through one buffer, whole up to the cap and refused one byte past it", async () => {
+  const real = OneBuffer.prototype.push;
+  let pushes = 0;
+  OneBuffer.prototype.push = function (c) { pushes += 1; return real.call(this, c); };
+  try {
+    // About 400 KB in 7-byte writes, across every growth step of the buffer.
+    const big = reply({ id: "x".repeat(400_000) });
+    const text = Buffer.from(JSON.stringify(big));
+    const cut = (bytes) => (res) => { res.writeHead(200, { "content-type": "application/json" }); for (let i = 0; i < bytes.length; i += 7) res.write(bytes.subarray(i, i + 7)); res.end(); };
+    assert.deepEqual(await ask(cut(text)), { usage: USAGE, rulings: RULINGS });
+    assert.ok(pushes > 1, "the reply went through the one buffer");
+    // Exactly at the 2 MiB cap is read; one byte more is a paid failure, never a partial read.
+    const CAP = 2 * 1_048_576;
+    const at = Buffer.concat([text, Buffer.alloc(CAP - text.length, 0x20)]);
+    assert.equal(at.length, CAP);
+    assert.deepEqual(await ask(cut(at)), { usage: USAGE, rulings: RULINGS });
+    await paid(ask(cut(Buffer.concat([at, Buffer.from(" ")]))));
+  } finally {
+    OneBuffer.prototype.push = real;
+  }
 });
