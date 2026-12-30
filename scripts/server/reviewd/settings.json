@@ -1,0 +1,6 @@
+{
+  "concurrency": 2,
+  "codex": { "model": "gpt-6.2-sol", "effort": "medium" },
+  "opus": { "model": "claude-opus-5-5" },
+  "github": { "owner": "kkarnati1980" }
+}
