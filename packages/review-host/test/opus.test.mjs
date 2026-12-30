@@ -73,6 +73,27 @@ test("nothing was started: no key, an internal or unknown address, too late, sto
   for (const code of [400, 401, 429, 529]) await notStarted(ask((res) => { res.statusCode = code; res.end(KEY); }), `provider_${code}`);
 });
 
+test("Codex PR558-r1: an opener that throws sent nothing; a reply that names a member twice or writes a number oddly is paid and not read", async () => {
+  await notStarted(ask(null, { open: () => { throw new Error("cannot open"); } }), "provider_unreachable");
+  const raw = (text) => (res) => res.end(text);
+  const good = JSON.stringify(reply());
+  const twice = good.replace('"input_tokens":100', '"input_tokens":999999,"input_tokens":100');
+  const odd = good.replace('"input_tokens":100', '"input_tokens":1e2');
+  const deep = good.replace('"usage":{', '"x":' + "[".repeat(5) + "]".repeat(5) + ',"usage":{');
+  assert.notEqual(twice, good); assert.notEqual(odd, good);
+  for (const text of [twice, odd, deep]) await paid(ask(raw(text)));
+  // The provider's usual added fields still read.
+  const full = JSON.stringify(reply({ id: "msg_1", type: "message", role: "assistant", stop_sequence: null, usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 5, cache_creation_input_tokens: 0, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 }, service_tier: "standard", server_tool_use: { web_search_requests: 0 } } }));
+  assert.deepEqual((await ask(raw(full))).rulings, RULINGS);
+});
+
+test("the prompt's example of the answer is valid JSON of the asked shape", () => {
+  const p = tieBreakPrompt(REQ, { contract: "c", diff: "d" }, guidelines, () => "0123456789abcdef");
+  const ex = /one JSON object only, with no text around it: (\{.*?\}\]\})/.exec(p)?.[1];
+  assert.ok(ex);
+  assert.deepEqual(Object.keys(JSON.parse(ex).rulings[0]), ["finding", "outcome", "reason"]);
+});
+
 test("a deadline that passes while the connection opens sends nothing, and an opening has a limit", async () => {
   const dir = mkdtempSync(join(tmpdir(), "op-"));
   const [key, cert] = ["key.pem", "cert.pem"].map((f) => join(dir, f));
