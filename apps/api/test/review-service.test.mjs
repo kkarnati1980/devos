@@ -18,8 +18,8 @@ async function started(over, before = () => {}) {
 }
 
 test("AT10 wiring: from an open PR to two disputed rounds, the third paid call is the tie-break, never a third review", async () => {
-  const asked = [];
-  const h = await started({ tieBreak: async (job, req) => { asked.push(req); await h.runs.finishOpenRun(job.runId, "failed", 0, "x"); return { status: "failed", reason: "review-timeout", errorType: "timeout" }; } });
+  const h = await started({});
+  h.rule = () => ({ status: "error", reason: "timeout" });
   h.answer = (r) => changes(r.head, 2);
   // The first tick found the open PR and started its review: the run, its log entry and its job.
   assert.equal(h.queue.jobs.size, 1);
@@ -37,9 +37,9 @@ test("AT10 wiring: from an open PR to two disputed rounds, the third paid call i
   await h.service.prChanged(PR);
   const last = h.keys().at(-1);
   assert.equal(h.queue.jobs.get(last).data.req.kind, "tie-break");
-  assert.equal(h.queue.jobs.get(last).data.request, null);
+  assert.equal(h.queue.jobs.get(last).data.request.head, sha("b"), "the ruled head, not the newest");
   assert.equal((await h.queue.deliver(last)).state, "failed");
-  assert.deepEqual(asked.map((r) => r.tieBreak), [{ round: 1, findings: ["F1", "F2"] }]);
+  assert.deepEqual(h.ruled.map((r) => [r.kind, r.head, r.round, r.disputes.map((d) => d.finding)]), [["tie-break", sha("b"), 1, ["F1", "F2"]]]);
   assert.equal(h.calls.length, 2, "no third review was bought");
   assert.equal((await h.cardStore.list({ action: TIEBREAK_FAILED_ACTION })).length, 1);
   // What the job already said is not said again by the tick.

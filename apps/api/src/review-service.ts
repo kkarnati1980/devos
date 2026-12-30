@@ -8,6 +8,7 @@ import { recordBuilderResponses, syncReviewCards, type BuilderResponse, type Syn
 import type { LogEntry, RunState } from "./review-log.js";
 import type { OpenRun, RunLimits } from "./review-log-store.js";
 import { NOT_CALLED } from "./review-run.js";
+import { tieBreakDeps, type TieBreakPorts } from "./review-tiebreak.js";
 import type { NoticeInput } from "./notify.js";
 import type { DeadLetter, Delivered, KeyedJob, RunEvent } from "./run-engine-port.js";
 import { deliverReviewJob, retriedReviewJob } from "./review-queue.js";
@@ -27,8 +28,10 @@ export interface ReviewLogPort {
   append(pr: PrRef, entry: LogEntry): Promise<"inserted" | "existing">;
   appendMany(pr: PrRef, entries: readonly LogEntry[]): Promise<("inserted" | "existing")[]>;
   history(pr: PrRef, head: string, ci: { sha: string; green: boolean } | null): Promise<unknown>;
+  roundEntries(pr: PrRef, round: number): Promise<LogEntry[]>;
   runState(jobKey: string): Promise<RunState>;
   prBusy(pr: PrRef): Promise<boolean>;
+  sidesPending(pr: PrRef): Promise<boolean>;
   startRun(req: ReviewRunRequest, jobKey: string, limits: RunLimits): Promise<{ runId: string; started: boolean }>;
   openRuns(limit?: number): Promise<{ runs: OpenRun[]; failed: PrRef[]; truncated: boolean }>;
   endTasks(): Promise<number>;
@@ -50,8 +53,8 @@ export interface ReviewServiceDeps {
   forge: ReviewForge;
   cards: DriverDeps["cards"];
   run: ReviewWorkerDeps["run"];
-  /** The Opus tie-break port (c2-b-2b-3c). It bounds itself: a hung port would hold its PR. */
-  tieBreak: ReviewWorkerDeps["tieBreak"];
+  /** The tie-break's call, prices and estimate (c2-b-2b-3c-2); everything else it needs is the review run's and the log's. */
+  tieBreak: Pick<TieBreakPorts, "call" | "prices" | "estimateUsd">;
   settle: ReviewWorkerDeps["settle"];
   feed: ReviewWorkerDeps["feed"];
   limits: Readonly<Record<ReviewRunRequest["kind"], RunLimits>>;
@@ -149,6 +152,7 @@ export class ReviewService {
       },
       runState: (k) => log.runState(k),
       prBusy: (pr) => log.prBusy(pr),
+      sidesPending: (pr) => log.sidesPending(pr),
       enqueue: (req, jobKey) => this.enqueue(req, jobKey),
       recordKkDecision: (pr, d) => log.append(pr, { kind: "kk_decision", ...d }),
       cards: {
@@ -294,7 +298,7 @@ export class ReviewService {
     const out = await this.inTurn(key, this.waitMs, async (): Promise<Delivered> => {
       let deferred = false;
       try {
-        const r = await deliverReviewJob({ run: this.run, driver: this.driver, tieBreak: this.deps.tieBreak, settle: this.deps.settle, feed: async (n) => { await this.say(n); this.remember(key, n); } }, job, this.ms);
+        const r = await deliverReviewJob({ run: this.run, driver: this.driver, tieBreak: (r) => tieBreakDeps({ ...this.deps.tieBreak, run: this.run, log: this.deps.log }, r), settle: this.deps.settle, feed: async (n) => { await this.say(n); this.remember(key, n); } }, job, this.ms);
         deferred = "deferMs" in r;
         return r;
       } finally {
@@ -334,8 +338,7 @@ export class ReviewService {
     await this.addJob(req, jobKey, runId, request);
   }
 
-  private async requestOf(req: ReviewRunRequest): Promise<{ base: string; head: string; contract: string; kind: "review" } | null> {
-    if (req.kind === "tie-break") return null; // its port reads the round itself
+  private async requestOf(req: ReviewRunRequest): Promise<{ base: string; head: string; contract: string; kind: "review" }> {
     const { base, contract } = await this.forge("forge", () => this.deps.forge.commit({ projectId: req.projectId, prNumber: req.prNumber }, req.head));
     return { base, head: req.head, contract, kind: "review" };
   }

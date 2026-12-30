@@ -247,3 +247,27 @@ test("c2-b-2b-2: whatever order answers, pushes, results and KK's decisions land
   }
   for (const s of ["review", "fix", "tie-break", "kk-card", "split", "refused", "kk_rejected", "attempts_exhausted", "run_ended", "pr_busy"]) assert.ok(reached.has(s), s);
 });
+
+test("Codex PR556-r1: no review round starts while the newest ruling has an upheld finding with no side; a later round frees it", async () => {
+  const { sidesPending } = await import("../dist/review-log.js");
+  const ruling = { kind: "ruling", round: 1, rulings: [{ finding: "F1", outcome: "dismissed" }, { finding: "F2", outcome: "upheld" }] };
+  assert.equal(sidesPending([]), false);
+  assert.equal(sidesPending([{ ...ruling, rulings: [{ finding: "F1", outcome: "dismissed" }] }]), false, "nothing upheld");
+  assert.equal(sidesPending([ruling]), true);
+  assert.equal(sidesPending([ruling, { kind: "ruling_response", round: 1, finding: "F2", builder: "fixing" }]), false);
+  assert.equal(sidesPending([ruling, { kind: "kk_decision", round: 1, finding: "F2", decision: "dismiss" }]), false);
+  assert.equal(sidesPending([ruling, { kind: "ruling_response", round: 0, finding: "F2", builder: "fixing" }]), true, "an answer to another round");
+  assert.equal(sidesPending([ruling, { kind: "round", round: 2, head: "c".repeat(40), runId: "r", jobKey: "k" }]), false, "a later round froze the sides");
+  assert.equal(sidesPending([{ ...ruling, round: 0 }, { ...ruling, rulings: [{ finding: "F1", outcome: "dismissed" }] }]), false, "only the newest ruling");
+});
+
+test("Codex PR556-r1 (pre-review L1): the log refuses a review round while an upheld finding has no side, under its own rule", () => {
+  const base = disputedTwice();
+  base.entries.push(tb(1, 1, "F1", "F2"), { kind: "ruling", round: 1, rulings: [{ finding: "F1", outcome: "dismissed" }, { finding: "F2", outcome: "upheld" }] });
+  base.runs.tb1 = "succeeded";
+  const next = { kind: "round", round: 2, head: C, runId: "run2", jobKey: "k2" };
+  assert.equal(acc(base, next), false, "the Builder has not answered F2");
+  for (const side of [{ kind: "ruling_response", round: 1, finding: "F2", builder: "fixing" }, { kind: "kk_decision", round: 1, finding: "F2", decision: "fix" }]) {
+    assert.equal(acc({ ...base, entries: [...base.entries, side] }, next), true);
+  }
+});
