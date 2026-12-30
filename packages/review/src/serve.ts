@@ -73,12 +73,14 @@ const notStarted = (req: Request): ServeError => (req.deadlineAt === undefined ?
 async function runOnce(o: ServeOptions, req: Request, client: AbortSignal, mayStart: () => boolean, release: () => void): Promise<Outcome> {
   const timeoutMs = o.runTimeoutMs ?? RUN_TIMEOUT_MS;
   const stop = new AbortController();
+  // The limit is also read on the monotonic clock: a busy loop can run an I/O callback before the overdue timer (PR558 pre-review).
+  const began = performance.now();
   let late = false;
   const timer = setTimeout(() => { late = true; stop.abort(); }, timeoutMs);
   const gone = (): void => stop.abort();
   client.addEventListener("abort", gone, { once: true });
   if (client.aborted) stop.abort();
-  const opts: RunOptions = { signal: stop.signal, timeoutMs, mayStart: () => !stop.signal.aborted && mayStart() };
+  const opts: RunOptions = { signal: stop.signal, timeoutMs, mayStart: () => !stop.signal.aborted && performance.now() - began < timeoutMs && mayStart() };
   const run = (async (): Promise<Record<string, unknown>> => {
     if (req.kind === "tie-break") {
       const [usage, head, rulings] = readExact(await o.runners.tieBreak(req, opts), ["usage", "head", "rulings"], "run");

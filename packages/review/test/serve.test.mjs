@@ -177,6 +177,18 @@ test("a client that ends its stream is gone in the same step, before the socket'
   await s.close();
 });
 
+test("a run past its limit may not start, even before the timer has run (monotonic limit)", async () => {
+  let may;
+  const s = await service({ runTimeoutMs: 150, review: async (_q, o) => { for (const end = performance.now() + 200; performance.now() < end;); may = o.mayStart(); throw new NotStarted(); } });
+  const c = createConnection(s.path);
+  c.resume();
+  await new Promise((r) => c.on("connect", r));
+  c.end(`${JSON.stringify(REQ)}\n`);
+  await reached("the runner asked", () => may !== undefined);
+  assert.equal(may, false);
+  await s.close();
+});
+
 test("only one whole, well-formed line is a request; anything else starts nothing", async () => {
   const s = await service();
   const line = JSON.stringify(REQ);
