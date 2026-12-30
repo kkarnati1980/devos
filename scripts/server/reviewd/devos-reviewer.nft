@@ -1,0 +1,11 @@
+# M3.4-c3-b-3c-2a (docs/modules/M3.4.md): the model's user reaches loopback and nothing else (F3). Codex talks only to the
+# service's relay there; anything else it tries is refused. One table of its own, replaced whole in one step, so it
+# touches no other rule and can be loaded at every start.
+table inet devos_reviewer
+delete table inet devos_reviewer
+table inet devos_reviewer {
+	chain output {
+		type filter hook output priority filter; policy accept;
+		meta skuid "devos-reviewer" oifname != "lo" reject
+	}
+}

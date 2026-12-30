@@ -65,6 +65,7 @@ test("the review: the prompt on stdin, the key only at the provider, the tokens 
   assert.ok(!JSON.stringify(seen).includes(KEY), "nothing Codex can read holds the key");
   assert.deepEqual(Object.keys(seen.env).filter((k) => !k.startsWith("GIT_") && k !== "__CF_USER_TEXT_ENCODING").sort(), ["CODEX_HOME", "HOME", "LC_ALL", "PATH", "RELAY_TOKEN"]);
   assert.deepEqual(seen.argv.slice(0, 6), ["exec", "--json", "--ephemeral", "--strict-config", "--sandbox", "read-only"]);
+  assert.ok(seen.toml.includes(`"safe.directory", GIT_CONFIG_VALUE_0 = ${JSON.stringify(join(s.home, "repo"))}`), "the model's own git commands may read the checkout");
   for (const line of ['approval_policy = "never"', 'web_search = "disabled"', "project_doc_max_bytes = 0", "multi_agent = false", "include_instructions = false", "plugins = false", "apps = false", "[analytics]\nenabled = false", "[agents]\nenabled = false"]) assert.ok(seen.toml.includes(`${line}\n`), line);
 });
 
