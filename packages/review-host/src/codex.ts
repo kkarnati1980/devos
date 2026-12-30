@@ -14,8 +14,8 @@ export interface CodexOptions {
   model: string;
   effort: "low" | "medium" | "high";
   apiKey: () => Promise<string>;
-  /** The model's own user: no access to the service's files. Left out only in tests. */
-  user?: { readonly uid: number; readonly gid: number };
+  /** The model's own user: no access to the service's files. Always given, and never root (uid or gid 0). */
+  user: { readonly uid: number; readonly gid: number };
   lookupAll?: (host: string) => Promise<string[]>;
   open?: RelayOptions["open"];
 }
@@ -72,6 +72,13 @@ request_max_retries = 0
 stream_max_retries = 0
 `;
 
+/** A user that is not root: whole positive ids, for both the user and its group. */
+const isModelUser = (u: unknown): u is { uid: number; gid: number } => {
+  if (typeof u !== "object" || u === null) return false;
+  const { uid, gid } = u as { uid?: unknown; gid?: unknown };
+  return [uid, gid].every((id) => Number.isSafeInteger(id) && (id as number) > 0);
+};
+
 const systemLookup = async (host: string): Promise<string[]> => (await dns.lookup(host, { all: true, verbatim: true })).map((a) => a.address);
 
 /**
@@ -80,6 +87,9 @@ const systemLookup = async (host: string): Promise<string[]> => (await dns.looku
  */
 export async function runCodex(o: CodexOptions, c: Pick<ReviewedCommit, "dir" | "head" | "unchanged">, prompt: string, run: RunOptions): Promise<{ usage: ReviewUsage; verdict: unknown }> {
   if (!MODEL_RE.test(o.model)) throw new NotStarted("bad_model");
+  // Codex PR561-r2 (M3.4 c3-b-2b decision 5): a missing or root identity would run the model as the service. Checked at
+  // run time too, since a caller in JavaScript is not held by the type.
+  if (!isModelUser(o.user)) throw new NotStarted("bad_user");
   let key: string;
   try { key = await orStop(o.apiKey(), run.signal); } catch (e) { throw e instanceof NotStarted ? e : new NotStarted("no_key"); }
   if (!isKey(key)) throw new NotStarted("no_key");
@@ -96,14 +106,14 @@ export async function runCodex(o: CodexOptions, c: Pick<ReviewedCommit, "dir" | 
     await writeFile(join(home, "config.toml"), config(o.model, o.effort, relay.baseUrl));
     await writeFile(schema, JSON.stringify(SCHEMA));
     for (const f of [join(home, "config.toml"), schema]) await chmod(f, 0o644);
-    if (o.user) await chown(home, o.user.uid, o.user.gid);
+    await chown(home, o.user.uid, o.user.gid);
     const r = await runProcess(o.bin, ["exec", "--json", "--ephemeral", "--strict-config", "--sandbox", "read-only", "--output-schema", schema, "-C", c.dir, "-"], {
       env: {
         PATH: "/usr/local/bin:/usr/bin:/bin", HOME: home, CODEX_HOME: home, LC_ALL: "C.UTF-8", RELAY_TOKEN: relay.token,
         // The checkout belongs to the service's user, which git refuses to read for another one unless it is told.
         GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: c.dir, GIT_CONFIG_NOSYSTEM: "1", GIT_OPTIONAL_LOCKS: "0",
       },
-      cwd: c.dir, input: prompt, signal: run.signal, timeoutMs: run.timeoutMs, maxBytes: MAX_EVENTS_BYTES, ...(o.user ? { user: o.user } : {}),
+      cwd: c.dir, input: prompt, signal: run.signal, timeoutMs: run.timeoutMs, maxBytes: MAX_EVENTS_BYTES, user: { uid: o.user.uid, gid: o.user.gid },
     });
     if (!relay.started()) throw new NotStarted(r.end === "aborted" ? "stopped" : r.end === "spawn_failed" ? "codex_missing" : "codex_made_no_call");
     // A paid answer that held the key was cut before Codex read it; the review is charged and reported, never used.

@@ -12,6 +12,9 @@ const KEY = "fake-provider-key-0123456789"; // not a key
 const HEAD = "a".repeat(40);
 const PASS = { verdict: "PASS", sha: HEAD, summary: "ok", findings: [] };
 const top = mkdtempSync(join(tmpdir(), "rh-"));
+// Codex runs as a user that is not root: this test's own when it is not root (CI), else `nobody`, who must reach the fake.
+const ME = process.getuid() === 0 ? { uid: 65534, gid: 65534 } : { uid: process.getuid(), gid: process.getgid() };
+chmodSync(top, 0o755);
 let n = 0;
 
 const s = { calls: [] };
@@ -48,7 +51,7 @@ async function review(body, over = {}, run = {}) {
   s.answer = over.answer ?? stream;
   s.home = home;
   const { answer: _a, unchanged = async () => true, ...o } = over;
-  return runCodex({ bin, model: "gpt-x", effort: "medium", apiKey: async () => KEY, lookupAll: async () => ["203.0.114.9"], open, ...o }, { dir: join(home, "repo"), head: HEAD, unchanged }, "the prompt", { signal: new AbortController().signal, timeoutMs: 20_000, mayStart: () => true, ...run });
+  return runCodex({ bin, model: "gpt-x", effort: "medium", apiKey: async () => KEY, lookupAll: async () => ["203.0.114.9"], open, user: ME, ...o }, { dir: join(home, "repo"), head: HEAD, unchanged }, "the prompt", { signal: new AbortController().signal, timeoutMs: 20_000, mayStart: () => true, ...run });
 }
 const saved = () => JSON.parse(readFileSync(join(s.home, "codex", "saved"), "utf8"));
 const OK = `await call(); say(${JSON.stringify(JSON.stringify(PASS))}); done();`;
@@ -158,17 +161,34 @@ test("Codex PR561-r1: an opener that throws sends nothing and costs nothing; the
 
 test("Codex PR561-r1 (F1): a provider answer that holds the key is cut before Codex reads the key, and charged", async () => {
   const got = `const t = await fetch(url + "/responses", { method: "POST", headers: { authorization: "Bearer " + env.RELAY_TOKEN }, body: JSON.stringify({ model, store: false, stream: true, tools: [] }) }).then((r) => r.text()).catch(() => "cut"); save(t);`;
-  const escaped = JSON.stringify(KEY).slice(1, -1);
-  for (const said of [KEY, escaped]) {
+  // Codex PR561-r2 (low): a key with a quote and a backslash, so its JSON form is other bytes than the key.
+  const QUOTED = 'fake-"provider\\key-0123456789';
+  const escaped = JSON.stringify(QUOTED).slice(1, -1);
+  assert.notEqual(escaped, QUOTED);
+  for (const [key, said] of [[KEY, KEY], [QUOTED, escaped]]) {
     // The key comes split over chunks, so no one chunk holds it.
     const answer = (res) => { res.setHeader("content-type", "text/event-stream"); res.write(`data: {"echo":"${said.slice(0, 5)}`); setTimeout(() => { res.write(said.slice(5, 12)); setTimeout(() => res.end(`${said.slice(12)}"}\n\n`), 20); }, 20); };
-    await paid(review(`${got} say(${JSON.stringify(JSON.stringify(PASS))}); done();`, { answer }), "codex-answer-holds-key");
+    await paid(review(`${got} say(${JSON.stringify(JSON.stringify(PASS))}); done();`, { answer, apiKey: async () => key }), "codex-answer-holds-key");
     assert.equal(saved(), "cut", "Codex's read of that answer fails, and it never had the key");
   }
   // An answer without it is passed on whole, also its last bytes.
   const plain = (res) => { res.setHeader("content-type", "text/event-stream"); res.write("data: one"); setTimeout(() => res.end(" two\n\n"), 20); };
   await review(`${got} say(${JSON.stringify(JSON.stringify(PASS))}); done();`, { answer: plain });
   assert.equal(saved(), "data: one two\n\n");
+});
+
+test("Codex PR561-r2 (F1): the provider's headers never reach Codex, its content type included", async () => {
+  const got = `const r = await fetch(url + "/responses", { method: "POST", headers: { authorization: "Bearer " + env.RELAY_TOKEN }, body: JSON.stringify({ model, store: false, stream: true, tools: [] }) }); save({ type: r.headers.get("content-type"), extra: r.headers.get("x-provider"), body: await r.text() });`;
+  const answer = (res) => { res.setHeader("content-type", `text/event-stream; k=${KEY}`); res.setHeader("x-provider", KEY); res.end("data: one\n\n"); };
+  await review(`${got} say(${JSON.stringify(JSON.stringify(PASS))}); done();`, { answer });
+  assert.deepEqual(saved(), { type: "text/event-stream", extra: null, body: "data: one\n\n" });
+});
+
+test("Codex PR561-r2: Codex never runs without its own user, nor as root; nothing is sent or paid", async () => {
+  for (const user of [undefined, null, { uid: 0, gid: 65534 }, { uid: 65534, gid: 0 }, { uid: -1, gid: 1 }, { uid: 1.5, gid: 1 }, { uid: "1", gid: 1 }]) {
+    await notStarted(review(OK, { user }), "bad_user");
+    assert.equal(s.calls.length, 0);
+  }
 });
 
 test("a provider that answers with an upgrade is a failed call, at once", async () => {

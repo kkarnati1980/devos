@@ -130,7 +130,9 @@ export async function openRelay(o: RelayOptions): Promise<Relay> {
       // An error's text is the provider's and could quote what it was sent; a redirect is never followed.
       if (noModelRan(status)) paid -= 1;
       if (status !== 200) { r.resume(); return refuse(status >= 400 ? status : 502); }
-      res.writeHead(200, { "content-type": r.headers["content-type"] ?? "text/event-stream" });
+      // Codex PR561-r2 (F1): no header of the provider's is passed on. Only the body goes through the key check below, so
+      // the answer's type is ours, fixed; Codex reads an event stream whatever the provider says it is.
+      res.writeHead(200, { "content-type": "text/event-stream" });
       // The stream is passed on except its last `hold` bytes, which could be the start of the key; a chunk that completes a
       // form of the key ends both sides before any of it is written, so the model never sees it.
       let tail = Buffer.alloc(0);
