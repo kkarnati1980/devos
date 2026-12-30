@@ -71,6 +71,7 @@ export interface WorktreeHost {
   registry(): Worktrees;
 }
 
+const MAX_DEFERRED = 1000;
 const SHA_RE = /^[0-9a-f]{40}$/;
 const MAX_ENTRIES = 200_000;
 const MAX_PENDING_BYTES = 16 * 1024 * 1024; // paths waiting to be walked (Codex PR554-r1)
@@ -132,13 +133,16 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     "-c", "protocol.allow=never",
     "-c", "commit.gpgsign=false",
     "-c", "gc.auto=0",
+    "-c", "core.quotePath=false",
     "-c", "user.name=DevOS Builder",
     "-c", "user.email=builder@devos.invalid",
   ];
 
-  const run = (args: readonly string[], cwd: string, extra: Record<string, string> = {}, encoding: "utf8" | "latin1" = "utf8"): Promise<string> =>
+  const run = (args: readonly string[], cwd: string, extra: Record<string, string> = {}, encoding: "utf8" | "latin1" = "utf8", noneIsOk = false): Promise<string> =>
     new Promise((resolve, reject) => {
       execFile(git, [...fixed, ...args], { cwd, env: { ...env, ...extra }, timeout: timeoutMs, maxBuffer: MAX_OUTPUT, encoding, killSignal: "SIGKILL" }, (error, stdout) => {
+        // `check-ignore` exits 1 when none of the paths is ignored: an answer, not a failure.
+        if (error && noneIsOk && (error as { code?: unknown }).code === 1) return resolve(stdout);
         // The command line and stderr can hold file names chosen by a run, so neither is put in the error.
         if (error) reject(new WorktreeHostError("git_failed", `git ${args.find((a) => !a.startsWith("-")) ?? ""} failed`));
         else resolve(stdout);
@@ -275,10 +279,10 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   // Rule 17 at the one place every git command in a checkout goes through: the .git file is verified just before each command, so no
   // caller can run git in a checkout whose .git file changed since it was last verified (Codex PR554-r3; design note in M3.2.md).
   // `gate` runs after the verification and just before git is spawned: the last point where a caller can still stop (rule 28c).
-  const inCheckout = async (path: string, admin: string, args: readonly string[], encoding?: "utf8" | "latin1", gate?: () => void): Promise<string> => {
+  const inCheckout = async (path: string, admin: string, args: readonly string[], encoding?: "utf8" | "latin1", gate?: () => void, noneIsOk = false): Promise<string> => {
     await verify(path, admin);
     gate?.();
-    return run([`--git-dir=${admin}`, `--work-tree=${path}`, ...args], path, {}, encoding);
+    return run([`--git-dir=${admin}`, `--work-tree=${path}`, ...args], path, {}, encoding, noneIsOk);
   };
 
   // Rule 19: ignored files are work too (a run can write its own ignore rules), except installed dependencies.
@@ -290,28 +294,55 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   // Rule 20: a nested repository would become a submodule entry, and later git commands would run inside it with its
   // own settings. So a checkout that holds one, or an index that already has a submodule, is never committed.
   const refuseNested = async (path: string, admin: string): Promise<void> => {
+    await refuseSubmodules(path, admin); // before git is asked about any path: a gitlink in the index is `unsupported` (PR557 pre-review)
     const seen = { n: 0 };
-    // Installed dependencies git ignores as a whole are never staged, so they are not walked. A submodule entry that
-    // still reaches the index is caught by the check after `add`.
-    const listed = await inCheckout(path, admin, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], "latin1");
-    // Compared as latin1, one character per byte, so an ignored directory never stands for another that decodes alike.
+    // Bounded walk first (Codex PR557-r1, F3, rule 28d): git never lists the contents of a checkout before the host's limits have held.
+    // A directory named node_modules is not entered at once; git is asked only about those few paths (plain names, so the
+    // answer is limited to them), and the ones git ignores as a whole are never walked: installed dependencies are not staged.
+    // A submodule entry that still reaches the index is caught by the check after `add`.
     const top = Buffer.from(path);
-    const skipped = new Set(listed.split("\0").filter((l) => /(^|\/)node_modules\/$/.test(l)).map((l) => `${top.toString("latin1")}${sep}${l.slice(0, -1)}`));
     const pending: Buffer[] = [top];
     let pendingBytes = top.length; // Codex PR554-r1 (F3, rule 28d): the paths waiting are bounded in bytes too, not only in entries
-    while (pending.length > 0) {
-      const dir = pending.pop()!;
-      pendingBytes -= dir.length;
-      for await (const item of entries(dir, seen)) {
-        const name = item.name.toString();
-        if (name.toLowerCase() === ".git") {
-          if (dir !== top || name !== ".git") throw new WorktreeHostError("unsupported", "the checkout holds a nested repository");
-        } else if (item.isDirectory && !skipped.has(item.path.toString("latin1"))) {
-          pendingBytes += item.path.length;
-          if (pendingBytes > MAX_PENDING_BYTES) throw new WorktreeHostError("unsupported", "the checkout holds too many nested directories to check");
-          pending.push(item.path);
+    let deferred: Buffer[] = [];
+    let deferredTotal = 0; // over the whole walk, never reset: each round costs git processes a sandbox could multiply
+    // A path that is not valid UTF-8, or holds a control, quote, backslash or glob character, is never sent to git (it could name another entry, or git would quote or expand it): it is walked (fails safe).
+    const textual = (d: Buffer): boolean => {
+      const rel = d.subarray(top.length + 1);
+      return Buffer.from(rel.toString()).equals(rel) && !/[\x00-\x1f\x7f"\\*?[:]/.test(rel.toString());
+    };
+    for (;;) {
+      while (pending.length > 0) {
+        const dir = pending.pop()!;
+        pendingBytes -= dir.length;
+        for await (const item of entries(dir, seen)) {
+          const name = item.name.toString();
+          if (name.toLowerCase() === ".git") {
+            if (dir !== top || name !== ".git") throw new WorktreeHostError("unsupported", "the checkout holds a nested repository");
+          } else if (item.isDirectory) {
+            pendingBytes += item.path.length;
+            if (pendingBytes > MAX_PENDING_BYTES) throw new WorktreeHostError("unsupported", "the checkout holds too many nested directories to check");
+            if (name === "node_modules") {
+              deferred.push(item.path);
+              if (++deferredTotal > MAX_DEFERRED) throw new WorktreeHostError("unsupported", "the checkout holds too many node_modules directories to check");
+            } else pending.push(item.path);
+          }
         }
       }
+      if (deferred.length === 0) break;
+      const ignored = new Set<string>();
+      for (let i = 0; i < deferred.length; i += 100) {
+        const chunk = deferred.slice(i, i + 100).filter(textual).map((d) => d.subarray(top.length + 1).toString());
+        if (chunk.length === 0) continue;
+        // Only the directories themselves are asked about; `check-ignore` never lists what is inside one (PR557-r2, F3).
+        const listed = await inCheckout(path, admin, ["check-ignore", "--", ...chunk], undefined, undefined, true);
+        for (const line of listed.split("\n")) if (line !== "") ignored.add(line);
+      }
+      // Not ignored as a whole: walked like any other directory, under the same limits.
+      for (const d of deferred) {
+        if (textual(d) && ignored.has(d.subarray(top.length + 1).toString())) pendingBytes -= d.length;
+        else pending.push(d);
+      }
+      deferred = [];
     }
     await refuseSubmodules(path, admin);
   };

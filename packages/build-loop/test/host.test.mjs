@@ -518,11 +518,50 @@ test("AT17 (rule 28d): a checkout over the entry bound, or whose waiting paths p
   mkdirSync(fill);
   for (let i = 0; i <= 200_000; i++) writeFileSync(join(fill, `f${i}`), "");
   await assert.rejects(host.commit("wide", { agent: "b", message: "x" }), { code: "unsupported" });
-  await host.release("wide", "b");
-  assert.deepEqual((await host.cleanup()).removed, [], "kept, never removed");
   rmSync(fill, { recursive: true, force: true });
   const long = "d".repeat(240);
-  for (let i = 0; i < 70_000; i++) mkdirSync(join(one.path, `${long}${i}`));
-  await assert.rejects(host.commit("wide", { agent: "b", message: "x" }).catch((e) => { throw e; }), { code: /not_open|unsupported/ });
+  for (let i = 0; i < 70_000; i++) mkdirSync(join(one.path, `${long}${i}`)); // the writer is still held: the walk itself must refuse (PR557-r1)
+  await assert.rejects(host.commit("wide", { agent: "b", message: "x" }), { code: "unsupported" });
+  await host.release("wide", "b");
   assert.deepEqual((await host.cleanup()).removed, [], "kept: the path budget is passed");
+});
+
+test("AT17 (PR557-r2): git never lists a tree before the walk's limits hold: many ignored files, in node_modules or not", async () => {
+  const { host, base } = setup();
+  const one = await host.open({ moduleId: "logs", agent: "b", base });
+  writeFileSync(join(one.path, ".gitignore"), "*.log\n");
+  await host.commit("logs", { agent: "b", message: "ignore" });
+  const pad = "n".repeat(200);
+  mkdirSync(join(one.path, "node_modules", "x"), { recursive: true }); // not ignored as a whole: it is walked
+  writeFileSync(join(one.path, "node_modules", "x", "k"), "k");
+  mkdirSync(join(one.path, "logs"));
+  // 90,000 ignored files with long names: under the entry limit, but git's list of them would pass its output limit.
+  for (let i = 0; i < 90_000; i++) writeFileSync(join(one.path, "node_modules", "x", `${pad}${i}.log`), "");
+  writeFileSync(join(one.path, "a.txt"), "a");
+  assert.equal((await host.commit("logs", { agent: "b", message: "a" })).changed, true);
+  for (let i = 0; i <= 200_000; i++) writeFileSync(join(one.path, "logs", `f${i}.log`), "");
+  await assert.rejects(host.commit("logs", { agent: "b", message: "x" }), { code: "unsupported" });
+});
+
+test("AT17 (PR557-r2): a wholly ignored node_modules is skipped, and a partly ignored one is walked for nested repositories", async () => {
+  const { host, base } = setup();
+  const one = await host.open({ moduleId: "deps2", agent: "b", base });
+  writeFileSync(join(one.path, ".gitignore"), "/node_modules/\n");
+  await host.commit("deps2", { agent: "b", message: "ignore" });
+  mkdirSync(join(one.path, "node_modules", "pkg", ".git"), { recursive: true });
+  writeFileSync(join(one.path, "a.txt"), "a");
+  assert.equal((await host.commit("deps2", { agent: "b", message: "a" })).changed, true);
+  mkdirSync(join(one.path, "sub", "node_modules", "x", ".git"), { recursive: true }); // the rule is root-only: this one is walked
+  await assert.rejects(host.commit("deps2", { agent: "b", message: "b" }), { code: "unsupported" });
+});
+
+test("AT17 (PR557-r2): more than 1,000 node_modules directories to ask git about, in one round or over several, is refused", async () => {
+  const { host, base } = setup();
+  const one = await host.open({ moduleId: "many", agent: "b", base });
+  for (let i = 0; i < 1001; i++) mkdirSync(join(one.path, `d${i}`, "node_modules"), { recursive: true });
+  await assert.rejects(host.commit("many", { agent: "b", message: "x" }), { code: "unsupported" });
+  rmSync(join(one.path, "d0"), { recursive: true, force: true });
+  for (let i = 1; i < 1001; i++) rmSync(join(one.path, `d${i}`), { recursive: true, force: true });
+  for (let i = 0; i < 600; i++) mkdirSync(join(one.path, `e${i}`, "node_modules", "p", "node_modules"), { recursive: true }); // 600 in round 1, 600 more in round 2
+  await assert.rejects(host.commit("many", { agent: "b", message: "x" }), { code: "unsupported" });
 });
