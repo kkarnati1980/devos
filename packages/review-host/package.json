@@ -23,6 +23,7 @@
   },
   "dependencies": {
     "@devos/review": "workspace:*",
-    "@devos/sandbox": "workspace:*"
+    "@devos/sandbox": "workspace:*",
+    "@devos/selector": "workspace:*"
   }
 }
