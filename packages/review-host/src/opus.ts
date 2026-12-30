@@ -153,8 +153,10 @@ function readAnswer(text: string, key: string): { usage: ReviewUsage; rulings: u
   if (typeof r !== "object" || r === null) throw new Error("opus-bad-body");
   const u = r.usage;
   if (typeof u !== "object" || u === null) throw new Error("opus-no-usage");
-  // Absent cache counts are zero; `parseUsage` (in the service) judges every value.
-  const usage = { model: r.model, inputTokens: u.input_tokens, outputTokens: u.output_tokens, cacheReadTokens: u.cache_read_input_tokens ?? 0, cacheWriteTokens: u.cache_creation_input_tokens ?? 0 } as ReviewUsage;
+  // Absent cache counts are zero; a present one is kept as written, `null` included (Codex PR558-r2, design note "Presence
+  // is an own key, never a value"), and `parseUsage` (in the service) judges every value.
+  const count = (name: string): unknown => (Object.hasOwn(u, name) ? u[name] : 0);
+  const usage = { model: r.model, inputTokens: u.input_tokens, outputTokens: u.output_tokens, cacheReadTokens: count("cache_read_input_tokens"), cacheWriteTokens: count("cache_creation_input_tokens") } as ReviewUsage;
   const said = Array.isArray(r.content) ? (r.content as Array<{ type?: unknown; text?: unknown } | null>).filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b!.text as string).join("") : "";
   // A cut answer is no answer: only a finished turn is read.
   const rulings = r.stop_reason === "end_turn" ? readRulingsText(said) : null;

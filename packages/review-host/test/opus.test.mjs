@@ -87,6 +87,13 @@ test("Codex PR558-r1: an opener that throws sent nothing; a reply that names a m
   assert.deepEqual((await ask(raw(full))).rulings, RULINGS);
 });
 
+test("Codex PR558-r2: a cache count written as null is kept for the service to refuse; an absent one is zero", async () => {
+  const u = { input_tokens: 100, output_tokens: 20 };
+  assert.equal((await ask(json({ usage: { ...u, cache_read_input_tokens: null } }))).usage.cacheReadTokens, null);
+  assert.equal((await ask(json({ usage: { ...u, cache_creation_input_tokens: null } }))).usage.cacheWriteTokens, null);
+  assert.deepEqual((await ask(json({ usage: u }))).usage, { ...USAGE, cacheReadTokens: 0 });
+});
+
 test("the prompt's example of the answer is valid JSON of the asked shape", () => {
   const p = tieBreakPrompt(REQ, { contract: "c", diff: "d" }, guidelines, () => "0123456789abcdef");
   const ex = /one JSON object only, with no text around it: (\{.*?\}\]\})/.exec(p)?.[1];
@@ -121,6 +128,14 @@ test("a deadline that passes while the connection opens sends nothing, and an op
     let begun = false;
     await new Promise((done) => { req.on("error", () => {}); req.on("close", done); writeOnceOpen(req, Buffer.from("x"), () => (begun = true), 200); });
     assert.equal(begun, false);
+    // Codex PR558-r2: a connection that stands after the limit, delivered before the overdue timer, sends nothing.
+    let calls = 0;
+    const late = () => (calls++ === 0 ? 0 : 200);
+    const req2 = http.request({ host: "127.0.0.1", port: s.server.address().port, method: "POST", path: "/v1/messages", agent: false });
+    s.calls = [];
+    await new Promise((done) => { req2.on("error", () => {}); req2.on("close", done); writeOnceOpen(req2, Buffer.from("x"), () => (begun = true), 200, late); });
+    assert.equal(begun, false);
+    assert.equal(s.calls.length, 0);
   } finally { for (const x of servers) { x.closeAllConnections?.(); x.close(); } rmSync(dir, { recursive: true, force: true }); }
 });
 
