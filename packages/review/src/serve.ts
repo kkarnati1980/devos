@@ -144,15 +144,18 @@ export function createReviewServer(o: ServeOptions): Server {
     let size = 0;
     let taken = false;
     // One timer for the whole line, so a client that sends a byte now and then cannot hold a connection.
-    let timer = setTimeout(() => sock.destroy(), io);
+    // Every way this socket ends goes through `leave`, which stops the run in the same synchronous step: the `close` event
+    // comes later, and a provider connection completing in between must already see the client as gone (PR558-r3).
+    const leave = (): void => { gone.abort(); sock.destroy(); };
+    let timer = setTimeout(leave, io);
     const reply = (text: string): void => {
       if (sock.destroyed) return;
-      timer = setTimeout(() => sock.destroy(), io);
+      timer = setTimeout(leave, io);
       // One line, then the end of the stream (design note "The answer is the whole stream").
       sock.end(`${text}\n`);
     };
     sock.on("data", (c: Buffer) => {
-      if (taken) return void sock.destroy(); // nothing may follow the line
+      if (taken) return void leave(); // nothing may follow the line
       const nl = c.indexOf(0x0a);
       size += c.length;
       if (size > MAX_REQUEST_BYTES || (nl !== -1 && nl !== c.length - 1)) {
@@ -166,12 +169,12 @@ export function createReviewServer(o: ServeOptions): Server {
       taken = true;
       clearTimeout(timer);
       // A client that left right after its line may not be seen as gone yet; the runner's own `mayStart` then is false.
-      void serve(Buffer.concat(chunks).subarray(0, size - 1), gone.signal).then(reply, () => sock.destroy());
+      void serve(Buffer.concat(chunks).subarray(0, size - 1), gone.signal).then(reply, leave);
     });
     // c1's client never ends its side before it has the answer, so an ended stream is a client that has gone: its run is
     // stopped, since nobody would read what it costs.
-    sock.on("end", () => sock.destroy());
-    sock.on("error", () => {});
+    sock.on("end", leave);
+    sock.on("error", leave);
     sock.on("close", () => { clearTimeout(timer); gone.abort(); });
   });
 }

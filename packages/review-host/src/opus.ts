@@ -132,7 +132,11 @@ function send(open: NonNullable<OpusOptions["open"]>, address: string, key: stri
         if (size > MAX_BODY_BYTES) return fail();
         chunks.push(c);
       });
-      res.on("end", () => finish(() => (res.complete ? resolve(Buffer.concat(chunks, size).toString("utf8")) : reject(new Error("opus-failed")))));
+      res.on("end", () => finish(() => {
+        if (!res.complete) return reject(new Error("opus-failed"));
+        // Fatal, like the socket and commit readers: malformed bytes are a failed call, never replacement characters in a stored ruling (PR558-r3).
+        try { resolve(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(chunks, size))); } catch { reject(new Error("opus-failed")); }
+      }));
     });
     // A connection that fails before this cost nothing.
     writeOnceOpen(req, body, () => {

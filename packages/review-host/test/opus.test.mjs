@@ -147,7 +147,7 @@ test("a deadline that passes while the connection opens sends nothing, and an op
 test("a failure after the request was sent is never 'not started', and is asked once", async () => {
   const cases = [
     (res) => { res.statusCode = 500; res.end(); }, (res) => { res.statusCode = 302; res.setHeader("location", "http://127.0.0.1/"); res.end(); },
-    (res) => res.destroy(), (res) => { res.setHeader("content-length", "100"); res.write("{"); setTimeout(() => res.destroy(), 20); }, (res) => res.end("not json"), (res) => res.end(KEY), (res) => res.end("null"),
+    (res) => res.destroy(), (res) => { res.setHeader("content-length", "100"); res.write("{"); setTimeout(() => res.destroy(), 20); }, (res) => res.end("not json"), (res) => { const b = Buffer.from(JSON.stringify(reply())); const i = b.indexOf("has none"); res.end(Buffer.concat([b.subarray(0, i), Buffer.from([0xff]), b.subarray(i)])); }, (res) => res.end(KEY), (res) => res.end("null"),
     json({ usage: undefined }), (res) => res.end("x".repeat(2 * 1_048_576 + 1)), json({ model: KEY }),
     said(JSON.stringify({ rulings: [{ ...RULINGS[0], reason: `it is ${KEY}` }] })), said(JSON.stringify({ rulings: KEY }).replace("fake", "\\u0066ake")),
   ];

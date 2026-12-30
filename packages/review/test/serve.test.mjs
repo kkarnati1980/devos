@@ -162,6 +162,21 @@ test("a deadline that passes while the runner prepares: it is told not to start,
   await left.close();
 });
 
+test("a client that ends its stream is gone in the same step, before the socket's close event (PR558-r3)", async () => {
+  let o;
+  let seen;
+  const s = await service({ review: async (_q, opts) => { o = opts; await new Promise((r) => opts.signal.addEventListener("abort", r, { once: true })); throw new NotStarted(); } });
+  // Added after the service's own handlers, so it runs right after the service's `end` handler and before any `close`.
+  s.server.on("connection", (sock) => sock.on("end", () => { seen = o?.mayStart(); }));
+  const c = createConnection(s.path);
+  c.resume();
+  await new Promise((r) => c.on("connect", r));
+  c.end(`${JSON.stringify(REQ)}\n`);
+  await reached("the end was seen", () => seen !== undefined);
+  assert.equal(seen, false);
+  await s.close();
+});
+
 test("only one whole, well-formed line is a request; anything else starts nothing", async () => {
   const s = await service();
   const line = JSON.stringify(REQ);
