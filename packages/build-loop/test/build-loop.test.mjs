@@ -6,7 +6,7 @@ import vm from "node:vm";
 import * as utilNs from "node:util";
 import {
   planModules, createSchedule, nextAssignments, taskEnded, describe, worktreeFor, branchFor, BuildLoopError, PlanError, DEFAULT_LANES, MAX_LANES,
-  assignWriter, addReader, release, markDirty, retire, cleanupPlan, canWritePath, isIntegrationPath, emptyRegistry, worktreeState, makeHandoff, renderHandoff, normalisePath,
+  assignWriter, addReader, release, markDirty, retire, cleanupPlan, canWritePath, isIntegrationPath, isIntegrationFile, isWriter, emptyRegistry, worktreeState, makeHandoff, renderHandoff, normalisePath,
 } from "../dist/index.js";
 
 const mod = (id, ...dependsOn) => ({ id, dependsOn });
@@ -143,7 +143,19 @@ test("AT10 only package-made, frozen state is accepted; caller data is read thro
     assert.equal(canWritePath("x", "b1", h), false);
     assert.equal(canWritePath(h, "b1", "release"), false);
     assert.equal(canWritePath("x", h, "release"), false);
+    // Codex PR523-r3: a value that is not text is never an ordinary file, and never a writer.
+    assert.equal(isIntegrationFile(h), true);
+    assert.equal(isWriter(wreg, "w/h", h), false);
+    assert.throws(() => isWriter(wreg, h, "b1"), code("bad_path"));
+    assert.throws(() => isWriter(h, "w/h", "b1"), code("bad_input"));
   }
+  for (const none of [null, undefined, ""]) {
+    assert.equal(isIntegrationFile(none), none !== "");
+    assert.equal(isWriter(wreg, "w/h", none), false, "a released worktree has no writer to match");
+    assert.equal(isWriter(wreg, "w/other", none), false, "nor has an unregistered one");
+  }
+  assert.equal(isWriter(assignWriter(wreg, "w/h", "b1"), "w/h", "b1"), true);
+  assert.equal(isIntegrationFile("app/[id]/page.tsx"), false);
   const hand = { plan: { order: ["a", "b"], deps: { a: [], b: ["a"] }, done: [] }, status: { a: "pending", b: "pending" }, lanes: [null, null], integrationOwner: "release" };
   assert.throws(() => nextAssignments(hand), code("bad_state"), "a hand-built schedule is refused");
   const { schedule: s } = nextAssignments(createSchedule({ modules: [mod("a"), mod("b", "a")] }));
