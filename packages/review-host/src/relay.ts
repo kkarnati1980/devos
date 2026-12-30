@@ -38,7 +38,19 @@ export interface Relay {
   token: string;
   /** True once a call was sent, unless the provider's answer said that no model ran: only then can anything have been paid for. */
   started: () => boolean;
+  /** True when a provider's answer held the key: it was cut before those bytes reached Codex (design note "The key never reaches Codex", PR561-r1). */
+  leaked: () => boolean;
   close: () => Promise<void>;
+}
+
+/**
+ * Codex PR561-r1 (medium, F1): the key in every form a JSON or event-stream writer gives it (plain, `"` and `\` escaped, and
+ * also `/` escaped). `isKey` allows only printable ASCII, so no other escape is written by a standard serializer; a provider
+ * that spells it in `\u` escapes on purpose is outside this bound (the final `holdsKey` check still reads the answer).
+ */
+function keyForms(key: string): Buffer[] {
+  const json = JSON.stringify(key).slice(1, -1);
+  return [...new Set([key, json, json.replaceAll("/", "\\/")])].map((f) => Buffer.from(f));
 }
 
 const openRequest = (address: string, headers: Record<string, string>): ClientRequest =>
@@ -66,6 +78,9 @@ export async function openRelay(o: RelayOptions): Promise<Relay> {
   let paid = 0;
   let calls = 0;
   let closed = false;
+  let leaked = false;
+  const forms = keyForms(o.key);
+  const hold = Math.max(...forms.map((f) => f.length)) - 1;
   /** Asked until a call is paid for: the run has then started. */
   const mayPay = (): boolean => paid > 0 || o.mayStart();
   const server = createServer({ requestTimeout: 60_000 }, (req, res) => {
@@ -96,7 +111,9 @@ export async function openRelay(o: RelayOptions): Promise<Relay> {
   });
 
   const forward = (body: Buffer, res: ServerResponse, refuse: (status: number) => void): void => {
-    const up = (o.open ?? openRequest)(o.address, { "content-type": "application/json", accept: "text/event-stream", "content-length": String(body.length), authorization: `Bearer ${o.key}` });
+    let up: ClientRequest;
+    // Codex PR561-r1 (medium): an opener that throws sent nothing; it is a refusal, never an exception out of this handler.
+    try { up = (o.open ?? openRequest)(o.address, { "content-type": "application/json", accept: "text/event-stream", "content-length": String(body.length), authorization: `Bearer ${o.key}` }); } catch { return refuse(502); }
     const stop = (): void => { up.destroy(); };
     o.signal.addEventListener("abort", stop, { once: true });
     res.on("close", stop); // Codex has gone, or has its whole answer
@@ -114,7 +131,18 @@ export async function openRelay(o: RelayOptions): Promise<Relay> {
       if (noModelRan(status)) paid -= 1;
       if (status !== 200) { r.resume(); return refuse(status >= 400 ? status : 502); }
       res.writeHead(200, { "content-type": r.headers["content-type"] ?? "text/event-stream" });
-      r.pipe(res);
+      // The stream is passed on except its last `hold` bytes, which could be the start of the key; a chunk that completes a
+      // form of the key ends both sides before any of it is written, so the model never sees it.
+      let tail = Buffer.alloc(0);
+      const pass = (c: Buffer, last: boolean): void => {
+        const seen = Buffer.concat([tail, c]);
+        if (forms.some((f) => seen.includes(f))) { leaked = true; r.destroy(); res.destroy(); return; }
+        const cut = last ? seen.length : Math.max(0, seen.length - hold);
+        tail = Buffer.from(seen.subarray(cut));
+        if (cut > 0 && !res.write(seen.subarray(0, cut))) { r.pause(); res.once("drain", () => r.resume()); }
+      };
+      r.on("data", (c: Buffer) => pass(c, false));
+      r.on("end", () => { pass(Buffer.alloc(0), true); if (!leaked) res.end(); });
     });
     // Counted when it is written: a provider that cannot be reached was sent nothing.
     writeOnceOpen(up, body, () => {
@@ -129,6 +157,7 @@ export async function openRelay(o: RelayOptions): Promise<Relay> {
     baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
     token,
     started: () => paid > 0,
+    leaked: () => leaked,
     // `closed` at once: a connection that stands only now must not be written to after `started` was read.
     close: () => new Promise((resolve) => { closed = true; server.close(() => resolve()); server.closeAllConnections(); }),
   };

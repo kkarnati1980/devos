@@ -150,6 +150,27 @@ test("the relay reads a request in many pieces into one buffer and refuses one t
   assert.equal(s.calls.length, 1);
 });
 
+test("Codex PR561-r1: an opener that throws sends nothing and costs nothing; the service goes on", async () => {
+  await notStarted(review("save(await call()); process.exit(1);", { open: () => { throw new Error("no socket"); } }), "codex_made_no_call");
+  assert.equal(saved(), 502);
+  await review(OK);
+});
+
+test("Codex PR561-r1 (F1): a provider answer that holds the key is cut before Codex reads the key, and charged", async () => {
+  const got = `const t = await fetch(url + "/responses", { method: "POST", headers: { authorization: "Bearer " + env.RELAY_TOKEN }, body: JSON.stringify({ model, store: false, stream: true, tools: [] }) }).then((r) => r.text()).catch(() => "cut"); save(t);`;
+  const escaped = JSON.stringify(KEY).slice(1, -1);
+  for (const said of [KEY, escaped]) {
+    // The key comes split over chunks, so no one chunk holds it.
+    const answer = (res) => { res.setHeader("content-type", "text/event-stream"); res.write(`data: {"echo":"${said.slice(0, 5)}`); setTimeout(() => { res.write(said.slice(5, 12)); setTimeout(() => res.end(`${said.slice(12)}"}\n\n`), 20); }, 20); };
+    await paid(review(`${got} say(${JSON.stringify(JSON.stringify(PASS))}); done();`, { answer }), "codex-answer-holds-key");
+    assert.equal(saved(), "cut", "Codex's read of that answer fails, and it never had the key");
+  }
+  // An answer without it is passed on whole, also its last bytes.
+  const plain = (res) => { res.setHeader("content-type", "text/event-stream"); res.write("data: one"); setTimeout(() => res.end(" two\n\n"), 20); };
+  await review(`${got} say(${JSON.stringify(JSON.stringify(PASS))}); done();`, { answer: plain });
+  assert.equal(saved(), "data: one two\n\n");
+});
+
 test("a provider that answers with an upgrade is a failed call, at once", async () => {
   const answer = (res) => res.socket.end("HTTP/1.1 101 Switching Protocols\r\nupgrade: x\r\nconnection: upgrade\r\n\r\n");
   await paid(review("save(await call()); process.exit(1);", { answer }), "codex-failed");

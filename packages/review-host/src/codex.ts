@@ -106,6 +106,8 @@ export async function runCodex(o: CodexOptions, c: Pick<ReviewedCommit, "dir" | 
       cwd: c.dir, input: prompt, signal: run.signal, timeoutMs: run.timeoutMs, maxBytes: MAX_EVENTS_BYTES, ...(o.user ? { user: o.user } : {}),
     });
     if (!relay.started()) throw new NotStarted(r.end === "aborted" ? "stopped" : r.end === "spawn_failed" ? "codex_missing" : "codex_made_no_call");
+    // A paid answer that held the key was cut before Codex read it; the review is charged and reported, never used.
+    if (relay.leaked()) throw new Error("codex-answer-holds-key");
     if (r.end !== "exit" || r.code !== 0) throw new Error("codex-failed");
     let events: string;
     // Fatal UTF-8: an event stream that is not text is a paid failure, never text with U+FFFD in a finding.
