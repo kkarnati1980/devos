@@ -31,6 +31,9 @@ test("the prompt holds the bound modules' rules, DevOS's guidelines, the contrac
   const { prompt, rulePack } = reviewPrompt(rules, commit({ base: "SM-02 lite", head: "SM-03 full" }, { contract: "# the contract", diff: "+the diff" }));
   assert.deepEqual([...rulePack.selected], ["SM-02", "SM-03"]);
   for (const s of ["SM-02-L2", "SM-03-L2", rules.guidelines, "# the contract", "+the diff"]) assert.ok(prompt.includes(s), s.slice(0, 30));
+  assert.ok(!prompt.includes("REVIEW DATA settled"));
+  const settled = [{ finding: "F1", severity: "high", file: "a.ts", line: 1, evidence: "e", consequence: "c", reason: "the contract allows it" }];
+  assert.match(reviewPrompt(rules, commit({ base: "SM-02 lite", head: null }), settled).prompt, /"dismissed_because": "the contract allows it"/);
 });
 
 test("an input the prompt builder refuses starts nothing", () => {
