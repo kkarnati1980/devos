@@ -119,7 +119,7 @@ function readRequest(raw: unknown): ReviewRequest {
  * Codex (M3.4-c3). True when the request carries a `deadlineAt` that is not in the future; the service then answers exactly
  * `{"ok":false,"error":"deadline_passed"}` and starts nothing. A request with no `deadlineAt` never expires.
  */
-export function requestExpired(req: ReviewRequest, now: number): boolean {
+export function requestExpired(req: Pick<ReviewRequest, "deadlineAt">, now: number): boolean {
   return req.deadlineAt !== undefined && !(now < req.deadlineAt);
 }
 

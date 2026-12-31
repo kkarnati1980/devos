@@ -1,8 +1,8 @@
-// M3.4-c3-b-2b (docs/modules/M3.4.md, design note "Codex never holds a key"): one Codex review of one checkout.
+// M3.4-c3-b-2b (docs/modules/M3.4.md, design note "Codex never holds a key"): one Codex run: a review of one checkout, or S5's challenge.
 import { chmod, chown, mkdir, writeFile } from "node:fs/promises";
 import dns from "node:dns/promises";
 import { dirname, join } from "node:path";
-import { NotStarted, parseVerdict, type ReviewUsage, type RunOptions } from "@devos/review";
+import { CHALLENGE_VERDICTS, MAX_CHALLENGE_TEXT, NotStarted, parseVerdict, readJsonText, type ReviewUsage, type RunOptions } from "@devos/review";
 import { isBlockedAddress } from "@devos/sandbox";
 import type { ReviewedCommit } from "./commit.js";
 import { holdsKey, isKey, orStop } from "./keys.js";
@@ -32,6 +32,18 @@ const SCHEMA = {
     findings: { type: "array", items: {
       type: "object", additionalProperties: false, required: ["severity", "file", "line", "evidence", "consequence"],
       properties: { severity: { type: "string", enum: ["high", "medium", "low"] }, file: { type: "string" }, line: { type: "integer" }, evidence: { type: "string" }, consequence: { type: "string" } },
+    } },
+  },
+};
+
+/** The same for S5's selection challenge; `parseChallenge` decides, in the API. */
+const CHALLENGE_SCHEMA = {
+  type: "object", additionalProperties: false, required: ["sha", "items"],
+  properties: {
+    sha: { type: "string" },
+    items: { type: "array", items: {
+      type: "object", additionalProperties: false, required: ["module", "verdict", "reason", "requirement_ids"],
+      properties: { module: { type: "string" }, verdict: { type: "string", enum: [...CHALLENGE_VERDICTS] }, reason: { type: "string" }, requirement_ids: { type: "array", items: { type: "string" } } },
     } },
   },
 };
@@ -91,11 +103,11 @@ const systemLookup = async (host: string): Promise<string[]> => (await dns.looku
 
 export type CodexHome = Pick<CodexOptions, "model" | "effort" | "user">;
 /** Codex's home for one run: its whole configuration and the answer's schema, readable to its user. Returns the schema's path. */
-export async function makeHome(o: CodexHome, home: string, baseUrl: string, dir: string, idleMs: number): Promise<string> {
-  const schema = join(home, "verdict.schema.json");
+export async function makeHome(o: CodexHome, home: string, baseUrl: string, dir: string, idleMs: number, answer: object = SCHEMA): Promise<string> {
+  const schema = join(home, "answer.schema.json");
   await mkdir(home, { mode: 0o700 });
   await writeFile(join(home, "config.toml"), config(o.model, o.effort, baseUrl, dir, idleMs));
-  await writeFile(schema, JSON.stringify(SCHEMA));
+  await writeFile(schema, JSON.stringify(answer));
   for (const f of [join(home, "config.toml"), schema]) await chmod(f, 0o644);
   await chown(home, o.user.uid, o.user.gid);
   return schema;
@@ -106,11 +118,42 @@ export const codexEnv = (home: string, dir: string, token: string): Record<strin
   ...gitTrust(dir),
 });
 
+/** One Codex review of a checkout. A final text that is not a verdict for this head is `verdict: null` with its usage. */
+export function runCodex(o: CodexOptions, c: Pick<ReviewedCommit, "dir" | "head" | "unchanged">, prompt: string, run: RunOptions): Promise<{ usage: ReviewUsage; verdict: unknown }> {
+  return askCodex(o, c.dir, prompt, run, SCHEMA, [], async ({ said, usage }) => {
+    // Its own signal: a stop after the model has ended does not undo what was paid for.
+    if (!(await c.unchanged(AbortSignal.timeout(CHECK_MS)))) throw new Error("codex-checkout-changed");
+    let verdict: unknown = null;
+    try { verdict = said === null ? null : parseVerdict(said, c.head); } catch { /* not a verdict: paid for, and reported as such */ }
+    return { usage, verdict };
+  });
+}
+
+/** What the largest challenge stays well inside: 21 items, each with at most 20 ids. */
+const CHALLENGE_BOUNDS = { length: MAX_CHALLENGE_TEXT, depth: 4, containers: 100, separators: 1_000 };
+
 /**
- * Runs Codex once on the checkout. It throws `NotStarted` while no model call has left the relay; any later failure is a
- * plain error, charged the estimate. A final text that is not a verdict for this head is `verdict: null` with its usage.
+ * S5's selection challenge (docs/modules/S5.md, rule 21): the prompt holds all there is to judge, so Codex starts in an empty
+ * directory. The text given is written again from the JSON that was read, so the check for the key covers it whole; a final
+ * text that is not one JSON value is empty, with its usage.
  */
-export async function runCodex(o: CodexOptions, c: Pick<ReviewedCommit, "dir" | "head" | "unchanged">, prompt: string, run: RunOptions): Promise<{ usage: ReviewUsage; verdict: unknown }> {
+export function challengeCodex(o: CodexOptions, dir: string, prompt: string, run: RunOptions): Promise<{ usage: ReviewUsage; text: string }> {
+  return askCodex(o, dir, prompt, run, CHALLENGE_SCHEMA, ["--skip-git-repo-check"], async ({ said, usage }, clean) => {
+    let value: unknown;
+    try { value = readJsonText(said ?? "", CHALLENGE_BOUNDS); } catch { return { usage, text: "" }; }
+    clean(value);
+    const text = JSON.stringify(value);
+    return { usage, text: text.length > MAX_CHALLENGE_TEXT ? "" : text };
+  });
+}
+
+type Said = { said: string | null; usage: ReviewUsage };
+/**
+ * Runs Codex once in `dir` and gives what `read` makes of its last message. It throws `NotStarted` while no model call has
+ * left the relay; any later failure is a plain error, charged the estimate. `clean` throws for a value that holds the key;
+ * what `read` returns is always checked.
+ */
+async function askCodex<T>(o: CodexOptions, dir: string, prompt: string, run: RunOptions, answer: object, args: readonly string[], read: (s: Said, clean: (v: unknown) => void) => Promise<T>): Promise<T> {
   if (!MODEL_RE.test(o.model)) throw new NotStarted("bad_model");
   // Codex PR561-r2 (M3.4 c3-b-2b decision 5): a missing or root identity would run the model as the service. Checked at
   // run time too, since a caller in JavaScript is not held by the type.
@@ -123,12 +166,13 @@ export async function runCodex(o: CodexOptions, c: Pick<ReviewedCommit, "dir" | 
   const address = addresses[0];
   if (address === undefined || addresses.some(isBlockedAddress)) throw new NotStarted("no_address");
 
-  const home = join(dirname(c.dir), "codex");
+  const clean = (v: unknown): void => { if (holdsKey(v, key)) throw new Error("codex-answer-holds-key"); };
+  const home = join(dirname(dir), "codex");
   const relay = await openRelay({ key, model: o.model, address, signal: run.signal, mayStart: run.mayStart, ...(o.open ? { open: o.open } : {}) }).catch(() => { throw new NotStarted("no_relay"); });
   try {
-    const schema = await makeHome(o, home, relay.baseUrl, c.dir, Math.max(1, Math.ceil(run.timeoutMs)));
-    const r = await runProcess(o.bin, ["exec", "--json", "--ephemeral", "--strict-config", "--sandbox", "read-only", "--output-schema", schema, "-C", c.dir, "-"], {
-      env: codexEnv(home, c.dir, relay.token), cwd: c.dir, input: prompt, signal: run.signal, timeoutMs: run.timeoutMs, maxBytes: MAX_EVENTS_BYTES, user: { uid: o.user.uid, gid: o.user.gid },
+    const schema = await makeHome(o, home, relay.baseUrl, dir, Math.max(1, Math.ceil(run.timeoutMs)), answer);
+    const r = await runProcess(o.bin, ["exec", "--json", "--ephemeral", "--strict-config", "--sandbox", "read-only", "--output-schema", schema, ...args, "-C", dir, "-"], {
+      env: codexEnv(home, dir, relay.token), cwd: dir, input: prompt, signal: run.signal, timeoutMs: run.timeoutMs, maxBytes: MAX_EVENTS_BYTES, user: { uid: o.user.uid, gid: o.user.gid },
     });
     if (!relay.started()) throw new NotStarted(r.end === "aborted" ? "stopped" : r.end === "spawn_failed" ? "codex_missing" : "codex_made_no_call");
     // A paid answer that held the key was cut before Codex read it; the review is charged and reported, never used.
@@ -139,11 +183,9 @@ export async function runCodex(o: CodexOptions, c: Pick<ReviewedCommit, "dir" | 
     let events: string;
     // Fatal UTF-8: an event stream that is not text is a paid failure, never text with U+FFFD in a finding.
     try { events = new TextDecoder("utf-8", { fatal: true }).decode(r.stdout); } catch { throw new Error("codex-bad-events"); }
-    const answer = readEvents(events, o.model, c.head);
-    // Its own signal: a stop after the model has ended does not undo what was paid for.
-    if (!(await c.unchanged(AbortSignal.timeout(CHECK_MS)))) throw new Error("codex-checkout-changed");
-    if (holdsKey(answer, key)) throw new Error("codex-answer-holds-key");
-    return answer;
+    const out = await read(readEvents(events, o.model), clean);
+    clean(out);
+    return out;
   } catch (e) {
     throw e instanceof NotStarted || relay.started() ? e : new NotStarted("codex_home_failed");
   } finally {
@@ -152,7 +194,7 @@ export async function runCodex(o: CodexOptions, c: Pick<ReviewedCommit, "dir" | 
 }
 
 /** Codex's event stream: the last message is its answer, and the one finished turn holds the tokens of all its calls. */
-function readEvents(out: string, model: string, head: string): { usage: ReviewUsage; verdict: unknown } {
+function readEvents(out: string, model: string): Said {
   let said: string | null = null;
   let used: Record<string, unknown> | null = null;
   for (const line of out.split("\n")) {
@@ -176,7 +218,5 @@ function readEvents(out: string, model: string, head: string): { usage: ReviewUs
   if (![used.input_tokens, cached, written].every(count)) throw new Error("codex-bad-usage");
   // Codex counts input read from and written to the cache inside its input; M1.5 counts each apart. `parseUsage` (in the service) judges every value.
   const usage = { model, inputTokens: (used.input_tokens as number) - (cached as number) - (written as number), outputTokens: used.output_tokens, cacheReadTokens: cached, cacheWriteTokens: written } as ReviewUsage;
-  let verdict: unknown = null;
-  try { verdict = said === null ? null : parseVerdict(said, head); } catch { /* not a verdict: paid for, and reported as such */ }
-  return { usage, verdict };
+  return { said, usage };
 }
