@@ -155,8 +155,13 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
    */
   private async settle(due: ReadonlySet<string>): Promise<void> {
     for (const [id, { p, r }] of [...this.results]) {
+      if (due.has(id) && !this.archivedKept.has(id)) continue;
+      // Archived while not due (Codex PR574-r1, pre-review): rule 24 drops its answer, so it is held apart like one found
+      // archived after an error. A failed read keeps it as it is, and asks again next tick.
+      if (!due.has(id) && !this.archivedKept.has(id)) {
+        try { if (await this.d.archived(p)) this.archivedKept.add(id); } catch { continue; }
+      }
       const archived = this.archivedKept.has(id);
-      if (due.has(id) && !archived) continue;
       let row: string | null;
       try { row = await this.d.ended(p); } catch { continue; }
       if (row !== (r.status === "selected" ? "done" : "failed")) {

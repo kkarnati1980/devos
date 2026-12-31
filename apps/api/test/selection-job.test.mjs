@@ -302,3 +302,19 @@ test("AT-c19: an archived answer whose row could not be read is never reused: no
   assert.equal(await w.job.tick(), 1);
   assert.deepEqual(w.names(), ["select", "commit", "select", "commit", "notify"]);
 });
+
+test("AT-c19: a kept answer whose project is archived while not due is dropped: a restore selects again (rule 24, Codex PR574-r1)", async () => {
+  let archived = false;
+  let bad = true;
+  const w = world([A], { fail: async () => { if (bad) throw new Error("db down"); }, select: () => ({ status: "no_selection", reason: "refused" }), isArchived: async () => archived });
+  await w.job.tick();
+  archived = true;
+  w.archived.add(A.id);
+  await w.job.tick();
+  archived = false;
+  w.archived.delete(A.id);
+  bad = false;
+  w.clock = 60 * MIN;
+  await w.job.tick();
+  assert.deepEqual(w.names(), ["select", "fail", "select", "fail", "notify"]);
+});
