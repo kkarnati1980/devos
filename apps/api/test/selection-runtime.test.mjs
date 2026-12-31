@@ -61,7 +61,7 @@ async function setup(over = {}) {
   s.w = {
     mod, selector, runEngine: { ...runEngineModule, PrismaRunStore: function () { return s.runs; } }, db: {}, databaseUrl: "postgresql://x@localhost/devos", timeoutMs: 2_000,
     vault: { reveal: async (k) => s.keys[k] ?? null }, policy, standards: readStandardFiles(ROOT),
-    notify: async (x) => { const v = parseNotice(x); assert.equal(typeof v, "object", String(v)); s.notices.push(v); }, log: (e) => s.logs.push(e.msg),
+    notify: async (x) => { const v = parseNotice(x); assert.equal(typeof v, "object", String(v)); s.notices.push(v); }, told: async () => false, log: (e) => s.logs.push(e.msg),
     env: { DEVOS_REVIEW_SOCKET: socket, DEVOS_GITHUB_OWNER: "kkarnati1980" },
     rows: {
       due: async () => ((await s.journal.getStep(P.id, SELECTION_STEP.key)) ? [] : [P]),

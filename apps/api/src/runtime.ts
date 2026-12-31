@@ -30,7 +30,7 @@ import type { ModelRunner } from "@devos/analyst";
 import { ANTHROPIC_KEY_NAME } from "./analyst-adapter.js";
 import { buildProvisionSweep, PrismaProvisioningRows, type ProvisionModule, type ProvisionWiring } from "./provision-runtime.js";
 import type { ProvisionSweepJob } from "./provision-sweep.js";
-import type { SelectionJob } from "./selection-job.js";
+import { heldNotice, type SelectionJob } from "./selection-job.js";
 import { REVIEW_SOCKET, buildSelectionJob, type SelectionProvisionModule, type SelectionWiring } from "./selection-runtime.js";
 import { PrismaProvisionReader, type ProvisionServices } from "./provision-routes.js";
 import type { TeardownServices } from "./teardown-routes.js";
@@ -291,7 +291,7 @@ export async function buildRuntime(
   // S5-c2-c3-c: the first selection of each project. It spends money, so it is off until the server sets the socket.
   const selecting = env[REVIEW_SOCKET] ? (opts.loadSelection ? await opts.loadSelection().catch(() => null) : null) : undefined;
   const sj = selecting === undefined ? { off: "selection-socket-not-set" } : !selecting || !loaded?.standards ? { off: "selection-load-failed" }
-    : buildSelectionJob({ ...selecting, mod: loaded.mod as unknown as SelectionProvisionModule, db, databaseUrl, timeoutMs: t, vault, policy: engine as unknown as ProvisionWiring["policy"], standards: loaded.standards, notify: (n) => notifier.notify(n), log, env });
+    : buildSelectionJob({ ...selecting, mod: loaded.mod as unknown as SelectionProvisionModule, db, databaseUrl, timeoutMs: t, vault, policy: engine as unknown as ProvisionWiring["policy"], standards: loaded.standards, notify: (n) => notifier.notify(n), told: (n) => heldNotice(notifier, n), log, env });
   if ("off" in sj) log({ level: selecting === undefined ? "info" : "warn", msg: "selection-off", code: sj.off });
   const selection = "off" in sj ? null : sj;
   // DEVOS-163/247 (M2.6-b2b): @devos/linear-sync, used by the sync job and by every teardown (AT7).

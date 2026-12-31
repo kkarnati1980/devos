@@ -2,8 +2,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ProvisionSkip } from "../dist/provision-sweep.js";
-import { parseNotice } from "../dist/notify.js";
-import { SelectionJob } from "../dist/selection-job.js";
+import { NoticeError, parseNotice } from "../dist/notify.js";
+import { SelectionJob, heldNotice } from "../dist/selection-job.js";
 
 const MIN = 60_000;
 const A = { id: "11111111-1111-4111-8111-111111111111", slug: "a", name: "A" };
@@ -11,7 +11,7 @@ const B = { id: "22222222-2222-4222-8222-222222222222", slug: "b", name: "B" };
 const chosen = (p) => ({ status: "selected", file: `file of ${p.slug}`, selection: { selected: [{ module: "SM-01", level: "lite", by: "spec", requirements: [], reason: "It has forms." }], unselected: [] } });
 
 function world(projects = [A], over = {}) {
-  const w = { calls: [], finished: new Set(), archived: new Set(), clock: 0, logs: [] };
+  const w = { calls: [], finished: new Set(), archived: new Set(), clock: 0, logs: [], feed: [], reads: 0 };
   const on = (name, body) => async (...a) => { w.calls.push([name, ...a]); return (over[name] ?? body)(...a); };
   w.job = new SelectionJob({
     due: async () => { if (over.due) return over.due(); return projects.filter((p) => !w.finished.has(p.id) && !w.archived.has(p.id)); },
@@ -20,7 +20,8 @@ function world(projects = [A], over = {}) {
     fail: async (p, r) => { w.calls.push(["fail", p, r]); await over.fail?.(p, r); w.finished.add(p.id); },
     notify: on("notify", async () => {}),
     ended: async (p) => (over.ended ? over.ended(p) : null),
-    names: new Map([["SM-01", "Input checks"]]), log: (e) => w.logs.push(e), now: () => w.clock,
+    told: async (n) => { w.reads++; return over.told ? over.told(n) : heldNotice({ store: { feed: async () => w.feed } }, n); },
+    names: new Map([["SM-01", "Input checks"]]), log: (e) => w.logs.push(e), now: () => w.clock, random: () => 0,
   });
   w.names = () => w.calls.map((c) => c[0]);
   w.titles = () => w.calls.filter((c) => c[0] === "notify").map((c) => { assert.deepEqual(parseNotice(c[1]), c[1]); return c[1].title; });
@@ -66,13 +67,14 @@ test("AT-c19: a project that is not due for a while keeps its paid answer and it
   assert.deepEqual(w.names(), ["select", "commit", "commit", "notify"]);
 });
 
-test("AT-c19: a notice that fails is sent again by the next tick, also when nothing is due, and holds back no other", async () => {
+test("AT-c19: a notice that fails is sent again by a later tick, also when nothing is due, and holds back no other", async () => {
   let bad = A.id;
   const w = world([A, B], { notify: async (n) => { if (n.projectId === bad) throw new Error("down"); } });
   assert.equal(await w.job.tick(), 2);
   assert.deepEqual(w.titles().filter((t) => t.endsWith(" B")).length, 1);
   bad = null;
   w.calls.length = 0;
+  w.clock = 5 * MIN;
   assert.equal(await w.job.tick(), 0);
   assert.deepEqual(w.titles(), ["Build rules chosen for A"]);
   await w.job.tick();
@@ -150,4 +152,71 @@ test("AT-c19: a kept answer whose project is not due and has no row stays kept a
   due = false;
   await w.job.tick();
   assert.deepEqual(w.names(), ["select", "commit"]);
+});
+
+test("AT-c19: a failing notifier is tried once per notice per tick, then after 5, 10, 20 minutes, at most an hour (Codex PR571-r3)", async () => {
+  const w = world([A, B], { notify: async () => { throw new Error("down"); } });
+  assert.equal(await w.job.tick(), 2);
+  assert.equal(w.titles().length, 2, "each notice once in its tick");
+  const tries = [];
+  for (w.clock = MIN; w.clock <= 300 * MIN; w.clock += MIN) {
+    const before = w.titles().length;
+    await w.job.tick();
+    const sent = w.titles().length - before;
+    assert.ok(sent === 0 || sent === 2, "never more than once each in a tick");
+    if (sent) tries.push(w.clock / MIN);
+  }
+  assert.deepEqual(tries, [5, 15, 35, 75, 135, 195, 255]);
+});
+
+test("AT-c19: the jitter adds up to a fifth to a notice's wait", async () => {
+  const w = world([A], { notify: async () => { throw new Error("down"); } });
+  w.job = new SelectionJob({ ...w.job.d, random: () => 0.99 });
+  await w.job.tick();
+  w.clock = 5 * MIN + 59 * 1000;
+  await w.job.tick();
+  assert.equal(w.titles().length, 1, "not before 5 minutes and a fifth");
+  w.clock = 6 * MIN;
+  await w.job.tick();
+  assert.equal(w.titles().length, 2);
+});
+
+test("AT-c19: a notice M1.6 already holds is never sent again; one it refuses is dropped; a feed that cannot be read waits (ADR-0011 §9)", async () => {
+  // Stored, then the delivery's record failed: the notifier threw, but the feed has it.
+  const w = world([A], { notify: async (n) => { w.feed.push({ ...n }); throw new Error("notifications-store-error"); } });
+  await w.job.tick();
+  w.clock = 5 * MIN;
+  await w.job.tick();
+  assert.equal(w.titles().length, 1, "held: not sent twice");
+  assert.equal(w.reads, 1);
+  w.clock = 300 * MIN;
+  await w.job.tick();
+  assert.equal(w.reads, 1, "and no longer owed");
+
+  const r = world([A], { notify: async () => { throw new NoticeError("body-secret"); } });
+  await r.job.tick();
+  r.clock = 300 * MIN;
+  await r.job.tick();
+  assert.equal(r.titles().length, 1, "refused: never tried again");
+
+  let feedDown = true;
+  const f = world([A], { notify: async () => { throw new Error("down"); }, told: async () => { if (feedDown) throw new Error("db"); return false; } });
+  await f.job.tick();
+  f.clock = 5 * MIN;
+  await f.job.tick();
+  assert.equal(f.titles().length, 1, "unknown: not sent");
+  feedDown = false;
+  f.clock = 14 * MIN;
+  await f.job.tick();
+  assert.equal(f.titles().length, 1, "it waits 10 minutes more, as a failed send would");
+  f.clock = 15 * MIN;
+  await f.job.tick();
+  assert.equal(f.titles().length, 2);
+});
+
+test("heldNotice matches kind, project, title and body only", async () => {
+  const n = { kind: "standard_selection", title: "t", body: "b", reasons: ["r"], projectId: A.id, approvalId: null };
+  const feed = async (limit) => { assert.equal(limit, 200); return [{ ...n, reasons: [], id: "x", createdAt: "", deliveries: [] }]; };
+  assert.equal(await heldNotice({ store: { feed } }, n), true);
+  for (const k of ["kind", "title", "body", "projectId"]) assert.equal(await heldNotice({ store: { feed } }, { ...n, [k]: "other" }), false, k);
 });

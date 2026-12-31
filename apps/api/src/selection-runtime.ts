@@ -140,6 +140,8 @@ export interface SelectionWiring {
   /** The build standard's files by path (`readStandardFiles`). */
   standards: Readonly<Record<string, string>>;
   notify(n: NoticeInput): Promise<unknown>;
+  /** Whether M1.6's feed already holds this notice (rule 24's "sent once"). */
+  told(n: NoticeInput): Promise<boolean>;
   log(e: { level: "info" | "warn"; msg: string; projectId?: string }): void;
   env: NodeJS.ProcessEnv;
   /** Tests only. */
@@ -236,6 +238,7 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
       await journal(p.id, "failed", () => store.markFailed(p.id, SELECTION_STEP, `selection_${reason}`));
     }),
     notify: (n) => w.notify(n),
+    told: (n) => w.told(n),
     names: moduleNames(index),
     log: w.log,
   });

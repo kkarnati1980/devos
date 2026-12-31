@@ -1,6 +1,6 @@
 // S5-c2-c3-b (docs/modules/S5.md, rule 24): the first selection of each project, over injected ports. The journal (behind
 // `due`, `commit` and `fail`) says what is finished; what is kept here only saves a paid answer until it is committed.
-import type { NoticeInput } from "./notify.js";
+import { NoticeError, type NoticeInput } from "./notify.js";
 import { ProvisionSkip } from "./provision-sweep.js";
 import { noSelectionNotice, selectedNotice, waitingNotice } from "./selection-notice.js";
 import type { SelectionOutcome } from "./selector-port.js";
@@ -19,15 +19,21 @@ export interface SelectionJobDeps<P extends SelectionProject = SelectionProject>
   /** The journal row's status, or null when there is none. Rejects when it cannot be read. */
   ended(p: P): Promise<string | null>;
   notify(n: NoticeInput): Promise<unknown>;
+  /** Whether M1.6 already holds this notice (its feed). Rejects when the feed cannot be read. */
+  told(n: NoticeInput): Promise<boolean>;
   names: ReadonlyMap<string, string>;
   log(e: { level: "info" | "warn"; msg: string; projectId?: string }): void;
   now?: () => number;
+  /** Tests only: the jitter's source, in [0, 1). */
+  random?: () => number;
 }
 
 export const SELECTION_TICK_MS = 60_000;
 export const RETRY_FIRST_MS = 5 * 60_000;
 export const RETRY_MAX_MS = 60 * 60_000;
 export const TELL_AFTER = 5;
+/** A notice that failed is tried again after this, doubling up to RETRY_MAX_MS, plus up to a fifth more (jitter). */
+export const NOTICE_RETRY_MS = RETRY_FIRST_MS;
 
 export class SelectionJob<P extends SelectionProject = SelectionProject> {
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -36,8 +42,8 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
   private readonly waits = new Map<string, { failures: number; until: number }>();
   /** Paid for, and not journalled yet. */
   private readonly results = new Map<string, { p: P; r: SelectionOutcome }>();
-  /** Notices M1.6 did not take yet, oldest first. */
-  private owed: NoticeInput[] = [];
+  /** Notices M1.6 did not take yet, oldest first, each with when it may be tried again. */
+  private owed: { n: NoticeInput; failures: number; until: number }[] = [];
 
   constructor(private readonly d: SelectionJobDeps<P>) {}
 
@@ -47,7 +53,7 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
     this.running = true;
     let done = 0;
     try {
-      await this.tell();
+      await this.retry();
       let due: P[];
       try { due = await this.d.due(); } catch {
         this.d.log({ level: "warn", msg: "selection-list-failed" });
@@ -86,12 +92,11 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
       this.waits.set(p.id, { failures, until: this.now() + Math.min(RETRY_FIRST_MS * 2 ** (failures - 1), RETRY_MAX_MS) });
       // Only a fixed code: an error's text may quote a provider.
       this.d.log({ level: "warn", msg: "selection-failed", projectId: p.id });
-      if (failures === TELL_AFTER) { this.owed.push(waitingNotice(p)); await this.tell(); }
+      if (failures === TELL_AFTER) await this.send(waitingNotice(p));
       return false;
     }
     this.forget(p.id);
-    this.owed.push(notice);
-    await this.tell();
+    await this.send(notice);
     return true;
   }
 
@@ -114,9 +119,8 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
       let n: NoticeInput;
       try { n = this.ending(p, r); } catch { continue; }
       this.forget(id);
-      this.owed.push(n);
+      await this.send(n);
     }
-    await this.tell();
   }
 
   private forget(id: string): void {
@@ -124,16 +128,37 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
     this.results.delete(id);
   }
 
-  /** Sends what is owed. One that fails stays owed for the next tick and holds back no other. */
-  private async tell(): Promise<void> {
-    const left: NoticeInput[] = [];
-    for (const n of this.owed) {
-      try { await this.d.notify(n); } catch {
-        left.push(n);
-        this.d.log({ level: "warn", msg: "selection-notice-failed", ...(n.projectId ? { projectId: n.projectId } : {}) });
-      }
+  /**
+   * Design note "What is owed is sent once" (Codex PR571-r3; ADR-0011 §9). M1.6 stores a notice before it delivers it, and
+   * its error does not say whether the notice was stored. So a notice is sent once when it is due; one that fails is owed,
+   * and is tried again only by a later tick's `retry`, after a wait that doubles (with jitter) like a failed call's.
+   * Before it is sent again, M1.6's feed is read: a notice it already holds is never sent twice (the feed shows its
+   * deliveries). One that M1.6 refuses can never pass, so it is dropped. Each notice is tried at most once per tick.
+   */
+  private async send(n: NoticeInput, failures = 0): Promise<void> {
+    try { await this.d.notify(n); } catch (e) {
+      this.d.log({ level: "warn", msg: "selection-notice-failed", ...(n.projectId ? { projectId: n.projectId } : {}) });
+      if (e instanceof NoticeError) return;
+      const f = failures + 1;
+      const wait = Math.min(NOTICE_RETRY_MS * 2 ** (f - 1), RETRY_MAX_MS);
+      this.owed.push({ n, failures: f, until: this.now() + wait + Math.floor(wait * 0.2 * (this.d.random ?? Math.random)()) });
     }
-    this.owed = left;
+  }
+
+  private async retry(): Promise<void> {
+    const now = this.now();
+    const ready = this.owed.filter((o) => o.until <= now);
+    this.owed = this.owed.filter((o) => o.until > now);
+    for (const o of ready) {
+      let held: boolean;
+      try { held = await this.d.told(o.n); } catch {
+        // Not known: it waits again, as a failed send would.
+        const wait = Math.min(NOTICE_RETRY_MS * 2 ** o.failures, RETRY_MAX_MS);
+        this.owed.push({ ...o, failures: o.failures + 1, until: now + wait });
+        continue;
+      }
+      if (!held) await this.send(o.n, o.failures);
+    }
   }
 
   start(intervalMs = SELECTION_TICK_MS): this {
@@ -152,4 +177,12 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
   }
+}
+
+/** How many of M1.6's newest notices `heldNotice` reads. A notice owed longer than that many others is sent again. */
+export const HELD_FEED = 200;
+
+/** Whether M1.6's feed already holds a notice with this kind, project, title and body (rule 24's "sent once"). */
+export async function heldNotice(notifier: { store: { feed(limit: number): Promise<NoticeInput[]> } }, n: NoticeInput): Promise<boolean> {
+  return (await notifier.store.feed(HELD_FEED)).some((f) => f.kind === n.kind && f.projectId === n.projectId && f.title === n.title && f.body === n.body);
 }
