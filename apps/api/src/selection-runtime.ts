@@ -235,7 +235,15 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
       const out = await selector.select(
         { requirements: s.requirements, index, catalogue, head: s.head, requirementIds: ids, previous: null, mode: "intake", kk: [], cap, costs },
         // A project that was archived or paused meanwhile pays for no further call.
-        async (call) => { await live(p.id); return ask(call); },
+        async (call) => {
+          await live(p.id);
+          try { return await ask(call); } catch (e) {
+            // Codex PR573-r3: Archive cancels the project's runs, so a call cut short by it is the archive (a skip, no
+            // backoff), never a failure; the project's state is read again after any failed call before it counts.
+            if (await rows.isArchived(p.id)) throw new ProvisionSkip("provision-project-archived");
+            throw e;
+          }
+        },
         reviewReader,
       );
       return gateSelection(out, mod.redactRequirements, selector.renderSelection);
