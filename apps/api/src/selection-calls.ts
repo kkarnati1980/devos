@@ -31,12 +31,19 @@ type Usage = Omit<ReviewUsage, "model">;
 const ZERO: Usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
 type RunResult = { status: "succeeded" | "failed" | "cancelled"; costUsd: number; costEstimated: boolean; usage: Usage; output?: string; error?: { type: string; message: string; retryable: false } };
 type Ended = { result: RunResult; usage: ReviewUsage | null };
+/** A token count is a whole number of zero or more; anything else is no count at all. */
+const isCount = (t: unknown): t is number => typeof t === "number" && Number.isSafeInteger(t) && t >= 0;
 /**
- * A count of input is believed only when the prompt was empty or some of it was counted: uncached, read from the cache
- * or written to it (Codex PR569-r1: a fully cached prompt reports 0 uncached input tokens and is a real, priced call).
+ * Design note "The ledger is the only meter" (a): usage is believed only when every count it reports is a count, the
+ * output count is present, and the prompt was empty or some of it was counted: uncached, read from the cache or
+ * written to it (Codex PR569-r1: a fully cached prompt reports 0 uncached input tokens and is a real, priced call).
+ * Codex PR569-r2: a negative, fractional or missing count is not clamped to 0 and priced, which would charge less than
+ * the call cost; the whole usage is disbelieved and the call takes the worst-case path. Optional cache counts may be
+ * absent (undefined).
  */
-function believable(counts: readonly unknown[], prompt: string): boolean {
-  return prompt.length === 0 || counts.some((t) => typeof t === "number" && Number.isFinite(t) && t > 0);
+function believable(input: readonly unknown[], output: unknown, prompt: string): boolean {
+  if (!isCount(output) || !input.every((t) => t === undefined || isCount(t))) return false;
+  return prompt.length === 0 || input.some((t) => isCount(t) && t > 0);
 }
 /** The result `withoutUnreadTurn` gives a call that has no believable usage. */
 const NO_USAGE = "sent-without-usage";
@@ -112,7 +119,7 @@ export class HostChallengeAdapter {
     }
     // Design note "The ledger is the only meter" (a): a reply that counts no input for a prompt that was sent is no
     // believable count, so it is a call without usage, charged the estimate and marked so, with no turn written.
-    const usage = "usage" in r && believable([r.usage.inputTokens, r.usage.cacheReadTokens, r.usage.cacheWriteTokens], prompt) ? r.usage : null;
+    const usage = "usage" in r && believable([r.usage.inputTokens, r.usage.cacheReadTokens, r.usage.cacheWriteTokens], r.usage.outputTokens, prompt) ? r.usage : null;
     const priced = usage ? costOf(usage, this.o.prices, Number.NaN) : Number.NaN;
     const estimated = Number.isNaN(priced);
     const usd = estimated ? this.o.estimateUsd : priced;
@@ -167,8 +174,8 @@ export function withoutUnreadTurn(query: MessagesQuery, mark: NoUsageMark = { ch
         if (msg.type === "assistant" && !sawSystem && held === null) { held = msg; continue; }
         if (held !== null) { yield held; held = null; }
         if (msg.type === "assistant" && sawSystem) {
-          const u = (msg.message as { usage?: { input_tokens?: unknown; cache_read_input_tokens?: unknown; cache_creation_input_tokens?: unknown } } | undefined)?.usage;
-          if (!believable([u?.input_tokens, u?.cache_read_input_tokens, u?.cache_creation_input_tokens], args.prompt)) { unbelievable = true; continue; }
+          const u = (msg.message as { usage?: { input_tokens?: unknown; output_tokens?: unknown; cache_read_input_tokens?: unknown; cache_creation_input_tokens?: unknown } } | undefined)?.usage;
+          if (!believable([u?.input_tokens, u?.cache_read_input_tokens, u?.cache_creation_input_tokens], u?.output_tokens, args.prompt)) { unbelievable = true; continue; }
         }
         if (msg.type === "result" && unbelievable) { mark.charged = true; yield noUsage; return; }
         yield msg;

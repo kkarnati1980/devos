@@ -37,7 +37,7 @@ async function setup({ claude, codex, envelope, ...over }) {
   const s = { claude: [], codex: [], store: new MemoryRunStore() };
   const path = join(top, `${n++}.sock`);
   const never = async () => { throw new Error("not asked"); };
-  const server = createReviewServer({ runners: { review: never, tieBreak: never, challenge: async (req) => { s.codex.push(req); const a = codex.shift(); if (a instanceof Error) throw a; if (a && a.zero !== undefined) return { usage: { ...USAGE, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 }, text: a.zero }; if (a && a.cached) return { usage: { ...USAGE, inputTokens: 0, cacheReadTokens: 6_000 }, text: JSON.stringify(a.cached) }; return { usage: USAGE, text: typeof a === "string" ? a : JSON.stringify(a) }; } } });
+  const server = createReviewServer({ runners: { review: never, tieBreak: never, challenge: async (req) => { s.codex.push(req); const a = codex.shift(); if (a instanceof Error) throw a; if (a && a.zero !== undefined) return { usage: { ...USAGE, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 }, text: a.zero }; if (a && a.negative) return { usage: { ...USAGE, outputTokens: -1 }, text: JSON.stringify(a.negative) }; if (a && a.cached) return { usage: { ...USAGE, inputTokens: 0, cacheReadTokens: 6_000 }, text: JSON.stringify(a.cached) }; return { usage: USAGE, text: typeof a === "string" ? a : JSON.stringify(a) }; } } });
   servers.push(server);
   await new Promise((r) => server.listen(path, r));
   const fetch = async (_url, init) => {
@@ -46,6 +46,7 @@ async function setup({ claude, codex, envelope, ...over }) {
     if (typeof a === "number") return new Response("", { status: a });
     if (a === "unreadable") return new Response("not json", { status: 200 });
     if (a && a.nullContent) return new Response(JSON.stringify({ id: "m", model: ANALYST_MODEL, stop_reason: "end_turn", usage: { input_tokens: 2_000, output_tokens: 1_000 }, content: [null] }), { status: 200 });
+    if (a && a.negative) return new Response(JSON.stringify({ id: "m", model: ANALYST_MODEL, stop_reason: "end_turn", usage: { input_tokens: 2_000, output_tokens: -1 }, content: [{ type: "text", text: JSON.stringify(a.negative) }] }), { status: 200 });
     if (a && a.zero) return new Response(JSON.stringify({ id: "m", model: ANALYST_MODEL, stop_reason: "end_turn", usage: { input_tokens: 0, output_tokens: 0 }, content: [{ type: "text", text: JSON.stringify(a.zero) }] }), { status: 200 });
     return new Response(JSON.stringify({ id: "m", model: ANALYST_MODEL, stop_reason: "end_turn", usage: { input_tokens: 2_000, output_tokens: 1_000 }, content: [{ type: "text", text: JSON.stringify(a) }] }), { status: 200 });
   };
@@ -308,4 +309,25 @@ test("Codex PR569-r1 (disputed): a read Claude reply whose content holds null is
   assert.equal(s.store.costs.filter((c) => c.provider === "anthropic").length, 2);
   assert.equal(Math.round(s.store.costs[0].usd * 1e6), CLAUDE_USD, "the reply with content [null] is charged its usage");
   assert.equal(r.spent, ledger(s));
+});
+
+test("Codex PR569-r2: a reply with a negative or fractional count is disbelieved whole and charged the worst case, never less", async () => {
+  // Claude: input 2,000 with output -1 would price as input only. It is a call without usage: its worst case, estimated, no row.
+  const s = await setup({ claude: [{ negative: evaluation }], codex: [] });
+  await assert.rejects(s.run(), /analyst-run-failed/);
+  assert.deepEqual([s.claude.length, s.store.telemetry.length], [1, 0]);
+  const sent = Buffer.byteLength(s.claude[0].messages[0].content, "utf8");
+  assert.deepEqual(s.store.costs.map((c) => [c.provider, Math.round(c.usd * 1e6)]), [["anthropic", sent + 8_000 * 10]]);
+  assert.equal(s.store.events.filter((e) => e.type === "error").at(-1).payload.costEstimated, true);
+  // Codex: the host refuses such a reply; the call is charged the 0.05 estimate, not its input alone, and writes no row.
+  const c = await setup({ claude: [evaluation], codex: [{ negative: agree }, agree] });
+  await assert.rejects(c.run(), /analyst-run-failed/);
+  assert.deepEqual(c.store.costs.map((x) => [x.provider, Math.round(x.usd * 1e6)]), [["anthropic", CLAUDE_USD], ["openai", 50_000]]);
+  assert.equal(c.store.telemetry.length, 1);
+  // And the rule itself: every count must be a whole number of zero or more; absent cache counts are allowed.
+  const mark = { charged: false };
+  const frac = async function* () { yield { type: "system" }; yield { type: "assistant", message: { content: [], usage: { input_tokens: 9.5, output_tokens: 3 } } }; yield { type: "result" }; };
+  const out = [];
+  for await (const m of withoutUnreadTurn(frac, mark)({ prompt: "p" })) out.push(m);
+  assert.deepEqual([out.map((m) => m.subtype ?? m.type), mark.charged], [["system", "sent-without-usage"], true]);
 });
