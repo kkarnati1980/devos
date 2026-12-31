@@ -47,7 +47,7 @@ async function setup(over = {}) {
   s.text = (path) => { const g = s.git(); const e = g.trees.get(g.commits.get(g.main).tree).find((x) => x.path === path); return e && g.blobs.get(e.sha).toString(); };
   const mod = {
     ...provision,
-    GitHubClient: class extends provision.GitHubClient { constructor(o) { super({ ...o, fetchImpl: s.fake.fetchImpl, sleep: async () => {} }); } },
+    GitHubClient: class extends provision.GitHubClient { constructor(o) { super({ ...o, fetchImpl: (u, i) => { s.onFetch?.(String(u), i); return s.fake.fetchImpl(u, i); }, sleep: async () => {} }); } },
     PrismaStore: class { constructor() { return s.journal; } },
   };
   // The project's repo, as provisioning leaves it.
@@ -146,6 +146,25 @@ test("AT-c20: a project paused during the last call gets no commit; once resumed
   Date.now = () => at;
   try { assert.equal(await s.job.tick(), 1, s.logs.join()); } finally { Date.now = now; }
   assert.deepEqual([s.asked.length, (await s.step()).status, s.notices.length], [2, "done", 1]);
+});
+
+test("AT-c20: a project paused or archived while its files upload gets no commit: the ref stays; paused, it gets it once resumed without a new call (Codex PR572-r3)", async () => {
+  for (const how of ["paused", "archived"]) {
+    const s = await setup();
+    const before = s.git().main;
+    // The first blob of the commit: after the gate before the upload, before `main` moves.
+    s.onFetch = (u, i) => { if (/\/git\/blobs$/.test(u) && i?.method === "POST") { s.onFetch = null; if (how === "paused") s.live = false; else s.archived = true; } };
+    await s.job.tick();
+    assert.deepEqual([s.asked.length, await s.step(), s.git().main, s.notices], [2, null, before, []], how);
+    if (how === "archived") continue;
+    s.live = true;
+    const now = Date.now;
+    const at = now() + 6 * 60_000;
+    Date.now = () => at;
+    try { assert.equal(await s.job.tick(), 1, s.logs.join()); } finally { Date.now = now; }
+    assert.deepEqual([s.asked.length, (await s.step()).status, s.notices.length], [2, "done", 1]);
+    assert.notEqual(s.git().main, before);
+  }
 });
 
 test("AT-c20: a refused commit leaves no journal row and is made later without a new call; a lost reply to the journal is not a failure", async () => {

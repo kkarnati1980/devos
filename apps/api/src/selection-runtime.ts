@@ -241,7 +241,13 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
       // Paused while the last call ran: not a skip, so the paid answer is kept, and committed once it is resumed.
       await stillLive(p.id);
       // With the standard's files, so the repo holds the catalogue this selection was made from, also after a deploy of DevOS.
-      const { commit } = await mod.commitProjectFiles(new mod.CoreRepo(gh.http, owner, `devos-${p.slug}`), { ...standards, [SELECTION_FILE]: file }, "DevOS: build standard selection", () => store.assertLockHeld(p.id));
+      const { commit } = await mod.commitProjectFiles(new mod.CoreRepo(gh.http, owner, `devos-${p.slug}`), { ...standards, [SELECTION_FILE]: file }, "DevOS: build standard selection", async () => {
+        // Design note "Eligibility is read where the write lands" (Codex PR572-r3): a pause does not take the project's lock,
+        // so the lock alone does not prove the project may still get its file. Right before `main` moves, the lock and the
+        // project's state are both read again; paused, the ref stays and the paid answer is kept; archived, it is a skip.
+        await store.assertLockHeld(p.id);
+        await stillLive(p.id);
+      });
       await journal(p.id, "done", () => store.markDone(p.id, SELECTION_STEP, commit));
     }),
     // The same gate as the commit (Codex PR571-r1): a project archived meanwhile gets no terminal row, so a restore selects it.
