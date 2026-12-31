@@ -167,6 +167,23 @@ test("AT-c20: a project paused or archived while its files upload gets no commit
   }
 });
 
+test("AT-c20: a project paused or archived after its ref moved gets no row and no notice; paused, the row follows on resume without a new call or commit (Codex PR573-r1)", async () => {
+  for (const how of ["paused", "archived"]) {
+    const s = await setup();
+    s.onFetch = (u, i) => { if (/\/git\/refs\/heads\/main$/.test(u) && i?.method === "PATCH") { s.onFetch = null; if (how === "paused") s.live = false; else s.archived = true; } };
+    await s.job.tick();
+    const landed = s.git().main;
+    assert.deepEqual([s.asked.length, await s.step(), s.notices], [2, null, []], how);
+    if (how === "archived") continue;
+    s.live = true;
+    const now = Date.now;
+    const at = now() + 6 * 60_000;
+    Date.now = () => at;
+    try { assert.equal(await s.job.tick(), 1, s.logs.join()); } finally { Date.now = now; }
+    assert.deepEqual([s.asked.length, (await s.step()).status, (await s.step()).externalId, s.git().main, s.notices.length], [2, "done", landed, landed, 1]);
+  }
+});
+
 test("AT-c20: a refused commit leaves no journal row and is made later without a new call; a lost reply to the journal is not a failure", async () => {
   let at = Date.now();
   const now = Date.now;
