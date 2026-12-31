@@ -68,3 +68,10 @@ test("Codex PR563-r3: a Join holds only its state, and finds exactly what join('
     assert.equal(j.found, all.includes(f) || all.includes(g), JSON.stringify({ f, g, parts }));
   }
 });
+
+test("Codex PR564-r1 (medium, F1): top-level deltas are joined on their own; a nested field named delta between them hides nothing", () => {
+  const parts = KEY.match(/.{1,7}/g);
+  const answer = parts.map((p, i) => delta(p, { type: `t${i}`, item_id: `i${i}`, output_index: i, content_index: i }) +
+    `data: ${JSON.stringify({ type: `n${i}`, item: { delta: "z" } })}\n\n`).join("");
+  assert.equal(judge(answer), "leaked");
+});

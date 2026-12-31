@@ -303,6 +303,11 @@ function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudg
   const byName = new Map<string, Join>();
   const byPart = new Map<string, Join>();
   const byType = new Map<string, Join>();
+  // Codex PR564-r1 (medium, F1): every top-level `delta` string of the answer, and nothing else, in one join; the
+  // per-name join also takes nested fields named `delta`, which can fall between two pieces of the key.
+  charge(tally);
+  const allDeltas = new Join(k);
+  groups.push(allDeltas);
   let leaked = false;
   for (let at = 0; at <= text.length;) {
     charge(tally);
@@ -340,6 +345,7 @@ function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudg
     if (typeof ev !== "object" || ev === null || Array.isArray(ev)) continue;
     const e = ev as Record<string, unknown>;
     if (typeof e.delta !== "string") continue;
+    allDeltas.feed(e.delta);
     const ids = ["item_id", "output_index", "content_index", "summary_index"] as const;
     join(byPart, JSON.stringify(ids.map((id) => groupKey(e[id])))).feed(e.delta);
     // Codex PR563-r1 (F1): each identifier on its own too, so one item's parts are joined with other items' deltas between.
