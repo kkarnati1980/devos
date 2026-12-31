@@ -206,8 +206,13 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
     if (!s) throw new ProvisionSkip("provision-project-archived");
     return { ...s, requirements: mod.redactRequirements(s.requirements).text, ids: requirementIds(s.requirements).filter((id) => mod.redactRequirements(id).lines.length === 0) };
   };
-  /** Under the lock, as the commit: archived is a skip (no terminal row), paused waits, and the paid answer is kept. */
+  /**
+   * The one gate before every write under the lock, as the commit: the lock is still held (Codex PR573-r2: the lock lives
+   * on its own connection, so losing it stops no write by itself), archived is a skip (no terminal row), paused waits, and
+   * the paid answer is kept.
+   */
   const stillLive = async (id: string): Promise<void> => {
+    await store.assertLockHeld(id);
     if (await rows.isArchived(id)) throw new ProvisionSkip("provision-project-archived");
     if (!(await rows.source(id))) throw new Error("selection-project-waits");
   };
@@ -245,10 +250,9 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
         // Design note "Eligibility is read where the write lands" (Codex PR572-r3): a pause does not take the project's lock,
         // so the lock alone does not prove the project may still get its file. Right before `main` moves, the lock and the
         // project's state are both read again; paused, the ref stays and the paid answer is kept; archived, it is a skip.
-        await store.assertLockHeld(p.id);
         await stillLive(p.id);
       });
-      // Rule (3) of that note (Codex PR573-r1): the project is read again before its terminal row, whether `main` moved on this
+      // Rule (3) of that note (Codex PR573-r1, PR573-r2): the lock and the project are read again before its terminal row, whether `main` moved on this
       // pass or already held the files. Paused after the ref moved: no row, the answer is kept, and on resume the commit finds
       // the files on `main` (nothing is written again) and the row follows. Archived: a skip, so a restore selects it again.
       await stillLive(p.id);

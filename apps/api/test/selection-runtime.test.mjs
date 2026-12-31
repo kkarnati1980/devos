@@ -184,6 +184,27 @@ test("AT-c20: a project paused or archived after its ref moved gets no row and n
   }
 });
 
+test("AT-c20: a lock lost after the ref moved, or before a failed row, writes no row and no notice; the row follows once the lock is held again (Codex PR573-r2)", async () => {
+  const s = await setup();
+  let lost = false;
+  s.journal.assertLockHeld = async () => { if (lost) throw new Error("provision-lock-lost"); };
+  s.onFetch = (u, i) => { if (/\/git\/refs\/heads\/main$/.test(u) && i?.method === "PATCH") { s.onFetch = null; lost = true; } };
+  await s.job.tick();
+  const landed = s.git().main;
+  assert.deepEqual([s.asked.length, await s.step(), s.notices], [2, null, []]);
+  lost = false;
+  const now = Date.now;
+  const at = now() + 6 * 60_000;
+  Date.now = () => at;
+  try { assert.equal(await s.job.tick(), 1, s.logs.join()); } finally { Date.now = now; }
+  assert.deepEqual([s.asked.length, (await s.step()).status, (await s.step()).externalId, s.git().main, s.notices.length], [2, "done", landed, landed, 1]);
+  const t = await setup();
+  t.spentMicro = selector.DEFAULT_CAP;
+  t.journal.assertLockHeld = async () => { throw new Error("provision-lock-lost"); };
+  assert.equal(await t.job.tick(), 0);
+  assert.deepEqual([await t.step(), t.notices], [null, []]);
+});
+
 test("AT-c20: a refused commit leaves no journal row and is made later without a new call; a lost reply to the journal is not a failure", async () => {
   let at = Date.now();
   const now = Date.now;
