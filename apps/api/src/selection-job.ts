@@ -81,6 +81,23 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
 
   private now(): number { return (this.d.now ?? Date.now)(); }
 
+  /**
+   * Design note "An archive is never a failure": a kept answer whose row is written is told now and forgotten; with no row
+   * it is forgotten (a restore selects again); when the row cannot be read it is kept, with no wait, for `settle`.
+   */
+  private async afterArchive(p: P): Promise<boolean> {
+    const kept = this.results.get(p.id)?.r;
+    if (!kept) { this.forget(p.id); return false; }
+    let row: string | null;
+    try { row = await this.d.ended(p); } catch { this.waits.delete(p.id); return false; }
+    if (row !== (kept.status === "selected" ? "done" : "failed")) { this.forget(p.id); return false; }
+    let n: NoticeInput;
+    try { n = this.ending(p, kept); } catch { this.waits.delete(p.id); return false; }
+    this.forget(p.id);
+    await this.send(n);
+    return true;
+  }
+
   /** A failed read is not an archive: the error then counts as a failure, as it would have. */
   private async archivedNow(p: P): Promise<boolean> {
     try { return await this.d.archived(p); } catch { return false; }
@@ -95,11 +112,16 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
       else await this.d.fail(p, r.reason);
       notice = this.ending(p, r);
     } catch (e) {
-      // Whatever the error, an archived project is a skip: no backoff, no delay notice, nothing kept for a restore.
-      if (e instanceof ProvisionSkip || (await this.archivedNow(p))) {
+      if (e instanceof ProvisionSkip) {
         this.forget(p.id);
         this.d.log({ level: "info", msg: "selection-skipped", projectId: p.id });
         return false;
+      }
+      // Whatever else failed, an archived project is a skip: no backoff and no delay notice. But the error may follow a
+      // terminal row that landed with its reply lost ("A written row owes its notice"), so the row is read first.
+      if (await this.archivedNow(p)) {
+        this.d.log({ level: "info", msg: "selection-skipped", projectId: p.id });
+        return this.afterArchive(p);
       }
       const failures = (this.waits.get(p.id)?.failures ?? 0) + 1;
       this.waits.set(p.id, { failures, until: this.later(RETRY_FIRST_MS, failures) });

@@ -266,3 +266,25 @@ test("AT-c19: an error while the project is archived is a skip, whatever failed:
   await w.job.tick();
   assert.deepEqual(w.logs.map((e) => e.msg), ["selection-failed"]);
 });
+
+test("AT-c19: a row that landed with its reply lost, then archived, is still told once; an unreadable row keeps the answer for later (rule 26)", async () => {
+  for (const status of ["done", "failed"]) {
+    let row = null;
+    const select = status === "done" ? chosen : () => ({ status: "no_selection", reason: "refused" });
+    const lose = async () => { row = status; throw new Error("reply lost"); };
+    const w = world([A], { select, commit: lose, fail: lose, isArchived: async () => true, ended: async () => row, due: async () => (row ? [] : [A]) });
+    assert.equal(await w.job.tick(), 1, status);
+    assert.equal(w.titles().length, 1, status);
+    await w.job.tick();
+    assert.equal(w.titles().length, 1, status);
+  }
+  // Due once, then archived (not due any more): the kept answer is told by `settle` once the row can be read.
+  let readable = false;
+  const w = world([A], { commit: async () => { throw new Error("reply lost"); }, isArchived: async () => true, ended: async () => { if (!readable) throw new Error("db"); return "done"; } });
+  await w.job.tick();
+  assert.equal(w.titles().length, 0);
+  readable = true;
+  w.finished.add(A.id);
+  await w.job.tick();
+  assert.equal(w.titles().length, 1);
+});
