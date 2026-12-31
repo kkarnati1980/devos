@@ -75,5 +75,5 @@ export function noSelectionNotice(p: NoticeProject, reason: "budget" | "refused"
 export function waitingNotice(p: NoticeProject): NoticeInput {
   return notice(p, `Choosing build rules is delayed for ${projectName(p)}`,
     `DevOS cannot choose the build rules for ${projectName(p)} yet, so building it has not started. It keeps trying by itself. There is nothing to approve.`,
-    ["The last five tries failed before a choice was finished."]);
+    ["The last five tries failed before the choice was in the repo."]);
 }
