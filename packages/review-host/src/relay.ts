@@ -157,6 +157,9 @@ export function boundedJson(s: string, tally: Tally): unknown {
     charge(tally);
     return from;
   };
+  // Codex PR564-r3: an index member's value at any depth is a number (checked as a literal in `scalar`); a string, an
+  // object or an array there is refused before it is read.
+  const indexValue = (): void => { if (stack[stack.length - 1] && INDEX_FIELDS.has(name)) throw new Refused(); };
   const digits = (): void => { if (!isDigit(s.charCodeAt(i))) bad(); while (isDigit(s.charCodeAt(i))) i++; };
   const scalar = (): void => {
     for (const lit of ["true", "false", "null"]) if (s.startsWith(lit, i)) {
@@ -196,12 +199,13 @@ export function boundedJson(s: string, tally: Tally): unknown {
     if (want) {
       const c = s[i];
       if (c === "{" || c === "[") {
+        indexValue();
         charge(tally);
         if (stack.length >= MAX_EVENT_DEPTH) throw new Refused();
         i++;
         skip();
         if (s[i] === (c === "{" ? "}" : "]")) { i++; want = false; } else { stack.push(c === "{" ? new Set() : null); if (c === "{") member(); }
-      } else if (c === '"') { str(); want = false; } else { scalar(); want = false; }
+      } else if (c === '"') { indexValue(); str(); want = false; } else { scalar(); want = false; }
     } else if (stack.length === 0) {
       if (i !== s.length) bad();
       return JSON.parse(s);
@@ -218,14 +222,15 @@ export function boundedJson(s: string, tally: Tally): unknown {
  * field that holds it; `isName` marks a member name. Nothing is collected.
  * Codex PR564-r2 (F1): the path runs from the event's root (`item.content[].text`); an array item takes its array's path
  * with `[]` added, so the parts of one array share a path, and a nested field of the same name (`item.content[].metadata.text`)
- * has a path of its own and never falls between two of them.
+ * has a path of its own and never falls between two of them. Codex PR564-r3 (F1): each name is written as its JSON string
+ * (`."part"."text"`), so a member literally named `part.text` (`."part.text"`) can never share a path with a nested one.
  */
 function walk(v: unknown, path: string, visit: (path: string, s: string, isName: boolean) => void, depth = 0): void {
   if (depth > MAX_EVENT_DEPTH) throw new Refused();
   if (typeof v === "string") visit(path, v, false);
   else if (Array.isArray(v)) for (const x of v) walk(x, `${path}[]`, visit, depth + 1);
   else if (typeof v === "object" && v !== null) {
-    for (const k in v) { visit(path, k, true); walk((v as Record<string, unknown>)[k], path === "" ? k : `${path}.${k}`, visit, depth + 1); }
+    for (const k in v) { visit(path, k, true); walk((v as Record<string, unknown>)[k], `${path}.${JSON.stringify(k)}`, visit, depth + 1); }
   }
 }
 

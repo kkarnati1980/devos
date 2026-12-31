@@ -131,3 +131,18 @@ test("pre-review of PR564 r3, second pass (F1): an event of two data lines, an u
   for (const n of ["1e400", "-1e999"]) assert.equal(judge(join(`data: {"type":"response.output_text.delta","item_id":"i","output_index":0,"delta":"zz","item":{"n":${n}}}\n\n`)), "bad", n);
   assert.equal(judge(`data: {"type":"x","n":1e300}\n\n`), "ok");
 });
+
+test("Codex PR564-r3 (medium, F1): a member literally named part.text never shares a join with the nested part.text", () => {
+  const parts = KEY.match(/.{1,7}/g);
+  const each = parts.map((p, i) => `data: ${JSON.stringify({ type: `e${i}`, part: { text: p } })}\n\n` +
+    `data: ${JSON.stringify({ type: `f${i}`, "part.text": "z" })}\n\n`).join("");
+  assert.equal(judge(each), "leaked");
+});
+
+test("Codex PR564-r3 (medium): an index member's value is a number at every depth; a string, object or array is bad", () => {
+  for (const v of ['"0"', "[]", "{}", "[0]"]) {
+    assert.equal(judge(`data: {"type":"response.output_item.done","output_index":${v}}\n\n`), "bad", v);
+    assert.equal(judge(`data: {"type":"x","item":{"content_index":${v}}}\n\n`), "bad", v);
+  }
+  assert.equal(judge(`data: {"type":"x","item":{"content_index":2,"after":"s"},"list":["0",{}]}\n\n`), "ok");
+});
