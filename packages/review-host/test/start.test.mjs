@@ -250,7 +250,7 @@ test("the entry point that finds no configuration says so and ends with an error
 test("c3-b-3c-1: the proof runs its command for real: each thing a sandbox must stop, and is not stopped, refuses the start", async () => {
   const root = join(top, "proof");
   mkdirSync(root);
-  const own = { ...(uid === 0 ? { user: model } : {}), model: "gpt-x", effort: "high" };
+  const own = { user: model, model: "gpt-x", effort: "high" }; // the model's user is always given (c3-b-2c port); as non-root it is the caller itself
   /** A Codex whose sandbox runs the command after `before` (what it stops), and may change its exit and output. */
   const prove = (name, before, files = []) => proveSandbox({ ...own, bin: executable(join(top, "bin", name), codexWith(`(() => {
     const a = process.argv.slice(4), home = process.env.HOME; ${before}
