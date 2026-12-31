@@ -341,9 +341,9 @@ function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudg
     const e = ev as Record<string, unknown>;
     if (typeof e.delta !== "string") continue;
     const ids = ["item_id", "output_index", "content_index", "summary_index"] as const;
-    join(byPart, ids.map((id) => groupKey(e[id])).join("\u0000")).feed(e.delta);
+    join(byPart, JSON.stringify(ids.map((id) => groupKey(e[id])))).feed(e.delta);
     // Codex PR563-r1 (F1): each identifier on its own too, so one item's parts are joined with other items' deltas between.
-    for (const id of ids) if (e[id] !== undefined) join(byPart, `${id}\u0000${groupKey(e[id])}`).feed(e.delta);
+    for (const id of ids) if (e[id] !== undefined) join(byPart, JSON.stringify([id, groupKey(e[id])])).feed(e.delta);
     join(byType, groupKey(e.type)).feed(e.delta);
   }
   if (leaked || groups.some((j) => j.found)) return "leaked";
