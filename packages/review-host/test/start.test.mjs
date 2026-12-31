@@ -27,7 +27,7 @@ s.server = http.createServer((req, res) => {
   req.on("data", (d) => { body += d; });
   req.on("end", () => {
     s.calls.push({ url: req.url, key: req.headers["x-api-key"] ?? req.headers.authorization, body: JSON.parse(body) });
-    if (req.url === "/v1/responses") { res.setHeader("content-type", "text/event-stream"); return res.end("data: done\n\n"); }
+    if (req.url === "/v1/responses") { res.setHeader("content-type", "text/event-stream"); return res.end("data: [DONE]\n\n"); }
     const rulings = [{ finding: "F1", outcome: "dismissed", reason: "a.js:1 is guarded" }];
     res.end(JSON.stringify({ model: "claude-x", stop_reason: "end_turn", content: [{ type: "text", text: JSON.stringify({ rulings }) }], usage: { input_tokens: 10, output_tokens: 2 } }));
   });
