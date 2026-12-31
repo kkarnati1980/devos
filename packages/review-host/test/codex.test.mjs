@@ -253,6 +253,31 @@ test("Codex PR563-r1 (F1, F3): one item's parts with other items between, an esc
   assert.ok(saved().startsWith("data: "), "an event within the depth bound is passed on");
 });
 
+test("Codex PR563-r2 (F1, F3): the answer's JSON is bounded and read one way before any value is built", async () => {
+  const got = `const t = await fetch(url + "/responses", { method: "POST", headers: { authorization: "Bearer " + env.RELAY_TOKEN }, body: JSON.stringify({ model, store: false, stream: true, tools: [] }) }).then((r) => r.text()).catch(() => "cut"); save(t);`;
+  const sends = (parts) => (res) => { res.setHeader("content-type", "text/event-stream"); const next = (i) => (i === parts.length - 1 ? res.end(parts[i]) : (res.write(parts[i]), setTimeout(() => next(i + 1), 5))); next(0); };
+  const say = `${got} say(${JSON.stringify(JSON.stringify(PASS))}); done();`;
+  const bad = [
+    // A first `delta` with an 8-character piece of the key, a second with harmless text: JSON.parse keeps only the second.
+    [`data: {"type":"response.output_text.delta","item_id":"i","delta":${JSON.stringify(KEY.slice(3, 11))},"delta":"ok"}\n\n`, DONE],
+    // One array of 2,000,000 empty strings, refused before it is parsed.
+    [`data: {"type":"x","v":[${Array(2_000_000).fill('""').join(",")}]}\n\n`, DONE],
+    // 1,000,000 empty arrays over many events.
+    [...Array.from({ length: 100 }, () => `data: [${Array(10_000).fill("[]").join(",")}]\n\n`), DONE],
+    // A member named twice, and a value past the bound, inside a tool call's arguments.
+    [`data: ${JSON.stringify({ type: "response.output_item.done", item: { type: "function_call", arguments: '{"cmd":"a","cmd":"b"}' } })}\n\n`, DONE],
+    [`data: ${JSON.stringify({ type: "response.output_item.done", item: { type: "function_call", arguments: `[${Array(400_001).fill('""').join(",")}]` } })}\n\n`, DONE],
+  ];
+  for (const parts of bad) {
+    await paid(review(say, { answer: sends(parts) }), "codex-bad-answer");
+    assert.equal(saved(), "cut");
+  }
+  // A clean answer with fractional numbers, and arguments that are text with a lone quote, pass byte for byte.
+  const clean = [`data: ${JSON.stringify({ type: "response.created", response: { temperature: 1.0, top_p: 0.98 } })}\n\n`, `data: ${JSON.stringify({ type: "x", item: { arguments: '[note] he said "hi' } })}\n\n`, DONE];
+  await review(say, { answer: sends(clean) });
+  assert.equal(saved(), clean.join(""));
+});
+
 test("Codex PR561-r3: an answer over the bound is cut and charged; Codex's idle limit is the run's own", async () => {
   const got = `const t = await fetch(url + "/responses", { method: "POST", headers: { authorization: "Bearer " + env.RELAY_TOKEN }, body: JSON.stringify({ model, store: false, stream: true, tools: [] }) }).then((r) => r.text()).catch(() => "cut"); save({ t, toml });`;
   const { MAX_ANSWER_BYTES } = await import("../dist/index.js");

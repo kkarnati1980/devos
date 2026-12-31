@@ -92,6 +92,49 @@ class TooDeep extends Error {}
  */
 export const MAX_ANSWER_STRINGS = 400_000;
 
+/**
+ * Design note "The answer's JSON is bounded and read one way before any value is built" (Codex PR563-r2): bounds summed
+ * over one whole answer, so no value is built past them.
+ */
+export const MAX_ANSWER_CONTAINERS = 200_000;
+export const MAX_ANSWER_ENTRIES = 1_000_000;
+interface ScanTotals { strings: number; containers: number; entries: number }
+/**
+ * One linear scan of a JSON text before it is parsed: nesting at most `MAX_EVENT_DEPTH`; the answer's running totals of
+ * string tokens, objects and arrays, and members and entries within their bounds; no name twice in one object (`JSON.parse`
+ * keeps the last, so the first would go unchecked). A bound or a name twice throws `TooDeep`; text that is not JSON throws a
+ * `SyntaxError`. The judge makes either `bad` for a data line.
+ */
+function scanJson(text: string, t: ScanTotals): void {
+  const stack: { names: Set<string> | null; wantName: boolean }[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 0x22) {
+      const start = i;
+      i++;
+      while (i < text.length && text.charCodeAt(i) !== 0x22) i += text.charCodeAt(i) === 0x5c ? 2 : 1;
+      if (i >= text.length) throw new SyntaxError("unterminated string");
+      if (++t.strings > MAX_ANSWER_STRINGS) throw new TooDeep();
+      const top = stack[stack.length - 1];
+      if (top?.names && top.wantName) {
+        const name = JSON.parse(text.slice(start, i + 1)) as string;
+        if (top.names.has(name)) throw new TooDeep(); // refused, never read as text
+        top.names.add(name);
+        top.wantName = false;
+      }
+    } else if (c === 0x7b || c === 0x5b) {
+      if (stack.length >= MAX_EVENT_DEPTH || ++t.containers > MAX_ANSWER_CONTAINERS) throw new TooDeep();
+      stack.push({ names: c === 0x7b ? new Set() : null, wantName: c === 0x7b });
+    } else if (c === 0x2c) {
+      if (++t.entries > MAX_ANSWER_ENTRIES) throw new TooDeep();
+      const top = stack[stack.length - 1];
+      if (top?.names) top.wantName = true;
+    } else if (c === 0x7d || c === 0x5d) {
+      if (stack.pop() === undefined) throw new SyntaxError("closes more than it opens");
+    }
+  }
+}
+
 /** Every string in a value, names included, in order. Deeper than `MAX_EVENT_DEPTH` throws `TooDeep`. */
 function strings(v: unknown, out: string[] = [], depth = 0): string[] {
   if (depth > MAX_EVENT_DEPTH) throw new TooDeep();
@@ -150,6 +193,7 @@ function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudg
   const push = (m: Map<string, string[]>, k: string, v: string): void => { const l = m.get(k) ?? []; l.push(v); m.set(k, l); };
   let leaked = false;
   let kept = 0;
+  const totals: ScanTotals = { strings: 0, containers: 0, entries: 0 };
   const keep = (n: number): boolean => (kept += n) <= MAX_ANSWER_STRINGS;
   for (const raw of text.split("\n")) {
     const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
@@ -159,13 +203,16 @@ function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudg
     const data = line.slice(line.startsWith("data: ") ? 6 : 5);
     if (data === "[DONE]") continue;
     let ev: unknown;
+    scanJson(data, totals); // throws past a bound or on a name twice: `bad`
     try { ev = JSON.parse(data); } catch { return "bad"; }
     // A string that is itself JSON (a tool call's `arguments`) is read too, as Codex will read it once more.
     const all = strings(ev);
     if (!keep(all.length)) return "bad";
     for (const t of [...all]) if (/^\s*[[{"]/.test(t)) {
       let inner: unknown;
-      try { inner = JSON.parse(t); } catch { continue; } // text, not JSON
+      // JSON held in a string is bounded and read one way too (PR563-r2): a bound or a name twice is `bad` (TooDeep goes
+      // out); text that is not JSON (a SyntaxError) stays text.
+      try { scanJson(t, totals); inner = JSON.parse(t); } catch (e) { if (e instanceof TooDeep) throw e; continue; }
       // Pre-review (medium): JSON held in a string is bounded like the event; a deeper one is `bad` (TooDeep), never text.
       const more = strings(inner);
       if (!keep(more.length)) return "bad";
