@@ -38,6 +38,7 @@ export interface SelectionJobDeps<P extends SelectionProject = SelectionProject>
  * Design note "Every recovery and every ending is judged from what was read" (Codex PR576-r3): a kept answer whose run was
  * overtaken by KK's newer request. That request could only be made once this run's terminal row had landed, so its
  * reply was lost and its outcome is still owed: the job tells it, then forgets it, and the new request's run starts.
+ * This holds because the override route refuses a request while there is no row or the row is `pending` (rule 27).
  */
 export class SelectionSuperseded extends Error {
   constructor() { super("selection-superseded"); this.name = "SelectionSuperseded"; }
