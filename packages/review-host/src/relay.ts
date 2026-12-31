@@ -92,6 +92,73 @@ class TooDeep extends Error {}
  */
 export const MAX_ANSWER_STRINGS = 400_000;
 
+/** Codex PR563-r2: a value the scan refused (a repeated member name); it is `bad`, as is a value that is too deep or too large. */
+class Refused extends Error {}
+const JSON_STRING = /"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/y;
+const JSON_SCALAR = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null/y;
+
+/**
+ * Design note "Bounded before built" (PR563-r2): the judge never calls `JSON.parse` on text it has not scanned. One pass
+ * over the text, holding only the names of the open objects: it counts every token (empty arrays and strings too) against
+ * `tally`, which is shared by the whole answer; it stops at `MAX_EVENT_DEPTH`; and it refuses a repeated member name, so no
+ * earlier member is lost to `JSON.parse` while the original bytes are passed on. A syntax error is a `SyntaxError`
+ * (a string that is not JSON is then text, unless it breaks a bound or repeats a name before its syntax error: then it is refused, which fails closed); every other failure is a refusal.
+ */
+export function boundedJson(s: string, tally: { n: number }): unknown {
+  const stack: (Set<string> | null)[] = [];
+  let i = 0;
+  let want = true;
+  const bad = (): never => { throw new SyntaxError("json"); };
+  const skip = (): void => { while (i < s.length && (s[i] === " " || s[i] === "\t" || s[i] === "\n" || s[i] === "\r")) i++; };
+  const count = (): void => { if (++tally.n > MAX_ANSWER_STRINGS) throw new TooDeep(); };
+  const str = (): string => {
+    JSON_STRING.lastIndex = i;
+    const m = JSON_STRING.exec(s);
+    if (m === null) return bad();
+    i += m[0].length;
+    count();
+    return m[0];
+  };
+  const member = (): void => {
+    skip();
+    if (s[i] !== '"') bad();
+    const k = JSON.parse(str()) as string;
+    const names = stack[stack.length - 1] as Set<string>;
+    if (names.has(k)) throw new Refused();
+    names.add(k);
+    skip();
+    if (s[i++] !== ":") bad();
+    want = true;
+  };
+  for (;;) {
+    skip();
+    if (want) {
+      const c = s[i];
+      if (c === "{" || c === "[") {
+        count();
+        if (stack.length >= MAX_EVENT_DEPTH) throw new TooDeep();
+        i++;
+        skip();
+        if (s[i] === (c === "{" ? "}" : "]")) { i++; want = false; } else { stack.push(c === "{" ? new Set() : null); if (c === "{") member(); }
+      } else if (c === '"') { str(); want = false; } else {
+        JSON_SCALAR.lastIndex = i;
+        const m = JSON_SCALAR.exec(s);
+        if (m === null) bad();
+        i += (m as RegExpExecArray)[0].length;
+        count();
+        want = false;
+      }
+    } else if (stack.length === 0) {
+      if (i !== s.length) bad();
+      return JSON.parse(s);
+    } else {
+      const c = s[i++];
+      const top = stack[stack.length - 1];
+      if (c === ",") { if (top) member(); else want = true; } else if ((c === "}" && top) || (c === "]" && !top)) stack.pop(); else bad();
+    }
+  }
+}
+
 /** Every string in a value, names included, in order. Deeper than `MAX_EVENT_DEPTH` throws `TooDeep`. */
 function strings(v: unknown, out: string[] = [], depth = 0): string[] {
   if (depth > MAX_EVENT_DEPTH) throw new TooDeep();
@@ -149,6 +216,7 @@ function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudg
   const byType = new Map<string, string[]>();
   const push = (m: Map<string, string[]>, k: string, v: string): void => { const l = m.get(k) ?? []; l.push(v); m.set(k, l); };
   let leaked = false;
+  const tally = { n: 0 };
   let kept = 0;
   const keep = (n: number): boolean => (kept += n) <= MAX_ANSWER_STRINGS;
   for (const raw of text.split("\n")) {
@@ -159,13 +227,13 @@ function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudg
     const data = line.slice(line.startsWith("data: ") ? 6 : 5);
     if (data === "[DONE]") continue;
     let ev: unknown;
-    try { ev = JSON.parse(data); } catch { return "bad"; }
+    try { ev = boundedJson(data, tally); } catch { return "bad"; }
     // A string that is itself JSON (a tool call's `arguments`) is read too, as Codex will read it once more.
     const all = strings(ev);
     if (!keep(all.length)) return "bad";
     for (const t of [...all]) if (/^\s*[[{"]/.test(t)) {
       let inner: unknown;
-      try { inner = JSON.parse(t); } catch { continue; } // text, not JSON
+      try { inner = boundedJson(t, tally); } catch (e) { if (e instanceof SyntaxError) continue; throw e; } // text, not JSON; too big or repeated names: `bad`
       // Pre-review (medium): JSON held in a string is bounded like the event; a deeper one is `bad` (TooDeep), never text.
       const more = strings(inner);
       if (!keep(more.length)) return "bad";

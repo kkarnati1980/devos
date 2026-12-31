@@ -248,6 +248,14 @@ test("Codex PR563-r1 (F1, F3): one item's parts with other items between, an esc
   const many = `data: ${JSON.stringify({ type: "x", v: Array.from({ length: MAX_ANSWER_STRINGS }, (_, i) => String(i % 10)) })}\n\n`;
   await paid(review(say, { answer: sends([many, DONE]) }), "codex-bad-answer");
   assert.equal(saved(), "cut");
+  // Codex PR563-r2 (medium, F1): a repeated member name is `bad`: JSON.parse would drop the earlier member, and the original bytes are passed on.
+  const dup = `data: {"type":"x","delta":${JSON.stringify(KEY.slice(0, 8))},"delta":"harmless"}\n\n`;
+  await paid(review(say, { answer: sends([dup, DONE]) }), "codex-bad-answer");
+  assert.equal(saved(), "cut", "a repeated member name is refused");
+  // Codex PR563-r2 (medium, F3): empty values count too, and are counted before anything is built.
+  const empties = `data: [${Array.from({ length: MAX_ANSWER_STRINGS }, () => "[]").join(",")}]\n\n`;
+  await paid(review(say, { answer: sends([empties, DONE]) }), "codex-bad-answer");
+  assert.equal(saved(), "cut", "millions of empty arrays are over the bound");
   const nested = (d) => (d === 0 ? "x" : [nested(d - 1)]);
   await review(say, { answer: sends([`data: ${JSON.stringify({ type: "x", v: nested(60) })}\n\n`, DONE]) });
   assert.ok(saved().startsWith("data: "), "an event within the depth bound is passed on");
