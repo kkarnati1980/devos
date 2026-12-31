@@ -39,10 +39,12 @@ const isCount = (t: unknown): t is number => typeof t === "number" && Number.isS
  * written to it (Codex PR569-r1: a fully cached prompt reports 0 uncached input tokens and is a real, priced call).
  * Codex PR569-r2: a negative, fractional or missing count is not clamped to 0 and priced, which would charge less than
  * the call cost; the whole usage is disbelieved and the call takes the worst-case path. Optional cache counts may be
- * absent (undefined).
+ * absent (undefined). A reply that holds text must count some output.
  */
-function believable(input: readonly unknown[], output: unknown, prompt: string): boolean {
+function believable(input: readonly unknown[], output: unknown, prompt: string, wrote = false): boolean {
   if (!isCount(output) || !input.every((t) => t === undefined || isCount(t))) return false;
+  // A reply that holds text counted some output: 0 output tokens with an answer would price the answer at nothing.
+  if (wrote && output === 0) return false;
   return prompt.length === 0 || input.some((t) => isCount(t) && t > 0);
 }
 /** The result `withoutUnreadTurn` gives a call that has no believable usage. */
@@ -119,7 +121,7 @@ export class HostChallengeAdapter {
     }
     // Design note "The ledger is the only meter" (a): a reply that counts no input for a prompt that was sent is no
     // believable count, so it is a call without usage, charged the estimate and marked so, with no turn written.
-    const usage = "usage" in r && believable([r.usage.inputTokens, r.usage.cacheReadTokens, r.usage.cacheWriteTokens], r.usage.outputTokens, prompt) ? r.usage : null;
+    const usage = "usage" in r && believable([r.usage.inputTokens, r.usage.cacheReadTokens, r.usage.cacheWriteTokens], r.usage.outputTokens, prompt, r.status === "answer" && r.text.length > 0) ? r.usage : null;
     const priced = usage ? costOf(usage, this.o.prices, Number.NaN) : Number.NaN;
     const estimated = Number.isNaN(priced);
     const usd = estimated ? this.o.estimateUsd : priced;
@@ -175,7 +177,9 @@ export function withoutUnreadTurn(query: MessagesQuery, mark: NoUsageMark = { ch
         if (held !== null) { yield held; held = null; }
         if (msg.type === "assistant" && sawSystem) {
           const u = (msg.message as { usage?: { input_tokens?: unknown; output_tokens?: unknown; cache_read_input_tokens?: unknown; cache_creation_input_tokens?: unknown } } | undefined)?.usage;
-          if (!believable([u?.input_tokens, u?.cache_read_input_tokens, u?.cache_creation_input_tokens], u?.output_tokens, args.prompt)) { unbelievable = true; continue; }
+          const content = (msg.message as { content?: unknown } | undefined)?.content;
+          const wrote = Array.isArray(content) && content.some((b) => typeof (b as { text?: unknown } | null)?.text === "string" && ((b as { text: string }).text).length > 0);
+          if (!believable([u?.input_tokens, u?.cache_read_input_tokens, u?.cache_creation_input_tokens], u?.output_tokens, args.prompt, wrote)) { unbelievable = true; continue; }
         }
         if (msg.type === "result" && unbelievable) { mark.charged = true; yield noUsage; return; }
         yield msg;

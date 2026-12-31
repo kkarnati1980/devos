@@ -330,4 +330,16 @@ test("Codex PR569-r2: a reply with a negative or fractional count is disbelieved
   const out = [];
   for await (const m of withoutUnreadTurn(frac, mark)({ prompt: "p" })) out.push(m);
   assert.deepEqual([out.map((m) => m.subtype ?? m.type), mark.charged], [["system", "sent-without-usage"], true]);
+  // A reply that holds text but counts no output would price the answer at nothing: disbelieved the same way.
+  const silent = { charged: false };
+  const noOut = async function* () { yield { type: "system" }; yield { type: "assistant", message: { content: [{ type: "text", text: "{}" }], usage: { input_tokens: 9, output_tokens: 0 } } }; yield { type: "result" }; };
+  const got = [];
+  for await (const m of withoutUnreadTurn(noOut, silent)({ prompt: "p" })) got.push(m);
+  assert.deepEqual([got.map((m) => m.subtype ?? m.type), silent.charged], [["system", "sent-without-usage"], true]);
+  const a = adapter(async () => ({ status: "answer", text: "{}", usage: { ...USAGE, outputTokens: 0 } }));
+  await a.start({ prompt: "p" }, ENVELOPE);
+  const events = [];
+  for await (const e of a.events()) events.push(e.type);
+  const ended = await a.result();
+  assert.deepEqual([ended.status, ended.costUsd, ended.costEstimated, events.includes("usage")], ["succeeded", 0.05, true, false]);
 });
