@@ -127,7 +127,9 @@ test("Codex PR567-r1 (rule 22): a Claude call sent and never read is charged its
   assert.equal(s.store.telemetry.length, 0);
   assert.equal([...s.store.runs.values()].at(-1).status, "failed");
   // Rule 15's worst case of what was sent: a token for every 2 bytes (2 micro-dollars each) and the whole answer (10 each).
-  const sent = Buffer.byteLength(JSON.stringify(s.claude[0]), "utf8");
+  // Counted on the prompt itself, as the reservation is, so escapes in the request body never push it past the cap.
+  const sent = Buffer.byteLength(s.claude[0].messages[0].content, "utf8");
+  assert.ok(Math.ceil(sent / 2) * 2 + 8_000 * 10 <= s.reserved[0] * 1e6);
   assert.deepEqual(s.store.costs.map((c) => [c.provider, Math.round(c.usd * 1e6)]), [["anthropic", Math.ceil(sent / 2) * 2 + 8_000 * 10]]);
 });
 

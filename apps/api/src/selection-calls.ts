@@ -115,10 +115,9 @@ export function withoutUnreadTurn(query: MessagesQuery): MessagesQuery {
       }
     } catch (e) {
       if (held === null) throw e;
-      const m = (held.message ?? {}) as { model?: unknown; usage?: { input_tokens?: unknown } };
-      const sent = m.usage?.input_tokens;
-      const bytes = typeof sent === "number" && Number.isSafeInteger(sent) && sent > 0 ? sent : 0;
-      const usd = costUsd(typeof m.model === "string" ? m.model : args.options.model, { input_tokens: Math.ceil(bytes / 2), output_tokens: ANALYST_ANSWER_MAX_TOKENS });
+      // The prompt's own bytes, as `selectionCosts` counts them for the reservation, not the escaped request body's.
+      const bytes = Buffer.byteLength(args.prompt, "utf8");
+      const usd = costUsd(args.options.model, { input_tokens: Math.ceil(bytes / 2), output_tokens: ANALYST_ANSWER_MAX_TOKENS });
       yield { type: "result", subtype: "sent-without-usage", is_error: true, total_cost_usd: usd };
       return;
     }
