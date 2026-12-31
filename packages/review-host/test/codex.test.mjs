@@ -192,13 +192,18 @@ test("Codex PR561-r3 (F1): the answer is judged whole; a key in pieces over even
     "three events with other events between": [delta(KEY.slice(0, t)), other, delta(KEY.slice(t, 2 * t)), other, delta(KEY.slice(2 * t)), DONE],
     "a field name": [ev({ type: "x", [KEY.slice(0, h)]: 1, [KEY.slice(h)]: 2 })],
     "a delta that is an 8-character slice of the key": [delta(KEY.slice(3, 11)), DONE],
+    // Pre-review (medium): 7-character parts of one message, and summary parts interleaved by `summary_index`.
+    "the parts of one message": [ev({ type: "response.output_item.done", item: { type: "message", content: KEY.match(/.{1,7}/g).map((p) => ({ type: "output_text", text: p })) } })],
+    "summary parts interleaved": KEY.match(/.{1,7}/g).flatMap((p, i) => [ev({ type: "response.reasoning_summary_text.delta", item_id: "r", output_index: 0, summary_index: 0, delta: p }), ev({ type: "response.reasoning_summary_text.delta", item_id: "r", output_index: 0, summary_index: 1, delta: String(i) })]),
   };
   for (const [what, parts] of Object.entries(leaks)) {
     await paid(review(`${got} say(${JSON.stringify(JSON.stringify(PASS))}); done();`, { answer: sends(parts) }), "codex-answer-holds-key");
     assert.equal(saved(), "cut", `${what}: nothing of that answer reached Codex`);
   }
   // An answer Codex could not read as it is judged is cut too, and charged: a data line that is not JSON, or not UTF-8.
-  for (const parts of [["data: {\"type\":\"x\"\n\n"], ["data: not json\n\n"], [Buffer.concat([Buffer.from('data: {"t":"'), Buffer.from([0xff]), Buffer.from('"}\n\n')])]]) {
+  // Pre-review (medium): a lone CR ends a line for Codex's reader, so an answer framed with one is never passed on.
+  const h2 = (d) => `data: ${JSON.stringify({ type: "response.output_text.delta", item_id: "i", delta: d })}`;
+  for (const parts of [[`event: x\r${h2(KEY.slice(0, h))}\r\r${h2(KEY.slice(h))}\r\r`], [`event: x\r${h2("a")}\n\n`], ["nonsense\n\n"], ["data: {\"type\":\"x\"\n\n"], ["data: not json\n\n"], [Buffer.concat([Buffer.from('data: {"t":"'), Buffer.from([0xff]), Buffer.from('"}\n\n')])]]) {
     await paid(review(`${got} say(${JSON.stringify(JSON.stringify(PASS))}); done();`, { answer: sends(parts) }), "codex-bad-answer");
     assert.equal(saved(), "cut");
   }

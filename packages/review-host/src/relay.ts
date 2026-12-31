@@ -87,43 +87,64 @@ function strings(v: unknown, out: string[] = []): string[] {
   return out;
 }
 
+/** Each string value with the name of the field that holds it (array items take their array's name), in order. */
+function named(v: unknown, name: string, out: [string, string][]): [string, string][] {
+  if (typeof v === "string") out.push([name, v]);
+  else if (Array.isArray(v)) for (const x of v) named(x, name, out);
+  else if (typeof v === "object" && v !== null) for (const [k, x] of Object.entries(v)) named(x, k, out);
+  return out;
+}
+
+/** An event-stream line as the standard has it: a field Codex reads, a comment, or the blank line that ends an event. */
+const LINE_RE = /^(?:|:.*|data(?::.*)?|event(?::.*)?|id(?::.*)?|retry(?::.*)?)$/s;
+
 /** What the relay makes of a provider's whole 200 answer: passed on, a leak of the key, or an answer it cannot read. */
 export type AnswerJudgement = "ok" | "leaked" | "bad";
 
 /**
- * Codex PR561-r3 (F1), design note "The answer is judged whole, as Codex will read it". The answer is read as an event
- * stream: fatal UTF-8, and every `data:` line other than `[DONE]` one JSON value, or it is `bad`. It is `leaked` when the raw
- * bytes hold a written form of the key; when any string of any event (names included) holds the key, or is a piece of it of
- * `KEY_PIECE` or more characters; or when the in-order join of all `delta` strings, or of those of one `item_id`,
- * `output_index` and `content_index`, holds the key. So halves of the key in two events, in two items, or with other events
- * between them are met in one string.
+ * Codex PR561-r3 (F1), design note "The answer is judged whole, as Codex will read it".
+ * 1. It is read as an event stream, only one way: fatal UTF-8; lines end in `\n` or `\r\n`, and a `\r` anywhere else is
+ *    `bad` (the standard also ends a line at a lone `\r`, so the relay and Codex could split it differently); every line is a
+ *    field of the standard or a comment; every `data:` value other than `[DONE]` is one JSON value.
+ * 2. It is `leaked` when the raw bytes hold a written form of the key; when any line or any string of any event (names
+ *    included) holds it, or is a piece of it of `KEY_PIECE` or more characters; or when one of these joins, in order, holds
+ *    it: the strings of one event; the values of one field name, in one event and over the whole answer (the `text` of a
+ *    message's parts, say); all `delta` strings; and the `delta` strings of one `item_id`, `output_index`, `content_index`
+ *    and `summary_index`. So halves of the key in two events, two items, two parts of one message, or with other events
+ *    between them are met in one string. A provider that scatters the key through unrelated text is outside this bound.
  */
 export function judgeAnswer(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudgement {
   if (forms.some((f) => bytes.includes(f))) return "leaked";
   let text: string;
   try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { return "bad"; }
   const piece = (t: string): boolean => t.includes(key) || (t.length >= KEY_PIECE && key.includes(t));
-  const deltas: string[] = [];
-  const parts = new Map<string, string[]>();
+  const joins: string[][] = [];
+  const byName = new Map<string, string[]>();
+  const byPart = new Map<string, string[]>();
+  const push = (m: Map<string, string[]>, k: string, v: string): void => { const l = m.get(k) ?? []; l.push(v); m.set(k, l); };
   let leaked = false;
   for (const raw of text.split("\n")) {
     const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-    if (!line.startsWith("data:")) continue;
+    if (line.includes("\r") || !LINE_RE.test(line)) return "bad";
+    if (piece(line)) leaked = true;
+    if (!line.startsWith("data")) continue;
     const data = line.slice(line.startsWith("data: ") ? 6 : 5);
     if (data === "[DONE]") continue;
     let ev: unknown;
     try { ev = JSON.parse(data); } catch { return "bad"; }
-    if (strings(ev).some(piece)) leaked = true;
+    const all = strings(ev);
+    if (all.some(piece)) leaked = true;
+    joins.push(all);
+    const fields = new Map<string, string[]>();
+    for (const [k, v] of named(ev, "", [])) { push(fields, k, v); push(byName, k, v); }
+    joins.push(...fields.values());
     if (typeof ev !== "object" || ev === null || Array.isArray(ev)) continue;
     const e = ev as Record<string, unknown>;
     if (typeof e.delta !== "string") continue;
-    deltas.push(e.delta);
-    const at = JSON.stringify([e.item_id ?? null, e.output_index ?? null, e.content_index ?? null]);
-    const list = parts.get(at) ?? [];
-    list.push(e.delta);
-    parts.set(at, list);
+    push(byPart, JSON.stringify([e.item_id ?? null, e.output_index ?? null, e.content_index ?? null, e.summary_index ?? null]), e.delta);
   }
-  if (leaked || deltas.join("").includes(key) || [...parts.values()].some((l) => l.join("").includes(key))) return "leaked";
+  joins.push(...byName.values(), ...byPart.values());
+  if (leaked || joins.some((l) => l.join("").includes(key))) return "leaked";
   return "ok";
 }
 
