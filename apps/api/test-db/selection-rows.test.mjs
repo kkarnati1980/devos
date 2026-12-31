@@ -104,3 +104,14 @@ test("AT-c20: a reconciled reservation with no cost entry yet still counts, and 
   await db.budgetReservation.create({ data: { projectId: p.id, runId: next, provider: "anthropic", reservedUsd: "0.15", reservedTokens: 43_000 } });
   assert.equal((await rows.source(p.id)).spentMicro, 223_000);
 });
+
+test("AT-c19: runCancelled reads the run's own row: cancelled only after Archive's cancel, false for another status or no row (Codex PR574-r2)", async () => {
+  const p = await project();
+  const run = await call(p);
+  assert.equal(await rows.runCancelled(run), false);
+  await db.run.update({ where: { id: run }, data: { status: "cancelled", endedAt: new Date() } });
+  assert.equal(await rows.runCancelled(run), true);
+  const failed = await call(p);
+  await db.run.update({ where: { id: failed }, data: { status: "failed", endedAt: new Date() } });
+  assert.deepEqual([await rows.runCancelled(failed), await rows.runCancelled("00000000-0000-4000-8000-000000000000")], [false, false]);
+});

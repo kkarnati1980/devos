@@ -39,9 +39,11 @@ export interface SelectionRows {
   /** The project's approved text, its commit and what its earlier selection runs cost; null when it is no longer `building`, or is paused or archived. */
   source(projectId: string): Promise<SelectionSource | null>;
   isArchived(projectId: string): Promise<boolean>;
+  /** Whether the run's own row says `cancelled` (Archive's `cancelProjectRuns`); false for a run with no row. */
+  runCancelled(runId: string): Promise<boolean>;
 }
 
-type Tx = { $queryRaw(s: TemplateStringsArray, ...v: unknown[]): Promise<unknown>; project: any; requirementsDoc: any; costEntry: any; budgetReservation: any };
+type Tx = { $queryRaw(s: TemplateStringsArray, ...v: unknown[]): Promise<unknown>; project: any; requirementsDoc: any; costEntry: any; budgetReservation: any; run: any };
 type Db = { $transaction<T>(fn: (tx: any) => Promise<T>, o?: { timeout?: number; maxWait?: number }): Promise<T> };
 const LIVE = { stage: "building", pausedAt: null, archivedAt: null } as const;
 const READY = { status: "approved", commitSha: { not: null }, content: { not: null } } as const;
@@ -98,6 +100,13 @@ export class PrismaSelectionRows implements SelectionRows {
     return this.tx(async (tx) => {
       const p: { stage: unknown; archivedAt: Date | null } | null = await tx.project.findUnique({ where: { id: projectId }, select: { stage: true, archivedAt: true } });
       return !p || p.archivedAt !== null || ["archived", "purged"].includes(String(p.stage));
+    });
+  }
+
+  runCancelled(runId: string): Promise<boolean> {
+    return this.tx(async (tx) => {
+      const r: { status: unknown } | null = await tx.run.findUnique({ where: { id: runId }, select: { status: true } });
+      return r?.status === "cancelled";
     });
   }
 }
@@ -233,7 +242,15 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
       const ids = s.ids;
       const costs = selectionCosts({ requirements: s.requirements, index, requirementIds: ids }, CHALLENGE_ESTIMATE_USD);
       const engine = buildSelectionEngine(w.runEngine, w.db, w.policy, claude, { call: (req, o) => requestChallenge(socket, req, o), head: s.head, prices: CODEX_PRICES, estimateUsd: CHALLENGE_ESTIMATE_USD });
-      const ask = selectionAsk({ rows: runRows, engine, projectId: p.id, codexModel: CODEX_MODEL, costs });
+      // Design note "A cancel is read from the run's row" (Codex PR574-r2): the id of the run each call creates is kept, so a
+      // call that fails is judged by what its row says, never by the local outcome the engine returned.
+      let lastRun: string | null = null;
+      const tracked: AnalystRunRows = {
+        createRun: async (i) => (lastRun = await runRows.createRun(i)),
+        textEvents: (id) => runRows.textEvents(id),
+        finishTask: (id, ok, why) => runRows.finishTask(id, ok, why),
+      };
+      const ask = selectionAsk({ rows: tracked, engine, projectId: p.id, codexModel: CODEX_MODEL, costs });
       const out = await selector.select(
         { requirements: s.requirements, index, catalogue, head: s.head, requirementIds: ids, previous: null, mode: "intake", kk: [], cap, costs },
         // A project that was archived or paused meanwhile pays for no further call.
@@ -241,8 +258,13 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
           await live(p.id);
           // Design note "An archive is never a failure" (Codex PR574-r1): Archive cancels the project's runs before its stage
           // is written, so a cancelled run is the archive's own stop, read from the run and not from the stage: a skip.
+          lastRun = null;
           try { return await ask(call); } catch (e) {
             if (e instanceof AnalystRunError && e.code === "analyst-run-cancelled") throw new ProvisionSkip("provision-project-archived");
+            // A call already running when Archive cancels its row ends with the adapter's own failure (the engine keeps its local
+            // outcome while the store keeps the row `cancelled`): the row decides. Unreadable, the call's own error stands.
+            const id: string | null = lastRun;
+            if (id !== null && (await rows.runCancelled(id).catch(() => false))) throw new ProvisionSkip("provision-project-archived");
             throw e;
           }
         },

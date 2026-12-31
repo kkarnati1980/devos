@@ -67,6 +67,7 @@ async function setup(over = {}) {
       due: async () => ((await s.journal.getStep(P.id, SELECTION_STEP.key)) ? [] : [P]),
       source: async () => (s.live ? { requirements: s.requirements ?? REQUIREMENTS, head: HEAD, spentMicro: s.spentMicro } : null),
       isArchived: async () => s.archived,
+      runCancelled: async (id) => s.runs.runs.get(id)?.status === "cancelled",
     },
     runRows: {
       async createRun(i) {
@@ -328,6 +329,31 @@ test("AT-c19: an archive that cancels the project's run mid-call is a skip: no f
   s.onClaude = null;
   assert.equal(await s.job.tick(), 1, s.logs.join());
   assert.deepEqual([(await s.step()).status, s.notices.length], ["done", 1]);
+});
+
+test("AT-c19: a call already running when Archive cancels its row fails as the adapter's own error: the row decides, a skip (Codex PR574-r2)", async () => {
+  const s = await setup();
+  // Archive's cancelProjectRuns lands while the model call is in flight; the stage is not written yet, and the call then fails.
+  s.onClaude = () => { s.runs.runs.get("run-1").status = "cancelled"; throw new Error("socket hang up"); };
+  assert.equal(await s.job.tick(), 0);
+  assert.deepEqual([s.asked, s.logs, await s.step(), s.notices], [["claude"], ["selection-skipped"], null, []]);
+  // Restored (or never archived): due at once, with no backoff, and selected.
+  s.onClaude = null;
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  assert.deepEqual([(await s.step()).status, s.notices.length], ["done", 1]);
+});
+
+test("AT-c19: a failed call whose row is not cancelled stays a failure, and an unreadable row keeps the call's own error", async () => {
+  const s = await setup();
+  s.onClaude = () => { throw new Error("socket hang up"); };
+  assert.equal(await s.job.tick(), 0);
+  assert.ok(!s.logs.includes("selection-skipped"), s.logs.join());
+  const t = await setup();
+  t.w.rows.runCancelled = async () => { throw new Error("db down"); };
+  t.job = buildSelectionJob(t.w);
+  t.onClaude = () => { throw new Error("socket hang up"); };
+  assert.equal(await t.job.tick(), 0);
+  assert.ok(!t.logs.includes("selection-skipped"), t.logs.join());
 });
 
 test("AT-c19: a run that Archive cancels before the stage is written is a skip, not a failure (Codex PR574-r1)", async () => {
