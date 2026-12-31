@@ -55,7 +55,7 @@ export interface AnalystRunRows {
 
 /** The part of M1.5's RunEngine this module uses. */
 export interface RunExecutor {
-  execute(input: { runId: string; provider: "anthropic"; prompt: string; cwd: string; tag?: string }): Promise<{ status: string }>;
+  execute(input: { runId: string; provider: "anthropic" | "openai"; prompt: string; cwd: string; tag?: string; reserveUsd?: number }): Promise<{ status: string; costUsd?: number }>;
 }
 
 export class AnalystRunError extends Error {
@@ -71,47 +71,59 @@ export class AnalystRunError extends Error {
  */
 export const liveAnalystRuns = new Set<string>();
 
+/** One model call that answers in text. `reserveUsd` defaults to the whole `maxCostUsd`, as M1.5 does. */
+export interface ModelRunSpec {
+  projectId: string; prompt: string; tag: string; title: string; provider: "anthropic" | "openai"; model: string; maxSeconds: number; maxCostUsd: number; reserveUsd?: number;
+}
+
 export function runEngineModelRunner(rows: AnalystRunRows, engine: RunExecutor, now: () => number = Date.now): ModelRunner {
   return async ({ prompt, tag, projectId }) => {
     if (!projectId) throw new AnalystRunError("analyst-run-no-project");
-    const runId = await rows.createRun({
-      projectId,
-      title: "Analyst assist",
-      model: ANALYST_MODEL,
-      maxTurns: ANALYST_MAX_TURNS,
-      maxSeconds: ANALYST_MAX_SECONDS,
-      maxCostUsd: ANALYST_MAX_COST_USD,
-      envelope: analystEnvelope(now()),
-    });
-    liveAnalystRuns.add(runId);
-    let ok = false;
-    let ended: string = "abandoned";
-    let cwd: string | null = null;
-    try {
-      // A private, empty working directory per run, removed afterwards; never the shared temp dir. Created inside
-      // the try, so a failure here still closes the task and run (pre-review round 2, finding 3).
-      cwd = await mkdtemp(join(tmpdir(), "devos-analyst-"));
-      // The engine's own deadlines (max_seconds, idle and result timeouts) bound this call; no retry here:
-      // a paid model call is not a safe operation (ADR-0011 §9).
-      const outcome = await engine.execute({ runId, provider: "anthropic", prompt, cwd, tag });
-      // A paused project makes the engine return without starting or finishing the run (M1.5); record that.
-      if (outcome.status === "paused") ended = "paused";
-      if (outcome.status !== "succeeded") throw new AnalystRunError(`analyst-run-${outcome.status}`);
-      const parts = await rows.textEvents(runId);
-      let bytes = 0;
-      for (const p of parts) {
-        bytes += Buffer.byteLength(p, "utf8");
-        if (bytes > ANALYST_MAX_OUTPUT_BYTES) throw new AnalystRunError("analyst-output-too-long");
-      }
-      ok = true;
-      return { output: parts.join("") };
-    } finally {
-      // Best effort: a task left open does not change the analysis, and its run row already holds the outcome.
-      await rows.finishTask(runId, ok, ended).catch(() => undefined);
-      liveAnalystRuns.delete(runId);
-      if (cwd) await rm(cwd, { recursive: true, force: true }).catch(() => undefined);
-    }
+    const { output } = await modelRun(rows, engine, { projectId, prompt, tag, title: "Analyst assist", provider: "anthropic", model: ANALYST_MODEL, maxSeconds: ANALYST_MAX_SECONDS, maxCostUsd: ANALYST_MAX_COST_USD }, now);
+    return { output };
   };
+}
+
+/** Runs one call as one M1.5 run, and gives its text and what it cost (S5-c2-b asks its models the same way). */
+export async function modelRun(rows: AnalystRunRows, engine: RunExecutor, spec: ModelRunSpec, now: () => number = Date.now): Promise<{ output: string; costUsd: number | undefined }> {
+  const { projectId, prompt, tag, provider, reserveUsd } = spec;
+  const runId = await rows.createRun({
+    projectId,
+    title: spec.title,
+    model: spec.model,
+    maxTurns: ANALYST_MAX_TURNS,
+    maxSeconds: spec.maxSeconds,
+    maxCostUsd: spec.maxCostUsd,
+    envelope: analystEnvelope(now()),
+  });
+  liveAnalystRuns.add(runId);
+  let ok = false;
+  let ended: string = "abandoned";
+  let cwd: string | null = null;
+  try {
+    // A private, empty working directory per run, removed afterwards; never the shared temp dir. Created inside
+    // the try, so a failure here still closes the task and run (pre-review round 2, finding 3).
+    cwd = await mkdtemp(join(tmpdir(), "devos-analyst-"));
+    // The engine's own deadlines (max_seconds, idle and result timeouts) bound this call; no retry here:
+    // a paid model call is not a safe operation (ADR-0011 §9).
+    const outcome = await engine.execute({ runId, provider, prompt, cwd, tag, ...(reserveUsd === undefined ? {} : { reserveUsd }) });
+    // A paused project makes the engine return without starting or finishing the run (M1.5); record that.
+    if (outcome.status === "paused") ended = "paused";
+    if (outcome.status !== "succeeded") throw new AnalystRunError(`analyst-run-${outcome.status}`);
+    const parts = await rows.textEvents(runId);
+    let bytes = 0;
+    for (const p of parts) {
+      bytes += Buffer.byteLength(p, "utf8");
+      if (bytes > ANALYST_MAX_OUTPUT_BYTES) throw new AnalystRunError("analyst-output-too-long");
+    }
+    ok = true;
+    return { output: parts.join(""), costUsd: outcome.costUsd };
+  } finally {
+    // Best effort: a task left open does not change the analysis, and its run row already holds the outcome.
+    await rows.finishTask(runId, ok, ended).catch(() => undefined);
+    liveAnalystRuns.delete(runId);
+    if (cwd) await rm(cwd, { recursive: true, force: true }).catch(() => undefined);
+  }
 }
 
 type Tx = {
