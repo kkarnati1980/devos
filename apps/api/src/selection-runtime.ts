@@ -468,7 +468,9 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
       if (!s) throw new Error("selection-project-waits");
       sameRequest(p.id, s);
       const r = repo(p.slug);
-      const { commit } = await mod.commitProjectFiles(r, { ...standards, [SELECTION_FILE]: file }, "DevOS: build standard selection", async () => {
+      let commit: string;
+      try {
+        ({ commit } = await mod.commitProjectFiles(r, { ...standards, [SELECTION_FILE]: file }, "DevOS: build standard selection", async () => {
         // Rule 27 (S5-c3-a), asked right before `main` moves at each try: a module added on `main` since the paid answer was
         // made is not in it, so the answer is dropped and the run starts again from the new file (a skip: no row). Our own
         // file, from a try whose reply was lost, is no change.
@@ -480,15 +482,26 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
         // so the lock alone does not prove the project may still get its file. Right before `main` moves, the lock and the
         // project's state are both read again; paused, the ref stays and the paid answer is kept; archived, it is a skip.
         await stillLive(p.id);
-      });
+        }));
+      } catch (e) {
+        // "What main holds is journalled", lost reply (pre-review of PR578-r2): an override whose ref moved with its reply and
+        // read-back lost is found on `main` at once, while the lock is held, by the git id of DevOS's own bytes; it is then
+        // journalled below, so a later archive cannot forget it. A skip, a first selection, or `main` unreadable keep the error.
+        if (e instanceof ProvisionSkip || s.last === null) throw e;
+        const head = await r.mainHead().catch(() => null);
+        if (head === null || (await idAt(r, head).catch(() => null)) !== selectionDigest(file)) throw e;
+        commit = head;
+      }
       // Rule (3) of that note (Codex PR573-r1, PR573-r2): the lock and the project are read again before its terminal row, whether `main` moved on this
       // pass or already held the files. Paused after the ref moved: no row, the answer is kept, and on resume the commit finds
       // the files on `main` (nothing is written again) and the row follows. Archived: a skip, so a restore selects it again.
       // Design note "What main holds is journalled" (Codex PR578-r1): an override's commit that is on `main` is DevOS's
       // selection in force (rule 15) even when the project was archived meanwhile, so its row is written: a restore must not
       // run again from the earlier commit and tell KK that it stands. A first selection keeps rule (3): archived, no row.
+      // Paused or archived alike (pre-review of PR578-r2): a pause then an archive would otherwise forget it with no row.
       try { await stillLive(p.id); } catch (e) {
-        if (!(e instanceof ProvisionSkip) || s.last === null) throw e;
+        const offOrPaused = e instanceof ProvisionSkip || (e instanceof Error && e.message === "selection-project-waits");
+        if (!offOrPaused || s.last === null) throw e;
         await store.assertLockHeld(p.id);
       }
       await journal(p.id, "done", () => store.markDone(p.id, SELECTION_STEP, commit));

@@ -686,3 +686,32 @@ test("AT-c23: an override whose commit moved main before the project was archive
   assert.deepEqual([(await s.step()).status, (await s.step()).externalId], ["done", landed], s.logs.join());
   assert.ok(selector.parseSelection(s.text(FILE)).selected.some((r) => r.module === "SM-10"));
 });
+
+test("AT-c23: an override whose ref moved is journalled when the project was paused then archived, or when the ref's reply and read-back were lost (pre-review of PR578-r2)", async () => {
+  // Paused after the ref moved, then archived before the next tick: the row is already written.
+  const s = await setup();
+  await s.job.tick();
+  await ask(s, [ADD], null);
+  s.onFetch = (u, i) => { if (/\/git\/refs\/heads\/main$/.test(u) && i?.method === "PATCH") { s.onFetch = null; s.live = false; } };
+  await s.job.tick();
+  const landed = s.git().main;
+  assert.deepEqual([(await s.step()).status, (await s.step()).externalId], ["done", landed], s.logs.join());
+  // The ref's reply is lost and the read-back after it fails: the commit is found on main by DevOS's bytes and journalled.
+  const t = await setup();
+  await t.job.tick();
+  await ask(t, [ADD], null);
+  const real = t.fake.fetchImpl;
+  let state = 0;
+  t.fake.fetchImpl = async (u, i) => {
+    const isRef = /\/git\/(refs\/heads\/main|ref\/heads\/main)$/.test(String(u));
+    if (isRef && i?.method === "PATCH" && state === 0) { await real(u, i); state = 1; throw new Error("socket hang up"); }
+    if (isRef && (i?.method ?? "GET") === "GET" && state === 1) { state = 2; throw new Error("socket hang up"); }
+    return real(u, i);
+  };
+  t.archived = false;
+  await t.job.tick();
+  const moved = t.git().main;
+  assert.equal(state, 2, "the reply and the read-back were both lost");
+  assert.deepEqual([(await t.step()).status, (await t.step()).externalId], ["done", moved], t.logs.join());
+  assert.ok(selector.parseSelection(t.text(FILE)).selected.some((r) => r.module === "SM-10"));
+});
