@@ -125,6 +125,39 @@ test("AT-c27 (F1, rule 26): a project name or a file name that the redaction cha
   const text = JSON.stringify(s.notices[0]);
   assert.ok(!text.includes(key), text);
   assert.ok(text.includes("your project") && text.includes("withheld"), text);
+  // Nor in the committed file (Codex PR576-r1): the row keeps a fixed placeholder.
+  const committed = await s.files.fileAt(s.files.repo("acme"), s.main());
+  assert.ok(!committed.includes(key) && committed.includes("file-name-withheld"));
+});
+
+test("AT-c27 (Codex PR576-r1): a journal record that failed is made at the head's next check; notices about other heads differ in their body", async () => {
+  const s = await setup();
+  const moved = s.d.d.rows.moved;
+  s.d.d.rows.moved = async () => { s.d.d.rows.moved = moved; throw new Error("db"); };
+  await s.d.checked(P, UPLOAD);
+  assert.deepEqual([s.moved, s.notices.length], [[], 1]);
+  await s.d.checked(P, UPLOAD);
+  assert.deepEqual([s.moved, s.notices.length], [[[P.id, s.main()]], 1]);
+  const other = { sha: "b".repeat(40), files: [{ path: "app/flags.ts", added: ['import { fetch } from "undici";'] }] };
+  const n = s.notices.length;
+  if ((await s.d.checked(P, other)).length > 0) {
+    assert.equal(s.notices.length, n + 1);
+    assert.notEqual(s.notices[n].body, s.notices[0].body);
+  }
+});
+
+test("AT-c27 (Codex PR576-r1): a project paused or archived while the file uploads gets no commit", async () => {
+  for (const what of ["paused", "archived"]) {
+    const s = await setup();
+    const main = s.main();
+    const source = s.d.d.rows.source;
+    let calls = 0;
+    // Live when the hook starts; paused or archived by the time `main` would move.
+    s.d.d.rows.source = async (...a) => (++calls > 1 && what === "paused" ? null : source(...a));
+    if (what === "archived") { let n = 0; s.d.d.rows.isArchived = async () => ++n > 1; }
+    await assert.rejects(s.d.checked(P, UPLOAD), /selection-project-not-live/);
+    assert.deepEqual([s.main(), s.notices], [main, []]);
+  }
 });
 
 test("AT-c27: a commit whose reply was lost is told at the next try, and becomes the last one", async () => {

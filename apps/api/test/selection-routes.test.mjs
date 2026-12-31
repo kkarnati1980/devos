@@ -1,5 +1,6 @@
 // S5-c3-a (docs/modules/S5.md, rule 27): POST /projects/{id}/selection on a real socket. The store's Postgres half is
 // test-db/selection-rows.test.mjs.
+import * as provision from "@devos/provision";
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -35,7 +36,7 @@ async function start(selection) {
   post.get = (slug, h = { cookie: headers.cookie }) => fetch(`${base}/projects/by-slug/${slug}/selection`, { headers: h }).then(async (r) => [r.status, await r.json()]);
   return post;
 }
-const services = (result = "queued") => { const asked = []; return { asked, modules: new Map([["SM-10", "Feature flags"], ["SM-13", "Search"]]), store: { state: async (slug) => (slug === "shop" ? STATE : null), request: async (id, o) => { asked.push([id, o]); if (result instanceof Error) throw result; return result; } } }; };
+const services = (result = "queued") => { const asked = []; return { asked, redact: provision.redactRequirements, modules: new Map([["SM-10", "Feature flags"], ["SM-13", "Search"]]), store: { state: async (slug) => (slug === "shop" ? STATE : null), request: async (id, o) => { asked.push([id, o]); if (result instanceof Error) throw result; return result; } } }; };
 const codeOf = ([status, body]) => [status, body.code ?? body.error ?? body.message];
 
 test("AT-c24: KK's words reach the store as he gave them; without his session or the CSRF token nothing does", async () => {
@@ -57,6 +58,8 @@ test("AT-c24: a body that is not whole is refused with a fixed code, before the 
     [{ instructions: [{ ...DROP, module: "F1" }] }, "invalid:module"], [{ instructions: [ADD, { ...DROP, module: "SM-10" }] }, "invalid:module"], [{ instructions: [null] }, "invalid:module"],
     [{ instructions: [{ ...ADD, reason: " ​" }] }, "invalid:reason"], [{ instructions: [{ ...ADD, reason: "x".repeat(501) }] }, "invalid:reason"], [{ instructions: [{ ...ADD, reason: "a\u0000" }] }, "invalid:reason"], [{ instructions: [{ ...ADD, reason: "a\ud800" }] }, "invalid:reason"],
     [{ instructions: [{ ...ADD, reason: `use sk-${"a".repeat(30)}` }] }, "reason-contains-secret"],
+    // A shape only rule 23's redaction knows (Codex PR576-r1).
+    [{ instructions: [{ ...ADD, reason: `key ${["sk", "live", "0123456789abcdefghijklmnopqrstuvwxyzAB"].join("_")}` }] }, "reason-contains-secret"],
     [{ instructions: [ADD], capUsd: CAP_MIN - 0.01 }, "invalid:capUsd"], [{ instructions: [ADD], capUsd: CAP_MAX + 0.01 }, "invalid:capUsd"], [{ instructions: [ADD], capUsd: 0.555 }, "invalid:capUsd"], [{ instructions: [ADD], capUsd: "1" }, "invalid:capUsd"],
   ]) assert.deepEqual(codeOf(await post(body)), [400, code], JSON.stringify(body));
   assert.equal((await post({ instructions: [ADD] }, {}, "nope"))[0], 400);

@@ -92,13 +92,22 @@ function found(hits: readonly SignalHit[], names: ReadonlyMap<string, string>, e
 }
 
 /** AT5: a pull request brought in something the spec did not foresee, so its rules are added. */
+/**
+ * The groups and commits a signal notice is about, in its body (Codex PR576-r1): M1.6's feed check (`heldNotice`) compares
+ * kind, project, title and body, so two notices about different pull requests or groups must differ there.
+ */
+function which(hits: readonly SignalHit[]): string {
+  const ids = [...new Set(hits.map((h) => h.module))].sort();
+  const shas = [...new Set(hits.map((h) => h.sha.slice(0, 7)))].sort();
+  return ` (${ids.join(", ")}; commit ${shas.join(", ")}.)`;
+}
 export function autoAddedNotice(p: NoticeProject, hits: readonly SignalHit[], names: ReadonlyMap<string, string>): NoticeInput {
   return notice(p, `Build rules added for ${projectName(p)}`,
-    `The code of ${projectName(p)} now does something the requirements did not mention, so DevOS added the basic build rules for it. This is for your information. There is nothing to approve.`, found(hits, names, ELSEWHERE, `: see ${SELECTION_FILE}`));
+    `The code of ${projectName(p)} now does something the requirements did not mention, so DevOS added the basic build rules for it. This is for your information. There is nothing to approve.${which(hits)}`, found(hits, names, ELSEWHERE, `: see ${SELECTION_FILE}`));
 }
 
 /** Rule 10: KK dropped the group, so it stays out, and he is told that the code now shows it. */
 export function droppedSignalNotice(p: NoticeProject, hits: readonly SignalHit[], names: ReadonlyMap<string, string>): NoticeInput {
   return notice(p, `Build rules you left out for ${projectName(p)}`,
-    `You left out build rules that the code of ${projectName(p)} now seems to need. Your choice stands, and nothing was changed. To add them, open the project's page, go to Build rules and choose Add.`, found(hits, names, "found in the app's code", ""));
+    `You left out build rules that the code of ${projectName(p)} now seems to need. Your choice stands, and nothing was changed. To add them, open the project's page, go to Build rules and choose Add.${which(hits)}`, found(hits, names, "found in the app's code", ""));
 }

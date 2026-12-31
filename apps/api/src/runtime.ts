@@ -301,6 +301,7 @@ export async function buildRuntime(
   const selectionRoute: SelectionServices = {
     store: selection ? new PrismaSelectionOverrides(db, t) : null,
     modules: new Map([...moduleNames(loaded?.standards?.["docs/standards/index.md"] ?? "")].filter(([id]) => id.startsWith("SM-"))),
+    redact: selection ? (t) => (loaded!.mod as unknown as SelectionProvisionModule).redactRequirements(t) : null,
   };
   // DEVOS-163/247 (M2.6-b2b): @devos/linear-sync, used by the sync job and by every teardown (AT7).
   const lsMod = opts.loadLinearSync ? await opts.loadLinearSync().catch(() => null) : null;

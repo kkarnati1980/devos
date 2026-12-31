@@ -27,10 +27,12 @@ export interface SelectionServices {
   store: { request(projectId: string, o: Override): Promise<OverrideResult>; state(slug: string): Promise<SelectionState | null> } | null;
   /** The modules KK may name, with their plain names: the catalogue without the floor, which is always on. */
   modules: ReadonlyMap<string, string>;
+  /** Rule 23's redaction (`@devos/provision`'s `redactRequirements`). KK's reasons reach the audit trail, the models and the repo, so a reason it would change is refused (F1). No redaction → POST answers 503. */
+  redact?: ((text: string) => { lines: readonly number[] }) | null;
 }
 
 /** The body, or the fixed code of what is wrong with it. */
-export function parseOverride(body: unknown, modules: { has(id: string): boolean; size: number }): Override | string {
+export function parseOverride(body: unknown, modules: { has(id: string): boolean; size: number }, redact?: (text: string) => { lines: readonly number[] }): Override | string {
   const record = (v: unknown, keys: readonly string[]): Record<string, unknown> | null =>
     typeof v === "object" && v !== null && !Array.isArray(v) && Object.keys(v).every((k) => keys.includes(k)) ? (v as Record<string, unknown>) : null;
   const b = record(body, ["instructions", "capUsd"]);
@@ -44,7 +46,8 @@ export function parseOverride(body: unknown, modules: { has(id: string): boolean
     if (!i || typeof i.module !== "string" || !modules.has(i.module) || out.has(i.module)) return "invalid:module";
     if (typeof i.reason !== "string" || i.reason.length > REASON_MAX || !/[\p{L}\p{N}]/u.test(i.reason) || /[\0\p{Cs}]/u.test(i.reason)) return "invalid:reason";
     // Postgres stores neither a NUL nor half a character (above). It is committed to the project's repo.
-    if (looksSecret(i.reason)) return "reason-contains-secret";
+    // F1 (Codex PR576-r1): M1.6's check and rule 23's redaction, which knows more key shapes (Stripe, Slack and others).
+    if (looksSecret(i.reason) || (redact && redact(i.reason).lines.length > 0)) return "reason-contains-secret";
     if (i.do === "add" && (i.level === "lite" || i.level === "full")) out.set(i.module, { module: i.module, do: "add", level: i.level, reason: i.reason });
     else if (i.do === "drop" && i.level === undefined) out.set(i.module, { module: i.module, do: "drop", reason: i.reason });
     else return "invalid:instructions";
@@ -70,8 +73,8 @@ export class SelectionController {
   @HttpCode(202)
   async override(@Param("id") id: string, @Body() body: unknown) {
     if (!UUID.test(id)) throw httpError(400, "invalid:id");
-    if (!this.svc.store) throw httpError(503, "selection-not-configured");
-    const o = parseOverride(body, this.svc.modules);
+    if (!this.svc.store || !this.svc.redact) throw httpError(503, "selection-not-configured");
+    const o = parseOverride(body, this.svc.modules, this.svc.redact);
     if (typeof o === "string") throw httpError(400, o);
     const r = await this.svc.store.request(id, o).catch(() => { throw httpError(503, "selection-store-failed"); });
     if (r === "not-found") throw httpError(404, "project-not-found");

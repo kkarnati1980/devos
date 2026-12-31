@@ -31,6 +31,8 @@ export class SelectionDetector {
   /** Notices M1.6 did not take yet, and what KK was told of while this process runs: dropped groups, and the heads whose added groups were told. */
   private owed: { n: NoticeInput; failures: number; until: number }[] = [];
   private readonly told = new Set<string>();
+  /** The heads whose commit is the journal's last (rule 29); one whose `moved` failed is recorded again at its next check. */
+  private readonly journalled = new Set<string>();
 
   constructor(private readonly d: DetectorDeps) {}
 
@@ -46,22 +48,24 @@ export class SelectionDetector {
     // same redaction as the requirements; one it changes is left out of the notice.
     const redact = this.d.mod.redactRequirements;
     const told = redact(p.name).lines.length === 0 ? p : { ...p, name: "" };
-    const safe = (hs: SignalHit[]): SignalHit[] => hs.map((h) => (redact(h.file).lines.length === 0 ? h : { ...h, file: "(a file whose name was withheld)" }));
+    const safe = (hs: SignalHit[]): SignalHit[] => hs.map((h) => (redact(h.file).lines.length === 0 ? h : { ...h, file: "(file-name-withheld)" }));
     const { hits, added, news } = await store.withProjectLock(p.id, async () => {
       const s = await rows.source(p.id);
       if (!s || s.last === null) throw new Error("selection-not-in-force");
       const before = await files.previous(p.slug, s.last);
-      const hits = selector.detect(this.d.signals, before.selection, change);
+      // F1 (Codex PR576-r1): a file name comes from the pull request and is committed in `autoAdded`, so it passes the redaction first.
+      const hits = safe(selector.detect(this.d.signals, before.selection, change));
       const { selection, added } = selector.autoAdd(before.selection, hits);
-      const moved = (commit: string): Promise<void> => rows.moved(p.id, commit).catch(() => this.d.log({ level: "warn", msg: "selection-journal-failed", projectId: p.id }));
+      // A failed record is tried again at the head's next check (Codex PR576-r1): the head is not taken as journalled.
+      const moved = (commit: string): Promise<void> => rows.moved(p.id, commit).then(() => { this.journalled.add(head); }, () => this.d.log({ level: "warn", msg: "selection-journal-failed", projectId: p.id }));
       const r = files.repo(p.slug);
       if (added.length === 0) {
         // A commit for this very head that landed while its reply was lost, or before a restart: the file says so, and KK was not told.
-        const landed = this.told.has(head) ? [] : (before.selection.autoAdded as SignalHit[]).filter((h) => h.sha === change.sha);
+        const landed = this.told.has(head) && this.journalled.has(head) ? [] : (before.selection.autoAdded as SignalHit[]).filter((h) => h.sha === change.sha);
         // Never a `main` whose file nobody can read: the journal must keep the commit that replaces it.
         const main = landed.length > 0 && before.text === selector.renderSelection(before.selection) ? await r.mainHead() : null;
         if (main !== null) await moved(main);
-        return { hits, added, news: landed };
+        return { hits, added, news: this.told.has(head) ? [] : landed };
       }
       const decision = await notArchived(rows, p.id, policyAuthorizer(this.d.policy, p.id))("provision.github.project_files", `project:${p.id}`);
       if (decision !== "allow") throw new Error("selection-commit-refused");
@@ -71,6 +75,8 @@ export class SelectionDetector {
         const now = await files.fileAt(r, await r.mainHead());
         if (now !== before.text && now !== file) throw new Error("selection-changed");
         await store.assertLockHeld(p.id);
+        // Eligibility is read where the write lands (rule 26, Codex PR576-r1): Pause and Archive take no provisioning lock.
+        if ((await rows.isArchived(p.id)) || !(await rows.source(p.id))) throw new Error("selection-project-not-live");
       });
       // Only where a broken file is replaced from (rule 27), so a failure here does not undo the commit.
       await moved(commit);
