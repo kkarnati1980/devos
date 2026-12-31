@@ -35,7 +35,8 @@ test("the model's user is held to loopback, in a table of its own that is replac
   const nft = live(read("scripts/server/reviewd/devos-reviewer.nft"));
   assert.deepEqual(nft, [
     "table inet devos_reviewer", "delete table inet devos_reviewer", "table inet devos_reviewer {", "chain output {",
-    "type filter hook output priority filter; policy accept;", 'meta skuid "devos-reviewer" oifname != "lo" reject', "}", "}",
+    "type filter hook output priority filter; policy accept;", 'meta skuid "devos-reviewer" oifname != "lo" reject',
+    'meta skuid "devos-reviewer" meta nfproto ipv4 ip daddr != 127.0.0.0/8 reject', 'meta skuid "devos-reviewer" meta nfproto ipv6 ip6 daddr != ::1 reject', "}", "}",
   ]);
 });
 
