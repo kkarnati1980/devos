@@ -166,3 +166,17 @@ test("Codex PR565-r1 (low): an event's field name is held to the limit whatever 
   assert.equal(judge(`data: ${JSON.stringify({ type: "x", [name + "n"]: 1 })}\n\n`), "bad");
   assert.equal(judge(`data: ${JSON.stringify({ type: "x", [name + "n"]: "v" })}\n\n`), "bad");
 });
+
+test("Codex PR565-r2 (medium, F1): a string that is not JSON feeds nothing of its partial parse into the event's join", () => {
+  const ev = (args) => `data: ${JSON.stringify({ type: "x", a: args[0], b: args[1], c: args[2] })}\n\n`;
+  const first = JSON.stringify(["sk-pro", "j-fake"]);
+  const last = JSON.stringify(["012345", "6789ab", "cdefAB", "CDEF"]);
+  assert.equal(judge(ev([first, '["z",', last])), "leaked");
+  assert.equal(judge(ev([first, "plain", last])), "leaked");
+  assert.equal(judge(ev([first, '["z"]', last])), "ok");
+});
+
+test("pre-review of PR565 r3 (low): a member name that looks like JSON is never read once more as JSON", () => {
+  const data = `data: {"type":"x","a":"[\\"sk-pro\\",\\"j-fake\\"]","[\\"z\\"]":1,"c":"[\\"012345\\",\\"6789ab\\",\\"cdefAB\\",\\"CDEF\\"]"}\n\n`;
+  assert.equal(judge(data), "leaked");
+});

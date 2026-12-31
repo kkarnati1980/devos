@@ -350,6 +350,8 @@ export type AnswerJudgement = "ok" | "leaked" | "bad";
  * 6. Codex PR565-r1, design note "Strings in the order they were written": every join is fed during the scan of the event's
  *    text, never from the object `JSON.parse` builds (it reorders integer-like member names); a field name longer than
  *    `MAX_GROUP_KEY_CHARS` is `bad` whatever its value, and a field path is joined by a small id, not by its text.
+ *    Codex PR565-r2: a string is read once more as JSON only after a scan has found it to be JSON; nothing from a string
+ *    that is not JSON enters a join.
  */
 export function judgeAnswer(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudgement {
   try { return judge(bytes, forms, key); } catch { return "bad"; }
@@ -421,9 +423,14 @@ function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudg
     } catch { return "bad"; }
     // A string that is itself JSON is read too, after the event's own strings, as Codex will read it once more. The
     // second scan of the event visits its strings in the same order; its tokens were charged by the first scan.
-    boundedJson(data, { n: Number.NEGATIVE_INFINITY }, (_n, t) => {
-      if (!mayBeJson(t)) return;
-      try { boundedJson(t, tally, (_m, x) => { if (piece(x)) leaked = true; whole.feed(x); }); } catch (e) { if (e instanceof SyntaxError) return; throw e; } // text, not JSON; too big or repeated names: `bad`
+    boundedJson(data, { n: Number.NEGATIVE_INFINITY }, (_n, t, isName) => {
+      // Pre-review of PR565 r3 (low): only values are read once more; Codex never reads a member name as JSON.
+      if (isName || !mayBeJson(t)) return;
+      // Codex PR565-r2 (F1): a string is read as JSON only once it is known to be JSON. The first scan only checks it (and
+      // charges it); a string that is not JSON stays plain text and feeds nothing more. Only then does a second scan feed
+      // its strings, in order.
+      try { boundedJson(t, tally); } catch (e) { if (e instanceof SyntaxError) return; throw e; } // too big or repeated names: `bad`
+      boundedJson(t, { n: Number.NEGATIVE_INFINITY }, (_m, x) => { if (piece(x)) leaked = true; whole.feed(x); });
     });
     if (typeof ev !== "object" || ev === null || Array.isArray(ev)) continue;
     const e = ev as Record<string, unknown>;
