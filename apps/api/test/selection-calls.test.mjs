@@ -37,7 +37,7 @@ async function setup({ claude, codex, envelope, ...over }) {
   const s = { claude: [], codex: [], store: new MemoryRunStore() };
   const path = join(top, `${n++}.sock`);
   const never = async () => { throw new Error("not asked"); };
-  const server = createReviewServer({ runners: { review: never, tieBreak: never, challenge: async (req) => { s.codex.push(req); const a = codex.shift(); if (a instanceof Error) throw a; if (a && a.zero !== undefined) return { usage: { ...USAGE, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 }, text: a.zero }; return { usage: USAGE, text: typeof a === "string" ? a : JSON.stringify(a) }; } } });
+  const server = createReviewServer({ runners: { review: never, tieBreak: never, challenge: async (req) => { s.codex.push(req); const a = codex.shift(); if (a instanceof Error) throw a; if (a && a.zero !== undefined) return { usage: { ...USAGE, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 }, text: a.zero }; if (a && a.cached) return { usage: { ...USAGE, inputTokens: 0, cacheReadTokens: 6_000 }, text: JSON.stringify(a.cached) }; return { usage: USAGE, text: typeof a === "string" ? a : JSON.stringify(a) }; } } });
   servers.push(server);
   await new Promise((r) => server.listen(path, r));
   const fetch = async (_url, init) => {
@@ -45,6 +45,7 @@ async function setup({ claude, codex, envelope, ...over }) {
     const a = claude.shift();
     if (typeof a === "number") return new Response("", { status: a });
     if (a === "unreadable") return new Response("not json", { status: 200 });
+    if (a && a.nullContent) return new Response(JSON.stringify({ id: "m", model: ANALYST_MODEL, stop_reason: "end_turn", usage: { input_tokens: 2_000, output_tokens: 1_000 }, content: [null] }), { status: 200 });
     if (a && a.zero) return new Response(JSON.stringify({ id: "m", model: ANALYST_MODEL, stop_reason: "end_turn", usage: { input_tokens: 0, output_tokens: 0 }, content: [{ type: "text", text: JSON.stringify(a.zero) }] }), { status: 200 });
     return new Response(JSON.stringify({ id: "m", model: ANALYST_MODEL, stop_reason: "end_turn", usage: { input_tokens: 2_000, output_tokens: 1_000 }, content: [{ type: "text", text: JSON.stringify(a) }] }), { status: 200 });
   };
@@ -286,4 +287,25 @@ test("design note \"The ledger is the only meter\" (c): a worst-case charge stay
   const inner = { name: "claude", start: async () => {}, events: async function* () {}, cancel: async () => {}, result: async () => cancelled };
   assert.equal((await new DenyAllAdapter(inner, mark).result()).costEstimated, true);
   assert.equal((await new DenyAllAdapter(inner, { charged: false }).result()).costEstimated, false, "a measured charge stays measured");
+});
+
+test("Codex PR569-r1: a fully cached Codex prompt is a real call, priced from its usage with its telemetry row", async () => {
+  const s = await setup({ claude: [evaluation], codex: [{ cached: agree }] });
+  const r = await s.run();
+  assert.equal(r.status, "selected");
+  // 6,000 cached tokens at 0.1 and 200 output at 8 micro-dollars each, not the 0.05 estimate.
+  assert.equal(r.spent, CLAUDE_USD + 600 + 1_600);
+  assert.equal(r.spent, ledger(s));
+  assert.equal(s.store.telemetry.length, 2);
+});
+
+test("Codex PR569-r1 (disputed): a read Claude reply whose content holds null is still charged its reported usage", async () => {
+  // messagesQuery reads each block with optional chaining, so content [null] gives no text and no throw: the call is a
+  // turn with its usage, the empty answer is refused by the driver, and the ledger holds its priced cost.
+  const s = await setup({ claude: [{ nullContent: true }, evaluation, accept], codex: [agree] });
+  const r = await s.run();
+  assert.equal(r.status, "selected");
+  assert.equal(s.store.costs.filter((c) => c.provider === "anthropic").length, 2);
+  assert.equal(Math.round(s.store.costs[0].usd * 1e6), CLAUDE_USD, "the reply with content [null] is charged its usage");
+  assert.equal(r.spent, ledger(s));
 });
