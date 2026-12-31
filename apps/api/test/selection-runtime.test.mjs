@@ -318,3 +318,14 @@ test("AT-c18: a project name the redaction changes is left out of KK's notice (C
   assert.ok(!JSON.stringify(s.notices).includes(SECRET));
   assert.match(s.notices[0].title, /your project/);
 });
+
+test("AT-c19: an archive that cancels the project's run mid-call is a skip: no failure, no backoff, no notice; a restore selects it (Codex PR573-r3)", async () => {
+  const s = await setup();
+  s.onClaude = () => { s.archived = true; throw new Error("run cancelled"); };
+  assert.equal(await s.job.tick(), 0);
+  assert.deepEqual([s.asked, s.logs, await s.step(), s.notices], [["claude"], ["selection-skipped"], null, []]);
+  s.archived = false;
+  s.onClaude = null;
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  assert.deepEqual([(await s.step()).status, s.notices.length], ["done", 1]);
+});

@@ -18,6 +18,11 @@ export interface SelectionJobDeps<P extends SelectionProject = SelectionProject>
   fail(p: P, reason: "budget" | "refused"): Promise<void>;
   /** The journal row's status, or null when there is none. Rejects when it cannot be read. */
   ended(p: P): Promise<string | null>;
+  /**
+   * Design note "An archive is never a failure" (Codex PR573-r3): whether the project is archived now. Read after any
+   * error of `select`, `commit` or `fail`, as an archive cancels the project's runs; rejects when it cannot be read.
+   */
+  archived(p: P): Promise<boolean>;
   notify(n: NoticeInput): Promise<unknown>;
   /** Whether M1.6 already holds this notice (its feed). Rejects when the feed cannot be read. */
   told(n: NoticeInput): Promise<boolean>;
@@ -76,6 +81,11 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
 
   private now(): number { return (this.d.now ?? Date.now)(); }
 
+  /** A failed read is not an archive: the error then counts as a failure, as it would have. */
+  private async archivedNow(p: P): Promise<boolean> {
+    try { return await this.d.archived(p); } catch { return false; }
+  }
+
   private async one(p: P): Promise<boolean> {
     let notice: NoticeInput;
     try {
@@ -85,7 +95,8 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
       else await this.d.fail(p, r.reason);
       notice = this.ending(p, r);
     } catch (e) {
-      if (e instanceof ProvisionSkip) {
+      // Whatever the error, an archived project is a skip: no backoff, no delay notice, nothing kept for a restore.
+      if (e instanceof ProvisionSkip || (await this.archivedNow(p))) {
         this.forget(p.id);
         this.d.log({ level: "info", msg: "selection-skipped", projectId: p.id });
         return false;

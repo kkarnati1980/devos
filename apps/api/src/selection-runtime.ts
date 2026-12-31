@@ -221,6 +221,8 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
     // Rule 26: a project's name reaches KK's notice only through the same redaction; one it changes is left out.
     due: async () => (await rows.due()).map((p) => (mod.redactRequirements(p.name).lines.length === 0 ? p : { ...p, name: "" })),
     ended: async (p) => (await store.getStep(p.id, SELECTION_STEP.key))?.status ?? null,
+    // Design note "An archive is never a failure" (Codex PR573-r3): read by the job after any error.
+    archived: (p) => rows.isArchived(p.id),
     async select(p) {
       const s = await live(p.id);
       const cap = selector.DEFAULT_CAP - s.spentMicro;
@@ -235,15 +237,7 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
       const out = await selector.select(
         { requirements: s.requirements, index, catalogue, head: s.head, requirementIds: ids, previous: null, mode: "intake", kk: [], cap, costs },
         // A project that was archived or paused meanwhile pays for no further call.
-        async (call) => {
-          await live(p.id);
-          try { return await ask(call); } catch (e) {
-            // Codex PR573-r3: Archive cancels the project's runs, so a call cut short by it is the archive (a skip, no
-            // backoff), never a failure; the project's state is read again after any failed call before it counts.
-            if (await rows.isArchived(p.id)) throw new ProvisionSkip("provision-project-archived");
-            throw e;
-          }
-        },
+        async (call) => { await live(p.id); return ask(call); },
         reviewReader,
       );
       return gateSelection(out, mod.redactRequirements, selector.renderSelection);

@@ -20,6 +20,7 @@ function world(projects = [A], over = {}) {
     fail: async (p, r) => { w.calls.push(["fail", p, r]); await over.fail?.(p, r); w.finished.add(p.id); },
     notify: on("notify", async () => {}),
     ended: async (p) => (over.ended ? over.ended(p) : null),
+    archived: async (p) => (over.isArchived ? over.isArchived(p) : false),
     told: async (n) => { w.reads++; return over.told ? over.told(n) : heldNotice({ store: { feed: async () => w.feed } }, n); },
     names: new Map([["SM-01", "Input checks"]]), log: (e) => w.logs.push(e), now: () => w.clock, random: () => 0,
   });
@@ -244,4 +245,24 @@ test("AT-c19: a failed call's wait gets up to a fifth more (jitter), and a delay
   bell = true;
   for (let i = 0; i < 3; i++) { w.clock += 2 * 60 * MIN; await w.job.tick(); }
   assert.deepEqual(w.titles().slice(at + 1), ["Build rules chosen for A"], "only the outcome is sent again; the old delay notice never");
+});
+
+test("AT-c19: an error while the project is archived is a skip, whatever failed: no backoff, no delay notice, nothing kept (Codex PR573-r3)", async () => {
+  for (const name of ["select", "commit", "fail"]) {
+    let archived = true;
+    const select = name === "fail" ? () => ({ status: "no_selection", reason: "refused" }) : chosen;
+    const w = world([A], { select: async (p) => { if (name === "select") throw new Error("cancelled"); return select(p); }, ...(name === "select" ? {} : { [name]: async () => { throw new Error("cancelled"); } }), isArchived: async () => archived });
+    for (let i = 0; i < 6; i++) assert.equal(await w.job.tick(), 0);
+    assert.equal(w.titles().length, 0, name);
+    assert.ok(w.logs.every((e) => e.msg === "selection-skipped"), name);
+    // Restored at once: due again with no wait, and the model is asked again, as nothing was kept.
+    archived = false;
+    const before = w.names().filter((c) => c === "select").length;
+    await w.job.tick();
+    assert.equal(w.names().filter((c) => c === "select").length, before + 1, name);
+  }
+  // A failed read of the stage is not an archive: the error counts as before.
+  const w = world([A], { select: async () => { throw new Error("down"); }, isArchived: async () => { throw new Error("db"); } });
+  await w.job.tick();
+  assert.deepEqual(w.logs.map((e) => e.msg), ["selection-failed"]);
 });
