@@ -715,3 +715,36 @@ test("AT-c23: an override whose ref moved is journalled when the project was pau
   assert.deepEqual([(await t.step()).status, (await t.step()).externalId], ["done", moved], t.logs.join());
   assert.ok(selector.parseSelection(t.text(FILE)).selected.some((r) => r.module === "SM-10"));
 });
+
+test("AT-c23: a lost reply is recovered only when main holds EVERY file of the commit set; a cap-only rerun whose standard file failed to upload is not journalled as done (Codex PR578-r2)", async () => {
+  const s = await setup();
+  await s.job.tick();
+  const MODULE = "docs/standards/modules/SM-15.md";
+  const gh = new s.w.mod.GitHubClient({ token: async () => s.keys.github_token });
+  // Someone changed a standard file on main: the selection there is still DevOS's own.
+  await provision.commitProjectFiles(new provision.CoreRepo(gh.http, "kkarnati1980", "devos-acme"), { [MODULE]: "# changed\n" }, "a change", async () => {});
+  const selection = s.text(FILE);
+  const changed = s.git().main;
+  // KK changes only the cap: the same selection is made, so only the standard's files differ from main.
+  await ask(s, [], 5_000_000);
+  const real = s.fake.fetchImpl;
+  let failed = 0;
+  s.fake.fetchImpl = async (u, i) => {
+    if (/\/git\/blobs$/.test(String(u)) && i?.method === "POST" && failed === 0) { failed = 1; throw new Error("socket hang up"); }
+    return real(u, i);
+  };
+  await s.job.tick();
+  assert.equal(failed, 1, "the blob upload failed");
+  assert.equal(s.text(FILE), selection, "the rerun made the same selection, so it alone matches main");
+  assert.equal(s.git().main, changed, "nothing was written");
+  assert.notEqual((await s.step()).status, "done", s.logs.join());
+  assert.equal(s.text(MODULE), "# changed\n");
+  // The next run (after the retry wait) commits the standard's files, and only then is the row done.
+  s.fake.fetchImpl = real;
+  const now = Date.now;
+  const at = now() + 6 * 60_000;
+  Date.now = () => at;
+  try { assert.equal(await s.job.tick(), 1, s.logs.join()); } finally { Date.now = now; }
+  assert.equal(s.text(MODULE), readFileSync(new URL(MODULE, ROOT), "utf8"));
+  assert.deepEqual([(await s.step()).status, (await s.step()).externalId], ["done", s.git().main], s.logs.join());
+});

@@ -310,6 +310,12 @@ export function selectionFiles(mod: Pick<SelectionProvisionModule, "CoreRepo">, 
   };
   /** The git id of the file at `commit`, read from the tree alone: what the commit's change check compares. */
   const idAt = async (r: SelectionRepo, commit: string | null): Promise<string | null> => (await entryAt(r, commit))?.sha ?? null;
+  /** Whether `commit` holds every one of these texts, each compared by git id from the tree alone (no blob is read). */
+  const holdsAll = async (r: SelectionRepo, commit: string, texts: Readonly<Record<string, string>>): Promise<boolean> => {
+    const tree = await r.treeOf(commit).catch(() => null);
+    if (tree === null) return false;
+    return Object.entries(texts).every(([path, text]) => tree.get(path)?.sha === selectionDigest(text));
+  };
   /**
    * The selection in force: the one on `main`, which a build's pull request may have added a module to; when someone broke
    * that file, the one DevOS committed last. Design note "The selection in force is untrusted input" (Codex PR577-r1): it
@@ -328,7 +334,7 @@ export function selectionFiles(mod: Pick<SelectionProvisionModule, "CoreRepo">, 
     // leaves this call, never its text, so an oversized or invalid file is not held while the run goes on.
     return { digest: id, selection: trustedPrevious(onMain, journalled, redact) };
   };
-  return { repo, fileAt, idAt, previous };
+  return { repo, fileAt, idAt, holdsAll, previous };
 }
 
 /** The job, or `{ off }` with a fixed code. */
@@ -349,7 +355,7 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
   const store = new mod.PrismaStore(w.db, { databaseUrl: w.databaseUrl }) as SelectionStore;
   const claude: MessagesQueryOptions = { apiKey: () => vault.reveal(ANTHROPIC_KEY_NAME), timeoutMs: ANALYST_MAX_SECONDS * 1000, ...w.claude };
 
-  const { repo, idAt, previous } = selectionFiles(mod, selector, gh.http, owner, mod.redactRequirements);
+  const { repo, idAt, holdsAll, previous } = selectionFiles(mod, selector, gh.http, owner, mod.redactRequirements);
   /** The digest of the file each paid answer was made from, as it stood on `main`. Its entry ends with its run's row. */
   const bases = new Map<string, string | null>();
   /** The request of KK's each paid answer was made under (rule 27, "A paid answer is for its request"). */
@@ -468,9 +474,10 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
       if (!s) throw new Error("selection-project-waits");
       sameRequest(p.id, s);
       const r = repo(p.slug);
+      const files: Readonly<Record<string, string>> = { ...standards, [SELECTION_FILE]: file };
       let commit: string;
       try {
-        ({ commit } = await mod.commitProjectFiles(r, { ...standards, [SELECTION_FILE]: file }, "DevOS: build standard selection", async () => {
+        ({ commit } = await mod.commitProjectFiles(r, files, "DevOS: build standard selection", async () => {
         // Rule 27 (S5-c3-a), asked right before `main` moves at each try: a module added on `main` since the paid answer was
         // made is not in it, so the answer is dropped and the run starts again from the new file (a skip: no row). Our own
         // file, from a try whose reply was lost, is no change.
@@ -488,8 +495,12 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
         // read-back lost is found on `main` at once, while the lock is held, by the git id of DevOS's own bytes; it is then
         // journalled below, so a later archive cannot forget it. A skip, a first selection, or `main` unreadable keep the error.
         if (e instanceof ProvisionSkip || s.last === null) throw e;
+        // Design note "A recovered commit holds the whole commit set" (Codex PR578-r2): `main` is taken as this commit only
+        // when EVERY file of the set (the standard's files and the selection) has, at that head, the git id of DevOS's bytes,
+        // read from the tree alone. A cap-only rerun makes the same selection, so the selection alone proves nothing: a
+        // standard file that failed to upload keeps the error, and the next run commits it (rule 25).
         const head = await r.mainHead().catch(() => null);
-        if (head === null || (await idAt(r, head).catch(() => null)) !== selectionDigest(file)) throw e;
+        if (head === null || !(await holdsAll(r, head, files))) throw e;
         commit = head;
       }
       // Rule (3) of that note (Codex PR573-r1, PR573-r2): the lock and the project are read again before its terminal row, whether `main` moved on this
