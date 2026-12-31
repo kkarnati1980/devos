@@ -1,0 +1,228 @@
+// M3.4-c3-b-2b (docs/modules/M3.4.md, design note "Codex never holds a key"): the one way out for a Codex process. A
+// loopback server for one run: it takes Codex's model calls with a token that works for that run only, adds the key and
+// sends them to the one fixed provider host.
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createServer, type ClientRequest, type IncomingMessage, type ServerResponse } from "node:http";
+import https from "node:https";
+import type { AddressInfo } from "node:net";
+import { ByteBox } from "@devos/review";
+import { writeOnceOpen } from "./connect.js";
+import { noModelRan } from "./keys.js";
+
+export const CODEX_HOST = "api.openai.com";
+/** A review reads files in many short turns; more than this is a run that does not end. */
+export const MAX_CALLS = 200;
+const MAX_REQUEST_BYTES = 32 * 1_048_576;
+/** Tools Codex runs itself. Any other type (a web search, for one) runs at the provider, with a way out we do not see. */
+const isLocal = (t: unknown): boolean => {
+  if (typeof t !== "object" || t === null) return false;
+  const { type, execution, tools } = t as { type?: unknown; execution?: unknown; tools?: unknown };
+  if (type === "namespace") return Array.isArray(tools) && tools.every(isLocal);
+  // Some models get a search over Codex's own tools; `client` says that Codex runs it.
+  return type === "function" || type === "custom" || (type === "tool_search" && execution === "client");
+};
+
+export interface RelayOptions {
+  key: string;
+  model: string;
+  /** The checked address of `CODEX_HOST`. */
+  address: string;
+  signal: AbortSignal;
+  /** Asked when the first call is written, with no await in between; false sends nothing. */
+  mayStart: () => boolean;
+  /** Tests only. */
+  open?: (address: string, headers: Record<string, string>) => ClientRequest;
+}
+export interface Relay {
+  baseUrl: string;
+  token: string;
+  /** True once a call was sent, unless the provider's answer said that no model ran: only then can anything have been paid for. */
+  started: () => boolean;
+  /** True when a provider's answer held the key: it was cut before those bytes reached Codex (design note "The key never reaches Codex", PR561-r1). */
+  leaked: () => boolean;
+  /** True when a provider's paid answer was over `MAX_ANSWER_BYTES` or could not be read as an event stream: it was cut, unread by Codex. */
+  bad: () => boolean;
+  close: () => Promise<void>;
+}
+
+/**
+ * Codex PR561-r1 (medium, F1): the key in every form a JSON or event-stream writer gives it (plain, `"` and `\` escaped, and
+ * also `/` escaped). `isKey` allows only printable ASCII, so no other escape is written by a standard serializer; a provider
+ * that spells it in `\u` escapes on purpose is outside this bound (the final `holdsKey` check still reads the answer).
+ */
+function keyForms(key: string): Buffer[] {
+  const json = JSON.stringify(key).slice(1, -1);
+  return [...new Set([key, json, json.replaceAll("/", "\\/")])].map((f) => Buffer.from(f));
+}
+
+const openRequest = (address: string, headers: Record<string, string>): ClientRequest =>
+  https.request({ host: address, port: 443, method: "POST", path: "/v1/responses", headers: { ...headers, host: CODEX_HOST }, servername: CODEX_HOST, agent: false });
+
+/**
+ * A call this run may make: its own model, kept by nobody, and no tool but Codex's own, wherever the call names tools.
+ * Returns the call written again from what was checked, so a member named twice cannot be read another way at the
+ * provider; null when it is refused.
+ */
+function ourCall(body: Buffer, model: string): Buffer | null {
+  try {
+    // Fatal UTF-8 (design note "A client leaves once, and its run hears it first", point 3): a bad byte is a refusal.
+    const b = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body)) as { model?: unknown; store?: unknown; tools?: unknown; input?: unknown } | null;
+    if (typeof b !== "object" || b === null || b.model !== model || b.store !== false) return null;
+    const lists = [b.tools, ...(Array.isArray(b.input) ? b.input.map((i: unknown) => (i as { tools?: unknown } | null)?.tools) : [])];
+    if (!lists.every((l) => l === undefined || (Array.isArray(l) && l.every(isLocal)))) return null;
+    return Buffer.from(JSON.stringify(b));
+  } catch { return null; }
+}
+
+/** Design note "The answer is judged whole" (PR561-r3): a provider's whole answer is held, never more than this. */
+export const MAX_ANSWER_BYTES = 8 * 1_048_576;
+/** A string this long that is a piece of the key is refused on its own: halves of the key need not meet to be a leak. */
+const KEY_PIECE = 8;
+
+/** Every string in a value, names included, in order. The value comes from `JSON.parse`, so its depth is the parser's. */
+function strings(v: unknown, out: string[] = []): string[] {
+  if (typeof v === "string") out.push(v);
+  else if (Array.isArray(v)) for (const x of v) strings(x, out);
+  else if (typeof v === "object" && v !== null) for (const [k, x] of Object.entries(v)) { out.push(k); strings(x, out); }
+  return out;
+}
+
+/** What the relay makes of a provider's whole 200 answer: passed on, a leak of the key, or an answer it cannot read. */
+export type AnswerJudgement = "ok" | "leaked" | "bad";
+
+/**
+ * Codex PR561-r3 (F1), design note "The answer is judged whole, as Codex will read it". The answer is read as an event
+ * stream: fatal UTF-8, and every `data:` line other than `[DONE]` one JSON value, or it is `bad`. It is `leaked` when the raw
+ * bytes hold a written form of the key; when any string of any event (names included) holds the key, or is a piece of it of
+ * `KEY_PIECE` or more characters; or when the in-order join of all `delta` strings, or of those of one `item_id`,
+ * `output_index` and `content_index`, holds the key. So halves of the key in two events, in two items, or with other events
+ * between them are met in one string.
+ */
+export function judgeAnswer(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudgement {
+  if (forms.some((f) => bytes.includes(f))) return "leaked";
+  let text: string;
+  try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { return "bad"; }
+  const piece = (t: string): boolean => t.includes(key) || (t.length >= KEY_PIECE && key.includes(t));
+  const deltas: string[] = [];
+  const parts = new Map<string, string[]>();
+  let leaked = false;
+  for (const raw of text.split("\n")) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (!line.startsWith("data:")) continue;
+    const data = line.slice(line.startsWith("data: ") ? 6 : 5);
+    if (data === "[DONE]") continue;
+    let ev: unknown;
+    try { ev = JSON.parse(data); } catch { return "bad"; }
+    if (strings(ev).some(piece)) leaked = true;
+    if (typeof ev !== "object" || ev === null || Array.isArray(ev)) continue;
+    const e = ev as Record<string, unknown>;
+    if (typeof e.delta !== "string") continue;
+    deltas.push(e.delta);
+    const at = JSON.stringify([e.item_id ?? null, e.output_index ?? null, e.content_index ?? null]);
+    const list = parts.get(at) ?? [];
+    list.push(e.delta);
+    parts.set(at, list);
+  }
+  if (leaked || deltas.join("").includes(key) || [...parts.values()].some((l) => l.join("").includes(key))) return "leaked";
+  return "ok";
+}
+
+export async function openRelay(o: RelayOptions): Promise<Relay> {
+  const token = randomBytes(32).toString("hex");
+  const want = Buffer.from(`Bearer ${token}`);
+  let paid = 0;
+  let calls = 0;
+  let closed = false;
+  let leaked = false;
+  let bad = false;
+  const forms = keyForms(o.key);
+  /** Asked until a call is paid for: the run has then started. */
+  const mayPay = (): boolean => paid > 0 || o.mayStart();
+  const server = createServer({ requestTimeout: 60_000 }, (req, res) => {
+    const refuse = (status: number): void => {
+      if (res.headersSent) return void res.destroy();
+      res.writeHead(status, { "content-type": "application/json", connection: "close" }).end("{}");
+    };
+    res.on("error", () => {});
+    req.on("error", () => {});
+    const got = Buffer.from(req.headers.authorization ?? "");
+    if (got.length !== want.length || !timingSafeEqual(got, want)) return refuse(401);
+    if (req.method !== "POST" || req.url !== "/v1/responses") return refuse(404);
+    // Design note "The reply has one buffer": one growing buffer, however many pieces the request comes in.
+    const box = new ByteBox(MAX_REQUEST_BYTES);
+    let over = false;
+    req.on("data", (c: Buffer) => {
+      if (over) return;
+      if (!box.add(c)) { over = true; refuse(413); }
+    });
+    req.on("end", () => {
+      if (over) return;
+      const body = ourCall(box.bytes(), o.model);
+      if (body === null) return refuse(403);
+      if (o.signal.aborted || calls >= MAX_CALLS || !mayPay()) return refuse(403);
+      calls += 1;
+      forward(body, res, refuse);
+    });
+  });
+
+  const forward = (body: Buffer, res: ServerResponse, refuse: (status: number) => void): void => {
+    let up: ClientRequest;
+    // Codex PR561-r1 (medium): an opener that throws sent nothing; it is a refusal, never an exception out of this handler.
+    try { up = (o.open ?? openRequest)(o.address, { "content-type": "application/json", accept: "text/event-stream", "content-length": String(body.length), authorization: `Bearer ${o.key}` }); } catch { return refuse(502); }
+    const stop = (): void => { up.destroy(); };
+    // Set once a 200 answer is being held: from then on a failure cuts Codex's call, as a cut stream, never a refusal.
+    let holding = false;
+    const fail = (): void => { if (holding) res.destroy(); else if (!res.headersSent) refuse(502); };
+    o.signal.addEventListener("abort", stop, { once: true });
+    res.on("close", stop); // Codex has gone, or has its whole answer
+    up.on("close", () => {
+      o.signal.removeEventListener("abort", stop);
+      if (!res.headersSent) fail(); // ended with no answer we take (an upgrade, for one), or cut while it was held
+    });
+    up.on("error", () => { if (!res.headersSent) fail(); }); // an answer that is cut later is ended below
+    up.on("response", (r: IncomingMessage) => {
+      r.on("error", () => res.destroy());
+      // A cut stream must look cut to Codex, never like a finished one.
+      r.on("close", () => { if (!r.complete) res.destroy(); });
+      const status = r.statusCode ?? 502;
+      // An error's text is the provider's and could quote what it was sent; a redirect is never followed.
+      if (noModelRan(status)) paid -= 1;
+      if (status !== 200) { r.resume(); return refuse(status >= 400 ? status : 502); }
+      // Codex PR561-r2 (F1): no header of the provider's is passed on; the answer's type is ours, fixed, and written below.
+      // Design note "The answer is read whole" (PR561-r3): nothing of the provider's answer reaches Codex until all of it
+      // has been read and checked, so a key cannot be put together from pieces Codex has already been given.
+      holding = true;
+      const answer = new ByteBox(MAX_ANSWER_BYTES);
+      let big = false;
+      r.on("data", (c: Buffer) => {
+        if (big) return;
+        if (!answer.add(c)) { big = true; bad = true; r.destroy(); res.destroy(); }
+      });
+      r.on("end", () => {
+        if (big) return;
+        const bytes = answer.bytes();
+        const judged = judgeAnswer(bytes, forms, o.key);
+        if (judged !== "ok") { if (judged === "leaked") leaked = true; else bad = true; res.destroy(); return; }
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(bytes);
+      });
+    });
+    // Counted when it is written: a provider that cannot be reached was sent nothing.
+    writeOnceOpen(up, body, () => {
+      if (closed || o.signal.aborted || !mayPay()) { refuse(403); return false; }
+      paid += 1;
+      return true;
+    });
+  };
+
+  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+  return {
+    baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
+    token,
+    started: () => paid > 0,
+    leaked: () => leaked,
+    bad: () => bad,
+    // `closed` at once: a connection that stands only now must not be written to after `started` was read.
+    close: () => new Promise((resolve) => { closed = true; server.close(() => resolve()); server.closeAllConnections(); }),
+  };
+}
