@@ -80,49 +80,81 @@ export const MAX_ANSWER_BYTES = 8 * 1_048_576;
 const KEY_PIECE = 8;
 
 /**
- * Codex PR563-r1 (medium, F3): how deep a provider's event may nest. `JSON.parse` takes any depth within the 8 MiB bound,
- * and a walk over it must not run out of stack, so a deeper value is `bad` (charged, cut), never an exception.
+ * Codex PR563-r1 (medium, F3): how deep a provider's event may nest. A walk over a deeper value would run out of stack, so a
+ * deeper value is `bad` (charged, cut), never an exception.
  */
 export const MAX_EVENT_DEPTH = 64;
-class TooDeep extends Error {}
 /**
- * Pre-review (medium, F3; the PR560-r1 class "one bound for what is held, not only for bytes"): how many strings the judge
- * keeps for one answer, counted as it reads them. Each kept string is in several joins, so 8 MiB of short strings would
- * cost hundreds of MB; an answer over this count is `bad` (charged, cut). A review's turn is a few thousand events.
+ * Design note "One reader, one budget, no joins" (PR563-r3): one budget for the whole answer, charged before each line, each
+ * JSON token and each join group exists, so nothing the provider sends is built into a structure before it is counted. An
+ * answer over it is `bad` (charged, cut). A review's turn is expected to use about 100 000 to 150 000 units.
  */
 export const MAX_ANSWER_STRINGS = 400_000;
+/** A number longer than this is refused (`bad`): no real event holds one. */
+const MAX_NUMBER_CHARS = 1_024;
+/** A join group's key (`item_id`, `type`, a field name) longer than this, or of another kind, is refused (`bad`). */
+export const MAX_GROUP_KEY_CHARS = 256;
 
-/** Codex PR563-r2: a value the scan refused (a repeated member name); it is `bad`, as is a value that is too deep or too large. */
+/** Over the budget, too deep, or a value refused by the scan (a repeated member name, a long number or group key): `bad`. */
 class Refused extends Error {}
-const JSON_STRING = /"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/y;
-const JSON_SCALAR = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null/y;
+type Tally = { n: number };
+const charge = (tally: Tally): void => { if (++tally.n > MAX_ANSWER_STRINGS) throw new Refused(); };
+
+const isWs = (c: number): boolean => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d;
+const isDigit = (c: number): boolean => c >= 0x30 && c <= 0x39;
+const isHex = (c: number): boolean => isDigit(c) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66);
 
 /**
- * Design note "Bounded before built" (PR563-r2): the judge never calls `JSON.parse` on text it has not scanned. One pass
- * over the text, holding only the names of the open objects: it counts every token (empty arrays and strings too) against
- * `tally`, which is shared by the whole answer; it stops at `MAX_EVENT_DEPTH`; and it refuses a repeated member name, so no
- * earlier member is lost to `JSON.parse` while the original bytes are passed on. A syntax error is a `SyntaxError`
- * (a string that is not JSON is then text, unless it breaks a bound or repeats a name before its syntax error: then it is refused, which fails closed); every other failure is a refusal.
+ * Design note "Bounded before built" (PR563-r2), read with character loops ("One reader, one budget, no joins", point 3: no
+ * regex runs over provider-length text): the judge never calls `JSON.parse` on text it has not scanned. One pass over the
+ * text, holding only the names of the open objects: it charges every token (empty arrays and strings too) to `tally`, which
+ * is shared by the whole answer; it stops at `MAX_EVENT_DEPTH`; it refuses a repeated member name, so no earlier member is
+ * lost to `JSON.parse` while the original bytes are passed on, and a number over `MAX_NUMBER_CHARS`. A syntax error is a
+ * `SyntaxError` (a string that is not JSON is then text, unless it breaks a bound or repeats a name before its syntax error:
+ * then it is refused, which fails closed); every other failure is a refusal.
  */
-export function boundedJson(s: string, tally: { n: number }): unknown {
+export function boundedJson(s: string, tally: Tally): unknown {
   const stack: (Set<string> | null)[] = [];
   let i = 0;
   let want = true;
   const bad = (): never => { throw new SyntaxError("json"); };
-  const skip = (): void => { while (i < s.length && (s[i] === " " || s[i] === "\t" || s[i] === "\n" || s[i] === "\r")) i++; };
-  const count = (): void => { if (++tally.n > MAX_ANSWER_STRINGS) throw new TooDeep(); };
-  const str = (): string => {
-    JSON_STRING.lastIndex = i;
-    const m = JSON_STRING.exec(s);
-    if (m === null) return bad();
-    i += m[0].length;
-    count();
-    return m[0];
+  const skip = (): void => { while (i < s.length && isWs(s.charCodeAt(i))) i++; };
+  /** A string at `i`; returns where it started. */
+  const str = (): number => {
+    const from = i;
+    if (s.charCodeAt(i) !== 0x22) bad();
+    i++;
+    for (;;) {
+      if (i >= s.length) bad();
+      const c = s.charCodeAt(i);
+      if (c === 0x22) { i++; break; }
+      if (c < 0x20) bad();
+      if (c !== 0x5c) { i++; continue; }
+      const e = s.charCodeAt(i + 1);
+      if (e === 0x75) {
+        for (let k = 2; k < 6; k++) if (!isHex(s.charCodeAt(i + k))) bad();
+        i += 6;
+      } else if (e === 0x22 || e === 0x5c || e === 0x2f || e === 0x62 || e === 0x66 || e === 0x6e || e === 0x72 || e === 0x74) i += 2;
+      else bad();
+    }
+    charge(tally);
+    return from;
+  };
+  const digits = (): void => { if (!isDigit(s.charCodeAt(i))) bad(); while (isDigit(s.charCodeAt(i))) i++; };
+  const scalar = (): void => {
+    for (const lit of ["true", "false", "null"]) if (s.startsWith(lit, i)) { i += lit.length; charge(tally); return; }
+    const from = i;
+    if (s.charCodeAt(i) === 0x2d) i++;
+    if (s.charCodeAt(i) === 0x30) i++; else digits();
+    if (s.charCodeAt(i) === 0x2e) { i++; digits(); }
+    if (s.charCodeAt(i) === 0x65 || s.charCodeAt(i) === 0x45) { i++; if (s.charCodeAt(i) === 0x2b || s.charCodeAt(i) === 0x2d) i++; digits(); }
+    if (i - from > MAX_NUMBER_CHARS) throw new Refused();
+    charge(tally);
   };
   const member = (): void => {
     skip();
-    if (s[i] !== '"') bad();
-    const k = JSON.parse(str()) as string;
+    const from = str();
+    const k = JSON.parse(s.slice(from, i)) as string;
     const names = stack[stack.length - 1] as Set<string>;
     if (names.has(k)) throw new Refused();
     names.add(k);
@@ -135,19 +167,12 @@ export function boundedJson(s: string, tally: { n: number }): unknown {
     if (want) {
       const c = s[i];
       if (c === "{" || c === "[") {
-        count();
-        if (stack.length >= MAX_EVENT_DEPTH) throw new TooDeep();
+        charge(tally);
+        if (stack.length >= MAX_EVENT_DEPTH) throw new Refused();
         i++;
         skip();
         if (s[i] === (c === "{" ? "}" : "]")) { i++; want = false; } else { stack.push(c === "{" ? new Set() : null); if (c === "{") member(); }
-      } else if (c === '"') { str(); want = false; } else {
-        JSON_SCALAR.lastIndex = i;
-        const m = JSON_SCALAR.exec(s);
-        if (m === null) bad();
-        i += (m as RegExpExecArray)[0].length;
-        count();
-        want = false;
-      }
+      } else if (c === '"') { str(); want = false; } else { scalar(); want = false; }
     } else if (stack.length === 0) {
       if (i !== s.length) bad();
       return JSON.parse(s);
@@ -159,46 +184,103 @@ export function boundedJson(s: string, tally: { n: number }): unknown {
   }
 }
 
-/** Every string in a value, names included, in order. Deeper than `MAX_EVENT_DEPTH` throws `TooDeep`. */
-function strings(v: unknown, out: string[] = [], depth = 0): string[] {
-  if (depth > MAX_EVENT_DEPTH) throw new TooDeep();
-  if (typeof v === "string") out.push(v);
-  else if (Array.isArray(v)) for (const x of v) strings(x, out, depth + 1);
-  else if (typeof v === "object" && v !== null) for (const [k, x] of Object.entries(v)) { out.push(k); strings(x, out, depth + 1); }
-  return out;
+/**
+ * "One reader, one budget, no joins", point 4: every string of a value, in order, visited in place with the name of the
+ * field that holds it (array items take their array's name); `isName` marks a member name. Nothing is collected.
+ */
+function walk(v: unknown, name: string, visit: (name: string, s: string, isName: boolean) => void, depth = 0): void {
+  if (depth > MAX_EVENT_DEPTH) throw new Refused();
+  if (typeof v === "string") visit(name, v, false);
+  else if (Array.isArray(v)) for (const x of v) walk(x, name, visit, depth + 1);
+  else if (typeof v === "object" && v !== null) for (const k in v) { visit(name, k, true); walk((v as Record<string, unknown>)[k], k, visit, depth + 1); }
 }
 
-/** Each string value with the name of the field that holds it (array items take their array's name), in order. */
-function named(v: unknown, name: string, out: [string, string][], depth = 0): [string, string][] {
-  if (depth > MAX_EVENT_DEPTH) throw new TooDeep();
-  if (typeof v === "string") out.push([name, v]);
-  else if (Array.isArray(v)) for (const x of v) named(x, name, out, depth + 1);
-  else if (typeof v === "object" && v !== null) for (const [k, x] of Object.entries(v)) named(x, k, out, depth + 1);
-  return out;
+/** The written forms of the key with their failure tables, built once per answer. */
+interface Forms { readonly forms: readonly string[]; readonly fail: readonly Int32Array[] }
+function formsOf(texts: readonly string[]): Forms {
+  const fail = texts.map((f) => {
+    const t = new Int32Array(f.length);
+    for (let i = 1, k = 0; i < f.length; i++) {
+      while (k > 0 && f.charCodeAt(i) !== f.charCodeAt(k)) k = t[k - 1] as number;
+      if (f.charCodeAt(i) === f.charCodeAt(k)) k++;
+      t[i] = k;
+    }
+    return t;
+  });
+  return { forms: texts, fail };
 }
 
-/** An event-stream line as the standard has it: a field Codex reads, a comment, or the blank line that ends an event. */
-const LINE_RE = /^(?:|:.*|data(?::.*)?|event(?::.*)?|id(?::.*)?|retry(?::.*)?)$/s;
+/**
+ * "One reader, one budget, no joins", point 5: a join group holds only one integer per written form of the key (a
+ * Knuth-Morris-Pratt state), never the provider's text. After any sequence of `feed` calls, `found` equals
+ * `pieces.join("").includes(form)` for some form.
+ */
+export class Join {
+  private readonly st: Int32Array;
+  found = false;
+  constructor(private readonly k: Forms) { this.st = new Int32Array(k.forms.length); }
+  feed(s: string): void {
+    if (this.found) return;
+    for (let j = 0; j < this.k.forms.length; j++) {
+      const f = this.k.forms[j] as string;
+      const t = this.k.fail[j] as Int32Array;
+      let q = this.st[j] as number;
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        while (q > 0 && c !== f.charCodeAt(q)) q = t[q - 1] as number;
+        if (c === f.charCodeAt(q)) q++;
+        if (q === f.length) { this.found = true; return; }
+      }
+      this.st[j] = q;
+    }
+  }
+}
+/** For the table test of `Join` against `join("").includes()`. */
+export const joinFor = (texts: readonly string[]): Join => new Join(formsOf(texts));
+
+/** An event-stream field Codex reads; any other field name is `bad`. */
+const FIELDS = new Set(["data", "event", "id", "retry"]);
+const isStreamLine = (line: string): boolean => {
+  if (line === "" || line.charCodeAt(0) === 0x3a) return true;
+  const c = line.indexOf(":");
+  return FIELDS.has(c < 0 ? line : line.slice(0, c));
+};
+/** A string Codex will read once more as JSON: its first non-space character opens a value. */
+const mayBeJson = (t: string): boolean => {
+  let i = 0;
+  while (i < t.length && /\s/.test(t[i] as string)) i++;
+  const c = t[i];
+  return c === "[" || c === "{" || c === '"';
+};
+/** A join group's key as a short string; absent, null, a number or a string of at most `MAX_GROUP_KEY_CHARS`, else refused. */
+const groupKey = (v: unknown): string => {
+  if (v === undefined || v === null) return "null";
+  if (typeof v === "number") return `n${v}`;
+  if (typeof v === "string" && v.length <= MAX_GROUP_KEY_CHARS) return `s${v}`;
+  throw new Refused();
+};
 
 /** What the relay makes of a provider's whole 200 answer: passed on, a leak of the key, or an answer it cannot read. */
 export type AnswerJudgement = "ok" | "leaked" | "bad";
 
 /**
  * Codex PR561-r3 (F1), design note "The answer is judged whole, as Codex will read it".
- * 1. It is read as an event stream, only one way: fatal UTF-8; lines end in `\n` or `\r\n`, and a `\r` anywhere else is
- *    `bad` (the standard also ends a line at a lone `\r`, so the relay and Codex could split it differently); every line is a
- *    field of the standard or a comment; every `data:` value other than `[DONE]` is one JSON value.
+ * 1. It is read as an event stream, only one way: fatal UTF-8; lines end in `\n` or `\r\n`, and a `\r` anywhere else (the
+ *    last byte included) is `bad` (the standard also ends a line at a lone `\r`, so the relay and Codex could split it
+ *    differently); every line is a field of the standard or a comment; every `data:` value other than `[DONE]` is one JSON value.
  * 2. It is `leaked` when the raw bytes hold a written form of the key; when any line or any string of any event (names
  *    included) holds it, or is a piece of it of `KEY_PIECE` or more characters; or when one of these joins, in order, holds
  *    it: the strings of one event; the values of one field name, in one event and over the whole answer (the `text` of a
  *    message's parts, say); all `delta` strings; the `delta` strings of one event `type`; and those of one `item_id`,
  *    `output_index`, `content_index` and `summary_index`. A string that is itself JSON (a tool call's `arguments`) is read
- *    once more, as Codex reads it. So halves of the key in two events, two items, two parts of one message, or with other events
- *    between them are met in one string. A provider that scatters the key through unrelated text is outside this bound.
- * 3. Codex PR563-r1: every string and every join is checked against every written form of the key (an escaped form split
- *    into short deltas is met once they are joined); the `delta` strings are also joined for each `item_id`, each
- *    `output_index`, each `content_index` and each `summary_index` on its own, not only for the four together; and an event
- *    deeper than `MAX_EVENT_DEPTH`, or any other failure while judging, is `bad`, never an exception out of the relay.
+ *    once more, as Codex reads it; its strings feed the event's join and the piece check. A provider that scatters the key
+ *    through unrelated text is outside this bound.
+ * 3. Codex PR563-r1: every string and every join is checked against every written form of the key; the `delta` strings are
+ *    also joined for each identifier on its own; and an event deeper than `MAX_EVENT_DEPTH`, or any other failure while
+ *    judging, is `bad`, never an exception out of the relay.
+ * 4. Codex PR563-r3, design note "One reader, one budget, no joins": lines are read with a cursor, one at a time; one budget
+ *    (`MAX_ANSWER_STRINGS`) is charged before each line, token and join group exists; joins hold no provider text. A later
+ *    `bad` beats an earlier `leaked`.
  */
 export function judgeAnswer(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudgement {
   try { return judge(bytes, forms, key); } catch { return "bad"; }
@@ -207,58 +289,64 @@ export function judgeAnswer(bytes: Buffer, forms: readonly Buffer[], key: string
 function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudgement {
   if (forms.some((f) => bytes.includes(f))) return "leaked";
   const texts = [...new Set([key, ...forms.map((f) => f.toString("utf8"))])];
+  const k = formsOf(texts);
   let text: string;
   try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { return "bad"; }
   const piece = (t: string): boolean => texts.some((f) => t.includes(f) || (t.length >= KEY_PIECE && f.includes(t)));
-  const joins: string[][] = [];
-  const byName = new Map<string, string[]>();
-  const byPart = new Map<string, string[]>();
-  const byType = new Map<string, string[]>();
-  const push = (m: Map<string, string[]>, k: string, v: string): void => { const l = m.get(k) ?? []; l.push(v); m.set(k, l); };
+  const tally: Tally = { n: 0 };
+  const groups: Join[] = [];
+  const join = (m: Map<string, Join>, g: string): Join => {
+    let j = m.get(g);
+    if (j === undefined) { charge(tally); j = new Join(k); m.set(g, j); groups.push(j); }
+    return j;
+  };
+  const byName = new Map<string, Join>();
+  const byPart = new Map<string, Join>();
+  const byType = new Map<string, Join>();
   let leaked = false;
-  const tally = { n: 0 };
-  let kept = 0;
-  const keep = (n: number): boolean => (kept += n) <= MAX_ANSWER_STRINGS;
-  for (const raw of text.split("\n")) {
-    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-    if (line.includes("\r") || !LINE_RE.test(line)) return "bad";
+  for (let at = 0; at <= text.length;) {
+    charge(tally);
+    const nl = text.indexOf("\n", at);
+    const end = nl < 0 ? text.length : nl;
+    // `\r` is dropped only when `\n` follows; any other `\r`, the answer's last byte included, is `bad`.
+    const cut = nl >= 0 && end > at && text.charCodeAt(end - 1) === 0x0d ? end - 1 : end;
+    const line = text.slice(at, cut);
+    at = nl < 0 ? text.length + 1 : nl + 1;
+    if (line.includes("\r") || !isStreamLine(line)) return "bad";
     if (piece(line)) leaked = true;
     if (!line.startsWith("data")) continue;
     const data = line.slice(line.startsWith("data: ") ? 6 : 5);
     if (data === "[DONE]") continue;
     let ev: unknown;
     try { ev = boundedJson(data, tally); } catch { return "bad"; }
-    // A string that is itself JSON (a tool call's `arguments`) is read too, as Codex will read it once more.
-    const all = strings(ev);
-    if (!keep(all.length)) return "bad";
-    for (const t of [...all]) if (/^\s*[[{"]/.test(t)) {
+    charge(tally);
+    const whole = new Join(k);
+    groups.push(whole);
+    const fields = new Map<string, Join>();
+    walk(ev, "", (name, s, isName) => {
+      if (piece(s)) leaked = true;
+      whole.feed(s);
+      if (isName) return;
+      join(fields, groupKey(name)).feed(s);
+      join(byName, groupKey(name)).feed(s);
+    });
+    // A string that is itself JSON is read too, after the event's own strings, as Codex will read it once more.
+    walk(ev, "", (_n, t) => {
+      if (!mayBeJson(t)) return;
       let inner: unknown;
-      try { inner = boundedJson(t, tally); } catch (e) { if (e instanceof SyntaxError) continue; throw e; } // text, not JSON; too big or repeated names: `bad`
-      // Pre-review (medium): JSON held in a string is bounded like the event; a deeper one is `bad` (TooDeep), never text.
-      const more = strings(inner);
-      if (!keep(more.length)) return "bad";
-      for (const x of more) all.push(x);
-    }
-    if (all.some(piece)) leaked = true;
-    joins.push(all);
-    const fields = new Map<string, string[]>();
-    const pairs = named(ev, "", []);
-    if (!keep(pairs.length)) return "bad";
-    for (const [k, v] of pairs) { push(fields, k, v); push(byName, k, v); }
-    for (const l of fields.values()) joins.push(l);
+      try { inner = boundedJson(t, tally); } catch (e) { if (e instanceof SyntaxError) return; throw e; } // text, not JSON; too big or repeated names: `bad`
+      walk(inner, "", (_m, x) => { if (piece(x)) leaked = true; whole.feed(x); });
+    });
     if (typeof ev !== "object" || ev === null || Array.isArray(ev)) continue;
     const e = ev as Record<string, unknown>;
     if (typeof e.delta !== "string") continue;
-    push(byPart, JSON.stringify([e.item_id ?? null, e.output_index ?? null, e.content_index ?? null, e.summary_index ?? null]), e.delta);
+    const ids = ["item_id", "output_index", "content_index", "summary_index"] as const;
+    join(byPart, ids.map((id) => groupKey(e[id])).join("\u0000")).feed(e.delta);
     // Codex PR563-r1 (F1): each identifier on its own too, so one item's parts are joined with other items' deltas between.
-    for (const id of ["item_id", "output_index", "content_index", "summary_index"] as const) {
-      if (e[id] !== undefined) push(byPart, JSON.stringify([id, e[id]]), e.delta);
-    }
-    push(byType, JSON.stringify(e.type ?? null), e.delta);
+    for (const id of ids) if (e[id] !== undefined) join(byPart, `${id}\u0000${groupKey(e[id])}`).feed(e.delta);
+    join(byType, groupKey(e.type)).feed(e.delta);
   }
-  // Loops, not spreads: the number of names and items is the provider's.
-  for (const m of [byName, byPart, byType]) for (const l of m.values()) joins.push(l);
-  if (leaked || joins.some((l) => { const j = l.join(""); return texts.some((f) => j.includes(f)); })) return "leaked";
+  if (leaked || groups.some((j) => j.found)) return "leaked";
   return "ok";
 }
 

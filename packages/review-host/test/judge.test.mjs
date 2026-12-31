@@ -1,0 +1,70 @@
+// M3.4 c3-b-2c (DEVOS-314), design note "One reader, one budget, no joins" (Codex PR563-r3), under the existing c3-b-2b
+// row's PR563-r1 test: the judge reads the answer with one cursor, charges one budget before anything exists, and keeps no
+// provider text in its joins.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+const { judgeAnswer, joinFor, MAX_ANSWER_BYTES, MAX_ANSWER_STRINGS, MAX_GROUP_KEY_CHARS } = await import("../dist/index.js");
+
+const KEY = "sk-proj-fake0123456789abcdefABCDEF";
+const forms = [Buffer.from(KEY)];
+const judge = (s) => judgeAnswer(Buffer.from(s), forms, KEY);
+const delta = (d, more = {}) => `data: ${JSON.stringify({ type: "response.output_text.delta", item_id: "i", output_index: 0, delta: d, ...more })}\n\n`;
+const underBound = (unit) => unit.repeat(Math.floor((MAX_ANSWER_BYTES - 1) / unit.length));
+
+test("Codex PR563-r3 (F3): short lines up to the byte bound are over the one budget, and never split into a list", () => {
+  for (const unit of [":x\n", "\n", "data: [DONE]\n"]) assert.equal(judge(underBound(unit)), "bad", JSON.stringify(unit));
+  assert.equal(judge(":x\n".repeat(1000) + delta("fine") + "data: [DONE]\n\n"), "ok");
+});
+
+test("Codex PR563-r3 (low): a CR is dropped only before a LF; a final CR is bad", () => {
+  assert.equal(judge(delta("a") + "data: [DONE]\r"), "bad");
+  assert.equal(judge(delta("a") + "\r"), "bad");
+  assert.equal(judge(delta("a") + "data: [DONE]\r\n\r\n"), "ok");
+});
+
+test("Codex PR563-r3: tokens and comment lines share one budget over several events", () => {
+  const n = Math.floor(MAX_ANSWER_STRINGS / 2);
+  const tokens = `data: [${Array.from({ length: n }, () => "1").join(",")}]\n\n`;
+  const comments = ":c\n".repeat(n);
+  assert.equal(judge(tokens), "ok");
+  assert.equal(judge(comments), "ok");
+  assert.equal(judge(comments + tokens + tokens), "bad");
+});
+
+test("Codex PR563-r3: a join group's key is absent, null, a number or a short string, else bad", () => {
+  assert.equal(judge(delta("a", { item_id: { x: 1 } })), "bad");
+  assert.equal(judge(delta("a", { item_id: "x".repeat(MAX_GROUP_KEY_CHARS + 1) })), "bad");
+  assert.equal(judge(delta("a", { item_id: "x".repeat(MAX_GROUP_KEY_CHARS) })), "ok");
+  assert.equal(judge(delta("a", { item_id: null, output_index: 3 })), "ok");
+});
+
+test("Codex PR563-r3: a valid 7 MiB string is ok; a 2 000-digit number is bad", () => {
+  assert.equal(judge(`data: ${JSON.stringify({ type: "x", t: "y".repeat(7 * 1_048_576) })}\n\n`), "ok");
+  assert.equal(judge(`data: {"type":"x","n":${"9".repeat(2000)}}\n\n`), "bad");
+  assert.equal(judge(`data: {"type":"x","n":-12.5e+3}\n\n`), "ok");
+});
+
+test("Codex PR563-r3: the key as one-character deltas, with a false start, and after a long delta, is met", () => {
+  const chars = [...KEY].map((c) => delta(c)).join("");
+  assert.equal(judge(chars), "leaked");
+  assert.equal(judge([...KEY.slice(0, 5)].map((c) => delta(c)).join("") + chars), "leaked");
+  assert.equal(judge(delta("z".repeat(1_000_000)) + chars), "leaked");
+  assert.equal(judge([...KEY.slice(0, -1)].map((c) => delta(c)).join("") + delta("!")), "ok");
+  // A later `bad` beats an earlier `leaked`.
+  assert.equal(judge(chars + "nonsense\n\n"), "bad");
+});
+
+test("Codex PR563-r3: a Join holds only its state, and finds exactly what join('').includes() finds (seeded table)", () => {
+  let seed = 42;
+  const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2 ** 31; return seed % n; };
+  const alpha = "aab";
+  for (let round = 0; round < 3000; round++) {
+    const f = Array.from({ length: 1 + rnd(5) }, () => alpha[rnd(3)]).join("");
+    const g = Array.from({ length: 1 + rnd(4) }, () => alpha[rnd(3)]).join("");
+    const parts = Array.from({ length: rnd(6) }, () => Array.from({ length: rnd(5) }, () => alpha[rnd(3)]).join(""));
+    const j = joinFor([f, g]);
+    for (const p of parts) j.feed(p);
+    const all = parts.join("");
+    assert.equal(j.found, all.includes(f) || all.includes(g), JSON.stringify({ f, g, parts }));
+  }
+});
