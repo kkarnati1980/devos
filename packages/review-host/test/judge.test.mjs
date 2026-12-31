@@ -81,3 +81,22 @@ test("pre-review (low): the values of one event are joined without its member na
   const ev = Object.fromEntries(parts.map((p, i) => [`f${i}`, p]));
   assert.equal(judge(`data: ${JSON.stringify(ev)}\n\n`), "leaked");
 });
+
+test("Codex PR564-r2 (medium, F1): message parts are joined by their field path; a nested metadata.text between them hides nothing", () => {
+  const parts = KEY.match(/.{1,7}/g);
+  const content = parts.map((p) => ({ type: "output_text", text: p, metadata: { text: "z" } }));
+  const ev = { type: "response.output_item.done", output_index: 0, item: { type: "message", id: "m", content } };
+  assert.equal(judge(`data: ${JSON.stringify(ev)}\n\n`), "leaked");
+  // Over the answer too: one part per event, each event with a nested field of the same name.
+  const each = parts.map((p, i) => `data: ${JSON.stringify({ type: `e${i}`, part: { text: p, extra: { text: "z" } } })}\n\n`).join("");
+  assert.equal(judge(each), "leaked");
+  // The same pieces under different paths, one per event, are not a join Codex makes.
+  const scattered = parts.map((p, i) => `data: ${JSON.stringify({ type: `e${i}`, [`f${i}`]: { text: p } })}\n\n`).join("");
+  assert.equal(judge(scattered), "ok");
+});
+
+test("Codex PR564-r2 (low): a written form in the raw bytes followed by a bad line is bad", () => {
+  assert.equal(judge(delta(KEY)), "leaked");
+  assert.equal(judge(delta(KEY) + "nonsense\n\n"), "bad");
+  assert.equal(judge(`:${KEY}\n` + "data: {\n\n"), "bad");
+});

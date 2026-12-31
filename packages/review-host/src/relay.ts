@@ -185,14 +185,19 @@ export function boundedJson(s: string, tally: Tally): unknown {
 }
 
 /**
- * "One reader, one budget, no joins", point 4: every string of a value, in order, visited in place with the name of the
- * field that holds it (array items take their array's name); `isName` marks a member name. Nothing is collected.
+ * "One reader, one budget, no joins", point 4: every string of a value, in order, visited in place with the path of the
+ * field that holds it; `isName` marks a member name. Nothing is collected.
+ * Codex PR564-r2 (F1): the path runs from the event's root (`item.content[].text`); an array item takes its array's path
+ * with `[]` added, so the parts of one array share a path, and a nested field of the same name (`item.content[].metadata.text`)
+ * has a path of its own and never falls between two of them.
  */
-function walk(v: unknown, name: string, visit: (name: string, s: string, isName: boolean) => void, depth = 0): void {
+function walk(v: unknown, path: string, visit: (path: string, s: string, isName: boolean) => void, depth = 0): void {
   if (depth > MAX_EVENT_DEPTH) throw new Refused();
-  if (typeof v === "string") visit(name, v, false);
-  else if (Array.isArray(v)) for (const x of v) walk(x, name, visit, depth + 1);
-  else if (typeof v === "object" && v !== null) for (const k in v) { visit(name, k, true); walk((v as Record<string, unknown>)[k], k, visit, depth + 1); }
+  if (typeof v === "string") visit(path, v, false);
+  else if (Array.isArray(v)) for (const x of v) walk(x, `${path}[]`, visit, depth + 1);
+  else if (typeof v === "object" && v !== null) {
+    for (const k in v) { visit(path, k, true); walk((v as Record<string, unknown>)[k], path === "" ? k : `${path}.${k}`, visit, depth + 1); }
+  }
 }
 
 /** The written forms of the key with their failure tables, built once per answer. */
@@ -270,7 +275,7 @@ export type AnswerJudgement = "ok" | "leaked" | "bad";
  *    differently); every line is a field of the standard or a comment; every `data:` value other than `[DONE]` is one JSON value.
  * 2. It is `leaked` when the raw bytes hold a written form of the key; when any line or any string of any event (names
  *    included) holds it, or is a piece of it of `KEY_PIECE` or more characters; or when one of these joins, in order, holds
- *    it: the strings of one event; the values of one field name, in one event and over the whole answer (the `text` of a
+ *    it: the strings of one event; the values of one field path, in one event and over the whole answer (the `text` of a
  *    message's parts, say); all `delta` strings; the `delta` strings of one event `type`; and those of one `item_id`,
  *    `output_index`, `content_index` and `summary_index`. A string that is itself JSON (a tool call's `arguments`) is read
  *    once more, as Codex reads it; its strings feed the event's join and the piece check. A provider that scatters the key
@@ -281,13 +286,16 @@ export type AnswerJudgement = "ok" | "leaked" | "bad";
  * 4. Codex PR563-r3, design note "One reader, one budget, no joins": lines are read with a cursor, one at a time; one budget
  *    (`MAX_ANSWER_STRINGS`) is charged before each line, token and join group exists; joins hold no provider text. A later
  *    `bad` beats an earlier `leaked`.
+ * 5. Codex PR564-r2: field joins are keyed by the field's path from the event root, never by its bare name, so a nested
+ *    field that shares a name sits in a join of its own; a written form in the raw bytes is noted, and a later `bad` beats it.
  */
 export function judgeAnswer(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudgement {
   try { return judge(bytes, forms, key); } catch { return "bad"; }
 }
 
 function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudgement {
-  if (forms.some((f) => bytes.includes(f))) return "leaked";
+  // Codex PR564-r2 (low): a written form in the raw bytes is noted, not returned, so a later `bad` still beats it.
+  let leaked = forms.some((f) => bytes.includes(f));
   const texts = [...new Set([key, ...forms.map((f) => f.toString("utf8"))])];
   const k = formsOf(texts);
   let text: string;
@@ -300,7 +308,7 @@ function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudg
     if (j === undefined) { charge(tally); j = new Join(k); m.set(g, j); groups.push(j); }
     return j;
   };
-  const byName = new Map<string, Join>();
+  const byPath = new Map<string, Join>();
   const byPart = new Map<string, Join>();
   const byType = new Map<string, Join>();
   // Codex PR564-r1 (medium, F1): every top-level `delta` string of the answer, and nothing else, in one join; the
@@ -308,7 +316,6 @@ function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudg
   charge(tally);
   const allDeltas = new Join(k);
   groups.push(allDeltas);
-  let leaked = false;
   for (let at = 0; at <= text.length;) {
     charge(tally);
     const nl = text.indexOf("\n", at);
@@ -332,13 +339,14 @@ function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudg
     const values = new Join(k);
     groups.push(values);
     const fields = new Map<string, Join>();
-    walk(ev, "", (name, s, isName) => {
+    walk(ev, "", (path, s, isName) => {
       if (piece(s)) leaked = true;
       whole.feed(s);
       if (isName) return;
       values.feed(s);
-      join(fields, groupKey(name)).feed(s);
-      join(byName, groupKey(name)).feed(s);
+      // Codex PR564-r2 (F1): the values of one field path, in this event and over the answer, not of a bare field name.
+      join(fields, groupKey(path)).feed(s);
+      join(byPath, groupKey(path)).feed(s);
     });
     // A string that is itself JSON is read too, after the event's own strings, as Codex will read it once more.
     walk(ev, "", (_n, t) => {
