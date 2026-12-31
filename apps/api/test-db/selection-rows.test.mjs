@@ -35,7 +35,7 @@ const cost = (p, runId, usd) => db.costEntry.create({ data: { projectId: p.id, r
 test("AT-c20: due is a live project that is building, with the commit of its approved text, and no journal row", async () => {
   const p = await project();
   assert.equal(await isDue(p), true);
-  assert.deepEqual(await rows.source(p.id), { requirements: TEXT, head: HEAD, spentMicro: 0, last: null, kk: [], capMicro: null });
+  assert.deepEqual(await rows.source(p.id), { requirements: TEXT, head: HEAD, spentMicro: 0, last: null, kk: [], capMicro: null, request: null });
   const not = [await project({ stage: "provisioning" }), await project({ pausedAt: new Date() }), await project({ archivedAt: new Date() }), await project({}, { commitSha: null }), await project({}, { content: null }), await project({}, { status: "superseded" })];
   for (const [i, q] of not.entries()) assert.deepEqual([await isDue(q), await rows.source(q.id)], [false, null], `case ${i}`);
   assert.deepEqual([await rows.isArchived(p.id), await rows.isArchived(not[1].id), await rows.isArchived(not[2].id)], [false, false, true]);
@@ -131,6 +131,9 @@ test("AT-c25: KK's request makes a finished project due again, with his words; a
   assert.deepEqual(found, { id: p.id, slug: p.slug, name: p.name, again: true });
   const s = await rows.source(p.id);
   assert.deepEqual([s.last, s.kk, s.capMicro], ["d".repeat(40), [ADD], 1_500_000]);
+  // The id of his newest request (rule 27, "A paid answer is for its request").
+  const newest = async () => (await db.auditEvent.findFirst({ where: { projectId: p.id, action: OVERRIDE_ACTION }, orderBy: [{ occurredAt: "desc" }, { id: "desc" }] })).id;
+  assert.equal(s.request, await newest());
   assert.equal(await overrides.request(p.id, { instructions: [DROP], capUsd: null }), "pending");
   assert.equal(await audits(p), 1);
   assert.equal(String((await db.auditEvent.findFirst({ where: { projectId: p.id, action: OVERRIDE_ACTION } })).actor), "kk");
@@ -140,6 +143,8 @@ test("AT-c25: KK's request makes a finished project due again, with his words; a
   assert.equal(await overrides.request(p.id, { instructions: [DROP], capUsd: null }), "queued");
   const t = await rows.source(p.id);
   assert.deepEqual([t.kk, t.capMicro], [[DROP], 1_500_000]);
+  assert.equal(t.request, await newest());
+  assert.notEqual(t.request, s.request);
 });
 
 test("AT-c25: what a failed run left undone still stands, module by module; a project with no first choice, or not in use, is refused", async () => {
