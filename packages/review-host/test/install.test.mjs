@@ -156,6 +156,31 @@ test("Codex PR566-r1: a way back that fails keeps every build that may still run
   assert.deepEqual(h.state(), serves(C));
 });
 
+test("pre-review PR566-r2: a later run that fails before its switch removes only its own build, never one that may run", async () => {
+  const h = makeHost();
+  await h.install(A);
+  h.starts[B] = { lines: [] };
+  let restarts = 0;
+  h.fail = (c) => c.startsWith("systemctl restart") && (restarts += 1) === 2;
+  await refused(h.install(B), "start-timeout", "unknown");
+  // The re-run as C fails before its switch: it settled nothing, so B, which still runs, keeps its files and its Codex.
+  h.fail = null;
+  rmSync(h.at(`${REVIEW}/keys/openai`));
+  await refused(h.install(C), "key-openai", "unchanged");
+  const s = h.state();
+  assert.equal(s.running, B);
+  assert.deepEqual([s.builds, s.codex], [[A, B], [A, B]], "B and its Codex are kept; C's own build is gone");
+});
+
+test("a record that fails reports unknown and removes nothing", async () => {
+  const h = makeHost();
+  await h.install(A);
+  h.fail = (c) => c.startsWith("systemctl enable");
+  await refused(h.install(B), "record", "unknown");
+  const s = h.state();
+  assert.deepEqual([s.builds, s.codex], [[A, B], [A, B]]);
+});
+
 test("a first build that does not prove itself leaves nothing running and nothing that starts at boot", async () => {
   const h = makeHost();
   h.starts[A] = { lines: ['{"event":"review-start-failed","reason":"sandbox"}'] };

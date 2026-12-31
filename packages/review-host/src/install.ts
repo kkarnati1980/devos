@@ -116,21 +116,37 @@ export async function installReviewd(o: InstallOptions): Promise<{ socketGid: nu
     } catch { /* a link that cannot be read: nothing is removed */ }
   };
 
-  // Nothing is removed while what runs is not known (Codex PR566-r1): a build that may still run keeps its files and its Codex.
-  let known = true;
+  // Builds are pruned only by a run that settled what runs (Codex PR566-r1, pre-review r2): it switched and proved its
+  // build, or its way back ended "previous" or "none". A run that fails before its switch settled nothing, so it removes
+  // only its own build (never started); an "unknown" run removes nothing, and a build that may still run keeps its Codex.
+  let settled = false;
+  let switched = false;
   try {
     const before = await step("links", async () => { await target("current"); return target("proved"); });
     const socketGid = await step("prepare", prepare);
+    switched = true;
     try { await activate(o.id); } catch (e) {
       const reason = e instanceof InstallError ? e.reason : "switch";
       const live = await back(before);
-      if (live === "unknown") known = false;
+      settled = live === "previous" || live === "none";
       throw new InstallError(reason, live);
     }
     // The order matters: a host boots the service only once a proved build is recorded.
-    await step("record", async () => { await point("proved", o.id); await run(["systemctl", "enable", UNIT], STEP_MS); }).catch(() => { known = false; throw new InstallError("record", "unknown"); });
+    await step("record", async () => { await point("proved", o.id); await run(["systemctl", "enable", UNIT], STEP_MS); }).catch(() => { throw new InstallError("record", "unknown"); });
+    settled = true;
     return { socketGid };
-  } finally { if (known) await prune(); }
+  } finally {
+    if (settled) await prune();
+    else if (!switched) await dropOwn();
+  }
+
+  /** This run's own build, before its switch: never started, so removed unless a link names it (a re-run of a proved id). */
+  async function dropOwn(): Promise<void> {
+    try {
+      const keep = [await target("current"), await target("proved")];
+      if (!keep.includes(o.id)) for (const dir of [join(root, "builds"), codexRoot]) await rm(join(dir, o.id), { recursive: true, force: true }).catch(() => {});
+    } catch { /* a link that cannot be read: nothing is removed */ }
+  }
 
   /** The build's AppArmor profile, loaded now and kept for the next boot. A host without AppArmor needs none: the proof at the start has the last word. */
   async function profile(id: string): Promise<void> {
