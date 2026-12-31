@@ -53,11 +53,17 @@ export class SelectionDetector {
       const s = await rows.source(p.id);
       if (!s || s.last === null) throw new Error("selection-not-in-force");
       const before = await files.previous(p.slug, s.last);
-      // F1 (Codex PR576-r1): a file name comes from the pull request and is committed in `autoAdded`, so it passes the redaction first.
-      const hits = safe(selector.detect(this.d.signals, before.selection, change));
+      // Design note "What leaves DevOS is redacted from the raw text" (Codex PR576-r1, PR576-r2): a file name comes from the
+      // pull request and is committed in `autoAdded`. The redaction reads each raw path, never the detector's cell (`?` for
+      // `=` or `:` hides a keyword-and-separator credential). A group found in a clean file keeps that file's cell; a group
+      // found only in a file the redaction changes is named "(file-name-withheld)". `safe` stays as a second gate.
+      const hits = safe(this.withheld(before.selection, change));
       const { selection, added } = selector.autoAdd(before.selection, hits);
       // A failed record is tried again at the head's next check (Codex PR576-r1): the head is not taken as journalled.
-      const moved = (commit: string): Promise<void> => rows.moved(p.id, commit).then(() => { this.journalled.add(head); }, () => this.d.log({ level: "warn", msg: "selection-journal-failed", projectId: p.id }));
+      // Codex PR576-r2: only a row that took the commit journals the head; none (an open request, or a race) is tried again.
+      const moved = (commit: string): Promise<void> => rows.moved(p.id, commit).then(
+        (took) => { if (took) this.journalled.add(head); else this.d.log({ level: "info", msg: "selection-journal-deferred", projectId: p.id }); },
+        () => this.d.log({ level: "warn", msg: "selection-journal-failed", projectId: p.id }));
       const r = files.repo(p.slug);
       if (added.length === 0) {
         // A commit for this very head that landed while its reply was lost, or before a restart: the file says so, and KK was not told.
@@ -91,6 +97,17 @@ export class SelectionDetector {
     }
     if (fresh.length > 0) await this.send(droppedSignalNotice(told, safe(fresh), this.d.names), 0);
     return added;
+  }
+
+  /** The detector's hits, with the file of each group read from the raw paths by the redaction (see `checked`). */
+  private withheld(selection: unknown, change: PrChange): SignalHit[] {
+    const { selector, signals } = this.d;
+    const redact = this.d.mod.redactRequirements;
+    const clean = change.files.filter((f) => redact(f.path).lines.length === 0);
+    const all = selector.detect(signals, selection, change);
+    if (clean.length === change.files.length) return all;
+    const fromClean = new Map(selector.detect(signals, selection, { sha: change.sha, files: clean }).map((h) => [h.module, h] as const));
+    return all.map((h) => fromClean.get(h.module) ?? { ...h, file: "(file-name-withheld)" });
   }
 
   /**

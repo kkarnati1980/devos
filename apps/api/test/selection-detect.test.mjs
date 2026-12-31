@@ -36,7 +36,7 @@ async function setup(selection = none()) {
   s.read = async () => selector.parseSelection(await s.files.fileAt(s.files.repo("acme"), s.main()));
   s.d = new SelectionDetector({
     files: s.files, mod: provision, selector, signals, store: s.store, names, log: (e) => s.logs.push(e.msg),
-    rows: { source: async () => (s.live ? { last: commit } : null), isArchived: async () => false, moved: async (id, c) => { s.moved.push([id, c]); } },
+    rows: { source: async () => (s.live ? { last: commit } : null), isArchived: async () => false, moved: async (id, c) => { s.moved.push([id, c]); return true; } },
     policy: { decide: async () => ({ enforcedOutcome: s.outcome }) },
     // M1.6 stores before it delivers: `storeThenFail` is a notice that was stored although its call failed.
     notify: async (n) => { if (s.storeThenFail) { s.storeThenFail = false; s.stored.push(n); throw new Error("lost"); } if (s.fail-- > 0) throw new Error("down"); const v = parseNotice(n); assert.equal(typeof v, "object", String(v)); s.notices.push(v); s.stored.push(n); },
@@ -191,4 +191,33 @@ test("AT-c27: however many groups a pull request shows, the notice keeps M1.6's 
   const { autoAddedNotice, droppedSignalNotice } = await import("../dist/selection-notice.js");
   for (const make of [autoAddedNotice, droppedSignalNotice]) for (const n of [1, 10, 18]) assert.equal(typeof parseNotice(make(P, hits.slice(0, n), names)), "object");
   assert.ok(s);
+});
+
+test("AT-c27 (F1, Codex PR576-r2): a file name is redacted from the raw path, before it becomes a cell; a clean file that shows the same group is named instead", async () => {
+  const s = await setup();
+  const secret = "Zq7x9Kp2";
+  const bad = `app/password=${secret}/route.ts`;
+  const line = 'import busboy from "busboy";';
+  await s.d.checked(P, { sha: SHA, files: [{ path: bad, added: [line] }] });
+  const committed = await s.files.fileAt(s.files.repo("acme"), s.main());
+  assert.ok(!committed.includes(secret) && committed.includes("file-name-withheld"), committed);
+  assert.ok(!JSON.stringify(s.notices).includes(secret));
+  const t = await setup();
+  await t.d.checked(P, { sha: SHA, files: [{ path: bad, added: [line] }, { path: "app/api/upload/route.ts", added: [line] }] });
+  const file = await t.read();
+  assert.deepEqual(file.autoAdded.filter((r) => r.module === "SM-17").map((r) => r.file), ["app/api/upload/route.ts"]);
+  assert.ok(!JSON.stringify(t.notices).includes(secret));
+});
+
+test("AT-c27 (Codex PR576-r2): a head is journalled only when a row took its commit; a row that took none is asked again at the next check", async () => {
+  const s = await setup();
+  const moved = s.d.d.rows.moved;
+  s.d.d.rows.moved = async () => { s.d.d.rows.moved = moved; return false; };
+  await s.d.checked(P, UPLOAD);
+  assert.deepEqual([s.moved, s.notices.length], [[], 1]);
+  assert.ok(s.logs.includes("selection-journal-deferred"));
+  await s.d.checked(P, UPLOAD);
+  assert.deepEqual([s.moved, s.notices.length], [[[P.id, s.main()]], 1]);
+  await s.d.checked(P, UPLOAD);
+  assert.equal(s.moved.length, 1);
 });

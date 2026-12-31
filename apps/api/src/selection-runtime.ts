@@ -64,7 +64,7 @@ export interface SelectionRows {
   /** Whether the run's own row says `cancelled` (Archive's `cancelProjectRuns`); false for a run with no row. */
   runCancelled(runId: string): Promise<boolean>;
   /** The commit of the last finished selection is now this one (the PR hook's); a row that waits for a new choice stays as it is. */
-  moved(projectId: string, commit: string): Promise<void>;
+  moved(projectId: string, commit: string): Promise<boolean>;
 }
 
 type Tx = { $queryRaw(s: TemplateStringsArray, ...v: unknown[]): Promise<unknown>; project: any; requirementsDoc: any; costEntry: any; budgetReservation: any; run: any; provisionStep: any; auditEvent: any };
@@ -115,7 +115,15 @@ export class PrismaSelectionRows implements SelectionRows {
       },
         select: { id: true, slug: true, name: true, provisionSteps: { where: { key: SELECTION_STEP.key }, select: { externalId: true } } }, orderBy: { createdAt: "asc" },
       });
-      return list.map(({ provisionSteps, ...p }) => ({ ...p, again: provisionSteps.some((s) => s.externalId !== null) }));
+      const out: SelectionProject[] = [];
+      for (const { provisionSteps, ...p } of list) {
+        const again = provisionSteps.some((s) => s.externalId !== null);
+        // The request the run is for, named in its notices ("Every notice names what it is about", Codex PR576-r2): also
+        // one made after a first selection that failed (`again` false), as its notices share their text with that run's.
+        const newest: { id: string } | null = provisionSteps.length > 0 ? await tx.auditEvent.findFirst({ where: { projectId: p.id, actor: "kk", action: OVERRIDE_ACTION }, orderBy: [{ occurredAt: "desc" }, { id: "desc" }], select: { id: true } }) : null;
+        out.push({ ...p, again, request: newest?.id ?? null });
+      }
+      return out;
     });
   }
 
@@ -149,8 +157,13 @@ export class PrismaSelectionRows implements SelectionRows {
     });
   }
 
-  async moved(projectId: string, commit: string): Promise<void> {
-    await this.tx(async (tx) => tx.provisionStep.updateMany({ where: { projectId, key: SELECTION_STEP.key, status: "done" }, data: { externalId: commit } }));
+  /**
+   * Codex PR576-r2: the hook's commit becomes the last one of the selection in force, `done` or a `failed` override that
+   * keeps an earlier one; never of a request that is open (`pending`). True when a row took it.
+   */
+  async moved(projectId: string, commit: string): Promise<boolean> {
+    const r: { count: number } = await this.tx(async (tx) => tx.provisionStep.updateMany({ where: { projectId, key: SELECTION_STEP.key, status: { in: ["done", "failed"] }, externalId: { not: null } }, data: { externalId: commit } }));
+    return r.count > 0;
   }
 }
 
