@@ -64,7 +64,12 @@ export function parseLine(line: Buffer): Request | null {
   try {
     const v = readJsonText(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(line), REQUEST_BOUNDS);
     const kind = (v as { kind?: unknown } | null)?.kind;
-    return kind === "tie-break" ? parseTieBreakRequest(v) : kind === "challenge" ? parseChallengeRequest(v) : parseReviewRequest(v);
+    if (kind === "challenge") {
+      // Rule 21: a challenge always carries its deadline, so that a call that did not start can be told `deadline_passed`.
+      const c = parseChallengeRequest(v);
+      return c.deadlineAt === undefined ? null : c;
+    }
+    return kind === "tie-break" ? parseTieBreakRequest(v) : parseReviewRequest(v);
   } catch { return null; }
 }
 

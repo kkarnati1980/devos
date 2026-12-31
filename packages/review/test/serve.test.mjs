@@ -77,7 +77,7 @@ test("a challenge: the runner gets exactly the parsed request, and the client gi
   assert.deepEqual(s.logs.map(({ ms, ...l }) => l), [{ kind: "challenge", head: HEAD, outcome: "answered" }], "the prompt is in no log");
   // The largest prompt is read whole, also when every character is 6 bytes of JSON.
   const prompt = "\u0001".repeat(MAX_CHALLENGE_PROMPT);
-  assert.equal((await requestChallenge(s.path, { ...CH, prompt })).status, "answer");
+  assert.equal((await requestChallenge(s.path, { ...CH, prompt }, { deadlineAt })).status, "answer");
   assert.equal(s.runs[1].prompt.length, MAX_CHALLENGE_PROMPT);
   await s.close();
 });
@@ -93,16 +93,22 @@ test("a challenge that is malformed sends nothing; one that is late or finds no 
   await s.close();
   const none = await service({ challenge: () => { throw new NotStarted("no_key"); } });
   assert.deepEqual(await requestChallenge(none.path, CH, { deadlineAt: later() }), error("not_sent"));
+  // PR568-r1: the deadline may come in the request too, and a call that did not start is still `not_sent`.
+  assert.deepEqual(await requestChallenge(none.path, { ...CH, deadlineAt: later() }), error("not_sent"));
+  // With the default options a challenge has no deadline, so it is refused before anything is sent, and the service
+  // refuses such a line: no unstarted call can come back as `service_error`.
+  assert.throws(() => requestChallenge(none.path, CH), (e) => e.name === "ReviewError" && e.code === "bad_input");
+  assert.equal(await raw(none.path, `${JSON.stringify(CH)}\n`), '{"ok":false,"error":"bad_request"}\n');
   await none.close();
 });
 
 test("a challenge's failure is an error that shows nothing of it; an empty text keeps its usage", async () => {
   const empty = await service({ challenge: () => ({ usage: U, text: "" }) });
-  assert.deepEqual(await requestChallenge(empty.path, CH), { status: "answer", text: "", usage: U });
+  assert.deepEqual(await requestChallenge(empty.path, CH, { deadlineAt: later() }), { status: "answer", text: "", usage: U });
   await empty.close();
   for (const [challenge, reason] of [[() => { throw new Error("sk-secret"); }, "service_error"], [() => ({ text: "{}" }), "service_error"], [() => ({ usage: U, text: 1 }), "bad_reply"], [() => ({ usage: U, text: "x".repeat(MAX_CHALLENGE_TEXT + 1) }), "bad_reply"]]) {
     const s = await service({ challenge });
-    assert.deepEqual(await requestChallenge(s.path, CH), error(reason));
+    assert.deepEqual(await requestChallenge(s.path, CH, { deadlineAt: later() }), error(reason));
     assert.ok(!JSON.stringify(s.logs).includes("sk-"));
     await s.close();
   }

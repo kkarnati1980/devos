@@ -58,11 +58,14 @@ function readChallengeAnswer(line: Buffer, hadDeadline: boolean): ChallengeCallR
 
 /**
  * Sends one challenge over the shared exchange and reads one answer: `{ok: true, text, usage}` or `{ok: false, error}`.
- * The options are `requestReview`'s. Bad input throws `ReviewError("bad_input")` before anything is sent; every other
+ * The options are `requestReview`'s, and `deadlineAt` is required, in the request or in the options. Bad input throws `ReviewError("bad_input")` before anything is sent; every other
  * failure is an `error`, never a retry.
  */
 export function requestChallenge(socketPath: string, raw: unknown, opts: CallOptions = {}): Promise<ChallengeCallResult> {
   const o = readCallOptions(opts);
   const req = parseChallengeRequest(raw);
+  // Rule 21, "a challenge always carries its deadline" (PR568-r1): the service can say a call did not start only to a request
+  // with a deadline, so one without it would turn a call that never started into `service_error`, which reads as maybe paid.
+  if (req.deadlineAt === undefined && !o.has("deadlineAt")) throw new ReviewError("bad_input", "a challenge needs deadlineAt");
   return callService<ChallengeCallResult>(socketPath, req, o, readChallengeAnswer);
 }
