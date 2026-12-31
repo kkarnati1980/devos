@@ -169,6 +169,8 @@ export function boundedJson(s: string, tally: Tally): unknown {
     if (s.charCodeAt(i) === 0x2e) { i++; digits(); }
     if (s.charCodeAt(i) === 0x65 || s.charCodeAt(i) === 0x45) { i++; if (s.charCodeAt(i) === 0x2b || s.charCodeAt(i) === 0x2d) i++; digits(); }
     if (i - from > MAX_NUMBER_CHARS) throw new Refused();
+    // Same note: a number out of range (`1e400`) is `Infinity` here, while Codex's parser rejects it and drops the event.
+    if (!Number.isFinite(Number(s.slice(from, i)))) throw new Refused();
     // Same note: an index Codex reads as an unsigned integer is a plain integer literal of at most 2^32 - 1, else refused;
     // `0.0` or `-0` would share a join group with `0` here while Codex drops the event.
     if (stack[stack.length - 1] && INDEX_FIELDS.has(name)) {
@@ -343,6 +345,7 @@ function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudg
   charge(tally);
   const allDeltas = new Join(k);
   groups.push(allDeltas);
+  let open = false;
   for (let at = 0; at <= text.length;) {
     charge(tally);
     const nl = text.indexOf("\n", at);
@@ -353,7 +356,12 @@ function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudg
     at = nl < 0 ? text.length + 1 : nl + 1;
     if (line.includes("\r") || !isStreamLine(line)) return "bad";
     if (piece(line)) leaked = true;
+    // Design note "Codex drops nothing the relay reads": an event is dispatched at a blank line, and the standard joins
+    // its `data:` lines with `\n` before Codex parses them once. One `data:` line per event, then, else `bad`.
+    if (line === "") { if (nl >= 0) open = false; continue; } // the empty tail after the last `\n` is no blank line
     if (!line.startsWith("data")) continue;
+    if (open) return "bad";
+    open = true;
     const data = line.slice(line.startsWith("data: ") ? 6 : 5);
     if (data === "[DONE]") continue;
     let ev: unknown;
@@ -396,6 +404,8 @@ function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudg
     for (const id of ids) if (e[id] !== undefined) join(byPart, JSON.stringify([id, groupKey(e[id])])).feed(e.delta);
     join(byType, groupKey(e.type)).feed(e.delta);
   }
+  // An event the stream never dispatches (no blank line after it) is one Codex never reads.
+  if (open) return "bad";
   if (leaked || groups.some((j) => j.found)) return "leaked";
   return "ok";
 }

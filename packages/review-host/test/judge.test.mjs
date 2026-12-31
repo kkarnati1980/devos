@@ -119,3 +119,15 @@ test("pre-review of PR564 r3 (F1): an event Codex's parser drops never sits in a
   assert.equal(judge(join(`data: ${JSON.stringify({ type: 7, delta: "z" })}\n\n`)), "bad");
   assert.equal(judge(join(`data: ${JSON.stringify({ type: "response.output_text.delta", item_id: 5, delta: "z" })}\n\n`)), "bad");
 });
+
+test("pre-review of PR564 r3, second pass (F1): an event of two data lines, an undispatched event, or an out-of-range number is bad", () => {
+  const parts = KEY.match(/.{1,7}/g);
+  const join = (between) => parts.map((p) => delta(p) + between).join("");
+  const z = JSON.stringify({ type: "response.output_text.delta", item_id: "i", output_index: 0, delta: "zz" });
+  assert.equal(judge(join(`data: ${z}\ndata: ${z}\n\n`)), "bad");
+  assert.equal(judge(join(`data: ${z}\n:c\ndata: ${z}\n\n`)), "bad");
+  assert.equal(judge(`event: x\ndata: ${z}\nid: 1\n\n`), "ok");
+  assert.equal(judge(delta("a") + `data: ${z}\n`), "bad");
+  for (const n of ["1e400", "-1e999"]) assert.equal(judge(join(`data: {"type":"response.output_text.delta","item_id":"i","output_index":0,"delta":"zz","item":{"n":${n}}}\n\n`)), "bad", n);
+  assert.equal(judge(`data: {"type":"x","n":1e300}\n\n`), "ok");
+});
