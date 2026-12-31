@@ -75,10 +75,22 @@ export class PrismaSelectionRows implements SelectionRows {
       if (!(await tx.project.findFirst({ where: { id: projectId, ...LIVE }, select: { id: true } }))) return null;
       const doc: { content: string; commitSha: string } | null = await tx.requirementsDoc.findFirst({ where: { projectId, ...READY }, select: { content: true, commitSha: true } });
       if (!doc) return null;
-      const sum: { _sum: { usd: unknown } } = await tx.costEntry.aggregate({ where: { projectId, run: { task: OURS } }, _sum: { usd: true } });
-      // A reservation not settled yet counts in full: what it will cost is not known (rules 15 and 24).
-      const held: { _sum: { reservedUsd: unknown } } = await tx.budgetReservation.aggregate({ where: { projectId, status: "reserved", run: { task: OURS } }, _sum: { reservedUsd: true } });
-      return { requirements: doc.content, head: doc.commitSha, spentMicro: Math.round((Number(sum._sum.usd ?? 0) + Number(held._sum.reservedUsd ?? 0)) * 1e6) };
+      // Design note "Spend is what the run cost, from any record of it" (Codex PR572-r2): the engine reconciles a reservation
+      // before it writes the cost entry, so a restart between the two leaves only the reservation. Per run, what it cost is the
+      // larger of its ledger and its reservations (a reconciled one at `actualUsd`, an open one in full), never their sum: the
+      // same matching the sweeper's settlement uses (`settleOpenReservations`), so no record is dropped or counted twice.
+      const run = { task: OURS };
+      const ledger: { runId: string | null; _sum: { usd: unknown } }[] = await tx.costEntry.groupBy({ by: ["runId"], where: { projectId, run }, _sum: { usd: true } });
+      const settled: { runId: string | null; _sum: { actualUsd: unknown } }[] = await tx.budgetReservation.groupBy({ by: ["runId"], where: { projectId, status: "reconciled", run }, _sum: { actualUsd: true } });
+      const open: { runId: string | null; _sum: { reservedUsd: unknown } }[] = await tx.budgetReservation.groupBy({ by: ["runId"], where: { projectId, status: "reserved", run }, _sum: { reservedUsd: true } });
+      const micro = (v: unknown) => Math.round(Number(String(v ?? 0)) * 1e6);
+      const held = new Map<string, number>();
+      for (const r of settled) held.set(String(r.runId), (held.get(String(r.runId)) ?? 0) + micro(r._sum.actualUsd));
+      for (const r of open) held.set(String(r.runId), (held.get(String(r.runId)) ?? 0) + micro(r._sum.reservedUsd));
+      const paid = new Map(ledger.map((r) => [String(r.runId), micro(r._sum.usd)]));
+      let spentMicro = 0;
+      for (const id of new Set([...paid.keys(), ...held.keys()])) spentMicro += Math.max(paid.get(id) ?? 0, held.get(id) ?? 0);
+      return { requirements: doc.content, head: doc.commitSha, spentMicro };
     });
   }
 

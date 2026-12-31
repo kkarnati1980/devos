@@ -88,3 +88,19 @@ test("AT-c20: a run that Archive cancelled before it settled keeps its project w
   // Settled: the ledger has the charge and the reservation is closed, so it is counted once.
   assert.deepEqual([await isDue(p), (await rows.source(p.id)).spentMicro], [true, 120_000]);
 });
+
+test("AT-c20: a reconciled reservation with no cost entry yet still counts, and once its entry is written it is not counted twice (Codex PR572-r2)", async () => {
+  const p = await project();
+  const run = await call(p);
+  await runRows.finishTask(run, true);
+  await db.run.update({ where: { id: run }, data: { status: "succeeded" } });
+  // The engine reconciles before it writes the ledger: a restart in between leaves only this row.
+  await db.budgetReservation.create({ data: { projectId: p.id, runId: run, provider: "anthropic", reservedUsd: "0.12", reservedTokens: 200_000, status: "reconciled", actualUsd: "0.073", actualTokens: 9_000 } });
+  assert.equal((await rows.source(p.id)).spentMicro, 73_000);
+  await cost(p, run, "0.073");
+  assert.equal((await rows.source(p.id)).spentMicro, 73_000);
+  // A second run, still holding its reservation, counts in full beside the first.
+  const next = await call(p, `${SELECTION_TITLE}challenge, round 1, attempt 1`);
+  await db.budgetReservation.create({ data: { projectId: p.id, runId: next, provider: "anthropic", reservedUsd: "0.15", reservedTokens: 43_000 } });
+  assert.equal((await rows.source(p.id)).spentMicro, 223_000);
+});
