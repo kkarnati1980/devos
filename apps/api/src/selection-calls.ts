@@ -12,6 +12,8 @@ import type { AskModel, CallCosts, ReviewReader } from "./selector-port.js";
 export const reviewReader: ReviewReader = Object.freeze({ readJsonText, parseChallenge, maxRequirements: MAX_REQUIREMENTS, isRefusal: (e: unknown) => e instanceof ReviewError && e.code === "bad_challenge" });
 
 export const SELECTION_TAG = "standard_selection";
+/** The first words of every call's task, by which the cost of earlier runs is found (rule 24). */
+export const SELECTION_TITLE = "Standard selection: ";
 /** How long Codex may take to answer one challenge; the run's own limit leaves room to settle after it. */
 export const CHALLENGE_TIMEOUT_MS = 480_000;
 export const CHALLENGE_MAX_SECONDS = 540;
@@ -265,7 +267,7 @@ export function selectionAsk(o: SelectionAskOptions): AskModel {
     const codex = kind === "challenge";
     if (!codex && claudeWorstCase(Buffer.byteLength(prompt, "utf8")) > o.costs[kind]) throw new Error("selection-prompt-over-reservation");
     const { output, costUsd } = await modelRun(o.rows, o.engine, {
-      projectId: o.projectId, prompt, tag: SELECTION_TAG, title: `Standard selection: ${kind}, round ${round}, attempt ${attempt}`,
+      projectId: o.projectId, prompt, tag: SELECTION_TAG, title: `${SELECTION_TITLE}${kind}, round ${round}, attempt ${attempt}`,
       provider: codex ? "openai" : "anthropic", model: codex ? o.codexModel : ANALYST_MODEL,
       maxSeconds: codex ? CHALLENGE_MAX_SECONDS : ANALYST_MAX_SECONDS, maxCostUsd: ANALYST_MAX_COST_USD, reserveUsd: o.costs[kind] / 1e6,
     }, o.now);

@@ -1,0 +1,314 @@
+// S5-c2-c3-c (docs/modules/S5.md, rule 25): the first selection of each project, wired: which projects are due and what is
+// left of their cap (Postgres), the loop with both models, and the commit of `selection.md` under the project's lock.
+// @devos/selector, @devos/provision and the run engine are loaded at run time, as `provision-runtime.ts` does.
+import { createConnection } from "node:net";
+import { requestChallenge } from "@devos/review";
+import { ANTHROPIC_KEY_NAME, type MessagesQueryOptions, type RunEngineModule } from "./analyst-adapter.js";
+import { ANALYST_MAX_SECONDS, AnalystRunError, PrismaAnalystRunRows, type AnalystRowsDb, type AnalystRunRows } from "./analyst-runner.js";
+import type { NoticeInput } from "./notify.js";
+import { GITHUB_OWNER, notArchived, policyAuthorizer, vaultToken, type ProvisionPolicy, type ProvisionVault } from "./provision-runtime.js";
+import { ProvisionSkip } from "./provision-sweep.js";
+import type { ReviewPrice } from "./review-run.js";
+import { SELECTION_TITLE, buildSelectionEngine, reviewReader, selectionAsk, selectionCosts } from "./selection-calls.js";
+import { SelectionJob, type SelectionProject } from "./selection-job.js";
+import { SELECTION_FILE, moduleNames } from "./selection-notice.js";
+import type { SelectionOutcome, SelectorModule } from "./selector-port.js";
+
+/** The host service's Codex model (`scripts/server/reviewd/settings.json`; a test pins the two together). */
+export const CODEX_MODEL = "gpt-6.2-sol";
+/** USD per million tokens, from OpenAI's price list (developers.openai.com/api/docs/pricing), read on 16 Dec 2026. */
+export const CODEX_PRICES: Readonly<Record<string, ReviewPrice>> = { [CODEX_MODEL]: { input: 2, cachedInput: 0.1, cacheWrite: 2.5, output: 10 } };
+/** Rule 25: what one challenge is taken to cost when nothing says what it did, and what it reserves: 35,000 tokens in and 8,000 out. */
+export const CHALLENGE_ESTIMATE_USD = 0.15;
+
+/** The journal row that says a project's selection is finished. */
+export const SELECTION_STEP = { key: "github/selection", provider: "github", kind: "selection" } as const;
+const INDEX = "docs/standards/index.md";
+const ID = /^[A-Z][A-Z0-9]*(?:[-.][A-Z0-9]+)*$/;
+
+/** The ids of an approved requirements text: the headings M2.2's `renderRequirementsMd` writes. Spec text can make none, as every piece of it is escaped and kept on one line. The table is not asked: it also holds what a later version dropped. */
+export function requirementIds(text: string): string[] {
+  return [...new Set([...text.matchAll(/^### (\S+) — /gm)].map((m) => m[1]!))].filter((id) => ID.test(id));
+}
+
+export interface SelectionSource { requirements: string; head: string; spentMicro: number }
+
+/** The rows of rule 24. */
+export interface SelectionRows {
+  due(): Promise<SelectionProject[]>;
+  /** The project's approved text, its commit and what its earlier selection runs cost; null when it is no longer `building`, or is paused or archived. */
+  source(projectId: string): Promise<SelectionSource | null>;
+  isArchived(projectId: string): Promise<boolean>;
+  /** Whether the run's own row says `cancelled` (Archive's `cancelProjectRuns`); false for a run with no row. */
+  runCancelled(runId: string): Promise<boolean>;
+}
+
+type Tx = { $queryRaw(s: TemplateStringsArray, ...v: unknown[]): Promise<unknown>; project: any; requirementsDoc: any; costEntry: any; budgetReservation: any; run: any };
+type Db = { $transaction<T>(fn: (tx: any) => Promise<T>, o?: { timeout?: number; maxWait?: number }): Promise<T> };
+const LIVE = { stage: "building", pausedAt: null, archivedAt: null } as const;
+const READY = { status: "approved", commitSha: { not: null }, content: { not: null } } as const;
+const OURS = { title: { startsWith: SELECTION_TITLE } } as const;
+
+/** Each call is one bounded transaction (ADR-0011 §9). */
+export class PrismaSelectionRows implements SelectionRows {
+  constructor(private readonly db: Db, private readonly timeoutMs: number) {}
+
+  private tx<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {
+    return this.db.$transaction(async (tx: Tx) => {
+      await tx.$queryRaw`SELECT set_config('statement_timeout', ${String(Math.floor(this.timeoutMs))}, true) AS statement_timeout`;
+      return fn(tx);
+    }, { timeout: this.timeoutMs, maxWait: this.timeoutMs });
+  }
+
+  due(): Promise<SelectionProject[]> {
+    return this.tx(async (tx) => tx.project.findMany({
+      where: {
+        ...LIVE, requirementDocs: { some: READY }, provisionSteps: { none: { key: SELECTION_STEP.key } },
+        // Its cost is in the ledger only once it has ended.
+        // Nor while a run still holds a reservation: Archive may have cancelled it before it settled (Codex PR571-r1).
+        runs: { none: { task: OURS, OR: [{ status: { in: ["queued", "running"] } }, { budgetReservations: { some: { status: "reserved" } } }] } },
+      },
+      select: { id: true, slug: true, name: true }, orderBy: { createdAt: "asc" },
+    }));
+  }
+
+  source(projectId: string): Promise<SelectionSource | null> {
+    return this.tx(async (tx) => {
+      if (!(await tx.project.findFirst({ where: { id: projectId, ...LIVE }, select: { id: true } }))) return null;
+      const doc: { content: string; commitSha: string } | null = await tx.requirementsDoc.findFirst({ where: { projectId, ...READY }, select: { content: true, commitSha: true } });
+      if (!doc) return null;
+      // Design note "Spend is what the run cost, from any record of it" (Codex PR572-r2): the engine reconciles a reservation
+      // before it writes the cost entry, so a restart between the two leaves only the reservation. Per run, what it cost is the
+      // larger of its ledger and its reservations (a reconciled one at `actualUsd`, an open one in full), never their sum: the
+      // same matching the sweeper's settlement uses (`settleOpenReservations`), so no record is dropped or counted twice.
+      const run = { task: OURS };
+      const ledger: { runId: string | null; _sum: { usd: unknown } }[] = await tx.costEntry.groupBy({ by: ["runId"], where: { projectId, run }, _sum: { usd: true } });
+      const settled: { runId: string | null; _sum: { actualUsd: unknown } }[] = await tx.budgetReservation.groupBy({ by: ["runId"], where: { projectId, status: "reconciled", run }, _sum: { actualUsd: true } });
+      const open: { runId: string | null; _sum: { reservedUsd: unknown } }[] = await tx.budgetReservation.groupBy({ by: ["runId"], where: { projectId, status: "reserved", run }, _sum: { reservedUsd: true } });
+      const micro = (v: unknown) => Math.round(Number(String(v ?? 0)) * 1e6);
+      const held = new Map<string, number>();
+      for (const r of settled) held.set(String(r.runId), (held.get(String(r.runId)) ?? 0) + micro(r._sum.actualUsd));
+      for (const r of open) held.set(String(r.runId), (held.get(String(r.runId)) ?? 0) + micro(r._sum.reservedUsd));
+      const paid = new Map(ledger.map((r) => [String(r.runId), micro(r._sum.usd)]));
+      let spentMicro = 0;
+      for (const id of new Set([...paid.keys(), ...held.keys()])) spentMicro += Math.max(paid.get(id) ?? 0, held.get(id) ?? 0);
+      return { requirements: doc.content, head: doc.commitSha, spentMicro };
+    });
+  }
+
+  isArchived(projectId: string): Promise<boolean> {
+    return this.tx(async (tx) => {
+      const p: { stage: unknown; archivedAt: Date | null } | null = await tx.project.findUnique({ where: { id: projectId }, select: { stage: true, archivedAt: true } });
+      return !p || p.archivedAt !== null || ["archived", "purged"].includes(String(p.stage));
+    });
+  }
+
+  runCancelled(runId: string): Promise<boolean> {
+    return this.tx(async (tx) => {
+      const r: { status: unknown } | null = await tx.run.findUnique({ where: { id: runId }, select: { status: true } });
+      return r?.status === "cancelled";
+    });
+  }
+}
+
+type Spec = typeof SELECTION_STEP;
+interface SelectionStore {
+  withProjectLock<T>(projectId: string, fn: () => Promise<T>): Promise<T>;
+  assertLockHeld(projectId: string): Promise<void>;
+  getStep(projectId: string, key: string): Promise<{ status: string } | null>;
+  markDone(projectId: string, spec: Spec, externalId: string): Promise<void>;
+  markFailed(projectId: string, spec: Spec, error: string): Promise<void>;
+}
+/** The parts of `@devos/provision` the commit uses. */
+export interface SelectionProvisionModule {
+  GitHubClient: new (o: { token: () => Promise<string> }) => unknown;
+  PrismaStore: new (db: unknown, o: { databaseUrl: string }) => unknown;
+  CoreRepo: new (http: unknown, owner: string, repo: string) => unknown;
+  commitProjectFiles(repo: unknown, texts: Readonly<Record<string, string>>, message: string, stillMine: () => Promise<void>): Promise<{ commit: string; changed: boolean }>;
+  /** Rule 23's redaction: what `projectFilesStep` commits as `docs/requirements.md`. */
+  redactRequirements(text: string): { text: string; lines: number[] };
+}
+
+/** Rule 26: what a module's reason becomes when it held a secret-like value. One fixed line, so the file still renders. */
+export const WITHHELD_REASON = "Reason withheld by DevOS: it held a secret-like value.";
+
+/**
+ * Rule 26, design note "What leaves the job passes the commit's gate" (Codex PR571-r1): every reason the models wrote is
+ * read by the same redaction as the requirements; one that it changes is replaced whole. The file is rendered again from
+ * the gated rows, so the file, its hash line and KK's notice all hold the same text.
+ */
+export function gateSelection(out: SelectionOutcome, redact: SelectionProvisionModule["redactRequirements"], render: SelectorModule["renderSelection"]): SelectionOutcome {
+  if (out.status !== "selected") return out;
+  let changed = false;
+  const gate = <R extends { reason: string }>(r: R): R => {
+    if (redact(r.reason).lines.length === 0) return r;
+    changed = true;
+    return { ...r, reason: WITHHELD_REASON };
+  };
+  const selection = { ...out.selection, selected: out.selection.selected.map(gate), unselected: out.selection.unselected.map(gate) };
+  return changed ? { status: "selected", selection, file: render(selection) } : out;
+}
+
+export interface SelectionWiring {
+  mod: SelectionProvisionModule;
+  selector: SelectorModule;
+  runEngine: RunEngineModule;
+  db: unknown;
+  databaseUrl: string;
+  timeoutMs: number;
+  vault: ProvisionVault | null;
+  policy: ProvisionPolicy;
+  /** The build standard's files by path (`readStandardFiles`). */
+  standards: Readonly<Record<string, string>>;
+  notify(n: NoticeInput): Promise<unknown>;
+  /** Whether M1.6's feed already holds this notice (rule 24's "sent once"). */
+  told(n: NoticeInput): Promise<boolean>;
+  log(e: { level: "info" | "warn"; msg: string; projectId?: string }): void;
+  env: NodeJS.ProcessEnv;
+  /** Tests only. */
+  rows?: SelectionRows;
+  runRows?: AnalystRunRows;
+  claude?: Pick<MessagesQueryOptions, "fetch">;
+}
+
+/** Whether the host service takes connections. Nothing is sent. */
+function listening(path: string, timeoutMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const s = createConnection({ path });
+    const end = (ok: boolean) => (): void => { s.destroy(); resolve(ok); };
+    s.setTimeout(timeoutMs, end(false));
+    s.once("connect", end(true)).once("error", end(false));
+  });
+}
+
+/** The name of the setting that turns the job on: the host review service's socket, as this container sees it. */
+export const REVIEW_SOCKET = "DEVOS_REVIEW_SOCKET";
+const SOCKET = /^(?:\/[A-Za-z0-9._-]+)+$/;
+
+/** The job, or `{ off }` with a fixed code. */
+export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: string } {
+  const socket = w.env[REVIEW_SOCKET] ?? "";
+  const owner = w.env.DEVOS_GITHUB_OWNER ?? "";
+  if (!SOCKET.test(socket) || Buffer.byteLength(socket) > 107) return { off: "selection-socket-invalid" };
+  if (!w.vault) return { off: "selection-vault-not-configured" };
+  if (!GITHUB_OWNER.test(owner)) return { off: "selection-github-owner-not-set" };
+  const { mod, vault, selector, standards } = w;
+  const index = standards[INDEX] ?? "";
+  const catalogue = /^Catalogue v(\S+)/m.exec(index)?.[1];
+  if (!catalogue) return { off: "selection-index-unreadable" };
+  const db = w.db as Db;
+  const rows = w.rows ?? new PrismaSelectionRows(db, w.timeoutMs);
+  const runRows = w.runRows ?? new PrismaAnalystRunRows(w.db as AnalystRowsDb, w.timeoutMs);
+  const gh = new mod.GitHubClient({ token: vaultToken(vault, "github_token") }) as { http: unknown };
+  const store = new mod.PrismaStore(w.db, { databaseUrl: w.databaseUrl }) as SelectionStore;
+  const claude: MessagesQueryOptions = { apiKey: () => vault.reveal(ANTHROPIC_KEY_NAME), timeoutMs: ANALYST_MAX_SECONDS * 1000, ...w.claude };
+
+  /** A write whose reply was lost has still been made: the row says so, and then the job must not do it again. */
+  const journal = async (id: string, status: "done" | "failed", write: () => Promise<void>): Promise<void> => {
+    try { await write(); } catch (e) {
+      if ((await store.getStep(id, SELECTION_STEP.key).catch(() => null))?.status !== status) throw e;
+    }
+  };
+  /** Rule 26: the models, the hash and the ids see the bytes the repo holds at `head`, never the stored original. */
+  const live = async (id: string): Promise<SelectionSource & { ids: string[] }> => {
+    const s = await rows.source(id);
+    if (!s) throw new ProvisionSkip("provision-project-archived");
+    return { ...s, requirements: mod.redactRequirements(s.requirements).text, ids: requirementIds(s.requirements).filter((id) => mod.redactRequirements(id).lines.length === 0) };
+  };
+  /**
+   * The one gate before every write under the lock, as the commit: the lock is still held (Codex PR573-r2: the lock lives
+   * on its own connection, so losing it stops no write by itself), archived is a skip (no terminal row), paused waits, and
+   * the paid answer is kept.
+   */
+  const stillLive = async (id: string): Promise<void> => {
+    await store.assertLockHeld(id);
+    if (await rows.isArchived(id)) throw new ProvisionSkip("provision-project-archived");
+    if (!(await rows.source(id))) throw new Error("selection-project-waits");
+  };
+
+  return new SelectionJob({
+    // Rule 26: a project's name reaches KK's notice only through the same redaction; one it changes is left out.
+    due: async () => (await rows.due()).map((p) => (mod.redactRequirements(p.name).lines.length === 0 ? p : { ...p, name: "" })),
+    ended: async (p) => (await store.getStep(p.id, SELECTION_STEP.key))?.status ?? null,
+    // Design note "An archive is never a failure" (Codex PR573-r3): read by the job after any error.
+    archived: (p) => rows.isArchived(p.id),
+    async select(p) {
+      const s = await live(p.id);
+      const cap = selector.DEFAULT_CAP - s.spentMicro;
+      if (cap <= 0) return { status: "no_selection", reason: "budget" };
+      // Asked before anything is paid: Claude's answer would be lost if the rest cannot follow.
+      for (const name of ["github_token", ANTHROPIC_KEY_NAME] as const) if (!(await vault.reveal(name))) throw new Error("selection-key-not-set");
+      if (!(await listening(socket, w.timeoutMs))) throw new Error("selection-review-service-down");
+      const ids = s.ids;
+      const costs = selectionCosts({ requirements: s.requirements, index, requirementIds: ids }, CHALLENGE_ESTIMATE_USD);
+      const engine = buildSelectionEngine(w.runEngine, w.db, w.policy, claude, { call: (req, o) => requestChallenge(socket, req, o), head: s.head, prices: CODEX_PRICES, estimateUsd: CHALLENGE_ESTIMATE_USD });
+      // Design note "A cancel is read from the run's row" (Codex PR574-r2): the id of the run each call creates is kept, so a
+      // call that fails is judged by what its row says, never by the local outcome the engine returned.
+      let lastRun: string | null = null;
+      const tracked: AnalystRunRows = {
+        createRun: async (i) => (lastRun = await runRows.createRun(i)),
+        textEvents: (id) => runRows.textEvents(id),
+        finishTask: (id, ok, why) => runRows.finishTask(id, ok, why),
+      };
+      const ask = selectionAsk({ rows: tracked, engine, projectId: p.id, codexModel: CODEX_MODEL, costs });
+      const out = await selector.select(
+        { requirements: s.requirements, index, catalogue, head: s.head, requirementIds: ids, previous: null, mode: "intake", kk: [], cap, costs },
+        // A project that was archived or paused meanwhile pays for no further call.
+        async (call) => {
+          await live(p.id);
+          // Design note "An archive is never a failure" (Codex PR574-r1): Archive cancels the project's runs before its stage
+          // is written, so a cancelled run is the archive's own stop, read from the run and not from the stage: a skip.
+          lastRun = null;
+          // Design note "Every call's outcome is read from its run's row" (Codex PR574-r2, PR574-r3): the engine keeps a call's
+          // local outcome, failed or succeeded, while the store keeps a row Archive cancelled meanwhile. So the row decides after
+          // every call: `cancelled` is a skip, and no later call is paid on the answer of a cancelled one.
+          let answer: Awaited<ReturnType<typeof ask>>;
+          try { answer = await ask(call); } catch (e) {
+            if (e instanceof AnalystRunError && e.code === "analyst-run-cancelled") throw new ProvisionSkip("provision-project-archived");
+            // Unreadable after a failed call, the call's own error stands.
+            const id: string | null = lastRun;
+            if (id !== null && (await rows.runCancelled(id).catch(() => false))) throw new ProvisionSkip("provision-project-archived");
+            throw e;
+          }
+          const id: string | null = lastRun;
+          if (id !== null) {
+            // Unreadable after a call that succeeded, nothing more is paid on it: the selection fails closed, as a failure.
+            const cancelled = await rows.runCancelled(id).catch(() => null);
+            if (cancelled === null) throw new Error("selection-run-unreadable");
+            if (cancelled) throw new ProvisionSkip("provision-project-archived");
+          }
+          return answer;
+        },
+        reviewReader,
+      );
+      return gateSelection(out, mod.redactRequirements, selector.renderSelection);
+    },
+    commit: (p, file) => store.withProjectLock(p.id, async () => {
+      const decision = await notArchived(rows, p.id, policyAuthorizer(w.policy, p.id))("provision.github.project_files", `project:${p.id}`);
+      if (decision !== "allow") throw new Error("selection-commit-refused");
+      // Paused while the last call ran: not a skip, so the paid answer is kept, and committed once it is resumed.
+      await stillLive(p.id);
+      // With the standard's files, so the repo holds the catalogue this selection was made from, also after a deploy of DevOS.
+      const { commit } = await mod.commitProjectFiles(new mod.CoreRepo(gh.http, owner, `devos-${p.slug}`), { ...standards, [SELECTION_FILE]: file }, "DevOS: build standard selection", async () => {
+        // Design note "Eligibility is read where the write lands" (Codex PR572-r3): a pause does not take the project's lock,
+        // so the lock alone does not prove the project may still get its file. Right before `main` moves, the lock and the
+        // project's state are both read again; paused, the ref stays and the paid answer is kept; archived, it is a skip.
+        await stillLive(p.id);
+      });
+      // Rule (3) of that note (Codex PR573-r1, PR573-r2): the lock and the project are read again before its terminal row, whether `main` moved on this
+      // pass or already held the files. Paused after the ref moved: no row, the answer is kept, and on resume the commit finds
+      // the files on `main` (nothing is written again) and the row follows. Archived: a skip, so a restore selects it again.
+      await stillLive(p.id);
+      await journal(p.id, "done", () => store.markDone(p.id, SELECTION_STEP, commit));
+    }),
+    // The same gate as the commit (Codex PR571-r1): a project archived meanwhile gets no terminal row, so a restore selects it.
+    fail: (p, reason) => store.withProjectLock(p.id, async () => {
+      await stillLive(p.id);
+      await journal(p.id, "failed", () => store.markFailed(p.id, SELECTION_STEP, `selection_${reason}`));
+    }),
+    notify: (n) => w.notify(n),
+    told: (n) => w.told(n),
+    names: moduleNames(index),
+    log: w.log,
+  });
+}

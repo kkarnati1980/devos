@@ -15,3 +15,25 @@ export interface ReviewReader {
   maxRequirements: number;
   isRefusal(e: unknown): boolean;
 }
+
+/** S5-a's selection, the parts KK's notice tells (S5-c2-c3). */
+export interface SelectedRow { module: string; level: "lite" | "full"; by: "spec" | "kk" | "auto"; requirements: string[]; reason: string }
+export interface UnselectedRow { module: string; by: "spec" | "kk"; reason: string }
+
+/** S5-c1's result, the parts the job reads. */
+export type SelectionOutcome =
+  | { status: "selected"; selection: { selected: SelectedRow[]; unselected: UnselectedRow[] }; file: string }
+  | { status: "no_selection"; reason: "budget" | "refused" };
+
+/** The driver's input for a project's first selection. */
+export interface FirstSelection {
+  requirements: string; index: string; catalogue: string; head: string; requirementIds: readonly string[];
+  previous: null; mode: "intake"; kk: readonly never[]; cap: number; costs: CallCosts;
+}
+/** The parts of the package the job's wiring loads at run time. */
+export interface SelectorModule {
+  DEFAULT_CAP: number;
+  select(input: FirstSelection, ask: AskModel, review: ReviewReader): Promise<SelectionOutcome>;
+  /** Rule 1's one text of a selection; throws on one that fails rules 2 and 3. */
+  renderSelection(raw: unknown): string;
+}

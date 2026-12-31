@@ -1,0 +1,387 @@
+// S5-c2-c3-c (docs/modules/S5.md, rule 25): the job as the API wires it, with the real loop, run engine, provisioning package
+// and host-service client. Fakes: both models, GitHub, and the rows (their Postgres half is test-db/selection-rows.test.mjs).
+import { after, test } from "node:test";
+import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { MemoryPolicyStore, PolicyEngine } from "@devos/policy";
+import * as provision from "@devos/provision";
+import { createReviewServer } from "@devos/review";
+import * as runEngineModule from "@devos/run-engine";
+import * as selector from "@devos/selector";
+import { analyzeSpec, renderRequirementsMd } from "@devos/analyst";
+import { parseSpec } from "../../../packages/intake/dist/index.js";
+import { fakeProviders } from "../../../packages/provision/test/fakes.mjs";
+import { apply } from "../../../scripts/template/apply.mjs";
+import { ANALYST_MODEL } from "../dist/analyst-runner.js";
+import { parseNotice } from "../dist/notify.js";
+import { buildRuntime } from "../dist/runtime.js";
+import { CHALLENGE_ESTIMATE_USD, CODEX_MODEL, CODEX_PRICES, SELECTION_STEP, WITHHELD_REASON, buildSelectionJob, requirementIds } from "../dist/selection-runtime.js";
+import { readStandardFiles } from "../dist/standard-files.js";
+
+const ROOT = new URL("../../../", import.meta.url);
+const P = { id: "11111111-2222-4333-8444-555555555555", slug: "acme", name: "Acme" };
+const REPO = "kkarnati1980/devos-acme";
+const FILE = "docs/standards/selection.md";
+const HEAD = "a".repeat(40);
+const REQUIREMENTS = "# Requirements — Acme\n\n## Requirements\n\n### FR-1 — A shop owner pastes a link and sees its title\n\n### FR-2 — The owner keeps a list\n\n## Milestones\n\n_None stated._\n";
+const evaluation = { rows: selector.SELECTABLE.map((module) => (module === "SM-15" ? { module, level: "lite", requirements: ["FR-1"], reason: "The app opens a pasted link." } : { module, level: null, requirements: [], reason: `${module} is not needed.` })) };
+const CODEX = { model: CODEX_MODEL, inputTokens: 10_000, outputTokens: 1_000, cacheReadTokens: 0, cacheWriteTokens: 0 };
+
+const top = mkdtempSync(join(tmpdir(), "sr-"));
+const servers = [];
+after(() => { for (const s of servers) s.close(); rmSync(top, { recursive: true, force: true }); });
+const core = provision.coreTemplateFiles(apply, { devosSha: "0".repeat(40) });
+let n = 0;
+
+async function setup(over = {}) {
+  const s = { asked: [], notices: [], logs: [], archived: false, live: true, spentMicro: 0, decided: [], outcome: "allow", journal: new provision.MemoryStore(), fake: fakeProviders(), runs: new runEngineModule.MemoryRunStore() };
+  const socket = join(top, `${n++}.sock`);
+  const never = async () => { throw new Error("not asked"); };
+  const server = createReviewServer({ runners: { review: never, tieBreak: never, challenge: async (req) => { s.asked.push("codex"); s.head = req.head; s.onCodex?.(); return { usage: CODEX, text: JSON.stringify({ sha: req.head, items: [] }) }; } } });
+  servers.push(server);
+  if (!over.down) await new Promise((r) => server.listen(socket, r));
+  s.git = () => s.fake.gitOf(REPO);
+  s.text = (path) => { const g = s.git(); const e = g.trees.get(g.commits.get(g.main).tree).find((x) => x.path === path); return e && g.blobs.get(e.sha).toString(); };
+  const mod = {
+    ...provision,
+    GitHubClient: class extends provision.GitHubClient { constructor(o) { super({ ...o, fetchImpl: (u, i) => { s.onFetch?.(String(u), i); return s.fake.fetchImpl(u, i); }, sleep: async () => {} }); } },
+    PrismaStore: class { constructor() { return s.journal; } },
+  };
+  // The project's repo, as provisioning leaves it.
+  const gh = new mod.GitHubClient({ token: async () => "ghp_TESTONLY_not_a_real_token_0123456789" });
+  await provision.runProvision(P.id, [provision.githubRepoStep(gh, P, "kkarnati1980"), provision.githubCoreStep(gh, P, "kkarnati1980", core, "v1", async () => {})], { store: s.journal, authorize: provision.allowAll });
+  let runs = 0;
+  const policy = new PolicyEngine({ store: new MemoryPolicyStore({ mode: "observe" }), hmacKey: randomBytes(32) });
+  const decide = policy.decide.bind(policy);
+  policy.decide = async (r) => { if (!r.action.type.startsWith("provision.")) return decide(r); s.decided.push([r.action.type, r.action.resource]); return { enforcedOutcome: s.outcome }; };
+  s.keys = { github_token: "ghp_TESTONLY_not_a_real_token_0123456789", anthropic_api_key: "test-only-not-a-real-key" };
+  s.w = {
+    mod, selector, runEngine: { ...runEngineModule, PrismaRunStore: function () { return s.runs; } }, db: {}, databaseUrl: "postgresql://x@localhost/devos", timeoutMs: 2_000,
+    vault: { reveal: async (k) => s.keys[k] ?? null }, policy, standards: readStandardFiles(ROOT),
+    notify: async (x) => { const v = parseNotice(x); assert.equal(typeof v, "object", String(v)); s.notices.push(v); }, told: async () => false, log: (e) => s.logs.push(e.msg),
+    env: { DEVOS_REVIEW_SOCKET: socket, DEVOS_GITHUB_OWNER: "kkarnati1980" },
+    rows: {
+      due: async () => ((await s.journal.getStep(P.id, SELECTION_STEP.key)) ? [] : [P]),
+      source: async () => (s.live ? { requirements: s.requirements ?? REQUIREMENTS, head: HEAD, spentMicro: s.spentMicro } : null),
+      isArchived: async () => s.archived,
+      runCancelled: async (id) => s.runs.runs.get(id)?.status === "cancelled",
+    },
+    runRows: {
+      async createRun(i) {
+        const id = `run-${++runs}`;
+        s.runs.envelopes.set(id, i.envelope);
+        s.runs.runs.set(id, { id, taskId: `t-${runs}`, projectId: i.projectId, role: "analyst", model: i.model, attempt: 1, status: "queued", maxTurns: i.maxTurns, maxSeconds: i.maxSeconds, maxCostUsd: i.maxCostUsd, turns: 0 });
+        return id;
+      },
+      async textEvents(id) { return s.runs.events.filter((e) => e.runId === id && e.type === "text").map((e) => e.payload.text); },
+      async finishTask() {},
+    },
+    claude: { fetch: async (_u, init) => { s.asked.push("claude"); s.prompts = [...(s.prompts ?? []), String(init?.body ?? "")]; s.onClaude?.(); return new Response(JSON.stringify({ id: "m", model: ANALYST_MODEL, stop_reason: "end_turn", usage: { input_tokens: 2_000, output_tokens: 1_000 }, content: [{ type: "text", text: JSON.stringify(s.evaluation ?? evaluation) }] }), { status: 200 }); } },
+    ...over.w,
+  };
+  s.job = buildSelectionJob(s.w);
+  s.step = () => s.journal.getStep(P.id, SELECTION_STEP.key);
+  return s;
+}
+
+test("AT-c20: a due project gets its selection: both models, one commit with the standard's files, the journal, KK's notice", async () => {
+  const s = await setup();
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  assert.deepEqual([s.asked, s.head], [["claude", "codex"], HEAD]);
+  const file = selector.parseSelection(s.text(FILE));
+  assert.deepEqual(file.selected.map((r) => [r.module, r.requirements]), [["SM-15", ["FR-1"]]]);
+  for (const path of ["docs/standards/index.md", "docs/standards/modules/SM-15.md"]) assert.equal(s.text(path), readFileSync(new URL(path, ROOT), "utf8"), path);
+  assert.ok(s.text(".devos/template.json"), "the app's own files stay");
+  const row = await s.step();
+  assert.deepEqual([row.status, row.externalId], ["done", s.git().main]);
+  assert.deepEqual(s.decided, [["provision.github.project_files", `project:${P.id}`]]);
+  assert.deepEqual([s.notices.length, s.notices[0].kind, s.notices[0].approvalId], [1, "standard_selection", null]);
+  assert.deepEqual(s.runs.costs.map((c) => Math.round(c.usd * 1e6)), [14_000, 30_000], "both are priced, not estimated");
+  assert.equal(await s.job.tick(), 0);
+  assert.equal(s.asked.length, 2);
+});
+
+test("AT-c20: nothing is paid while the host service is down, a key is missing or the cap is spent; the last one ends it", async () => {
+  const down = await setup({ down: true });
+  const key = await setup();
+  key.keys.anthropic_api_key = null;
+  for (const s of [down, key]) {
+    assert.equal(await s.job.tick(), 0);
+    assert.deepEqual([s.asked, s.logs, await s.step(), s.notices], [[], ["selection-failed"], null, []]);
+  }
+  const spent = await setup();
+  spent.spentMicro = selector.DEFAULT_CAP;
+  assert.equal(await spent.job.tick(), 1);
+  assert.deepEqual([spent.asked, (await spent.step()).status, (await spent.step()).lastError, spent.notices.length], [[], "failed", "selection_budget", 1]);
+  // What is left is what counts: the first call's worst case no longer fits.
+  const little = await setup();
+  little.spentMicro = selector.DEFAULT_CAP - 50_000;
+  await little.job.tick();
+  assert.deepEqual([little.asked, (await little.step()).lastError], [[], "selection_budget"]);
+});
+
+test("AT-c20: a project archived or paused between two calls pays for no more; one archived before the commit gets none", async () => {
+  const s = await setup();
+  s.onClaude = () => { s.live = false; };
+  await s.job.tick();
+  assert.deepEqual([s.asked, s.logs, await s.step()], [["claude"], ["selection-skipped"], null]);
+  const t = await setup();
+  const before = t.git().main;
+  t.archived = true;
+  await t.job.tick();
+  assert.deepEqual([t.asked.length, t.logs, await t.step(), t.git().main, t.notices], [2, ["selection-skipped"], null, before, []]);
+});
+
+test("AT-c20: a project paused during the last call gets no commit; once resumed it gets it without a new call", async () => {
+  const s = await setup();
+  const before = s.git().main;
+  s.onCodex = () => { s.live = false; };
+  await s.job.tick();
+  assert.deepEqual([s.asked.length, s.logs, await s.step(), s.git().main, s.notices], [2, ["selection-failed"], null, before, []]);
+  s.live = true;
+  const now = Date.now;
+  const at = now() + 6 * 60_000;
+  Date.now = () => at;
+  try { assert.equal(await s.job.tick(), 1, s.logs.join()); } finally { Date.now = now; }
+  assert.deepEqual([s.asked.length, (await s.step()).status, s.notices.length], [2, "done", 1]);
+});
+
+test("AT-c20: a project paused or archived while its files upload gets no commit: the ref stays; paused, it gets it once resumed without a new call (Codex PR572-r3)", async () => {
+  for (const how of ["paused", "archived"]) {
+    const s = await setup();
+    const before = s.git().main;
+    // The first blob of the commit: after the gate before the upload, before `main` moves.
+    s.onFetch = (u, i) => { if (/\/git\/blobs$/.test(u) && i?.method === "POST") { s.onFetch = null; if (how === "paused") s.live = false; else s.archived = true; } };
+    await s.job.tick();
+    assert.deepEqual([s.asked.length, await s.step(), s.git().main, s.notices], [2, null, before, []], how);
+    if (how === "archived") continue;
+    s.live = true;
+    const now = Date.now;
+    const at = now() + 6 * 60_000;
+    Date.now = () => at;
+    try { assert.equal(await s.job.tick(), 1, s.logs.join()); } finally { Date.now = now; }
+    assert.deepEqual([s.asked.length, (await s.step()).status, s.notices.length], [2, "done", 1]);
+    assert.notEqual(s.git().main, before);
+  }
+});
+
+test("AT-c20: a project paused or archived after its ref moved gets no row and no notice; paused, the row follows on resume without a new call or commit (Codex PR573-r1)", async () => {
+  for (const how of ["paused", "archived"]) {
+    const s = await setup();
+    s.onFetch = (u, i) => { if (/\/git\/refs\/heads\/main$/.test(u) && i?.method === "PATCH") { s.onFetch = null; if (how === "paused") s.live = false; else s.archived = true; } };
+    await s.job.tick();
+    const landed = s.git().main;
+    assert.deepEqual([s.asked.length, await s.step(), s.notices], [2, null, []], how);
+    if (how === "archived") continue;
+    s.live = true;
+    const now = Date.now;
+    const at = now() + 6 * 60_000;
+    Date.now = () => at;
+    try { assert.equal(await s.job.tick(), 1, s.logs.join()); } finally { Date.now = now; }
+    assert.deepEqual([s.asked.length, (await s.step()).status, (await s.step()).externalId, s.git().main, s.notices.length], [2, "done", landed, landed, 1]);
+  }
+});
+
+test("AT-c20: a lock lost after the ref moved, or before a failed row, writes no row and no notice; the row follows once the lock is held again (Codex PR573-r2)", async () => {
+  const s = await setup();
+  let lost = false;
+  s.journal.assertLockHeld = async () => { if (lost) throw new Error("provision-lock-lost"); };
+  s.onFetch = (u, i) => { if (/\/git\/refs\/heads\/main$/.test(u) && i?.method === "PATCH") { s.onFetch = null; lost = true; } };
+  await s.job.tick();
+  const landed = s.git().main;
+  assert.deepEqual([s.asked.length, await s.step(), s.notices], [2, null, []]);
+  lost = false;
+  const now = Date.now;
+  const at = now() + 6 * 60_000;
+  Date.now = () => at;
+  try { assert.equal(await s.job.tick(), 1, s.logs.join()); } finally { Date.now = now; }
+  assert.deepEqual([s.asked.length, (await s.step()).status, (await s.step()).externalId, s.git().main, s.notices.length], [2, "done", landed, landed, 1]);
+  const t = await setup();
+  t.spentMicro = selector.DEFAULT_CAP;
+  t.journal.assertLockHeld = async () => { throw new Error("provision-lock-lost"); };
+  assert.equal(await t.job.tick(), 0);
+  assert.deepEqual([await t.step(), t.notices], [null, []]);
+});
+
+test("AT-c20: a refused commit leaves no journal row and is made later without a new call; a lost reply to the journal is not a failure", async () => {
+  let at = Date.now();
+  const now = Date.now;
+  const s = await setup();
+  const before = s.git().main;
+  s.outcome = "deny";
+  await s.job.tick();
+  assert.deepEqual([s.logs, await s.step(), s.git().main], [["selection-failed"], null, before]);
+  s.outcome = "allow";
+  const markDone = s.journal.markDone.bind(s.journal);
+  s.journal.markDone = async (...a) => { await markDone(...a); throw new Error("provision_db_timeout"); };
+  at += 6 * 60_000;
+  Date.now = () => at;
+  try { assert.equal(await s.job.tick(), 1, s.logs.join()); } finally { Date.now = now; }
+  assert.deepEqual([s.asked.length, (await s.step()).status, s.notices.length], [2, "done", 1]);
+});
+
+test("AT-c21: the ids are those of the approved text, also as M2.2 writes it", () => {
+  assert.deepEqual(requirementIds(REQUIREMENTS), ["FR-1", "FR-2"]);
+  const spec = "# Shop\n\nFR-1: Paste a link\n- shows the title\n\nNFR-2.1: ### FR-9 — not a heading\n- loads fast\n";
+  const md = renderRequirementsMd(analyzeSpec(parseSpec(Buffer.from(spec), "s.md").blocks), { projectName: "S", specVersion: 1, specSha256: "a".repeat(64), date: "2026-12-16" });
+  assert.deepEqual(requirementIds(md), ["FR-1", "NFR-2.1"]);
+});
+
+test("AT-c21: the job is off, with a code, without its settings; the model is the one the host service is installed with", async () => {
+  const s = await setup();
+  const off = (w) => buildSelectionJob({ ...s.w, ...w }).off;
+  assert.equal(off({ env: { ...s.w.env, DEVOS_REVIEW_SOCKET: "run/x.sock" } }), "selection-socket-invalid");
+  assert.equal(off({ env: { DEVOS_REVIEW_SOCKET: "/run/x.sock" } }), "selection-github-owner-not-set");
+  assert.equal(off({ vault: null }), "selection-vault-not-configured");
+  assert.equal(off({ standards: {} }), "selection-index-unreadable");
+  assert.equal(JSON.parse(readFileSync(new URL("scripts/server/reviewd/settings.json", ROOT), "utf8")).codex.model, CODEX_MODEL);
+  const p = CODEX_PRICES[CODEX_MODEL];
+  assert.ok((35_000 * p.input + 8_000 * p.output) / 1e6 <= CHALLENGE_ESTIMATE_USD);
+});
+
+test("AT-c21: the API loads the loop only when the socket is set, and says why it is off", async () => {
+  const logs = [];
+  const write = process.stdout.write;
+  let loads = 0;
+  const start = async (env) => {
+    process.stdout.write = (x) => { logs.push(String(x)); return true; };
+    try {
+      return await buildRuntime({ DATABASE_URL: "postgresql://x@localhost/devos", DEVOS_POLICY_HMAC_KEY: "k".repeat(32), ...env }, {
+        outboundTimeoutMs: 1000, kkSessions: { verify: () => null }, loadDb: async () => ({}), loadSelection: async () => { loads++; throw new Error("x"); },
+      });
+    } finally { process.stdout.write = write; }
+  };
+  assert.equal((await start({})).selection, null);
+  assert.equal(loads, 0);
+  assert.equal((await start({ DEVOS_REVIEW_SOCKET: "/run/x.sock" })).selection, null);
+  assert.equal(loads, 1);
+  assert.deepEqual(logs.map((l) => { try { return JSON.parse(l); } catch { return {}; } }).filter((l) => l.msg === "selection-off").map((l) => l.code), ["selection-socket-not-set", "selection-load-failed"]);
+});
+
+// Rule 26, design note "What leaves the job passes the commit's gate" (Codex PR571-r1).
+// Joined at run time, so no scanner takes the test fixture for a key.
+const SECRET = ["sk", "live", "TESTONLY4f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c"].join("_");
+
+test("AT-c22: the models and the hash see the redacted text the repo holds, never the stored original", async () => {
+  const s = await setup();
+  s.requirements = REQUIREMENTS.replace("_None stated._", `Stripe key: ${SECRET}`);
+  const repoText = provision.redactRequirements(s.requirements).text;
+  assert.notEqual(repoText, s.requirements);
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  assert.ok(s.prompts.length > 0 && s.prompts.every((b) => !b.includes(SECRET)), "no prompt holds the value");
+  const file = s.text(FILE);
+  assert.ok(!file.includes(SECRET));
+  assert.equal(selector.parseSelection(file).requirements, createHash("sha256").update(repoText, "utf8").digest("hex"));
+});
+
+test("AT-c21: an id whose heading the redaction takes is still an id the models may cite", async () => {
+  const s = await setup();
+  s.requirements = REQUIREMENTS.replace("### FR-1 — A shop owner pastes a link and sees its title", "### FR-1 — Store the API key (`token`) safely");
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  assert.deepEqual(selector.parseSelection(s.text(FILE)).selected.map((r) => [r.module, r.requirements]), [["SM-15", ["FR-1"]]]);
+});
+
+test("AT-c22: a reason a model wrote with a secret-like value is withheld whole, in the file and in KK's notice", async () => {
+  const s = await setup();
+  s.evaluation = { rows: evaluation.rows.map((r) => (r.module === "SM-15" ? { ...r, reason: `It calls the shop with ${SECRET}.` } : r.module === "SM-01" ? { ...r, reason: `Not needed, token ${SECRET}.` } : r)) };
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  const file = s.text(FILE);
+  assert.ok(!file.includes(SECRET));
+  const parsed = selector.parseSelection(file);
+  assert.deepEqual([parsed.selected.find((r) => r.module === "SM-15").reason, parsed.unselected.find((r) => r.module === "SM-01").reason], [WITHHELD_REASON, WITHHELD_REASON]);
+  assert.ok(parsed.unselected.some((r) => r.reason === "SM-02 is not needed."), "the other reasons are kept");
+  assert.ok(!JSON.stringify(s.notices).includes(SECRET));
+});
+
+test("AT-c19: a project archived before its no-selection row is written gets none, and no notice; paused, it waits", async () => {
+  const s = await setup();
+  s.spentMicro = selector.DEFAULT_CAP;
+  s.archived = true;
+  assert.equal(await s.job.tick(), 0);
+  assert.deepEqual([await s.step(), s.logs, s.notices], [null, ["selection-skipped"], []]);
+  const t = await setup();
+  t.spentMicro = selector.DEFAULT_CAP;
+  // Paused between the answer and the row: the lock-held check sees it, writes nothing, and retries later.
+  const source = t.w.rows.source;
+  let calls = 0;
+  t.w.rows.source = async (...a) => (++calls === 2 ? null : source(...a));
+  assert.equal(await t.job.tick(), 0);
+  assert.deepEqual([await t.step(), t.logs, t.notices], [null, ["selection-failed"], []]);
+});
+
+test("AT-c18: a project name the redaction changes is left out of KK's notice (Codex PR571-r2)", async () => {
+  const s = await setup();
+  s.w.rows.due = async () => ((await s.journal.getStep(P.id, SELECTION_STEP.key)) ? [] : [{ ...P, name: `Shop ${SECRET}` }]);
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  assert.ok(!JSON.stringify(s.notices).includes(SECRET));
+  assert.match(s.notices[0].title, /your project/);
+});
+
+test("AT-c19: an archive that cancels the project's run mid-call is a skip: no failure, no backoff, no notice; a restore selects it (Codex PR573-r3)", async () => {
+  const s = await setup();
+  s.onClaude = () => { s.archived = true; throw new Error("run cancelled"); };
+  assert.equal(await s.job.tick(), 0);
+  assert.deepEqual([s.asked, s.logs, await s.step(), s.notices], [["claude"], ["selection-skipped"], null, []]);
+  s.archived = false;
+  s.onClaude = null;
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  assert.deepEqual([(await s.step()).status, s.notices.length], ["done", 1]);
+});
+
+test("AT-c19: a call already running when Archive cancels its row fails as the adapter's own error: the row decides, a skip (Codex PR574-r2)", async () => {
+  const s = await setup();
+  // Archive's cancelProjectRuns lands while the model call is in flight; the stage is not written yet, and the call then fails.
+  s.onClaude = () => { s.runs.runs.get("run-1").status = "cancelled"; throw new Error("socket hang up"); };
+  assert.equal(await s.job.tick(), 0);
+  assert.deepEqual([s.asked, s.logs, await s.step(), s.notices], [["claude"], ["selection-skipped"], null, []]);
+  // Restored (or never archived): due at once, with no backoff, and selected.
+  s.onClaude = null;
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  assert.deepEqual([(await s.step()).status, s.notices.length], ["done", 1]);
+});
+
+test("AT-c19, AT-c20: a call that succeeds after Archive cancelled its row is a skip, and no further call is paid (Codex PR574-r3)", async () => {
+  const s = await setup();
+  // Archive cancels the run while Claude answers; the answer still comes back, and the stage is not written yet.
+  s.onClaude = () => { s.runs.runs.get("run-1").status = "cancelled"; };
+  assert.equal(await s.job.tick(), 0);
+  assert.deepEqual([s.asked, s.logs, await s.step(), s.notices], [["claude"], ["selection-skipped"], null, []], "no Codex challenge is paid");
+  s.onClaude = null;
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  assert.deepEqual([(await s.step()).status, s.notices.length], ["done", 1]);
+});
+
+test("AT-c20: a run row that cannot be read after a call that succeeded fails closed: nothing more is paid", async () => {
+  const s = await setup();
+  s.w.rows.runCancelled = async () => { throw new Error("db down"); };
+  s.job = buildSelectionJob(s.w);
+  assert.equal(await s.job.tick(), 0);
+  assert.deepEqual([s.asked, await s.step(), s.logs.includes("selection-skipped")], [["claude"], null, false], s.logs.join());
+});
+
+test("AT-c19: a failed call whose row is not cancelled stays a failure, and an unreadable row keeps the call's own error", async () => {
+  const s = await setup();
+  s.onClaude = () => { throw new Error("socket hang up"); };
+  assert.equal(await s.job.tick(), 0);
+  assert.ok(!s.logs.includes("selection-skipped"), s.logs.join());
+  const t = await setup();
+  t.w.rows.runCancelled = async () => { throw new Error("db down"); };
+  t.job = buildSelectionJob(t.w);
+  t.onClaude = () => { throw new Error("socket hang up"); };
+  assert.equal(await t.job.tick(), 0);
+  assert.ok(!t.logs.includes("selection-skipped"), t.logs.join());
+});
+
+test("AT-c19: a run that Archive cancels before the stage is written is a skip, not a failure (Codex PR574-r1)", async () => {
+  const s = await setup();
+  const stopped = s.runs.isRunStopped.bind(s.runs);
+  s.runs.isRunStopped = async (id) => id === "run-1" || stopped(id);
+  assert.equal(await s.job.tick(), 0);
+  assert.deepEqual([s.logs, await s.step(), s.notices], [["selection-skipped"], null, []]);
+  // Not archived after all (or restored): due at once, with no wait.
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  assert.equal((await s.step()).status, "done");
+});

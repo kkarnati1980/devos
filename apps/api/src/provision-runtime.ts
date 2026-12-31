@@ -51,7 +51,7 @@ export interface ProjectSecrets {
 
 /** Only what the wiring needs from the API's Vault. */
 export interface ProvisionVault {
-  reveal(name: "github_token" | "coolify_api_token"): Promise<string | null>;
+  reveal(name: "github_token" | "coolify_api_token" | "anthropic_api_key"): Promise<string | null>;
   hasProject(projectId: string, name: string): Promise<boolean>;
   putProject(projectId: string, name: string, value: string): Promise<unknown>;
   matchesProject(projectId: string, name: string, candidate: string): Promise<boolean>;
@@ -75,7 +75,7 @@ export interface ProvisioningRows {
 
 export const PROVISIONER_IDENTITY = { id: "system:provisioner", type: "system" as const };
 const IPV4_RE = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
-const OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+export const GITHUB_OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 const UUID_LIKE_RE = /^[A-Za-z0-9-]{1,64}$/;
 const SHA_RE = /^[0-9a-f]{7,40}$/;
 
@@ -108,7 +108,7 @@ export function provisionConfig(env: NodeJS.ProcessEnv): ProvisionConfig | { off
   const coolifyOrigin = env.DEVOS_COOLIFY_URL || (isTailnetV4(bindIp) ? `http://${bindIp}:8000` : "");
   const serverUuid = env.DEVOS_COOLIFY_SERVER_UUID ?? "";
   const devosSha = env.GIT_SHA ?? "";
-  if (!OWNER_RE.test(owner)) return { off: "provision-github-owner-not-set" };
+  if (!GITHUB_OWNER.test(owner)) return { off: "provision-github-owner-not-set" };
   let origin: URL | null = null;
   try { origin = new URL(coolifyOrigin); } catch { origin = null; }
   if (!origin || (origin.protocol !== "http:" && origin.protocol !== "https:") || origin.pathname !== "/" || origin.search || origin.username) {
