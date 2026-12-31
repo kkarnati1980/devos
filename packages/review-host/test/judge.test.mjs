@@ -100,3 +100,22 @@ test("Codex PR564-r2 (low): a written form in the raw bytes followed by a bad li
   assert.equal(judge(delta(KEY) + "nonsense\n\n"), "bad");
   assert.equal(judge(`:${KEY}\n` + "data: {\n\n"), "bad");
 });
+
+test("pre-review of PR564 r3 (F1): an event Codex's parser drops never sits in a join; it is bad", () => {
+  const parts = KEY.match(/.{1,7}/g);
+  const join = (between) => parts.map((p) => delta(p, { content_index: 0 }) + between).join("");
+  assert.equal(judge(join("")), "leaked");
+  // A lone surrogate, escaped, is refused anywhere; a proper pair is ordinary text.
+  assert.equal(judge(join('data: {"type":"response.output_text.delta","item_id":"i","output_index":0,"content_index":0,"delta":"\\ud800"}\n\n')), "bad");
+  assert.equal(judge('data: {"type":"x","t":"\\udc00"}\n\n'), "bad");
+  assert.equal(judge('data: {"type":"x","t":"\\ud800x"}\n\n'), "bad");
+  assert.equal(judge('data: {"type":"x","t":"\\ud83d\\ude00"}\n\n'), "ok");
+  // An index that is not a plain unsigned integer literal.
+  for (const v of ["0.0", "-0", "0e0", "-1", "4294967296", "null", "true", '"0"']) {
+    assert.equal(judge(`data: {"type":"response.output_text.delta","item_id":"i","output_index":0,"content_index":${v},"delta":"z"}\n\n`), "bad", v);
+  }
+  assert.equal(judge('data: {"type":"response.output_text.delta","item_id":"i","output_index":4294967295,"content_index":0,"delta":"z"}\n\n'), "ok");
+  // A delta event whose type or item_id is not a string.
+  assert.equal(judge(join(`data: ${JSON.stringify({ type: 7, delta: "z" })}\n\n`)), "bad");
+  assert.equal(judge(join(`data: ${JSON.stringify({ type: "response.output_text.delta", item_id: 5, delta: "z" })}\n\n`)), "bad");
+});

@@ -101,6 +101,9 @@ type Tally = { n: number };
 const charge = (tally: Tally): void => { if (++tally.n > MAX_ANSWER_STRINGS) throw new Refused(); };
 
 const isWs = (c: number): boolean => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d;
+/** Fields Codex reads as unsigned integers, among them the join groups' indexes. */
+const INDEX_FIELDS_LIST = ["output_index", "content_index", "summary_index", "sequence_number"] as const;
+const INDEX_FIELDS: ReadonlySet<string> = new Set(INDEX_FIELDS_LIST);
 const isDigit = (c: number): boolean => c >= 0x30 && c <= 0x39;
 const isHex = (c: number): boolean => isDigit(c) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66);
 
@@ -117,6 +120,9 @@ export function boundedJson(s: string, tally: Tally): unknown {
   const stack: (Set<string> | null)[] = [];
   let i = 0;
   let want = true;
+  /** The name of the member whose value comes next. */
+  let name = "";
+  const hex4 = (at: number): number => parseInt(s.slice(at, at + 4), 16);
   const bad = (): never => { throw new SyntaxError("json"); };
   const skip = (): void => { while (i < s.length && isWs(s.charCodeAt(i))) i++; };
   /** A string at `i`; returns where it started. */
@@ -133,6 +139,17 @@ export function boundedJson(s: string, tally: Tally): unknown {
       const e = s.charCodeAt(i + 1);
       if (e === 0x75) {
         for (let k = 2; k < 6; k++) if (!isHex(s.charCodeAt(i + k))) bad();
+        // Design note "Codex drops nothing the relay reads" (pre-review of PR564 r3): a lone surrogate is refused, since
+        // Codex's parser rejects it and drops the event, which the relay would otherwise still join.
+        const u = hex4(i + 2);
+        if (u >= 0xdc00 && u <= 0xdfff) throw new Refused();
+        if (u >= 0xd800 && u <= 0xdbff) {
+          if (s.charCodeAt(i + 6) !== 0x5c || s.charCodeAt(i + 7) !== 0x75) throw new Refused();
+          for (let k = 8; k < 12; k++) if (!isHex(s.charCodeAt(i + k))) bad();
+          const l = hex4(i + 8);
+          if (l < 0xdc00 || l > 0xdfff) throw new Refused();
+          i += 6;
+        }
         i += 6;
       } else if (e === 0x22 || e === 0x5c || e === 0x2f || e === 0x62 || e === 0x66 || e === 0x6e || e === 0x72 || e === 0x74) i += 2;
       else bad();
@@ -142,19 +159,29 @@ export function boundedJson(s: string, tally: Tally): unknown {
   };
   const digits = (): void => { if (!isDigit(s.charCodeAt(i))) bad(); while (isDigit(s.charCodeAt(i))) i++; };
   const scalar = (): void => {
-    for (const lit of ["true", "false", "null"]) if (s.startsWith(lit, i)) { i += lit.length; charge(tally); return; }
+    for (const lit of ["true", "false", "null"]) if (s.startsWith(lit, i)) {
+      if (stack[stack.length - 1] && INDEX_FIELDS.has(name)) throw new Refused();
+      i += lit.length; charge(tally); return;
+    }
     const from = i;
     if (s.charCodeAt(i) === 0x2d) i++;
     if (s.charCodeAt(i) === 0x30) i++; else digits();
     if (s.charCodeAt(i) === 0x2e) { i++; digits(); }
     if (s.charCodeAt(i) === 0x65 || s.charCodeAt(i) === 0x45) { i++; if (s.charCodeAt(i) === 0x2b || s.charCodeAt(i) === 0x2d) i++; digits(); }
     if (i - from > MAX_NUMBER_CHARS) throw new Refused();
+    // Same note: an index Codex reads as an unsigned integer is a plain integer literal of at most 2^32 - 1, else refused;
+    // `0.0` or `-0` would share a join group with `0` here while Codex drops the event.
+    if (stack[stack.length - 1] && INDEX_FIELDS.has(name)) {
+      const t = s.slice(from, i);
+      if (!/^(0|[1-9][0-9]{0,9})$/.test(t) || Number(t) > 0xffffffff) throw new Refused();
+    }
     charge(tally);
   };
   const member = (): void => {
     skip();
     const from = str();
     const k = JSON.parse(s.slice(from, i)) as string;
+    name = k;
     const names = stack[stack.length - 1] as Set<string>;
     if (names.has(k)) throw new Refused();
     names.add(k);
@@ -253,7 +280,7 @@ const isStreamLine = (line: string): boolean => {
 /** A string Codex will read once more as JSON: its first non-space character opens a value. */
 const mayBeJson = (t: string): boolean => {
   let i = 0;
-  while (i < t.length && /\s/.test(t[i] as string)) i++;
+  while (i < t.length && isWs(t.charCodeAt(i))) i++; // pre-review (low): no regex per character
   const c = t[i];
   return c === "[" || c === "{" || c === '"';
 };
@@ -358,6 +385,10 @@ function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudg
     if (typeof ev !== "object" || ev === null || Array.isArray(ev)) continue;
     const e = ev as Record<string, unknown>;
     if (typeof e.delta !== "string") continue;
+    // Design note "Codex drops nothing the relay reads": a delta event whose `type` is not a string, whose `item_id` is not a string or null, or
+    // whose index is not a number, is one Codex drops while the relay would join it, so it is `bad`.
+    if (typeof e.type !== "string" || (e.item_id !== undefined && e.item_id !== null && typeof e.item_id !== "string")) return "bad";
+    if (INDEX_FIELDS_LIST.some((f) => e[f] !== undefined && typeof e[f] !== "number")) return "bad";
     allDeltas.feed(e.delta);
     const ids = ["item_id", "output_index", "content_index", "summary_index"] as const;
     join(byPart, JSON.stringify(ids.map((id) => groupKey(e[id])))).feed(e.delta);
