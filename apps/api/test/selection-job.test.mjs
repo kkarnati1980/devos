@@ -19,6 +19,7 @@ function world(projects = [A], over = {}) {
     commit: async (p, f) => { w.calls.push(["commit", p, f]); await over.commit?.(p, f); w.finished.add(p.id); },
     fail: async (p, r) => { w.calls.push(["fail", p, r]); await over.fail?.(p, r); w.finished.add(p.id); },
     notify: on("notify", async () => {}),
+    ended: async (p) => (over.ended ? over.ended(p) : null),
     names: new Map([["SM-01", "Input checks"]]), log: (e) => w.logs.push(e), now: () => w.clock,
   });
   w.names = () => w.calls.map((c) => c[0]);
@@ -119,4 +120,34 @@ test("AT-c19: ticks never overlap, a list that cannot be read ends the tick, and
   const bad = world([A], { due: async () => { throw new Error("db"); } });
   assert.equal(await bad.job.tick(), 0);
   assert.equal(bad.logs[0].msg, "selection-list-failed");
+});
+
+test("AT-c19: a row written although its reply and the read-back were lost still gets its notice, once (Codex PR571-r2)", async () => {
+  let reads = 0;
+  for (const [name, select, row] of [["commit", chosen, "done"], ["fail", () => ({ status: "no_selection", reason: "budget" }), "failed"]]) {
+    const w = world([A], {
+      select,
+      [name]: async () => { w.finished.add(A.id); throw new Error("provision_db_timeout"); },
+      // The first read of the row fails too; the next one sees it.
+      ended: async (p) => { if (reads++ % 2 === 0) throw new Error("provision_db_timeout"); return w.finished.has(p.id) ? row : null; },
+    });
+    assert.equal(await w.job.tick(), 0);
+    assert.deepEqual(w.names(), ["select", name]);
+    await w.job.tick();
+    assert.deepEqual(w.names(), ["select", name], "a failed read keeps it for later");
+    await w.job.tick();
+    assert.deepEqual(w.names(), ["select", name, "notify"]);
+    assert.equal(w.titles().length, 1);
+    await w.job.tick();
+    assert.equal(w.calls.length, 3, "told once, no model asked again");
+  }
+});
+
+test("AT-c19: a kept answer whose project is not due and has no row stays kept and is not told", async () => {
+  let due = true;
+  const w = world([A], { due: async () => (due ? [A] : []), commit: async () => { throw new Error("selection-project-waits"); } });
+  await w.job.tick();
+  due = false;
+  await w.job.tick();
+  assert.deepEqual(w.names(), ["select", "commit"]);
 });

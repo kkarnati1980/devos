@@ -16,6 +16,8 @@ export interface SelectionJobDeps<P extends SelectionProject = SelectionProject>
   commit(p: P, file: string): Promise<void>;
   /** Journals that the run ended without a selection, so it is not started again by itself. */
   fail(p: P, reason: "budget" | "refused"): Promise<void>;
+  /** The journal row's status, or null when there is none. Rejects when it cannot be read. */
+  ended(p: P): Promise<string | null>;
   notify(n: NoticeInput): Promise<unknown>;
   names: ReadonlyMap<string, string>;
   log(e: { level: "info" | "warn"; msg: string; projectId?: string }): void;
@@ -33,7 +35,7 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
   private stopped = false;
   private readonly waits = new Map<string, { failures: number; until: number }>();
   /** Paid for, and not journalled yet. */
-  private readonly results = new Map<string, SelectionOutcome>();
+  private readonly results = new Map<string, { p: P; r: SelectionOutcome }>();
   /** Notices M1.6 did not take yet, oldest first. */
   private owed: NoticeInput[] = [];
 
@@ -51,6 +53,7 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
         this.d.log({ level: "warn", msg: "selection-list-failed" });
         return 0;
       }
+      await this.settle(new Set(due.map((p) => p.id)));
       // What is kept for a project stays while it is not due: one that is paused for a while must not pay again.
       for (const p of due) {
         if (this.stopped) break;
@@ -68,12 +71,11 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
   private async one(p: P): Promise<boolean> {
     let notice: NoticeInput;
     try {
-      const r = this.results.get(p.id) ?? (await this.d.select(p));
-      this.results.set(p.id, r);
+      const r = this.results.get(p.id)?.r ?? (await this.d.select(p));
+      this.results.set(p.id, { p, r });
       if (r.status === "selected") await this.d.commit(p, r.file);
       else await this.d.fail(p, r.reason);
-      notice = r.status === "selected" ? selectedNotice(p, r.selection, this.d.names) : noSelectionNotice(p, r.reason);
-      this.d.log({ level: r.status === "selected" ? "info" : "warn", msg: r.status === "selected" ? "selection-done" : `selection-none-${r.reason}`, projectId: p.id });
+      notice = this.ending(p, r);
     } catch (e) {
       if (e instanceof ProvisionSkip) {
         this.forget(p.id);
@@ -91,6 +93,30 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
     this.owed.push(notice);
     await this.tell();
     return true;
+  }
+
+  private ending(p: P, r: SelectionOutcome): NoticeInput {
+    this.d.log({ level: r.status === "selected" ? "info" : "warn", msg: r.status === "selected" ? "selection-done" : `selection-none-${r.reason}`, projectId: p.id });
+    return r.status === "selected" ? selectedNotice(p, r.selection, this.d.names) : noSelectionNotice(p, r.reason);
+  }
+
+  /**
+   * Design note "A written row owes its notice" (Codex PR571-r2): a kept answer whose project is no longer due may have
+   * been journalled although the reply and the read-back were both lost. Its row, read again, says so: then KK is told and
+   * it is forgotten. No row: it is kept (paused, or a run still open). A failed read is asked again next tick.
+   */
+  private async settle(due: ReadonlySet<string>): Promise<void> {
+    for (const [id, { p, r }] of [...this.results]) {
+      if (due.has(id)) continue;
+      let row: string | null;
+      try { row = await this.d.ended(p); } catch { continue; }
+      if (row !== (r.status === "selected" ? "done" : "failed")) continue;
+      let n: NoticeInput;
+      try { n = this.ending(p, r); } catch { continue; }
+      this.forget(id);
+      this.owed.push(n);
+    }
+    await this.tell();
   }
 
   private forget(id: string): void {

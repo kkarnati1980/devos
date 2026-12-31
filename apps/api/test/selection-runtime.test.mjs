@@ -253,3 +253,11 @@ test("AT-c19: a project archived before its no-selection row is written gets non
   assert.equal(await t.job.tick(), 0);
   assert.deepEqual([await t.step(), t.logs, t.notices], [null, ["selection-failed"], []]);
 });
+
+test("AT-c18: a project name the redaction changes is left out of KK's notice (Codex PR571-r2)", async () => {
+  const s = await setup();
+  s.w.rows.due = async () => ((await s.journal.getStep(P.id, SELECTION_STEP.key)) ? [] : [{ ...P, name: `Shop ${SECRET}` }]);
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  assert.ok(!JSON.stringify(s.notices).includes(SECRET));
+  assert.match(s.notices[0].title, /your project/);
+});

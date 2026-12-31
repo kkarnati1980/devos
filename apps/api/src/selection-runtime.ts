@@ -199,7 +199,9 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
   };
 
   return new SelectionJob({
-    due: () => rows.due(),
+    // Rule 26: a project's name reaches KK's notice only through the same redaction; one it changes is left out.
+    due: async () => (await rows.due()).map((p) => (mod.redactRequirements(p.name).lines.length === 0 ? p : { ...p, name: "" })),
+    ended: async (p) => (await store.getStep(p.id, SELECTION_STEP.key))?.status ?? null,
     async select(p) {
       const s = await live(p.id);
       const cap = selector.DEFAULT_CAP - s.spentMicro;
