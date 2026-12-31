@@ -139,10 +139,13 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
     try { await this.d.notify(n); } catch (e) {
       this.d.log({ level: "warn", msg: "selection-notice-failed", ...(n.projectId ? { projectId: n.projectId } : {}) });
       if (e instanceof NoticeError) return;
-      const f = failures + 1;
-      const wait = Math.min(NOTICE_RETRY_MS * 2 ** (f - 1), RETRY_MAX_MS);
-      this.owed.push({ n, failures: f, until: this.now() + wait + Math.floor(wait * 0.2 * (this.d.random ?? Math.random)()) });
+      this.owe(n, failures + 1);
     }
+  }
+
+  private owe(n: NoticeInput, failures: number): void {
+    const wait = Math.min(NOTICE_RETRY_MS * 2 ** (failures - 1), RETRY_MAX_MS);
+    this.owed.push({ n, failures, until: this.now() + wait + Math.floor(wait * 0.2 * (this.d.random ?? Math.random)()) });
   }
 
   private async retry(): Promise<void> {
@@ -153,8 +156,7 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
       let held: boolean;
       try { held = await this.d.told(o.n); } catch {
         // Not known: it waits again, as a failed send would.
-        const wait = Math.min(NOTICE_RETRY_MS * 2 ** o.failures, RETRY_MAX_MS);
-        this.owed.push({ ...o, failures: o.failures + 1, until: now + wait });
+        this.owe(o.n, o.failures + 1);
         continue;
       }
       if (!held) await this.send(o.n, o.failures);
