@@ -351,14 +351,14 @@ export interface RunEngineModule {
  */
 /** The query `ClaudeAgentSdkAdapter` runs: `messagesQuery`'s, or a caller's wrapper of it (S5-c2-b). */
 export type MessagesQuery = ReturnType<typeof messagesQuery>;
-export function buildAnalystEngine(m: RunEngineModule, db: unknown, policy: unknown, q: MessagesQueryOptions, openai?: () => unknown, wrap: (query: MessagesQuery) => MessagesQuery = (query) => query) {
+export function buildAnalystEngine(m: RunEngineModule, db: unknown, policy: unknown, q: MessagesQueryOptions, openai?: () => unknown, wrap: (query: MessagesQuery) => MessagesQuery = (query) => query, guard: (adapter: unknown) => unknown = (adapter) => adapter) {
   return new m.RunEngine({
     store: new m.PrismaRunStore(db),
     policy,
     adapterFor: (provider) => {
       if (provider === "openai" && openai) return openai();
       if (provider !== "anthropic") throw new AnalystApiError("analyst-provider-refused");
-      return new m.ClaudeAgentSdkAdapter({ query: wrap(messagesQuery(q)), toolGate: async () => false });
+      return guard(new m.ClaudeAgentSdkAdapter({ query: wrap(messagesQuery(q)), toolGate: async () => false }));
     },
   });
 }

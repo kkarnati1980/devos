@@ -3,7 +3,7 @@
 // asked as the analyst asks it; Codex through the host review service, so no OpenAI key is ever here (M3.4 decision 8).
 import type { CapabilityEnvelope } from "@devos/policy";
 import { MAX_REQUIREMENTS, ReviewError, parseChallenge, readJsonText, type CallOptions, type ChallengeCallResult, type ChallengeRequest, type ReviewUsage } from "@devos/review";
-import { ANALYST_ANSWER_MAX_TOKENS, ANTHROPIC_PRICES, buildAnalystEngine, costUsd, type MessagesQuery, type MessagesQueryOptions, type RunEngineModule } from "./analyst-adapter.js";
+import { ANALYST_ANSWER_MAX_TOKENS, ANTHROPIC_PRICES, buildAnalystEngine, type MessagesQuery, type MessagesQueryOptions, type RunEngineModule } from "./analyst-adapter.js";
 import { ANALYST_MAX_COST_USD, ANALYST_MAX_SECONDS, ANALYST_MODEL, modelRun, type AnalystRunRows, type RunExecutor } from "./analyst-runner.js";
 import { costOf, type ReviewPrice } from "./review-run.js";
 import type { AskModel, CallCosts, ReviewReader } from "./selector-port.js";
@@ -34,6 +34,33 @@ type Ended = { result: RunResult; usage: ReviewUsage | null };
 /** The call ended before its request was written, so nothing was spent. */
 const UNSENT: ReadonlySet<string> = new Set(["refused", "not_sent"]);
 
+/**
+ * AT-c10: a selection call only answers in text. A run given tools, paths or network was made for something else, so it is
+ * refused before anything is sent. Codex PR567-r2: Claude's runs take the same check, not only the Codex adapter's.
+ * The refusal is the run's result, not a throw from `start`: M1.5 takes a throw for a crash and charges the whole
+ * reservation, but nothing was sent, so the run ends `policy_denied` at no cost.
+ */
+export function isDenyAll(envelope: CapabilityEnvelope | null): boolean {
+  return !!envelope && envelope.tools.length === 0 && envelope.readPaths.length === 0 && envelope.writePaths.length === 0 && !envelope.network;
+}
+const REFUSED: RunResult = Object.freeze({ status: "failed", costUsd: 0, costEstimated: false, usage: ZERO, error: { type: "policy_denied", message: "selection-envelope-refused", retryable: false } }) as RunResult;
+
+interface Adapter { readonly name: string; start(task: unknown, envelope: CapabilityEnvelope | null): Promise<void>; events(): AsyncIterable<unknown>; cancel(runId: string): Promise<void>; result(): Promise<unknown> }
+
+/** M1.5's Claude adapter, behind the deny-all check: an envelope it would not honour never reaches it. */
+export class DenyAllAdapter {
+  private refused = false;
+  constructor(private readonly inner: Adapter) {}
+  get name(): string { return this.inner.name; }
+  async start(task: unknown, envelope: CapabilityEnvelope | null): Promise<void> {
+    if (!isDenyAll(envelope)) { this.refused = true; return; }
+    return this.inner.start(task, envelope);
+  }
+  async *events(): AsyncGenerator<unknown> { if (!this.refused) yield* this.inner.events(); }
+  async cancel(runId: string): Promise<void> { if (!this.refused) return this.inner.cancel(runId); }
+  async result(): Promise<unknown> { return this.refused ? REFUSED : this.inner.result(); }
+}
+
 /** M1.5's `RunAdapter` over one challenge. It is asked once: nothing here repeats a call. */
 export class HostChallengeAdapter {
   readonly name = "codex-exec" as const;
@@ -45,8 +72,7 @@ export class HostChallengeAdapter {
   constructor(private readonly o: CodexCallOptions) {}
 
   async start(task: { prompt: string }, envelope: CapabilityEnvelope | null): Promise<void> {
-    // Codex only answers here: a run that was given tools or paths was made for something else.
-    if (!envelope || envelope.tools.length > 0 || envelope.readPaths.length > 0 || envelope.writePaths.length > 0 || envelope.network) throw new Error("selection-envelope-refused");
+    if (!isDenyAll(envelope)) { this.ended = Promise.resolve({ usage: null, result: REFUSED }); return; }
     const stopped = new Promise<Ended>((resolve) => { this.stop = resolve; });
     this.ended = Promise.race([this.ask(task.prompt), stopped]);
   }
@@ -117,7 +143,8 @@ export function withoutUnreadTurn(query: MessagesQuery): MessagesQuery {
       if (held === null) throw e;
       // The prompt's own bytes, as `selectionCosts` counts them for the reservation, not the escaped request body's.
       const bytes = Buffer.byteLength(args.prompt, "utf8");
-      const usd = costUsd(args.options.model, { input_tokens: Math.ceil(bytes / 2), output_tokens: ANALYST_ANSWER_MAX_TOKENS });
+      // The very formula the port checks the prompt with, so the charge can never round past the reservation (pre-review, low).
+      const usd = claudeWorstCase(bytes) / 1e6;
       yield { type: "result", subtype: "sent-without-usage", is_error: true, total_cost_usd: usd };
       return;
     }
@@ -127,12 +154,32 @@ export function withoutUnreadTurn(query: MessagesQuery): MessagesQuery {
 
 /** The engine of one selection run: its challenges name one commit. */
 export function buildSelectionEngine(m: RunEngineModule, db: unknown, policy: unknown, claude: MessagesQueryOptions, codex: CodexCallOptions): RunExecutor {
-  return buildAnalystEngine(m, db, policy, claude, () => new HostChallengeAdapter(codex), withoutUnreadTurn);
+  return buildAnalystEngine(m, db, policy, claude, () => new HostChallengeAdapter(codex), withoutUnreadTurn, (a) => new DenyAllAdapter(a as Adapter));
 }
 
-/** Our own words, the selection and the objections around the two files, in bytes: 21 modules, each text at most 500 or 2 000 characters. */
-const ROUND_BYTES = 60_000;
-const EVALUATE_BYTES = 6_000;
+/**
+ * Codex PR567-r2: what the selection and the objections add to a prompt, derived from their own limits, not guessed.
+ * 21 modules (18 selectable, 3 opt-in) can each have a row and an objection; a row's reason is at most 500 characters
+ * and an objection's at most 2 000 (M3.4); each names at most 20 ids of at most 64 characters (66 bytes quoted, with a
+ * comma); 200 bytes a row cover its keys, module, level and the like. Counted at a byte a character, as plain text is,
+ * so every round of plain text fits. Text that takes more (non-ASCII letters, escaped quotes) can outgrow it: the
+ * port then refuses the call before it is sent (`selectionAsk`), so no call costs more than its reservation. Counting
+ * 3 bytes a character instead would price a response for a 50 KB spec over the selector's default cap of $0.50.
+ */
+const MODULES = 21;
+const IDS_BYTES = 20 * 67;
+const SELECTION_BYTES = MODULES * (500 + IDS_BYTES + 200);
+const OBJECTION_BYTES = MODULES * (2_000 + IDS_BYTES + 200);
+/** Our own instructions, the fixed modules and a refusal's reason (at most 1 000 bytes). */
+const INSTRUCTION_BYTES = 6_000;
+const EVALUATE_BYTES = INSTRUCTION_BYTES;
+const ROUND_BYTES = INSTRUCTION_BYTES + SELECTION_BYTES + OBJECTION_BYTES;
+
+/** Rule 15's worst case of one Claude call with this prompt, in micro-dollars (USD per million tokens is micro-dollars per token). */
+export function claudeWorstCase(promptBytes: number): number {
+  const p = ANTHROPIC_PRICES[ANALYST_MODEL] as { input: number; output: number };
+  return Math.ceil((promptBytes / 2) * p.input + ANALYST_ANSWER_MAX_TOKENS * p.output);
+}
 
 /** The data every prompt of the loop sends (packages/selector/src/prompts.ts): its three envelopes. */
 export interface SelectionData { requirements: string; index: string; requirementIds: readonly string[] }
@@ -145,9 +192,7 @@ export interface SelectionData { requirements: string; index: string; requiremen
  */
 export function selectionCosts(data: SelectionData, codexEstimateUsd: number): CallCosts {
   const bytes = Buffer.byteLength(data.requirements, "utf8") + Buffer.byteLength(data.index, "utf8") + Buffer.byteLength(data.requirementIds.join(" "), "utf8");
-  const p = ANTHROPIC_PRICES[ANALYST_MODEL] as { input: number; output: number };
-  // USD per million tokens is micro-dollars per token.
-  const claude = (more: number): number => Math.ceil(((bytes + more) / 2) * p.input + ANALYST_ANSWER_MAX_TOKENS * p.output);
+  const claude = (more: number): number => claudeWorstCase(bytes + more);
   return { evaluate: claude(EVALUATE_BYTES), challenge: Math.ceil(codexEstimateUsd * 1e6), respond: claude(ROUND_BYTES) };
 }
 
@@ -161,10 +206,17 @@ export interface SelectionAskOptions {
   now?: () => number;
 }
 
-/** S5-c1's port: one call, one run. A run that did not succeed rejects, which ends the selection (rule 20). */
+/**
+ * S5-c1's port: one call, one run. A run that did not succeed rejects, which ends the selection (rule 20).
+ * Design note "The prompt sent is the prompt priced" (Codex PR567-r2): the driver authorises a call by its kind's cost
+ * before the prompt exists, so the port checks the prompt itself. A Claude prompt whose worst case is over the cost the
+ * driver authorised and the run reserves is refused here, before any run is made, so no call is ever sent above its
+ * reservation, and the unread-turn charge, priced on the same bytes, stays inside it.
+ */
 export function selectionAsk(o: SelectionAskOptions): AskModel {
   return async ({ kind, round, attempt, prompt }) => {
     const codex = kind === "challenge";
+    if (!codex && claudeWorstCase(Buffer.byteLength(prompt, "utf8")) > o.costs[kind]) throw new Error("selection-prompt-over-reservation");
     const { output, costUsd } = await modelRun(o.rows, o.engine, {
       projectId: o.projectId, prompt, tag: SELECTION_TAG, title: `Standard selection: ${kind}, round ${round}, attempt ${attempt}`,
       provider: codex ? "openai" : "anthropic", model: codex ? o.codexModel : ANALYST_MODEL,

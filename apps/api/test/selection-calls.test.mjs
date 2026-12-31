@@ -9,9 +9,9 @@ import { join } from "node:path";
 import * as runEngineModule from "@devos/run-engine";
 import { MemoryPolicyStore, PolicyEngine } from "@devos/policy";
 import { NotStarted, createReviewServer, requestChallenge } from "@devos/review";
-import { DEFAULT_CAP, OPT_IN, SELECTABLE, parseSelection, select } from "@devos/selector";
+import { DEFAULT_CAP, OPT_IN, SELECTABLE, parseSelection, respondPrompt, select } from "@devos/selector";
 import { ANALYST_MODEL } from "../dist/analyst-runner.js";
-import { HostChallengeAdapter, SELECTION_TAG, buildSelectionEngine, reviewReader, selectionAsk, selectionCosts } from "../dist/selection-calls.js";
+import { HostChallengeAdapter, SELECTION_TAG, buildSelectionEngine, claudeWorstCase, reviewReader, selectionAsk, selectionCosts } from "../dist/selection-calls.js";
 
 const { MemoryRunStore } = runEngineModule;
 const P1 = "4b7d1c1e-2f6a-4a8e-9d55-0c1f2a3b4c5d";
@@ -33,7 +33,7 @@ const servers = [];
 after(() => { for (const s of servers) s.close(); rmSync(top, { recursive: true, force: true }); });
 let n = 0;
 
-async function setup({ claude, codex, ...over }) {
+async function setup({ claude, codex, envelope, ...over }) {
   const s = { claude: [], codex: [], store: new MemoryRunStore() };
   const path = join(top, `${n++}.sock`);
   const never = async () => { throw new Error("not asked"); };
@@ -53,7 +53,7 @@ async function setup({ claude, codex, ...over }) {
     async createRun(i) {
       const id = `run-${++runs}`;
       s.tasks.push([i.title, i.model]);
-      s.store.envelopes.set(id, i.envelope);
+      s.store.envelopes.set(id, envelope ? envelope(i.envelope) : i.envelope);
       s.store.runs.set(id, { id, taskId: `t-${runs}`, projectId: i.projectId, role: "analyst", model: i.model, attempt: 1, status: "queued", maxTurns: i.maxTurns, maxSeconds: i.maxSeconds, maxCostUsd: i.maxCostUsd, turns: 0 });
       return id;
     },
@@ -129,8 +129,8 @@ test("Codex PR567-r1 (rule 22): a Claude call sent and never read is charged its
   // Rule 15's worst case of what was sent: a token for every 2 bytes (2 micro-dollars each) and the whole answer (10 each).
   // Counted on the prompt itself, as the reservation is, so escapes in the request body never push it past the cap.
   const sent = Buffer.byteLength(s.claude[0].messages[0].content, "utf8");
-  assert.ok(Math.ceil(sent / 2) * 2 + 8_000 * 10 <= s.reserved[0] * 1e6);
-  assert.deepEqual(s.store.costs.map((c) => [c.provider, Math.round(c.usd * 1e6)]), [["anthropic", Math.ceil(sent / 2) * 2 + 8_000 * 10]]);
+  assert.ok(sent + 8_000 * 10 <= s.reserved[0] * 1e6);
+  assert.deepEqual(s.store.costs.map((c) => [c.provider, Math.round(c.usd * 1e6)]), [["anthropic", sent + 8_000 * 10]]);
 });
 
 const ENVELOPE = { tools: [], readPaths: [], writePaths: [], network: false };
@@ -170,14 +170,19 @@ test("AT-c10: a cancel ends the run at once, and stops a request that was not wr
 
 test("AT-c10: a run with tools, paths or network, or with no envelope, is refused before the call", async () => {
   for (const e of [null, { ...ENVELOPE, tools: ["x"] }, { ...ENVELOPE, readPaths: ["/"] }, { ...ENVELOPE, writePaths: ["/"] }, { ...ENVELOPE, network: true }]) {
-    await assert.rejects(adapter(async () => assert.fail("asked")).start({ prompt: "p" }, e), /selection-envelope-refused/);
+    const a = adapter(async () => assert.fail("asked"));
+    await a.start({ prompt: "p" }, e);
+    const r = await a.result();
+    // The run's result, so M1.5 settles it at no cost: nothing was sent (Codex PR567-r2).
+    assert.deepEqual([r.status, r.costUsd, r.error.type, r.error.message], ["failed", 0, "policy_denied", "selection-envelope-refused"]);
   }
 });
 
 test("the worst case of a call grows with the files and holds a whole answer", () => {
   const data = { requirements: "r".repeat(19_990), index: "i".repeat(10), requirementIds: [] };
   const c = selectionCosts(data, 0.05);
-  assert.deepEqual(c, { evaluate: 26_000 + 80_000, challenge: 50_000, respond: 80_000 + 80_000 });
+  // 6,000 bytes of our instructions; a round adds the selection's and objections' bounds (Codex PR567-r2).
+  assert.deepEqual(c, { evaluate: 26_000 + 80_000, challenge: 50_000, respond: 20_000 + 6_000 + 21 * 2_040 + 21 * 3_540 + 80_000 });
   assert.ok(selectionCosts({ ...data, index: "i".repeat(11) }, 0.05).evaluate > c.evaluate);
 });
 
@@ -190,4 +195,45 @@ test("Codex PR567-r1: the requirement ids are counted as sent, so 1,000 ids rais
   assert.equal(b.evaluate - a.evaluate, idBytes);
   assert.ok(b.respond > a.respond);
   assert.equal(b.challenge, a.challenge);
+});
+
+test("Codex PR567-r2 (AT-c10): a Claude run with network or paths is refused before anything is sent", async () => {
+  // The run's own envelope, widened: everything else in it still passes the policy, so only the adapter can stop it.
+  for (const more of [{ network: true, networkAllowList: "api.anthropic.com" }, { readPaths: ["/"] }, { writePaths: ["/"] }]) {
+    const envelope = (e) => ({ ...e, ...more });
+    const s = await setup({ claude: [evaluation], codex: [], envelope });
+    await assert.rejects(s.run(), /analyst-run-failed/);
+    const run = [...s.store.runs.values()].at(-1);
+    assert.equal(run.status, "failed");
+    assert.deepEqual([s.claude.length, s.codex.length], [0, 0]);
+    assert.equal(s.store.costs.reduce((a, c) => a + c.usd, 0), 0);
+  }
+});
+
+test("Codex PR567-r2 (rules 15, 22): the largest plain-text response fits its worst case; a larger one is refused before any run", async () => {
+  const ids = Array.from({ length: 20 }, (_, i) => `R${String(i).padStart(63, "0")}`);
+  const modules = [...SELECTABLE, ...OPT_IN];
+  const prompt = (ch) => {
+    const selection = { selected: modules.map((module) => ({ module, level: "full", by: "spec", requirements: ids, reason: ch.repeat(500) })), unselected: [] };
+    const objections = modules.map((module) => ({ module, verdict: "add", reason: ch.repeat(2_000), requirement_ids: ids }));
+    return respondPrompt({ requirements, index, requirementIds: ids, fixed: OPT_IN, refused: null }, selection, objections);
+  };
+  const costs = selectionCosts({ requirements, index, requirementIds: ids }, 0.05);
+  const plain = prompt("a");
+  assert.ok(Buffer.byteLength(plain) > 120_000, "the case is as large as the limits allow");
+  assert.ok(claudeWorstCase(Buffer.byteLength(plain)) <= costs.respond);
+  // A 3-byte character in UTF-8 outgrows it: the port refuses the call, so nothing is sent above the reservation.
+  let runs = 0;
+  const ask = selectionAsk({ rows: {}, engine: { execute: async () => { runs++; return { status: "succeeded" }; } }, projectId: P1, codexModel: "gpt-x", costs });
+  await assert.rejects(ask({ kind: "respond", round: 1, attempt: 1, prompt: prompt("\u20ac") }), /selection-prompt-over-reservation/);
+  assert.equal(runs, 0);
+});
+
+test("Codex PR567-r2 (design note \"The prompt sent is the prompt priced\"): a Claude prompt over its authorised cost is refused before any run", async () => {
+  let runs = 0;
+  const engine = { execute: async () => { runs++; return { status: "succeeded" }; } };
+  const costs = { evaluate: claudeWorstCase(1_000), challenge: 50_000, respond: claudeWorstCase(1_000) };
+  const ask = selectionAsk({ rows: {}, engine, projectId: P1, codexModel: "gpt-x", costs });
+  for (const kind of ["evaluate", "respond"]) await assert.rejects(ask({ kind, round: 1, attempt: 1, prompt: "x".repeat(1_001) }), /selection-prompt-over-reservation/);
+  assert.equal(runs, 0);
 });
