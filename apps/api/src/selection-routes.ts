@@ -39,7 +39,9 @@ export function parseOverride(body: unknown, modules: { has(id: string): boolean
     typeof v === "object" && v !== null && !Array.isArray(v) && Object.keys(v).every((k) => keys.includes(k)) ? (v as Record<string, unknown>) : null;
   const b = record(body, ["instructions", "capUsd"]);
   if (!b || !Array.isArray(b.instructions) || b.instructions.length > modules.size) return "invalid:body";
-  const cap = b.capUsd ?? null;
+  // A key that is present must have its type (Codex PR577-r3): only an absent `capUsd` means "keep the cap"; `null` is refused.
+  if ("capUsd" in b && typeof b.capUsd !== "number") return "invalid:capUsd";
+  const cap = "capUsd" in b ? (b.capUsd as number) : null;
   if (cap !== null && !(typeof cap === "number" && cap >= CAP_MIN && cap <= CAP_MAX && Math.abs(cap * 100 - Math.round(cap * 100)) < 1e-6)) return "invalid:capUsd";
   if (b.instructions.length === 0 && cap === null) return "invalid:instructions";
   const out = new Map<string, KkInstruction>();

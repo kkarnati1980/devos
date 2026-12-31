@@ -65,6 +65,8 @@ test("AT-c24: a body that is not whole is refused with a fixed code, before the 
     [{ instructions: [{ ...ADD, reason: `Bearer\n${"Zx9".repeat(10)}` }] }, "reason-contains-secret"],
     [{ instructions: [{ ...ADD, reason: "\u3164" }] }, "invalid:reason"], [{ instructions: [{ ...ADD, reason: "\u3164\u200b\u3164" }] }, "invalid:reason"],
     [{ instructions: [ADD], capUsd: CAP_MIN - 0.01 }, "invalid:capUsd"], [{ instructions: [ADD], capUsd: CAP_MAX + 0.01 }, "invalid:capUsd"], [{ instructions: [ADD], capUsd: 0.555 }, "invalid:capUsd"], [{ instructions: [ADD], capUsd: "1" }, "invalid:capUsd"],
+    // A key that is present must have its type (Codex PR577-r3): an explicit null is not an omitted cap.
+    [{ instructions: [ADD], capUsd: null }, "invalid:capUsd"],
   ]) assert.deepEqual(codeOf(await post(body)), [400, code], JSON.stringify(body));
   assert.equal((await post({ instructions: [ADD] }, {}, "nope"))[0], 400);
   assert.deepEqual(s.asked, []);

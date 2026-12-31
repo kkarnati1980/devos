@@ -1,6 +1,7 @@
 // S5-c2-c3-c (docs/modules/S5.md, rule 25): the first selection of each project, wired: which projects are due and what is
 // left of their cap (Postgres), the loop with both models, and the commit of `selection.md` under the project's lock.
 // @devos/selector, @devos/provision and the run engine are loaded at run time, as `provision-runtime.ts` does.
+import { createHash } from "node:crypto";
 import { createConnection } from "node:net";
 import { requestChallenge } from "@devos/review";
 import { ANTHROPIC_KEY_NAME, type MessagesQueryOptions, type RunEngineModule } from "./analyst-adapter.js";
@@ -279,6 +280,11 @@ export function trustedPrevious(onMain: InForce | null, journalled: InForce, red
   };
 }
 
+/** A fixed-size digest of a selection file's bytes, or null for no file: what the job keeps to see that `main` changed. */
+export function selectionDigest(text: string | null): string | null {
+  return text === null ? null : createHash("sha256").update(text, "utf8").digest("hex");
+}
+
 /** How the job and the PR hook read a project's selection. */
 export function selectionFiles(mod: Pick<SelectionProvisionModule, "CoreRepo">, selector: Pick<SelectorModule, "parseSelection">, http: unknown, owner: string, redact: SelectionProvisionModule["redactRequirements"]) {
   const repo = (slug: string): SelectionRepo => new mod.CoreRepo(http, owner, `devos-${slug}`) as SelectionRepo;
@@ -292,13 +298,15 @@ export function selectionFiles(mod: Pick<SelectionProvisionModule, "CoreRepo">, 
    * is read as a pull request is, through `trustedPrevious`, so KK's rows come only from DevOS's own journalled commit and
    * no free text reaches a model or a commit unredacted.
    */
-  const previous = async (slug: string, last: string): Promise<{ text: string | null; selection: InForce }> => {
+  const previous = async (slug: string, last: string): Promise<{ digest: string | null; selection: InForce }> => {
     const r = repo(slug);
     const journalled = selector.parseSelection((await fileAt(r, last)) ?? "") as InForce;
     const text = await fileAt(r, await r.mainHead());
     let onMain: InForce | null = null;
     try { if (text !== null) onMain = selector.parseSelection(text) as InForce; } catch { /* not a valid file */ }
-    return { text, selection: trustedPrevious(onMain, journalled, redact) };
+    // Design note "DevOS keeps no repo bytes past the call" (Codex PR577-r3): only a fixed-size digest of the file on `main`
+    // leaves this call, never its text, so an oversized or invalid file is not held while the run goes on.
+    return { digest: selectionDigest(text), selection: trustedPrevious(onMain, journalled, redact) };
   };
   return { repo, fileAt, previous };
 }
@@ -322,7 +330,7 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
   const claude: MessagesQueryOptions = { apiKey: () => vault.reveal(ANTHROPIC_KEY_NAME), timeoutMs: ANALYST_MAX_SECONDS * 1000, ...w.claude };
 
   const { repo, fileAt, previous } = selectionFiles(mod, selector, gh.http, owner, mod.redactRequirements);
-  /** The file each paid answer was made from, as it stood on `main`. */
+  /** The digest of the file each paid answer was made from, as it stood on `main`. Its entry ends with its run's row. */
   const bases = new Map<string, string | null>();
   /** The request of KK's each paid answer was made under (rule 27, "A paid answer is for its request"). */
   const requests = new Map<string, string | null>();
@@ -397,7 +405,7 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
       };
       const ask = selectionAsk({ rows: tracked, engine, projectId: p.id, codexModel: CODEX_MODEL, costs });
       const before = s.last === null ? null : await previous(p.slug, s.last);
-      bases.set(p.id, before?.text ?? null);
+      bases.set(p.id, before?.digest ?? null);
       const out = await selector.select(
         { requirements: s.requirements, index, catalogue, head: s.head, requirementIds: ids, previous: before?.selection ?? null, mode: before ? "override" : "intake", kk: s.kk, cap, costs },
         // A project that was archived or paused meanwhile pays for no further call.
@@ -446,7 +454,7 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
         // file, from a try whose reply was lost, is no change.
         if (s.last !== null) {
           const now = await fileAt(r, await r.mainHead());
-          if (now !== bases.get(p.id) && now !== file) throw new ProvisionSkip("provision-project-archived");
+          if (selectionDigest(now) !== bases.get(p.id) && now !== file) throw new ProvisionSkip("provision-project-archived");
         }
         // Design note "Eligibility is read where the write lands" (Codex PR572-r3): a pause does not take the project's lock,
         // so the lock alone does not prove the project may still get its file. Right before `main` moves, the lock and the
@@ -458,6 +466,9 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
       // the files on `main` (nothing is written again) and the row follows. Archived: a skip, so a restore selects it again.
       await stillLive(p.id);
       await journal(p.id, "done", () => store.markDone(p.id, SELECTION_STEP, commit));
+      // The run's row is written: nothing of it is kept (Codex PR577-r3). A lost reply never gets here, so `ended` still reads it.
+      bases.delete(p.id);
+      requests.delete(p.id);
     }),
     // The same gate as the commit (Codex PR571-r1): a project archived meanwhile gets no terminal row, so a restore selects it.
     fail: (p, reason) => store.withProjectLock(p.id, async () => {
@@ -466,6 +477,8 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
       if (!s) throw new Error("selection-project-waits");
       sameRequest(p.id, s);
       await journal(p.id, "failed", () => store.markFailed(p.id, SELECTION_STEP, `selection_${reason}`));
+      bases.delete(p.id);
+      requests.delete(p.id);
     }),
     notify: (n) => w.notify(n),
     told: (n) => w.told(n),

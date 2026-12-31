@@ -18,7 +18,7 @@ import { apply } from "../../../scripts/template/apply.mjs";
 import { ANALYST_MODEL } from "../dist/analyst-runner.js";
 import { parseNotice } from "../dist/notify.js";
 import { buildRuntime } from "../dist/runtime.js";
-import { CHALLENGE_ESTIMATE_USD, CODEX_MODEL, CODEX_PRICES, SELECTION_STEP, WITHHELD_FILE, WITHHELD_REASON, WITHHELD_SIGNAL, buildSelectionJob, requirementIds, trustedPrevious } from "../dist/selection-runtime.js";
+import { CHALLENGE_ESTIMATE_USD, CODEX_MODEL, CODEX_PRICES, SELECTION_STEP, WITHHELD_FILE, WITHHELD_REASON, WITHHELD_SIGNAL, buildSelectionJob, requirementIds, selectionDigest, selectionFiles, trustedPrevious } from "../dist/selection-runtime.js";
 import { readStandardFiles } from "../dist/standard-files.js";
 
 const ROOT = new URL("../../../", import.meta.url);
@@ -650,4 +650,22 @@ test("AT-c23: that skip with the row unreadable holds the answer apart, and the 
   try { Date.now = () => now() + 2 * 60 * 60_000; await s.job.tick(); assert.equal(s.notices.length, told, "not told yet"); await s.job.tick(); } finally { Date.now = now; }
   assert.equal(s.notices.length, told + 1, JSON.stringify(s.notices.map((n) => n.title)));
   assert.match(s.notices.at(-1).title, /^Build rules chosen/);
+});
+
+test("AT-c23: the selection in force leaves its read as a fixed-size digest, never the file's bytes, even an oversized one (Codex PR577-r3)", async () => {
+  const s = await setup();
+  await s.job.tick();
+  const journalled = s.text(FILE);
+  const huge = "x".repeat(2_000_000);
+  const blobs = new Map([["j", journalled], ["m", huge]]);
+  class CoreRepo {
+    async mainHead() { return "m"; }
+    async treeOf(c) { return new Map([[FILE, { sha: c === "m" ? "m" : "j" }]]); }
+    async blobContent(sha) { return Buffer.from(blobs.get(sha), "utf8"); }
+  }
+  const out = await selectionFiles({ CoreRepo }, selector, {}, "kkarnati1980", provision.redactRequirements).previous("acme", "j");
+  assert.deepEqual(Object.keys(out).sort(), ["digest", "selection"]);
+  assert.equal(out.digest, createHash("sha256").update(huge, "utf8").digest("hex"));
+  assert.equal(selectionDigest(null), null);
+  assert.ok(JSON.stringify(out).length < huge.length / 10);
 });
