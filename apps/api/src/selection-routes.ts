@@ -29,10 +29,12 @@ export interface SelectionServices {
   modules: ReadonlyMap<string, string>;
   /** Rule 23's redaction (`@devos/provision`'s `redactRequirements`). KK's reasons reach the audit trail, the models and the repo, so a reason it would change is refused (F1). No redaction → POST answers 503. */
   redact?: ((text: string) => { lines: readonly number[] }) | null;
+  /** Rule 18's `oneLine` (`@devos/selector`): what the loop makes of KK's reason. The route checks and stores that, so what it checked is what the models and the repo get. No normalizer → POST answers 503. */
+  normalize?: ((text: string) => string) | null;
 }
 
 /** The body, or the fixed code of what is wrong with it. */
-export function parseOverride(body: unknown, modules: { has(id: string): boolean; size: number }, redact?: (text: string) => { lines: readonly number[] }): Override | string {
+export function parseOverride(body: unknown, modules: { has(id: string): boolean; size: number }, redact?: (text: string) => { lines: readonly number[] }, normalize?: (text: string) => string): Override | string {
   const record = (v: unknown, keys: readonly string[]): Record<string, unknown> | null =>
     typeof v === "object" && v !== null && !Array.isArray(v) && Object.keys(v).every((k) => keys.includes(k)) ? (v as Record<string, unknown>) : null;
   const b = record(body, ["instructions", "capUsd"]);
@@ -44,12 +46,17 @@ export function parseOverride(body: unknown, modules: { has(id: string): boolean
   for (const raw of b.instructions as unknown[]) {
     const i = record(raw, ["module", "do", "level", "reason"]);
     if (!i || typeof i.module !== "string" || !modules.has(i.module) || out.has(i.module)) return "invalid:module";
-    if (typeof i.reason !== "string" || i.reason.length > REASON_MAX || !/[\p{L}\p{N}]/u.test(i.reason) || /[\0\p{Cs}]/u.test(i.reason)) return "invalid:reason";
+    if (typeof i.reason !== "string" || i.reason.length > REASON_MAX || /[\0\p{Cs}]/u.test(i.reason)) return "invalid:reason";
+    // Design note "What is checked is what is used" (Codex PR577-r2): the loop reads KK's reason through rule 18's
+    // `oneLine`, which joins lines and drops characters shown as nothing. So the reason is normalized here, and the
+    // normalized text is what must hold a word, what both secret checks read (as well as the raw text), and what is stored.
+    const reason = normalize ? normalize(i.reason) : i.reason;
+    if (!/[\p{L}\p{N}]/u.test(reason)) return "invalid:reason";
     // Postgres stores neither a NUL nor half a character (above). It is committed to the project's repo.
     // F1 (Codex PR576-r1): M1.6's check and rule 23's redaction, which knows more key shapes (Stripe, Slack and others).
-    if (looksSecret(i.reason) || (redact && redact(i.reason).lines.length > 0)) return "reason-contains-secret";
-    if (i.do === "add" && (i.level === "lite" || i.level === "full")) out.set(i.module, { module: i.module, do: "add", level: i.level, reason: i.reason });
-    else if (i.do === "drop" && i.level === undefined) out.set(i.module, { module: i.module, do: "drop", reason: i.reason });
+    if ([i.reason, reason].some((t) => looksSecret(t) || (redact && redact(t).lines.length > 0))) return "reason-contains-secret";
+    if (i.do === "add" && (i.level === "lite" || i.level === "full")) out.set(i.module, { module: i.module, do: "add", level: i.level, reason });
+    else if (i.do === "drop" && i.level === undefined) out.set(i.module, { module: i.module, do: "drop", reason });
     else return "invalid:instructions";
   }
   return { instructions: [...out.values()], capUsd: cap as number | null };
@@ -73,8 +80,8 @@ export class SelectionController {
   @HttpCode(202)
   async override(@Param("id") id: string, @Body() body: unknown) {
     if (!UUID.test(id)) throw httpError(400, "invalid:id");
-    if (!this.svc.store || !this.svc.redact) throw httpError(503, "selection-not-configured");
-    const o = parseOverride(body, this.svc.modules, this.svc.redact);
+    if (!this.svc.store || !this.svc.redact || !this.svc.normalize) throw httpError(503, "selection-not-configured");
+    const o = parseOverride(body, this.svc.modules, this.svc.redact, this.svc.normalize);
     if (typeof o === "string") throw httpError(400, o);
     const r = await this.svc.store.request(id, o).catch(() => { throw httpError(503, "selection-store-failed"); });
     if (r === "not-found") throw httpError(404, "project-not-found");

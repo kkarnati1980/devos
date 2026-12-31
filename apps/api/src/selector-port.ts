@@ -44,4 +44,6 @@ export interface SelectorModule {
   renderSelection(raw: unknown): string;
   /** S5-a's reader of a committed `selection.md`. */
   parseSelection(text: string): unknown;
+  /** Rule 18: free text as one line the file accepts; "" when nothing visible is left. */
+  oneLine(text: string): string;
 }

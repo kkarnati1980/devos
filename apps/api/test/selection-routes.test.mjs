@@ -1,6 +1,7 @@
 // S5-c3-a (docs/modules/S5.md, rule 27): POST /projects/{id}/selection on a real socket. The store's Postgres half is
 // test-db/selection-rows.test.mjs.
 import * as provision from "@devos/provision";
+import * as selector from "@devos/selector";
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -36,7 +37,7 @@ async function start(selection) {
   post.get = (slug, h = { cookie: headers.cookie }) => fetch(`${base}/projects/by-slug/${slug}/selection`, { headers: h }).then(async (r) => [r.status, await r.json()]);
   return post;
 }
-const services = (result = "queued") => { const asked = []; return { asked, redact: provision.redactRequirements, modules: new Map([["SM-10", "Feature flags"], ["SM-13", "Search"]]), store: { state: async (slug) => (slug === "shop" ? STATE : null), request: async (id, o) => { asked.push([id, o]); if (result instanceof Error) throw result; return result; } } }; };
+const services = (result = "queued") => { const asked = []; return { asked, redact: provision.redactRequirements, normalize: selector.oneLine, modules: new Map([["SM-10", "Feature flags"], ["SM-13", "Search"]]), store: { state: async (slug) => (slug === "shop" ? STATE : null), request: async (id, o) => { asked.push([id, o]); if (result instanceof Error) throw result; return result; } } }; };
 const codeOf = ([status, body]) => [status, body.code ?? body.error ?? body.message];
 
 test("AT-c24: KK's words reach the store as he gave them; without his session or the CSRF token nothing does", async () => {
@@ -60,6 +61,9 @@ test("AT-c24: a body that is not whole is refused with a fixed code, before the 
     [{ instructions: [{ ...ADD, reason: `use sk-${"a".repeat(30)}` }] }, "reason-contains-secret"],
     // A shape only rule 23's redaction knows (Codex PR576-r1).
     [{ instructions: [{ ...ADD, reason: `key ${["sk", "live", "0123456789abcdefghijklmnopqrstuvwxyzAB"].join("_")}` }] }, "reason-contains-secret"],
+    // Design note "What is checked is what is used" (Codex PR577-r2): the reason as the loop reads it is checked too.
+    [{ instructions: [{ ...ADD, reason: `Bearer\n${"Zx9".repeat(10)}` }] }, "reason-contains-secret"],
+    [{ instructions: [{ ...ADD, reason: "\u3164" }] }, "invalid:reason"], [{ instructions: [{ ...ADD, reason: "\u3164\u200b\u3164" }] }, "invalid:reason"],
     [{ instructions: [ADD], capUsd: CAP_MIN - 0.01 }, "invalid:capUsd"], [{ instructions: [ADD], capUsd: CAP_MAX + 0.01 }, "invalid:capUsd"], [{ instructions: [ADD], capUsd: 0.555 }, "invalid:capUsd"], [{ instructions: [ADD], capUsd: "1" }, "invalid:capUsd"],
   ]) assert.deepEqual(codeOf(await post(body)), [400, code], JSON.stringify(body));
   assert.equal((await post({ instructions: [ADD] }, {}, "nope"))[0], 400);
@@ -71,6 +75,14 @@ test("AT-c24: each answer of the store has its own code; a job that is off answe
     assert.deepEqual(codeOf(await (await start(services(r)))({ instructions: [ADD] })), want);
   }
   assert.deepEqual(codeOf(await (await start(undefined))({ instructions: [ADD] })), [503, "selection-not-configured"]);
+  assert.deepEqual(codeOf(await (await start({ ...services(), normalize: null }))({ instructions: [ADD] })), [503, "selection-not-configured"]);
+});
+
+test("AT-c24: what is stored is the reason as the loop reads it: one line, no hidden characters (Codex PR577-r2)", async () => {
+  const s = services();
+  const post = await start(s);
+  assert.deepEqual(await post({ instructions: [{ ...ADD, reason: "KK\u200b wants\n  flags. " }] }), [202, { queued: true }]);
+  assert.deepEqual(s.asked[0][1].instructions, [{ ...ADD, reason: "KK wants flags." }]);
 });
 
 test("AT-c24: the API document has the route's bounds", () => {

@@ -109,8 +109,11 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
   private async afterSkip(p: P): Promise<boolean> {
     const kept = this.results.get(p.id);
     if (!kept) { this.forget(p.id); return false; }
+    let row: string | null;
+    // Unreadable (Codex PR577-r2): held apart, never reused, for `settle` to tell or forget, as `afterArchive` does.
+    try { row = await this.d.ended(kept.p); } catch { this.waits.delete(p.id); this.archivedKept.add(p.id); return false; }
     let n: NoticeInput | null = null;
-    try { if (landed(await this.d.ended(kept.p), kept.r)) n = this.ending(kept.p, kept.r); } catch { n = null; }
+    try { if (landed(row, kept.r)) n = this.ending(kept.p, kept.r); } catch { n = null; }
     this.forget(p.id);
     if (n) await this.send(n);
     return n !== null;

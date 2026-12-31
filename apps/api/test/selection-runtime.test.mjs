@@ -632,3 +632,22 @@ test("AT-c23: trustedPrevious keeps every auto row the journalled file holds, wh
   assert.deepEqual(out.selected.map((r) => [r.module, r.by]).sort(), [["SM-03", "auto"], ["SM-07", "auto"]]);
   assert.equal(out.unselected.length, 0);
 });
+
+test("AT-c23: that skip with the row unreadable holds the answer apart, and the next tick tells it (Codex PR577-r2)", async () => {
+  const s = await setup();
+  assert.equal(await s.job.tick(), 1);
+  kkAsks(s, [ADD]);
+  const markDone = s.journal.markDone.bind(s.journal);
+  const getStep = s.journal.getStep.bind(s.journal);
+  s.journal.markDone = async (...a) => { s.journal.markDone = markDone; await markDone(...a); s.journal.getStep = async () => { s.journal.getStep = getStep; throw new Error("db"); }; throw new Error("provision_db_timeout"); };
+  assert.equal(await s.job.tick(), 0);
+  const told = s.notices.length;
+  kkAsks(s, [DROP]);
+  s.archived = true;
+  // The skip's read of the row fails once.
+  s.w.rows.isArchived = async () => { s.w.rows.isArchived = async () => s.archived; s.journal.getStep = async () => { s.journal.getStep = getStep; throw new Error("db"); }; return true; };
+  const now = Date.now;
+  try { Date.now = () => now() + 2 * 60 * 60_000; await s.job.tick(); assert.equal(s.notices.length, told, "not told yet"); await s.job.tick(); } finally { Date.now = now; }
+  assert.equal(s.notices.length, told + 1, JSON.stringify(s.notices.map((n) => n.title)));
+  assert.match(s.notices.at(-1).title, /^Build rules chosen/);
+});
