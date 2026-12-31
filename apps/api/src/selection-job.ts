@@ -100,6 +100,16 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
     return true;
   }
 
+  /**
+   * Design note "A delay notice is sent only while the run has no row" (Codex PR575-r2, rule 26): the error that counts a
+   * failure may follow a terminal row that landed with its reply and read-back lost. So before a delay notice is sent, or
+   * sent again, the project's journal row is read: a row means the run has ended (`settle` tells its outcome), and the
+   * notice is dropped; no row, it is sent; unreadable (null here), it is owed and asked again later.
+   */
+  private async runOpen(p: P): Promise<boolean | null> {
+    try { return (await this.d.ended(p)) === null; } catch { return null; }
+  }
+
   /** A failed read is not an archive: the error then counts as a failure, as it would have. */
   private async archivedNow(p: P): Promise<boolean> {
     try { return await this.d.archived(p); } catch { return false; }
@@ -134,7 +144,9 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
       if (failures === TELL_AFTER) {
         const n = waitingNotice(p);
         this.delays.set(n, p);
-        await this.send(n);
+        const open = await this.runOpen(p);
+        if (open === null) this.owe(n, 1);
+        else if (open) await this.send(n);
       }
       return false;
     }
@@ -234,6 +246,9 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
         let gone: boolean;
         try { gone = await this.d.archived(dp); } catch { this.owe(o.n, o.failures + 1); continue; }
         if (gone) { this.d.log({ level: "info", msg: "selection-notice-dropped", projectId: dp.id }); continue; }
+        const open = await this.runOpen(dp);
+        if (open === null) { this.owe(o.n, o.failures + 1); continue; }
+        if (!open) { this.d.log({ level: "info", msg: "selection-notice-dropped", projectId: dp.id }); continue; }
       }
       await this.send(o.n, o.failures);
     }

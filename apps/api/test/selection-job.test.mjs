@@ -375,3 +375,35 @@ test("AT-c19: an owed delay notice of a project archived meanwhile is dropped; o
     }
   }
 });
+
+test("AT-c19: a fifth failure whose terminal row landed with its reply lost sends no delay notice, only the outcome; an unreadable row defers it (Codex PR575-r2, rule 26)", async () => {
+  for (const mode of ["readable", "unreadable", "owed"]) {
+    let row = null;
+    let landed = -1;
+    let tries = 0;
+    let readable = mode !== "unreadable";
+    let bell = mode !== "owed";
+    const w = world([A], {
+      commit: async () => {
+        tries++;
+        // The fifth commit (for "owed", the sixth, after the delay notice failed and is owed) lands; its reply is lost.
+        if (tries === (mode === "owed" ? 6 : 5)) { row = "done"; landed = w.calls.length; w.finished.add(A.id); }
+        throw new Error("reply lost");
+      },
+      ended: async () => { if (!readable && row) throw new Error("db"); return row; },
+      notify: async (n) => { if (!bell && n.title.startsWith("Choosing")) throw new Error("down"); },
+    });
+    for (let i = 0; i < 12 && !row; i++) { await w.job.tick(); w.clock += 61 * MIN; }
+    assert.equal(row, "done", mode);
+    // Unreadable: deferred, nothing sent while the row cannot be read.
+    await w.job.tick();
+    if (mode === "unreadable") assert.equal(w.titles().length, 0, mode);
+    readable = true;
+    bell = true;
+    for (let i = 0; i < 4; i++) { w.clock += 2 * 60 * MIN; await w.job.tick(); }
+    const after = w.calls.slice(landed).filter((c) => c[0] === "notify").map((c) => c[1].title);
+    assert.deepEqual(after, ["Build rules chosen for A"], `${mode}: once the row is written, only the outcome`);
+    if (mode === "owed") assert.ok(w.titles().length > 1, "the delay notice was tried while the run was open");
+    else assert.deepEqual(w.titles(), ["Build rules chosen for A"], mode);
+  }
+});
