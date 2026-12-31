@@ -25,15 +25,33 @@ export type SelectionOutcome =
   | { status: "selected"; selection: { selected: SelectedRow[]; unselected: UnselectedRow[] }; file: string }
   | { status: "no_selection"; reason: "budget" | "refused" };
 
-/** The driver's input for a project's first selection. */
-export interface FirstSelection {
+/** KK's word on one module (S5-c3-a). */
+export type KkInstruction = { module: string; do: "add"; level: "lite" | "full"; reason: string } | { module: string; do: "drop"; reason: string };
+/**
+ * The driver's input. A first selection is `intake` with no `previous`; a run that KK's override starts (rule 27) reads the
+ * selection in force as `previous` (what `parseSelection` gave; nothing here looks into it) and is `override`. His words
+ * are `kk` in both: a request after a first run that ended without a selection is still an intake.
+ */
+export interface SelectionInput {
   requirements: string; index: string; catalogue: string; head: string; requirementIds: readonly string[];
-  previous: null; mode: "intake"; kk: readonly never[]; cap: number; costs: CallCosts;
+  previous: any; mode: "intake" | "override"; kk: readonly KkInstruction[]; cap: number; costs: CallCosts;
 }
 /** The parts of the package the job's wiring loads at run time. */
 export interface SelectorModule {
   DEFAULT_CAP: number;
-  select(input: FirstSelection, ask: AskModel, review: ReviewReader): Promise<SelectionOutcome>;
+  select(input: SelectionInput, ask: AskModel, review: ReviewReader): Promise<SelectionOutcome>;
   /** Rule 1's one text of a selection; throws on one that fails rules 2 and 3. */
   renderSelection(raw: unknown): string;
+  /** S5-a's reader of a committed `selection.md`. */
+  parseSelection(text: string): unknown;
+}
+
+/** S5-a's detector: one pull request's head and added lines, and what was found in them. */
+export interface PrChange { sha: string; files: readonly { path: string; added: readonly string[] }[] }
+export interface SignalHit { module: string; signal: string; file: string; sha: string; dropped: boolean }
+/** The parts of the package the PR hook uses. `selection` and `signals` are the package's own values, handed back as they are. */
+export interface DetectorModule {
+  detect(signals: any, selection: any, change: PrChange): SignalHit[];
+  autoAdd(selection: any, hits: readonly SignalHit[]): { selection: any; added: string[] };
+  renderSelection(selection: any): string;
 }

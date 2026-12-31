@@ -404,6 +404,57 @@ paths:
         "404": { description: "`project-not-found`" }
         "409": { description: "`project-not-provisioning`, or `project-not-parked` (the project is not parked)" }
         "503": { description: "`provision-not-configured` or `provision-store-failed`" }
+  /projects/by-slug/{slug}/selection:
+    get:
+      operationId: getSelectionStateBySlug
+      summary: "S5-c3: the state of a project's build-rule selection, for the project page's panel (read-only)"
+      x-devos-access: session
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string, pattern: "^[a-z0-9-]{2,40}$" } }
+      responses:
+        "200": { description: "`{ enabled: false }` while the job is off, else `{ enabled: true, projectId, paused, status, code, inForce, kept, capUsd, spentUsd, capMinUsd, capMaxUsd, modules: [{ id, name }] }`; `status` is null before the first run has ended, `kept` names the modules a failed request still asks for" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { description: "`project-not-found`" }
+        "503": { description: "`selection-store-failed`" }
+  /projects/{id}/selection:
+    post:
+      operationId: overrideSelection
+      summary: "S5-c3: KK adds or drops build-rule modules, or allows more for choosing them; the job chooses again within a minute; audited"
+      x-devos-access: session
+      x-devos-state-changing: true
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [instructions]
+              properties:
+                instructions:
+                  type: array
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [module, do, reason]
+                    properties:
+                      module: { type: string, pattern: "^SM-(\\d\\d|C\\d)$" }
+                      do: { type: string, enum: [add, drop] }
+                      level: { type: string, enum: [lite, full], description: "With `add` only, and required there" }
+                      reason: { type: string, minLength: 1, maxLength: 500 }
+                capUsd: { type: number, minimum: 0.5, maximum: 5, description: "The project's whole cap for choosing build rules, earlier runs included" }
+      responses:
+        "202": { description: "`{ queued: true }`" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { description: "`project-not-found`" }
+        "409": { description: "`selection-not-building` (or archived), `selection-not-chosen-yet` (the first choice is not finished) or `selection-pending` (an earlier request is not finished)" }
+        "503": { description: "`selection-not-configured` or `selection-store-failed`" }
   /projects/by-slug/{slug}/teardown:
     get:
       operationId: getTeardownStateBySlug
