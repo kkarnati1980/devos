@@ -687,8 +687,8 @@ test("AT-c23: an override whose commit moved main before the project was archive
   assert.ok(selector.parseSelection(s.text(FILE)).selected.some((r) => r.module === "SM-10"));
 });
 
-test("AT-c23: an override whose ref moved is journalled when the project was paused then archived, or when the ref's reply and read-back were lost (pre-review of PR578-r2)", async () => {
-  // Paused after the ref moved, then archived before the next tick: the row is already written.
+test("AT-c23: an override whose ref moved is journalled when the project was paused after the ref moved (so a later archive finds its row), or when the ref's reply and read-back were lost (pre-review of PR578-r2)", async () => {
+  // Paused after the ref moved: the row is written at once, so an archive after it has a row to read.
   const s = await setup();
   await s.job.tick();
   await ask(s, [ADD], null);
