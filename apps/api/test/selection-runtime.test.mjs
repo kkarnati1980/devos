@@ -2,7 +2,7 @@
 // and host-service client. Fakes: both models, GitHub, and the rows (their Postgres half is test-db/selection-rows.test.mjs).
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,7 +18,7 @@ import { apply } from "../../../scripts/template/apply.mjs";
 import { ANALYST_MODEL } from "../dist/analyst-runner.js";
 import { parseNotice } from "../dist/notify.js";
 import { buildRuntime } from "../dist/runtime.js";
-import { CHALLENGE_ESTIMATE_USD, CODEX_MODEL, CODEX_PRICES, SELECTION_STEP, buildSelectionJob, requirementIds } from "../dist/selection-runtime.js";
+import { CHALLENGE_ESTIMATE_USD, CODEX_MODEL, CODEX_PRICES, SELECTION_STEP, WITHHELD_REASON, buildSelectionJob, requirementIds } from "../dist/selection-runtime.js";
 import { readStandardFiles } from "../dist/standard-files.js";
 
 const ROOT = new URL("../../../", import.meta.url);
@@ -65,7 +65,7 @@ async function setup(over = {}) {
     env: { DEVOS_REVIEW_SOCKET: socket, DEVOS_GITHUB_OWNER: "kkarnati1980" },
     rows: {
       due: async () => ((await s.journal.getStep(P.id, SELECTION_STEP.key)) ? [] : [P]),
-      source: async () => (s.live ? { requirements: REQUIREMENTS, head: HEAD, spentMicro: s.spentMicro } : null),
+      source: async () => (s.live ? { requirements: s.requirements ?? REQUIREMENTS, head: HEAD, spentMicro: s.spentMicro } : null),
       isArchived: async () => s.archived,
     },
     runRows: {
@@ -78,7 +78,7 @@ async function setup(over = {}) {
       async textEvents(id) { return s.runs.events.filter((e) => e.runId === id && e.type === "text").map((e) => e.payload.text); },
       async finishTask() {},
     },
-    claude: { fetch: async () => { s.asked.push("claude"); s.onClaude?.(); return new Response(JSON.stringify({ id: "m", model: ANALYST_MODEL, stop_reason: "end_turn", usage: { input_tokens: 2_000, output_tokens: 1_000 }, content: [{ type: "text", text: JSON.stringify(evaluation) }] }), { status: 200 }); } },
+    claude: { fetch: async (_u, init) => { s.asked.push("claude"); s.prompts = [...(s.prompts ?? []), String(init?.body ?? "")]; s.onClaude?.(); return new Response(JSON.stringify({ id: "m", model: ANALYST_MODEL, stop_reason: "end_turn", usage: { input_tokens: 2_000, output_tokens: 1_000 }, content: [{ type: "text", text: JSON.stringify(s.evaluation ?? evaluation) }] }), { status: 200 }); } },
     ...over.w,
   };
   s.job = buildSelectionJob(s.w);
@@ -201,4 +201,55 @@ test("AT-c21: the API loads the loop only when the socket is set, and says why i
   assert.equal((await start({ DEVOS_REVIEW_SOCKET: "/run/x.sock" })).selection, null);
   assert.equal(loads, 1);
   assert.deepEqual(logs.map((l) => { try { return JSON.parse(l); } catch { return {}; } }).filter((l) => l.msg === "selection-off").map((l) => l.code), ["selection-socket-not-set", "selection-load-failed"]);
+});
+
+// Rule 26, design note "What leaves the job passes the commit's gate" (Codex PR571-r1).
+// Joined at run time, so no scanner takes the test fixture for a key.
+const SECRET = ["sk", "live", "TESTONLY4f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c"].join("_");
+
+test("AT-c22: the models and the hash see the redacted text the repo holds, never the stored original", async () => {
+  const s = await setup();
+  s.requirements = REQUIREMENTS.replace("_None stated._", `Stripe key: ${SECRET}`);
+  const repoText = provision.redactRequirements(s.requirements).text;
+  assert.notEqual(repoText, s.requirements);
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  assert.ok(s.prompts.length > 0 && s.prompts.every((b) => !b.includes(SECRET)), "no prompt holds the value");
+  const file = s.text(FILE);
+  assert.ok(!file.includes(SECRET));
+  assert.equal(selector.parseSelection(file).requirements, createHash("sha256").update(repoText, "utf8").digest("hex"));
+});
+
+test("AT-c21: an id whose heading the redaction takes is still an id the models may cite", async () => {
+  const s = await setup();
+  s.requirements = REQUIREMENTS.replace("### FR-1 — A shop owner pastes a link and sees its title", "### FR-1 — Store the API key (`token`) safely");
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  assert.deepEqual(selector.parseSelection(s.text(FILE)).selected.map((r) => [r.module, r.requirements]), [["SM-15", ["FR-1"]]]);
+});
+
+test("AT-c22: a reason a model wrote with a secret-like value is withheld whole, in the file and in KK's notice", async () => {
+  const s = await setup();
+  s.evaluation = { rows: evaluation.rows.map((r) => (r.module === "SM-15" ? { ...r, reason: `It calls the shop with ${SECRET}.` } : r.module === "SM-01" ? { ...r, reason: `Not needed, token ${SECRET}.` } : r)) };
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  const file = s.text(FILE);
+  assert.ok(!file.includes(SECRET));
+  const parsed = selector.parseSelection(file);
+  assert.deepEqual([parsed.selected.find((r) => r.module === "SM-15").reason, parsed.unselected.find((r) => r.module === "SM-01").reason], [WITHHELD_REASON, WITHHELD_REASON]);
+  assert.ok(parsed.unselected.some((r) => r.reason === "SM-02 is not needed."), "the other reasons are kept");
+  assert.ok(!JSON.stringify(s.notices).includes(SECRET));
+});
+
+test("AT-c19: a project archived before its no-selection row is written gets none, and no notice; paused, it waits", async () => {
+  const s = await setup();
+  s.spentMicro = selector.DEFAULT_CAP;
+  s.archived = true;
+  assert.equal(await s.job.tick(), 0);
+  assert.deepEqual([await s.step(), s.logs, s.notices], [null, ["selection-skipped"], []]);
+  const t = await setup();
+  t.spentMicro = selector.DEFAULT_CAP;
+  // Paused between the answer and the row: the lock-held check sees it, writes nothing, and retries later.
+  const source = t.w.rows.source;
+  let calls = 0;
+  t.w.rows.source = async (...a) => (++calls === 2 ? null : source(...a));
+  assert.equal(await t.job.tick(), 0);
+  assert.deepEqual([await t.step(), t.logs, t.notices], [null, ["selection-failed"], []]);
 });

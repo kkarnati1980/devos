@@ -12,7 +12,7 @@ import type { ReviewPrice } from "./review-run.js";
 import { SELECTION_TITLE, buildSelectionEngine, reviewReader, selectionAsk, selectionCosts } from "./selection-calls.js";
 import { SelectionJob, type SelectionProject } from "./selection-job.js";
 import { SELECTION_FILE, moduleNames } from "./selection-notice.js";
-import type { SelectorModule } from "./selector-port.js";
+import type { SelectionOutcome, SelectorModule } from "./selector-port.js";
 
 /** The host service's Codex model (`scripts/server/reviewd/settings.json`; a test pins the two together). */
 export const CODEX_MODEL = "gpt-6.2-sol";
@@ -41,7 +41,7 @@ export interface SelectionRows {
   isArchived(projectId: string): Promise<boolean>;
 }
 
-type Tx = { $queryRaw(s: TemplateStringsArray, ...v: unknown[]): Promise<unknown>; project: any; requirementsDoc: any; costEntry: any };
+type Tx = { $queryRaw(s: TemplateStringsArray, ...v: unknown[]): Promise<unknown>; project: any; requirementsDoc: any; costEntry: any; budgetReservation: any };
 type Db = { $transaction<T>(fn: (tx: any) => Promise<T>, o?: { timeout?: number; maxWait?: number }): Promise<T> };
 const LIVE = { stage: "building", pausedAt: null, archivedAt: null } as const;
 const READY = { status: "approved", commitSha: { not: null }, content: { not: null } } as const;
@@ -63,7 +63,8 @@ export class PrismaSelectionRows implements SelectionRows {
       where: {
         ...LIVE, requirementDocs: { some: READY }, provisionSteps: { none: { key: SELECTION_STEP.key } },
         // Its cost is in the ledger only once it has ended.
-        runs: { none: { status: { in: ["queued", "running"] }, task: OURS } },
+        // Nor while a run still holds a reservation: Archive may have cancelled it before it settled (Codex PR571-r1).
+        runs: { none: { task: OURS, OR: [{ status: { in: ["queued", "running"] } }, { budgetReservations: { some: { status: "reserved" } } }] } },
       },
       select: { id: true, slug: true, name: true }, orderBy: { createdAt: "asc" },
     }));
@@ -75,7 +76,9 @@ export class PrismaSelectionRows implements SelectionRows {
       const doc: { content: string; commitSha: string } | null = await tx.requirementsDoc.findFirst({ where: { projectId, ...READY }, select: { content: true, commitSha: true } });
       if (!doc) return null;
       const sum: { _sum: { usd: unknown } } = await tx.costEntry.aggregate({ where: { projectId, run: { task: OURS } }, _sum: { usd: true } });
-      return { requirements: doc.content, head: doc.commitSha, spentMicro: Math.round(Number(sum._sum.usd ?? 0) * 1e6) };
+      // A reservation not settled yet counts in full: what it will cost is not known (rules 15 and 24).
+      const held: { _sum: { reservedUsd: unknown } } = await tx.budgetReservation.aggregate({ where: { projectId, status: "reserved", run: { task: OURS } }, _sum: { reservedUsd: true } });
+      return { requirements: doc.content, head: doc.commitSha, spentMicro: Math.round((Number(sum._sum.usd ?? 0) + Number(held._sum.reservedUsd ?? 0)) * 1e6) };
     });
   }
 
@@ -101,6 +104,28 @@ export interface SelectionProvisionModule {
   PrismaStore: new (db: unknown, o: { databaseUrl: string }) => unknown;
   CoreRepo: new (http: unknown, owner: string, repo: string) => unknown;
   commitProjectFiles(repo: unknown, texts: Readonly<Record<string, string>>, message: string, stillMine: () => Promise<void>): Promise<{ commit: string }>;
+  /** Rule 23's redaction: what `projectFilesStep` commits as `docs/requirements.md`. */
+  redactRequirements(text: string): { text: string; lines: number[] };
+}
+
+/** Rule 26: what a module's reason becomes when it held a secret-like value. One fixed line, so the file still renders. */
+export const WITHHELD_REASON = "Reason withheld by DevOS: it held a secret-like value.";
+
+/**
+ * Rule 26, design note "What leaves the job passes the commit's gate" (Codex PR571-r1): every reason the models wrote is
+ * read by the same redaction as the requirements; one that it changes is replaced whole. The file is rendered again from
+ * the gated rows, so the file, its hash line and KK's notice all hold the same text.
+ */
+export function gateSelection(out: SelectionOutcome, redact: SelectionProvisionModule["redactRequirements"], render: SelectorModule["renderSelection"]): SelectionOutcome {
+  if (out.status !== "selected") return out;
+  let changed = false;
+  const gate = <R extends { reason: string }>(r: R): R => {
+    if (redact(r.reason).lines.length === 0) return r;
+    changed = true;
+    return { ...r, reason: WITHHELD_REASON };
+  };
+  const selection = { ...out.selection, selected: out.selection.selected.map(gate), unselected: out.selection.unselected.map(gate) };
+  return changed ? { status: "selected", selection, file: render(selection) } : out;
 }
 
 export interface SelectionWiring {
@@ -161,10 +186,16 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
       if ((await store.getStep(id, SELECTION_STEP.key).catch(() => null))?.status !== status) throw e;
     }
   };
-  const live = async (id: string): Promise<SelectionSource> => {
+  /** Rule 26: the models, the hash and the ids see the bytes the repo holds at `head`, never the stored original. */
+  const live = async (id: string): Promise<SelectionSource & { ids: string[] }> => {
     const s = await rows.source(id);
     if (!s) throw new ProvisionSkip("provision-project-archived");
-    return s;
+    return { ...s, requirements: mod.redactRequirements(s.requirements).text, ids: requirementIds(s.requirements).filter((id) => mod.redactRequirements(id).lines.length === 0) };
+  };
+  /** Under the lock, as the commit: archived is a skip (no terminal row), paused waits, and the paid answer is kept. */
+  const stillLive = async (id: string): Promise<void> => {
+    if (await rows.isArchived(id)) throw new ProvisionSkip("provision-project-archived");
+    if (!(await rows.source(id))) throw new Error("selection-project-waits");
   };
 
   return new SelectionJob({
@@ -176,27 +207,32 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
       // Asked before anything is paid: Claude's answer would be lost if the rest cannot follow.
       for (const name of ["github_token", ANTHROPIC_KEY_NAME] as const) if (!(await vault.reveal(name))) throw new Error("selection-key-not-set");
       if (!(await listening(socket, w.timeoutMs))) throw new Error("selection-review-service-down");
-      const ids = requirementIds(s.requirements);
+      const ids = s.ids;
       const costs = selectionCosts({ requirements: s.requirements, index, requirementIds: ids }, CHALLENGE_ESTIMATE_USD);
       const engine = buildSelectionEngine(w.runEngine, w.db, w.policy, claude, { call: (req, o) => requestChallenge(socket, req, o), head: s.head, prices: CODEX_PRICES, estimateUsd: CHALLENGE_ESTIMATE_USD });
       const ask = selectionAsk({ rows: runRows, engine, projectId: p.id, codexModel: CODEX_MODEL, costs });
-      return selector.select(
+      const out = await selector.select(
         { requirements: s.requirements, index, catalogue, head: s.head, requirementIds: ids, previous: null, mode: "intake", kk: [], cap, costs },
         // A project that was archived or paused meanwhile pays for no further call.
         async (call) => { await live(p.id); return ask(call); },
         reviewReader,
       );
+      return gateSelection(out, mod.redactRequirements, selector.renderSelection);
     },
     commit: (p, file) => store.withProjectLock(p.id, async () => {
       const decision = await notArchived(rows, p.id, policyAuthorizer(w.policy, p.id))("provision.github.project_files", `project:${p.id}`);
       if (decision !== "allow") throw new Error("selection-commit-refused");
       // Paused while the last call ran: not a skip, so the paid answer is kept, and committed once it is resumed.
-      if (!(await rows.source(p.id))) throw new Error("selection-project-waits");
+      await stillLive(p.id);
       // With the standard's files, so the repo holds the catalogue this selection was made from, also after a deploy of DevOS.
       const { commit } = await mod.commitProjectFiles(new mod.CoreRepo(gh.http, owner, `devos-${p.slug}`), { ...standards, [SELECTION_FILE]: file }, "DevOS: build standard selection", () => store.assertLockHeld(p.id));
       await journal(p.id, "done", () => store.markDone(p.id, SELECTION_STEP, commit));
     }),
-    fail: (p, reason) => journal(p.id, "failed", () => store.markFailed(p.id, SELECTION_STEP, `selection_${reason}`)),
+    // The same gate as the commit (Codex PR571-r1): a project archived meanwhile gets no terminal row, so a restore selects it.
+    fail: (p, reason) => store.withProjectLock(p.id, async () => {
+      await stillLive(p.id);
+      await journal(p.id, "failed", () => store.markFailed(p.id, SELECTION_STEP, `selection_${reason}`));
+    }),
     notify: (n) => w.notify(n),
     names: moduleNames(index),
     log: w.log,

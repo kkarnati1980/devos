@@ -75,3 +75,16 @@ test("AT-c20: a call cut off by a restart keeps its project waiting until the sw
   assert.equal(await sweeper.closeStale(run), true);
   assert.deepEqual([await isDue(p), (await rows.source(p.id)).spentMicro], [true, 120_000]);
 });
+
+test("AT-c20: a run that Archive cancelled before it settled keeps its project waiting, and its reservation counts in full (Codex PR571-r1)", async () => {
+  const p = await project();
+  const run = await call(p);
+  await db.run.update({ where: { id: run }, data: { status: "cancelled", startedAt: new Date(Date.now() - 60 * 60_000), endedAt: new Date() } });
+  await db.budgetReservation.create({ data: { projectId: p.id, runId: run, provider: "anthropic", reservedUsd: "0.12", reservedTokens: 200_000 } });
+  assert.deepEqual([await isDue(p), (await rows.source(p.id)).spentMicro], [false, 120_000]);
+  const sweeper = new PrismaAnalystRunSweeper(db, 5000);
+  assert.ok((await sweeper.staleRunIds(1000)).includes(run));
+  assert.equal(await sweeper.closeStale(run), true);
+  // Settled: the ledger has the charge and the reservation is closed, so it is counted once.
+  assert.deepEqual([await isDue(p), (await rows.source(p.id)).spentMicro], [true, 120_000]);
+});

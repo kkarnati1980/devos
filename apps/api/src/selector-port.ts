@@ -31,4 +31,9 @@ export interface FirstSelection {
   previous: null; mode: "intake"; kk: readonly never[]; cap: number; costs: CallCosts;
 }
 /** The parts of the package the job's wiring loads at run time. */
-export interface SelectorModule { DEFAULT_CAP: number; select(input: FirstSelection, ask: AskModel, review: ReviewReader): Promise<SelectionOutcome> }
+export interface SelectorModule {
+  DEFAULT_CAP: number;
+  select(input: FirstSelection, ask: AskModel, review: ReviewReader): Promise<SelectionOutcome>;
+  /** Rule 1's one text of a selection; throws on one that fails rules 2 and 3. */
+  renderSelection(raw: unknown): string;
+}
