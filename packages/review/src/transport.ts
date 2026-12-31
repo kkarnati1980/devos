@@ -1,7 +1,7 @@
 // M3.4 (docs/modules/M3.4.md, decision 8, "One request, one answer, never a second paid review" and "The tie-break asks
 // once and is checked like a verdict"): the one exchange with the host review service. Internal: not exported from the
-// package index. `requestReview` and `requestTieBreak` differ only in the request they check and the answer they read, so
-// every rule about deadlines, spend and the answer stream holds for both.
+// package index. `requestReview`, `requestTieBreak` and `requestChallenge` differ only in the request they check and the answer
+// they read, so every rule about deadlines, spend and the answer stream holds for all.
 import { createConnection } from "node:net";
 import { performance } from "node:perf_hooks";
 import { ReviewError } from "./errors.js";

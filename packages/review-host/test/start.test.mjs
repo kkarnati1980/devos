@@ -9,7 +9,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { requestReview, requestTieBreak, reviewGuidelinesSection } from "@devos/review";
+import { requestChallenge, requestReview, requestTieBreak, reviewGuidelinesSection } from "@devos/review";
 import { renderSelection, OPT_IN, SELECTABLE } from "@devos/selector";
 const { createRunners, githubRemote, parseConfig, proveSandbox, readSecret, startReviewService } = await import("../dist/index.js");
 
@@ -48,11 +48,12 @@ if (process.argv[2] === "sandbox") return ${"$"}{SANDBOX};
 const stdin = fs.readFileSync(0, "utf8"), toml = fs.readFileSync(process.env.CODEX_HOME + "/config.toml", "utf8");
 const url = /base_url = "(.*)"/.exec(toml)[1], model = /^model = "(.*)"/m.exec(toml)[1];
 (async () => {
-  const sha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  const empty = process.argv.includes("--skip-git-repo-check");
+  const sha = empty ? "" : execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
   let canRead = true; try { fs.readFileSync(${JSON.stringify(join(top, "keys", "codex"))}); } catch { canRead = false; }
-  const r = await fetch(url + "/responses", { method: "POST", headers: { authorization: "Bearer " + process.env.RELAY_TOKEN }, body: JSON.stringify({ model, store: false, seen: { uid: process.getuid(), canRead, stdin } }) });
+  const r = await fetch(url + "/responses", { method: "POST", headers: { authorization: "Bearer " + process.env.RELAY_TOKEN }, body: JSON.stringify({ model, store: false, seen: { uid: process.getuid(), canRead, stdin, files: empty ? fs.readdirSync(".") : null } }) });
   await r.text();
-  console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: JSON.stringify({ verdict: "PASS", sha, summary: "ok", findings: [] }) } }));
+  console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: JSON.stringify(empty ? { sha: "c", items: [] } : { verdict: "PASS", sha, summary: "ok", findings: [] }) } }));
   console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 2 } }));
 })();
 `.replace("${SANDBOX}", sandbox);
@@ -141,6 +142,26 @@ test("a tie-break through the started service: Opus gets both sides, and the ans
   assert.deepEqual([s.calls[0].url, s.calls[0].key], ["/v1/messages", KEYS.opus]);
   assert.match(s.calls[0].body.messages[0].content, /"builder_reason": "it is guarded"/);
   await until(() => readdirSync(t.config.root).length === 0);
+});
+
+test("S5-c2-a: a selection challenge through the started service: Codex as its own user, in an empty directory that is removed", async () => {
+  const t = await started({}, overrides(async () => { throw new Error("no repository is asked for"); }));
+  s.calls = [];
+  const r = await requestChallenge(t.config.socket, { kind: "challenge", head, prompt: "which modules?" }, later());
+  assert.deepEqual([r.status, r.text, r.usage.outputTokens], ["answer", '{"sha":"c","items":[]}', 2]);
+  const { seen } = s.calls[0].body;
+  assert.deepEqual([s.calls.length, seen.uid, seen.stdin, seen.files], [1, model.uid, "which modules?", []]);
+  await until(() => readdirSync(t.config.root).length === 0);
+  // No key, or no place to run in: nothing was sent, and the client is told so.
+  const ask = { kind: "challenge", head, prompt: "which modules?" };
+  const k = await started({}, { ...overrides(), codex: { ...overrides().codex, apiKey: async () => { throw new Error("sk-secret"); } } });
+  assert.deepEqual(await requestChallenge(k.config.socket, ask, later()), { status: "error", reason: "not_sent" });
+  assert.equal(k.logs.at(-1).why, "no_key");
+  await until(() => readdirSync(k.config.root).length === 0);
+  rmSync(t.config.root, { recursive: true });
+  assert.deepEqual(await requestChallenge(t.config.socket, ask, later()), { status: "error", reason: "not_sent" });
+  assert.equal(t.logs.at(-1).why, "no_directory");
+  assert.equal(s.calls.length, 1);
 });
 
 test("what cannot be reviewed is never sent, never charged, and leaves nothing behind", async () => {

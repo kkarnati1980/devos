@@ -1,0 +1,17 @@
+// S5-c2-b: the types of @devos/selector's model port (S5-c1), written out here for the reason given in `run-engine-port.ts`:
+// the `typecheck` script may not change, so it cannot build that package first. Types only.
+// `test/selector-port.test.mjs` compiles these shapes against the real package, so they cannot drift unseen.
+
+/** The most one call of each kind can cost, in micro-dollars. */
+export interface CallCosts { evaluate: number; challenge: number; respond: number }
+export interface ModelCall { kind: keyof CallCosts; round: number; attempt: number; prompt: string }
+/** `usd`: what the call cost, in micro-dollars; null when that is not known. */
+export interface ModelAnswer { text: string; usd: number | null }
+export type AskModel = (call: ModelCall) => Promise<ModelAnswer>;
+/** M3.4's readers, which the driver takes from its caller (rule 20). */
+export interface ReviewReader {
+  readJsonText(text: string, bounds: { length: number; depth: number; containers: number; separators: number }): unknown;
+  parseChallenge(raw: unknown, head: string, requirements: readonly string[]): { items: readonly { module: string; verdict: "agree" | "add" | "drop" | "raise_level" | "lower_level"; reason: string; requirement_ids: string[] }[] };
+  maxRequirements: number;
+  isRefusal(e: unknown): boolean;
+}
