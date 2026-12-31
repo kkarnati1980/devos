@@ -17,7 +17,10 @@ export interface SelectionJobDeps<P extends SelectionProject = SelectionProject>
   commit(p: P, file: string): Promise<void>;
   /** Journals that the run ended without a selection, so it is not started again by itself. */
   fail(p: P, reason: "budget" | "refused"): Promise<void>;
-  /** The journal row's status, or null when there is none. Rejects when it cannot be read. */
+  /**
+   * The journal row's status, or null when there is none. Rejects when it cannot be read. `SUPERSEDED_ROW` when the row is
+   * pending for a request of KK's newer than the one `p`'s run was made under: that run's own terminal row has landed.
+   */
   ended(p: P): Promise<string | null>;
   /**
    * Design note "An archive is never a failure" (Codex PR573-r3): whether the project is archived now. Read after any
@@ -43,6 +46,11 @@ export interface SelectionJobDeps<P extends SelectionProject = SelectionProject>
 export class SelectionSuperseded extends Error {
   constructor() { super("selection-superseded"); this.name = "SelectionSuperseded"; }
 }
+
+/** `ended`'s answer for a run overtaken by KK's newer request (Codex PR577-r1): its terminal row landed, whatever it was. */
+export const SUPERSEDED_ROW = "superseded";
+/** Whether `row` says the kept answer `r`'s own terminal row has landed. */
+const landed = (row: string | null, r: SelectionOutcome): boolean => row === SUPERSEDED_ROW || row === (r.status === "selected" ? "done" : "failed");
 
 export const SELECTION_TICK_MS = 60_000;
 export const RETRY_FIRST_MS = 5 * 60_000;
@@ -103,7 +111,7 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
     if (!kept) { this.forget(p.id); return false; }
     let row: string | null;
     try { row = await this.d.ended(p); } catch { this.waits.delete(p.id); this.archivedKept.add(p.id); return false; }
-    if (row !== (kept.status === "selected" ? "done" : "failed")) { this.forget(p.id); return false; }
+    if (!landed(row, kept)) { this.forget(p.id); return false; }
     let n: NoticeInput;
     try { n = this.ending(p, kept); } catch { this.waits.delete(p.id); this.archivedKept.add(p.id); return false; }
     this.forget(p.id);
@@ -198,7 +206,7 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
       const archived = this.archivedKept.has(id);
       let row: string | null;
       try { row = await this.d.ended(p); } catch { continue; }
-      if (row !== (r.status === "selected" ? "done" : "failed")) {
+      if (!landed(row, r)) {
         // Archived with no row: forgotten, so a restore selects again (Codex PR574-r1). Otherwise kept (paused, or a run open).
         if (archived) this.forget(id);
         continue;

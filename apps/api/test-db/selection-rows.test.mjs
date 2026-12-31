@@ -147,6 +147,17 @@ test("AT-c25: KK's request makes a finished project due again, with his words; a
   assert.notEqual(t.request, s.request);
 });
 
+test("AT-c25: newestRequest names KK's newest request in any stage, archived too, and null before his first (Codex PR577-r1)", async () => {
+  const p = await project({ stage: "preview" });
+  assert.equal(await rows.newestRequest(p.id), null);
+  await step(p, { status: "done", externalId: "d".repeat(40) });
+  assert.equal(await overrides.request(p.id, { instructions: [ADD], capUsd: null }), "queued");
+  const first = (await rows.source(p.id)).request;
+  assert.equal(await rows.newestRequest(p.id), first);
+  await db.project.update({ where: { id: p.id }, data: { archivedAt: new Date() } });
+  assert.deepEqual([await rows.source(p.id), await rows.newestRequest(p.id)], [null, first]);
+});
+
 test("AT-c25: what a failed run left undone still stands, module by module; a project with no first choice, or not in use, is refused", async () => {
   const p = await project();
   assert.equal(await overrides.request(p.id, { instructions: [ADD], capUsd: null }), "not-chosen-yet");

@@ -10,9 +10,9 @@ import { GITHUB_OWNER, notArchived, policyAuthorizer, vaultToken, type Provision
 import { ProvisionSkip } from "./provision-sweep.js";
 import type { ReviewPrice } from "./review-run.js";
 import { SELECTION_TITLE, buildSelectionEngine, reviewReader, selectionAsk, selectionCosts } from "./selection-calls.js";
-import { SelectionJob, SelectionSuperseded, type SelectionProject } from "./selection-job.js";
+import { SUPERSEDED_ROW, SelectionJob, SelectionSuperseded, type SelectionProject } from "./selection-job.js";
 import { SELECTION_FILE, moduleNames } from "./selection-notice.js";
-import type { KkInstruction, SelectionOutcome, SelectorModule } from "./selector-port.js";
+import type { KkInstruction, SelectedRow, SelectionOutcome, SelectorModule, UnselectedRow } from "./selector-port.js";
 
 /** The host service's Codex model (`scripts/server/reviewd/settings.json`; a test pins the two together). */
 export const CODEX_MODEL = "gpt-6.2-sol";
@@ -63,6 +63,8 @@ export interface SelectionRows {
   isArchived(projectId: string): Promise<boolean>;
   /** Whether the run's own row says `cancelled` (Archive's `cancelProjectRuns`); false for a run with no row. */
   runCancelled(runId: string): Promise<boolean>;
+  /** The id of KK's newest request (its audit row), in any stage, archived too; null before his first. */
+  newestRequest(projectId: string): Promise<string | null>;
 }
 
 type Tx = { $queryRaw(s: TemplateStringsArray, ...v: unknown[]): Promise<unknown>; project: any; requirementsDoc: any; costEntry: any; budgetReservation: any; run: any; provisionStep: any; auditEvent: any };
@@ -155,6 +157,13 @@ export class PrismaSelectionRows implements SelectionRows {
     });
   }
 
+  newestRequest(projectId: string): Promise<string | null> {
+    return this.tx(async (tx) => {
+      const row: { id: string } | null = await tx.auditEvent.findFirst({ where: { projectId, actor: "kk", action: OVERRIDE_ACTION }, orderBy: [{ occurredAt: "desc" }, { id: "desc" }], select: { id: true } });
+      return row?.id ?? null;
+    });
+  }
+
 }
 
 type Spec = typeof SELECTION_STEP;
@@ -236,19 +245,57 @@ function listening(path: string, timeoutMs: number): Promise<boolean> {
 export const REVIEW_SOCKET = "DEVOS_REVIEW_SOCKET";
 const SOCKET = /^(?:\/[A-Za-z0-9._-]+)+$/;
 
+/** S5-a's parsed selection, the parts `trustedPrevious` reads. */
+export interface InForce {
+  catalogue: string; requirements: string; selected: SelectedRow[]; unselected: UnselectedRow[];
+  autoAdded: { module: string; signal: string; file: string; sha: string }[];
+}
+/** Rule 26: what an inherited auto-added row's signal and file become when they held a secret-like value. */
+export const WITHHELD_SIGNAL = "Signal withheld by DevOS: it held a secret-like value.";
+export const WITHHELD_FILE = "withheld-by-devos";
+
+/**
+ * Design note "The selection in force is untrusted input" (Codex PR577-r1). The file on `main` is repo content, so:
+ * (1) KK's rows come only from `journalled`, the file DevOS committed last (rule 16): every module that either file
+ * marks `kk` takes its rows (selected or not, and its auto-added row) from `journalled`, so a repo edit can neither forge
+ * a KK instruction nor remove one; every other module keeps what `main` holds, as a build's pull request may add one.
+ * (2) Every free-text field (each reason, and each auto-added signal and file) is read by rule 23's redaction before the
+ * models see it or DevOS commits it again; one that it changes is replaced whole by a fixed line (F1).
+ */
+export function trustedPrevious(onMain: InForce | null, journalled: InForce, redact: SelectionProvisionModule["redactRequirements"]): InForce {
+  const kkOf = (s: InForce) => [...s.selected, ...s.unselected].filter((r) => r.by === "kk").map((r) => r.module);
+  const base = onMain ?? journalled;
+  const fromLast = new Set([...kkOf(journalled), ...(onMain ? kkOf(onMain) : [])]);
+  const take = <R extends { module: string }>(a: readonly R[], b: readonly R[]): R[] => [...a.filter((r) => !fromLast.has(r.module)), ...b.filter((r) => fromLast.has(r.module))];
+  const clean = (t: string, withheld: string): string => (redact(t).lines.length === 0 ? t : withheld);
+  return {
+    ...base,
+    selected: take(base.selected, journalled.selected).map((r) => ({ ...r, reason: clean(r.reason, WITHHELD_REASON) })),
+    unselected: take(base.unselected, journalled.unselected).map((r) => ({ ...r, reason: clean(r.reason, WITHHELD_REASON) })),
+    autoAdded: take(base.autoAdded, journalled.autoAdded).map((r) => ({ ...r, signal: clean(r.signal, WITHHELD_SIGNAL), file: clean(r.file, WITHHELD_FILE) })),
+  };
+}
+
 /** How the job and the PR hook read a project's selection. */
-export function selectionFiles(mod: Pick<SelectionProvisionModule, "CoreRepo">, selector: Pick<SelectorModule, "parseSelection">, http: unknown, owner: string) {
+export function selectionFiles(mod: Pick<SelectionProvisionModule, "CoreRepo">, selector: Pick<SelectorModule, "parseSelection">, http: unknown, owner: string, redact: SelectionProvisionModule["redactRequirements"]) {
   const repo = (slug: string): SelectionRepo => new mod.CoreRepo(http, owner, `devos-${slug}`) as SelectionRepo;
   const fileAt = async (r: SelectionRepo, commit: string | null): Promise<string | null> => {
     const blob = commit === null ? undefined : (await r.treeOf(commit)).get(SELECTION_FILE);
     return blob ? (await r.blobContent(blob.sha)).toString("utf8") : null;
   };
-  /** The selection in force: the one on `main`, which a build's pull request may have added a module to; when someone broke that file, the one DevOS committed last. */
-  const previous = async (slug: string, last: string): Promise<{ text: string | null; selection: any }> => {
+  /**
+   * The selection in force: the one on `main`, which a build's pull request may have added a module to; when someone broke
+   * that file, the one DevOS committed last. Design note "The selection in force is untrusted input" (Codex PR577-r1): it
+   * is read as a pull request is, through `trustedPrevious`, so KK's rows come only from DevOS's own journalled commit and
+   * no free text reaches a model or a commit unredacted.
+   */
+  const previous = async (slug: string, last: string): Promise<{ text: string | null; selection: InForce }> => {
     const r = repo(slug);
+    const journalled = selector.parseSelection((await fileAt(r, last)) ?? "") as InForce;
     const text = await fileAt(r, await r.mainHead());
-    try { if (text !== null) return { text, selection: selector.parseSelection(text) }; } catch { /* not a valid file */ }
-    return { text, selection: selector.parseSelection((await fileAt(r, last)) ?? "") };
+    let onMain: InForce | null = null;
+    try { if (text !== null) onMain = selector.parseSelection(text) as InForce; } catch { /* not a valid file */ }
+    return { text, selection: trustedPrevious(onMain, journalled, redact) };
   };
   return { repo, fileAt, previous };
 }
@@ -271,7 +318,7 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
   const store = new mod.PrismaStore(w.db, { databaseUrl: w.databaseUrl }) as SelectionStore;
   const claude: MessagesQueryOptions = { apiKey: () => vault.reveal(ANTHROPIC_KEY_NAME), timeoutMs: ANALYST_MAX_SECONDS * 1000, ...w.claude };
 
-  const { repo, fileAt, previous } = selectionFiles(mod, selector, gh.http, owner);
+  const { repo, fileAt, previous } = selectionFiles(mod, selector, gh.http, owner, mod.redactRequirements);
   /** The file each paid answer was made from, as it stood on `main`. */
   const bases = new Map<string, string | null>();
   /** The request of KK's each paid answer was made under (rule 27, "A paid answer is for its request"). */
@@ -313,7 +360,15 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
     // Rule 26: a project's name reaches KK's notice only through the same redaction; one it changes is left out.
     due: async () => (await rows.due()).map((p) => (mod.redactRequirements(p.name).lines.length === 0 ? p : { ...p, name: "" })),
     // Rule 27: a `pending` row is KK's open request, not an outcome, so the run has not ended (its delay notice is owed).
-    ended: async (p) => { const st = (await store.getStep(p.id, SELECTION_STEP.key))?.status ?? null; return st === "pending" ? null : st; },
+    // Design note "The selection in force is untrusted input", part (3) (Codex PR577-r1): unless the pending row is for a
+    // request newer than the one this run's answer was made under. KK can make one only after a terminal row, so this run's
+    // own row landed (its reply lost) and its outcome is owed: `SUPERSEDED_ROW`, archived or not.
+    ended: async (p) => {
+      const st = (await store.getStep(p.id, SELECTION_STEP.key))?.status ?? null;
+      if (st !== "pending") return st;
+      if (!requests.has(p.id)) return null;
+      return (await rows.newestRequest(p.id)) === requests.get(p.id) ? null : SUPERSEDED_ROW;
+    },
     // Design note "An archive is never a failure" (Codex PR573-r3): read by the job after any error.
     archived: (p) => rows.isArchived(p.id),
     async select(p) {
