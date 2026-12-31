@@ -131,11 +131,29 @@ test("a new build that does not prove itself is undone: the last proved build ru
   h.fail = (c) => c.startsWith("systemctl restart") && once && !(once = false);
   await refused(h.install(B), "switch", "previous");
   assert.deepEqual(h.state(), serves(A));
-  // The way back does not stop at its profile: the proved build's own start decides.
+  // The way back does not stop at its profile, so the proved build runs again; but with its profile not put back, what runs
+  // is not "previous" (Codex PR566-r1): it is unknown, and nothing is removed.
   h.starts[B] = { lines: [] };
   h.fail = (c) => c.startsWith("apparmor_parser") && c.includes(A);
-  await refused(h.install(B), "start-timeout", "previous");
-  assert.deepEqual(h.state(), serves(A));
+  await refused(h.install(B), "start-timeout", "unknown");
+  assert.deepEqual(h.state(), { ...serves(A), builds: [A, B], codex: [A, B] });
+});
+
+test("Codex PR566-r1: a way back that fails keeps every build that may still run, its Codex too", async () => {
+  const h = makeHost();
+  await h.install(A);
+  h.starts[B] = { lines: [] }; // B starts, never says it listens
+  let restarts = 0;
+  h.fail = (c) => c.startsWith("systemctl restart") && (restarts += 1) === 2; // the restart of A on the way back
+  await refused(h.install(B), "start-timeout", "unknown");
+  const s = h.state();
+  assert.equal(s.running, B, "B is what still runs");
+  assert.deepEqual([s.builds, s.codex], [[A, B], [A, B]], "neither B nor its Codex is removed");
+  // The next install that settles removes what neither link names.
+  h.fail = null;
+  h.starts[B] = undefined;
+  await h.install(C);
+  assert.deepEqual(h.state(), serves(C));
 });
 
 test("a first build that does not prove itself leaves nothing running and nothing that starts at boot", async () => {

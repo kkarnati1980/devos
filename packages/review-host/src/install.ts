@@ -116,17 +116,21 @@ export async function installReviewd(o: InstallOptions): Promise<{ socketGid: nu
     } catch { /* a link that cannot be read: nothing is removed */ }
   };
 
+  // Nothing is removed while what runs is not known (Codex PR566-r1): a build that may still run keeps its files and its Codex.
+  let known = true;
   try {
     const before = await step("links", async () => { await target("current"); return target("proved"); });
     const socketGid = await step("prepare", prepare);
     try { await activate(o.id); } catch (e) {
       const reason = e instanceof InstallError ? e.reason : "switch";
-      throw new InstallError(reason, await back(before));
+      const live = await back(before);
+      if (live === "unknown") known = false;
+      throw new InstallError(reason, live);
     }
     // The order matters: a host boots the service only once a proved build is recorded.
-    await step("record", async () => { await point("proved", o.id); await run(["systemctl", "enable", UNIT], STEP_MS); }).catch(() => { throw new InstallError("record", "unknown"); });
+    await step("record", async () => { await point("proved", o.id); await run(["systemctl", "enable", UNIT], STEP_MS); }).catch(() => { known = false; throw new InstallError("record", "unknown"); });
     return { socketGid };
-  } finally { await prune(); }
+  } finally { if (known) await prune(); }
 
   /** The build's AppArmor profile, loaded now and kept for the next boot. A host without AppArmor needs none: the proof at the start has the last word. */
   async function profile(id: string): Promise<void> {
@@ -137,10 +141,19 @@ export async function installReviewd(o: InstallOptions): Promise<{ socketGid: nu
     await place(at(`/etc/apparmor.d/${PROFILE}`), await readFile(file, "utf8"), 0o644);
   }
 
-  /** Back to the last proved build, proved again; without one, nothing runs. */
+  /**
+   * Back to the last proved build, proved again; without one, nothing runs. "previous" means its unit and its AppArmor
+   * profile are both back (Codex PR566-r1): when the profile cannot be put back, the build is still started, so reviews
+   * go on under whatever profile is loaded, but what runs is reported as unknown.
+   */
   async function back(proved: string | null): Promise<Live> {
     try {
-      if (proved !== null) { await profile(proved).catch(() => {}); await activate(proved); return "previous"; }
+      if (proved !== null) {
+        let profiled = true;
+        try { await profile(proved); } catch { profiled = false; }
+        await activate(proved);
+        return profiled ? "previous" : "unknown";
+      }
       await run(["systemctl", "stop", UNIT], STEP_MS);
       await rm(join(root, "current"), { force: true });
       return "none";
