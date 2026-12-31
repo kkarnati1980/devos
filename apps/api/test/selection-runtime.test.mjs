@@ -343,6 +343,25 @@ test("AT-c19: a call already running when Archive cancels its row fails as the a
   assert.deepEqual([(await s.step()).status, s.notices.length], ["done", 1]);
 });
 
+test("AT-c19, AT-c20: a call that succeeds after Archive cancelled its row is a skip, and no further call is paid (Codex PR574-r3)", async () => {
+  const s = await setup();
+  // Archive cancels the run while Claude answers; the answer still comes back, and the stage is not written yet.
+  s.onClaude = () => { s.runs.runs.get("run-1").status = "cancelled"; };
+  assert.equal(await s.job.tick(), 0);
+  assert.deepEqual([s.asked, s.logs, await s.step(), s.notices], [["claude"], ["selection-skipped"], null, []], "no Codex challenge is paid");
+  s.onClaude = null;
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  assert.deepEqual([(await s.step()).status, s.notices.length], ["done", 1]);
+});
+
+test("AT-c20: a run row that cannot be read after a call that succeeded fails closed: nothing more is paid", async () => {
+  const s = await setup();
+  s.w.rows.runCancelled = async () => { throw new Error("db down"); };
+  s.job = buildSelectionJob(s.w);
+  assert.equal(await s.job.tick(), 0);
+  assert.deepEqual([s.asked, await s.step(), s.logs.includes("selection-skipped")], [["claude"], null, false], s.logs.join());
+});
+
 test("AT-c19: a failed call whose row is not cancelled stays a failure, and an unreadable row keeps the call's own error", async () => {
   const s = await setup();
   s.onClaude = () => { throw new Error("socket hang up"); };

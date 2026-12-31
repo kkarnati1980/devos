@@ -259,14 +259,25 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
           // Design note "An archive is never a failure" (Codex PR574-r1): Archive cancels the project's runs before its stage
           // is written, so a cancelled run is the archive's own stop, read from the run and not from the stage: a skip.
           lastRun = null;
-          try { return await ask(call); } catch (e) {
+          // Design note "Every call's outcome is read from its run's row" (Codex PR574-r2, PR574-r3): the engine keeps a call's
+          // local outcome, failed or succeeded, while the store keeps a row Archive cancelled meanwhile. So the row decides after
+          // every call: `cancelled` is a skip, and no later call is paid on the answer of a cancelled one.
+          let answer: Awaited<ReturnType<typeof ask>>;
+          try { answer = await ask(call); } catch (e) {
             if (e instanceof AnalystRunError && e.code === "analyst-run-cancelled") throw new ProvisionSkip("provision-project-archived");
-            // A call already running when Archive cancels its row ends with the adapter's own failure (the engine keeps its local
-            // outcome while the store keeps the row `cancelled`): the row decides. Unreadable, the call's own error stands.
+            // Unreadable after a failed call, the call's own error stands.
             const id: string | null = lastRun;
             if (id !== null && (await rows.runCancelled(id).catch(() => false))) throw new ProvisionSkip("provision-project-archived");
             throw e;
           }
+          const id: string | null = lastRun;
+          if (id !== null) {
+            // Unreadable after a call that succeeded, nothing more is paid on it: the selection fails closed, as a failure.
+            const cancelled = await rows.runCancelled(id).catch(() => null);
+            if (cancelled === null) throw new Error("selection-run-unreadable");
+            if (cancelled) throw new ProvisionSkip("provision-project-archived");
+          }
+          return answer;
         },
         reviewReader,
       );
