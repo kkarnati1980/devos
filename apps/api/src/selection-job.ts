@@ -44,7 +44,7 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
   private timer: ReturnType<typeof setInterval> | null = null;
   private running = false;
   private stopped = false;
-  private readonly waits = new Map<string, { failures: number; until: number }>();
+  private readonly waits = new Map<string, { p: P; failures: number; until: number }>();
   /** Kept answers of projects found archived whose row could not be read (Codex PR574-r1): never reused, only told or forgotten. */
   private readonly archivedKept = new Set<string>();
   /** Paid for, and not journalled yet. */
@@ -52,7 +52,7 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
   /** Notices M1.6 did not take yet, oldest first, each with when it may be tried again. */
   private owed: { n: NoticeInput; failures: number; until: number }[] = [];
   /** The delay notices, by their project. */
-  private readonly delays = new WeakMap<NoticeInput, string>();
+  private readonly delays = new WeakMap<NoticeInput, P>();
 
   constructor(private readonly d: SelectionJobDeps<P>) {}
 
@@ -128,12 +128,12 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
         return this.afterArchive(p);
       }
       const failures = (this.waits.get(p.id)?.failures ?? 0) + 1;
-      this.waits.set(p.id, { failures, until: this.later(RETRY_FIRST_MS, failures) });
+      this.waits.set(p.id, { p, failures, until: this.later(RETRY_FIRST_MS, failures) });
       // Only a fixed code: an error's text may quote a provider.
       this.d.log({ level: "warn", msg: "selection-failed", projectId: p.id });
       if (failures === TELL_AFTER) {
         const n = waitingNotice(p);
-        this.delays.set(n, p.id);
+        this.delays.set(n, p);
         await this.send(n);
       }
       return false;
@@ -174,6 +174,13 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
       this.forget(id);
       await this.send(n);
     }
+    // Design note "Archive state is read for every project the job holds state for" (Codex PR575-r1): a project with only
+    // a failure wait (no kept answer) that is archived while not due loses its wait, its failure count and any owed delay
+    // notice, so a restore starts afresh. Not archived (paused, or a run open): kept. A failed read asks again next tick.
+    for (const [id, w] of [...this.waits]) {
+      if (due.has(id) || this.results.has(id)) continue;
+      try { if (await this.d.archived(w.p)) this.forget(id); } catch { continue; }
+    }
   }
 
   /** A delay notice still owed is dropped once its project's run has ended (Codex PR572-r1): it would arrive after the outcome. */
@@ -181,7 +188,7 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
     this.archivedKept.delete(id);
     this.waits.delete(id);
     this.results.delete(id);
-    this.owed = this.owed.filter((o) => this.delays.get(o.n) !== id);
+    this.owed = this.owed.filter((o) => this.delays.get(o.n)?.id !== id);
   }
 
   /** Exponential backoff with jitter (ADR-0011 §9): `first`, doubling up to RETRY_MAX_MS, plus up to a fifth more. */
@@ -220,7 +227,15 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
         this.owe(o.n, o.failures + 1);
         continue;
       }
-      if (!held) await this.send(o.n, o.failures);
+      if (held) continue;
+      // A delay notice of a project archived meanwhile is dropped (Codex PR575-r1); one whose state cannot be read waits.
+      const dp = this.delays.get(o.n);
+      if (dp) {
+        let gone: boolean;
+        try { gone = await this.d.archived(dp); } catch { this.owe(o.n, o.failures + 1); continue; }
+        if (gone) { this.d.log({ level: "info", msg: "selection-notice-dropped", projectId: dp.id }); continue; }
+      }
+      await this.send(o.n, o.failures);
     }
   }
 

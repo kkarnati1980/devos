@@ -318,3 +318,60 @@ test("AT-c19: a kept answer whose project is archived while not due is dropped: 
   await w.job.tick();
   assert.deepEqual(w.names(), ["select", "fail", "select", "fail", "notify"]);
 });
+
+test("AT-c19: a project archived during a failure's wait loses the wait and its count: a restore is due at once and starts again at 5 minutes (Codex PR575-r1)", async () => {
+  let archived = false;
+  const w = world([A], { select: async () => { throw new Error("down"); }, isArchived: async () => archived });
+  const selects = () => w.names().filter((c) => c === "select").length;
+  // Four failures: the wait is now 40 minutes.
+  for (; selects() < 4; w.clock += MIN) await w.job.tick();
+  const at = w.clock;
+  archived = true;
+  w.archived.add(A.id);
+  await w.job.tick();
+  archived = false;
+  w.archived.delete(A.id);
+  await w.job.tick();
+  assert.equal(selects(), 5, "due at once after the restore");
+  w.clock = at + 5 * MIN - 1;
+  await w.job.tick();
+  assert.equal(selects(), 5);
+  w.clock = at + 5 * MIN;
+  await w.job.tick();
+  assert.equal(selects(), 6, "the wait starts again at 5 minutes");
+  assert.equal(w.titles().length, 0, "no delay notice: the count started again");
+  // Paused (not due, not archived): the wait and its count are kept.
+  const p = world([A], { select: async () => { throw new Error("down"); } });
+  await p.job.tick();
+  p.archived.add(A.id);
+  await p.job.tick();
+  p.archived.delete(A.id);
+  await p.job.tick();
+  assert.equal(p.names().filter((c) => c === "select").length, 1, "still waits");
+});
+
+test("AT-c19: an owed delay notice of a project archived meanwhile is dropped; one whose state cannot be read waits (Codex PR575-r1)", async () => {
+  for (const read of ["archived", "unreadable"]) {
+    let archived = false;
+    let bad = false;
+    const w = world([A], { select: async () => { throw new Error("down"); }, notify: async () => { throw new Error("down"); }, isArchived: async () => { if (bad) throw new Error("db"); return archived; } });
+    for (; w.titles().length === 0; w.clock += MIN) await w.job.tick();
+    assert.deepEqual(w.titles(), ["Choosing build rules is delayed for A"]);
+    if (read === "archived") { archived = true; w.archived.add(A.id); } else bad = true;
+    w.clock += 10 * MIN;
+    await w.job.tick();
+    assert.equal(w.titles().length, 1, `${read}: not sent again`);
+    if (read === "archived") {
+      assert.ok(w.logs.some((e) => e.msg === "selection-notice-dropped"));
+      archived = false;
+      w.archived.delete(A.id);
+      for (let i = 0; i < 4; i++) { w.clock += 2 * 60 * MIN; await w.job.tick(); }
+      assert.equal(w.titles().length, 1, "never sent after a restore either");
+    } else {
+      bad = false;
+      w.clock += 2 * 60 * MIN;
+      await w.job.tick();
+      assert.ok(w.titles().length > 1, "tried again once the state can be read");
+    }
+  }
+});
