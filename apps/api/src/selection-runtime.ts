@@ -9,7 +9,7 @@ import type { NoticeInput } from "./notify.js";
 import { GITHUB_OWNER, notArchived, policyAuthorizer, vaultToken, type ProvisionPolicy, type ProvisionVault } from "./provision-runtime.js";
 import { ProvisionSkip } from "./provision-sweep.js";
 import type { ReviewPrice } from "./review-run.js";
-import { SELECTION_TITLE, buildSelectionEngine, selectionAsk, selectionCosts } from "./selection-calls.js";
+import { SELECTION_TITLE, buildSelectionEngine, reviewReader, selectionAsk, selectionCosts } from "./selection-calls.js";
 import { SelectionJob, type SelectionProject } from "./selection-job.js";
 import { SELECTION_FILE, moduleNames } from "./selection-notice.js";
 import type { SelectorModule } from "./selector-port.js";
@@ -176,13 +176,15 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
       // Asked before anything is paid: Claude's answer would be lost if the rest cannot follow.
       for (const name of ["github_token", ANTHROPIC_KEY_NAME] as const) if (!(await vault.reveal(name))) throw new Error("selection-key-not-set");
       if (!(await listening(socket, w.timeoutMs))) throw new Error("selection-review-service-down");
-      const costs = selectionCosts(Buffer.byteLength(s.requirements + index), CHALLENGE_ESTIMATE_USD);
+      const ids = requirementIds(s.requirements);
+      const costs = selectionCosts({ requirements: s.requirements, index, requirementIds: ids }, CHALLENGE_ESTIMATE_USD);
       const engine = buildSelectionEngine(w.runEngine, w.db, w.policy, claude, { call: (req, o) => requestChallenge(socket, req, o), head: s.head, prices: CODEX_PRICES, estimateUsd: CHALLENGE_ESTIMATE_USD });
       const ask = selectionAsk({ rows: runRows, engine, projectId: p.id, codexModel: CODEX_MODEL, costs });
       return selector.select(
-        { requirements: s.requirements, index, catalogue, head: s.head, requirementIds: requirementIds(s.requirements), previous: null, mode: "intake", kk: [], cap, costs },
+        { requirements: s.requirements, index, catalogue, head: s.head, requirementIds: ids, previous: null, mode: "intake", kk: [], cap, costs },
         // A project that was archived or paused meanwhile pays for no further call.
         async (call) => { await live(p.id); return ask(call); },
+        reviewReader,
       );
     },
     commit: (p, file) => store.withProjectLock(p.id, async () => {

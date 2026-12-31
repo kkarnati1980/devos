@@ -31,4 +31,4 @@ export interface FirstSelection {
   previous: null; mode: "intake"; kk: readonly never[]; cap: number; costs: CallCosts;
 }
 /** The parts of the package the job's wiring loads at run time. */
-export interface SelectorModule { DEFAULT_CAP: number; select(input: FirstSelection, ask: AskModel): Promise<SelectionOutcome> }
+export interface SelectorModule { DEFAULT_CAP: number; select(input: FirstSelection, ask: AskModel, review: ReviewReader): Promise<SelectionOutcome> }
