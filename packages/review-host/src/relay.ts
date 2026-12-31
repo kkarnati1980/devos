@@ -79,19 +79,28 @@ export const MAX_ANSWER_BYTES = 8 * 1_048_576;
 /** A string this long that is a piece of the key is refused on its own: halves of the key need not meet to be a leak. */
 const KEY_PIECE = 8;
 
-/** Every string in a value, names included, in order. The value comes from `JSON.parse`, so its depth is the parser's. */
-function strings(v: unknown, out: string[] = []): string[] {
+/**
+ * Codex PR563-r1 (medium, F3): how deep a provider's event may nest. `JSON.parse` takes any depth within the 8 MiB bound,
+ * and a walk over it must not run out of stack, so a deeper value is `bad` (charged, cut), never an exception.
+ */
+export const MAX_EVENT_DEPTH = 64;
+class TooDeep extends Error {}
+
+/** Every string in a value, names included, in order. Deeper than `MAX_EVENT_DEPTH` throws `TooDeep`. */
+function strings(v: unknown, out: string[] = [], depth = 0): string[] {
+  if (depth > MAX_EVENT_DEPTH) throw new TooDeep();
   if (typeof v === "string") out.push(v);
-  else if (Array.isArray(v)) for (const x of v) strings(x, out);
-  else if (typeof v === "object" && v !== null) for (const [k, x] of Object.entries(v)) { out.push(k); strings(x, out); }
+  else if (Array.isArray(v)) for (const x of v) strings(x, out, depth + 1);
+  else if (typeof v === "object" && v !== null) for (const [k, x] of Object.entries(v)) { out.push(k); strings(x, out, depth + 1); }
   return out;
 }
 
 /** Each string value with the name of the field that holds it (array items take their array's name), in order. */
-function named(v: unknown, name: string, out: [string, string][]): [string, string][] {
+function named(v: unknown, name: string, out: [string, string][], depth = 0): [string, string][] {
+  if (depth > MAX_EVENT_DEPTH) throw new TooDeep();
   if (typeof v === "string") out.push([name, v]);
-  else if (Array.isArray(v)) for (const x of v) named(x, name, out);
-  else if (typeof v === "object" && v !== null) for (const [k, x] of Object.entries(v)) named(x, k, out);
+  else if (Array.isArray(v)) for (const x of v) named(x, name, out, depth + 1);
+  else if (typeof v === "object" && v !== null) for (const [k, x] of Object.entries(v)) named(x, k, out, depth + 1);
   return out;
 }
 
@@ -113,12 +122,21 @@ export type AnswerJudgement = "ok" | "leaked" | "bad";
  *    `output_index`, `content_index` and `summary_index`. A string that is itself JSON (a tool call's `arguments`) is read
  *    once more, as Codex reads it. So halves of the key in two events, two items, two parts of one message, or with other events
  *    between them are met in one string. A provider that scatters the key through unrelated text is outside this bound.
+ * 3. Codex PR563-r1: every string and every join is checked against every written form of the key (an escaped form split
+ *    into short deltas is met once they are joined); the `delta` strings are also joined for each `item_id`, each
+ *    `output_index`, each `content_index` and each `summary_index` on its own, not only for the four together; and an event
+ *    deeper than `MAX_EVENT_DEPTH`, or any other failure while judging, is `bad`, never an exception out of the relay.
  */
 export function judgeAnswer(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudgement {
+  try { return judge(bytes, forms, key); } catch { return "bad"; }
+}
+
+function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudgement {
   if (forms.some((f) => bytes.includes(f))) return "leaked";
+  const texts = [...new Set([key, ...forms.map((f) => f.toString("utf8"))])];
   let text: string;
   try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { return "bad"; }
-  const piece = (t: string): boolean => t.includes(key) || (t.length >= KEY_PIECE && key.includes(t));
+  const piece = (t: string): boolean => texts.some((f) => t.includes(f) || (t.length >= KEY_PIECE && f.includes(t)));
   const joins: string[][] = [];
   const byName = new Map<string, string[]>();
   const byPart = new Map<string, string[]>();
@@ -146,10 +164,14 @@ export function judgeAnswer(bytes: Buffer, forms: readonly Buffer[], key: string
     const e = ev as Record<string, unknown>;
     if (typeof e.delta !== "string") continue;
     push(byPart, JSON.stringify([e.item_id ?? null, e.output_index ?? null, e.content_index ?? null, e.summary_index ?? null]), e.delta);
+    // Codex PR563-r1 (F1): each identifier on its own too, so one item's parts are joined with other items' deltas between.
+    for (const id of ["item_id", "output_index", "content_index", "summary_index"] as const) {
+      if (e[id] !== undefined) push(byPart, JSON.stringify([id, e[id]]), e.delta);
+    }
     push(byType, JSON.stringify(e.type ?? null), e.delta);
   }
   joins.push(...byName.values(), ...byPart.values(), ...byType.values());
-  if (leaked || joins.some((l) => l.join("").includes(key))) return "leaked";
+  if (leaked || joins.some((l) => { const j = l.join(""); return texts.some((f) => j.includes(f)); })) return "leaked";
   return "ok";
 }
 

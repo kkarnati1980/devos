@@ -215,6 +215,34 @@ test("Codex PR561-r3 (F1): the answer is judged whole; a key in pieces over even
   assert.equal(saved(), clean.join(""));
 });
 
+test("Codex PR563-r1 (F1, F3): one item's parts with other items between, an escaped key in short deltas, and a deep event", async () => {
+  const got = `const t = await fetch(url + "/responses", { method: "POST", headers: { authorization: "Bearer " + env.RELAY_TOKEN }, body: JSON.stringify({ model, store: false, stream: true, tools: [] }) }).then((r) => r.text()).catch(() => "cut"); save(t);`;
+  const ev = (o) => `event: ${o.type}\ndata: ${JSON.stringify(o)}\n\n`;
+  const sends = (parts) => (res) => { res.setHeader("content-type", "text/event-stream"); const next = (i) => (i === parts.length - 1 ? res.end(parts[i]) : (res.write(parts[i]), setTimeout(() => next(i + 1), 5))); next(0); };
+  const say = `${got} say(${JSON.stringify(JSON.stringify(PASS))}); done();`;
+  // (1) Item "a" in 7-character parts, one per content index, with a delta of the same type from item "b" between each: only
+  // a join of item "a" alone holds the key.
+  const perItem = KEY.match(/.{1,7}/g).flatMap((p, i) => [
+    ev({ type: "response.output_text.delta", item_id: "a", output_index: 0, content_index: i, delta: p }),
+    ev({ type: "response.output_text.delta", item_id: "b", output_index: 1, content_index: i, delta: "z" }),
+  ]);
+  await paid(review(say, { answer: sends(perItem) }), "codex-answer-holds-key");
+  assert.equal(saved(), "cut", "one item's parts are joined on their own");
+  // (2) A key with a quote and a backslash, its JSON-escaped form sent as decoded deltas shorter than eight characters.
+  const QUOTED = 'fake-"provider\\key-0123456789';
+  const escaped = JSON.stringify(QUOTED).slice(1, -1);
+  const esc = [...escaped.match(/.{1,6}/gs).map((p) => ev({ type: "response.output_text.delta", item_id: "i", delta: p })), DONE];
+  await paid(review(say, { answer: sends(esc), apiKey: async () => QUOTED }), "codex-answer-holds-key");
+  assert.equal(saved(), "cut", "a join is checked for every written form of the key");
+  // (3) A data line nested far deeper than any event: judged `bad` and charged, and the host goes on to the next review.
+  const deep = `data: ${"[".repeat(200_000)}${"]".repeat(200_000)}\n\n`;
+  await paid(review(say, { answer: sends([deep]) }), "codex-bad-answer");
+  assert.equal(saved(), "cut");
+  const nested = (d) => (d === 0 ? "x" : [nested(d - 1)]);
+  await review(say, { answer: sends([`data: ${JSON.stringify({ type: "x", v: nested(60) })}\n\n`, DONE]) });
+  assert.ok(saved().startsWith("data: "), "an event within the depth bound is passed on");
+});
+
 test("Codex PR561-r3: an answer over the bound is cut and charged; Codex's idle limit is the run's own", async () => {
   const got = `const t = await fetch(url + "/responses", { method: "POST", headers: { authorization: "Bearer " + env.RELAY_TOKEN }, body: JSON.stringify({ model, store: false, stream: true, tools: [] }) }).then((r) => r.text()).catch(() => "cut"); save({ t, toml });`;
   const { MAX_ANSWER_BYTES } = await import("../dist/index.js");
