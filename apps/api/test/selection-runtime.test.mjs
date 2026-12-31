@@ -513,4 +513,7 @@ test("AT-c23: a kept answer made before KK's request is not committed for it; hi
   const file = selector.parseSelection(s.text(FILE));
   assert.ok(file.selected.some((r) => r.module === "SM-10" && r.by === "kk"), JSON.stringify(file.selected.map((r) => r.module)));
   assert.equal((await s.step()).status, "done");
+  // Codex PR576-r3: the earlier run's outcome landed with its reply lost, so KK is still told of it, before his request's.
+  assert.ok(s.logs.includes("selection-superseded"), s.logs.join());
+  assert.equal(s.notices.filter((n) => /^Build rules chosen/.test(n.title)).length, 2, JSON.stringify(s.notices.map((n) => n.title)));
 });

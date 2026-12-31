@@ -10,7 +10,7 @@ import { GITHUB_OWNER, notArchived, policyAuthorizer, vaultToken, type Provision
 import { ProvisionSkip } from "./provision-sweep.js";
 import type { ReviewPrice } from "./review-run.js";
 import { SELECTION_TITLE, buildSelectionEngine, reviewReader, selectionAsk, selectionCosts } from "./selection-calls.js";
-import { SelectionJob, type SelectionProject } from "./selection-job.js";
+import { SelectionJob, SelectionSuperseded, type SelectionProject } from "./selection-job.js";
 import { SELECTION_FILE, moduleNames } from "./selection-notice.js";
 import type { KkInstruction, SelectionOutcome, SelectorModule } from "./selector-port.js";
 
@@ -63,8 +63,6 @@ export interface SelectionRows {
   isArchived(projectId: string): Promise<boolean>;
   /** Whether the run's own row says `cancelled` (Archive's `cancelProjectRuns`); false for a run with no row. */
   runCancelled(runId: string): Promise<boolean>;
-  /** The commit of the last finished selection is now this one (the PR hook's); a row that waits for a new choice stays as it is. */
-  moved(projectId: string, commit: string): Promise<boolean>;
 }
 
 type Tx = { $queryRaw(s: TemplateStringsArray, ...v: unknown[]): Promise<unknown>; project: any; requirementsDoc: any; costEntry: any; budgetReservation: any; run: any; provisionStep: any; auditEvent: any };
@@ -157,14 +155,6 @@ export class PrismaSelectionRows implements SelectionRows {
     });
   }
 
-  /**
-   * Codex PR576-r2: the hook's commit becomes the last one of the selection in force, `done` or a `failed` override that
-   * keeps an earlier one; never of a request that is open (`pending`). True when a row took it.
-   */
-  async moved(projectId: string, commit: string): Promise<boolean> {
-    const r: { count: number } = await this.tx(async (tx) => tx.provisionStep.updateMany({ where: { projectId, key: SELECTION_STEP.key, status: { in: ["done", "failed"] }, externalId: { not: null } }, data: { externalId: commit } }));
-    return r.count > 0;
-  }
 }
 
 type Spec = typeof SELECTION_STEP;
@@ -292,7 +282,9 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
    * Read under the lock, before the write. An answer with no record here (none can be kept across a restart) is dropped too.
    */
   const sameRequest = (id: string, s: SelectionSource): void => {
-    if (!requests.has(id) || requests.get(id) !== s.request) throw new ProvisionSkip("provision-project-archived");
+    if (!requests.has(id)) throw new ProvisionSkip("provision-project-archived");
+    // KK's newer request came after this run's terminal row landed (Codex PR576-r3): its outcome is owed, then it is dropped.
+    if (requests.get(id) !== s.request) throw new SelectionSuperseded();
   };
   /** A write whose reply was lost has still been made: the row says so, and then the job must not do it again. */
   const journal = async (id: string, status: "done" | "failed", write: () => Promise<void>): Promise<void> => {

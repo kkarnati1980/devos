@@ -34,6 +34,15 @@ export interface SelectionJobDeps<P extends SelectionProject = SelectionProject>
   random?: () => number;
 }
 
+/**
+ * Design note "Every recovery and every ending is judged from what was read" (Codex PR576-r3): a kept answer whose run was
+ * overtaken by KK's newer request. That request could only be made once this run's terminal row had landed, so its
+ * reply was lost and its outcome is still owed: the job tells it, then forgets it, and the new request's run starts.
+ */
+export class SelectionSuperseded extends Error {
+  constructor() { super("selection-superseded"); this.name = "SelectionSuperseded"; }
+}
+
 export const SELECTION_TICK_MS = 60_000;
 export const RETRY_FIRST_MS = 5 * 60_000;
 export const RETRY_MAX_MS = 60 * 60_000;
@@ -121,12 +130,23 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
     if (this.archivedKept.has(p.id)) return false;
     let notice: NoticeInput;
     try {
-      const r = this.results.get(p.id)?.r ?? (await this.d.select(p));
-      this.results.set(p.id, { p, r });
+      const kept = this.results.get(p.id);
+      const r = kept?.r ?? (await this.d.select(p));
+      // The project as it was when the answer was made: its notice names the request it was for.
+      this.results.set(p.id, { p: kept?.p ?? p, r });
       if (r.status === "selected") await this.d.commit(p, r.file);
       else await this.d.fail(p, r.reason);
       notice = this.ending(p, r);
     } catch (e) {
+      if (e instanceof SelectionSuperseded) {
+        const kept = this.results.get(p.id);
+        let n: NoticeInput | null = null;
+        try { n = kept ? this.ending(kept.p, kept.r) : null; } catch { n = null; }
+        this.forget(p.id);
+        this.d.log({ level: "info", msg: "selection-superseded", projectId: p.id });
+        if (n) await this.send(n);
+        return n !== null;
+      }
       if (e instanceof ProvisionSkip) {
         this.forget(p.id);
         this.d.log({ level: "info", msg: "selection-skipped", projectId: p.id });

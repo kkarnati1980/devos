@@ -45,13 +45,3 @@ export interface SelectorModule {
   /** S5-a's reader of a committed `selection.md`. */
   parseSelection(text: string): unknown;
 }
-
-/** S5-a's detector: one pull request's head and added lines, and what was found in them. */
-export interface PrChange { sha: string; files: readonly { path: string; added: readonly string[] }[] }
-export interface SignalHit { module: string; signal: string; file: string; sha: string; dropped: boolean }
-/** The parts of the package the PR hook uses. `selection` and `signals` are the package's own values, handed back as they are. */
-export interface DetectorModule {
-  detect(signals: any, selection: any, change: PrChange): SignalHit[];
-  autoAdd(selection: any, hits: readonly SignalHit[]): { selection: any; added: string[] };
-  renderSelection(selection: any): string;
-}
