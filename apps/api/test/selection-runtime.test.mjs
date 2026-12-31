@@ -69,7 +69,7 @@ async function setup(over = {}) {
     env: { DEVOS_REVIEW_SOCKET: socket, DEVOS_GITHUB_OWNER: "kkarnati1980" },
     rows: {
       due: async () => { const r = await s.journal.getStep(P.id, SELECTION_STEP.key); return r && r.status !== "pending" ? [] : [{ ...P, again: Boolean(r?.externalId) }]; },
-      source: async () => (s.live ? { requirements: s.requirements ?? REQUIREMENTS, head: HEAD, spentMicro: s.spentMicro, last: (await s.journal.getStep(P.id, SELECTION_STEP.key))?.externalId ?? null, kk: s.kk ?? [], capMicro: s.capMicro ?? null } : null),
+      source: async () => (s.live ? { requirements: s.requirements ?? REQUIREMENTS, head: HEAD, spentMicro: s.spentMicro, last: (await s.journal.getStep(P.id, SELECTION_STEP.key))?.externalId ?? null, kk: s.kk ?? [], capMicro: s.capMicro ?? null, request: s.request ?? null } : null),
       isArchived: async () => s.archived,
       runCancelled: async (id) => s.runs.runs.get(id)?.status === "cancelled",
     },
@@ -475,5 +475,42 @@ test("AT-c19: a run that Archive cancels before the stage is written is a skip, 
   assert.deepEqual([s.logs, await s.step(), s.notices], [["selection-skipped"], null, []]);
   // Not archived after all (or restored): due at once, with no wait.
   assert.equal(await s.job.tick(), 1, s.logs.join());
+  assert.equal((await s.step()).status, "done");
+});
+
+// KK's request as the route makes it: his words, a new audit row, and the journal row back to `pending`.
+const kkAsks = (s, kk) => { Object.assign(s.journal.steps.get(`${P.id}/${SELECTION_STEP.key}`), { status: "pending", lastError: null }); s.kk = kk; s.request = `audit-${randomBytes(4).toString("hex")}`; };
+
+test("AT-c23: an override run that keeps failing tells KK of the delay once, and says the earlier choice stays (rule 27)", async () => {
+  const s = await setup();
+  assert.equal(await s.job.tick(), 1);
+  kkAsks(s, [ADD]);
+  s.keys.anthropic_api_key = null;
+  const now = Date.now; let at = now();
+  try {
+    for (let i = 0; i < 6; i++) { Date.now = () => at; await s.job.tick(); at += 2 * 60 * 60_000; }
+  } finally { Date.now = now; }
+  const delayed = s.notices.filter((n) => /delayed/.test(n.title));
+  assert.equal(delayed.length, 1, JSON.stringify(s.notices.map((n) => n.title)));
+  assert.match(delayed[0].body, /earlier choice stays in force/);
+  assert.equal((await s.step()).status, "pending");
+});
+
+test("AT-c23: a kept answer made before KK's request is not committed for it; his request runs anew and his add stands (rule 27)", async () => {
+  const s = await setup();
+  const markDone = s.journal.markDone.bind(s.journal);
+  const getStep = s.journal.getStep.bind(s.journal);
+  // The done row lands, its reply and the read-back are both lost: the answer is kept.
+  s.journal.markDone = async (...a) => { s.journal.markDone = markDone; await markDone(...a); s.journal.getStep = async () => { s.journal.getStep = getStep; throw new Error("db"); }; throw new Error("provision_db_timeout"); };
+  assert.equal(await s.job.tick(), 0);
+  const asked = s.asked.length;
+  kkAsks(s, [ADD]);
+  const now = Date.now; let at = now() + 6 * 60_000;
+  try {
+    for (let i = 0; i < 3 && (await s.step()).status !== "done"; i++) { Date.now = () => at; await s.job.tick(); at += 60 * 60_000; }
+  } finally { Date.now = now; }
+  assert.ok(s.asked.length > asked, "the models are asked again");
+  const file = selector.parseSelection(s.text(FILE));
+  assert.ok(file.selected.some((r) => r.module === "SM-10" && r.by === "kk"), JSON.stringify(file.selected.map((r) => r.module)));
   assert.equal((await s.step()).status, "done");
 });

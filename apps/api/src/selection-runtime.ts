@@ -51,6 +51,8 @@ export interface SelectionSource {
   kk: readonly KkInstruction[];
   /** The cap KK set, in micro-dollars. */
   capMicro: number | null;
+  /** The id of KK's newest request (its audit row); null before his first. A paid answer is for the request it was made under (rule 27). */
+  request: string | null;
 }
 
 /** The rows of rule 24. */
@@ -124,7 +126,9 @@ export class PrismaSelectionRows implements SelectionRows {
       if (!doc) return null;
       const row: { status: unknown; externalId: string | null } | null = await tx.provisionStep.findUnique({ where: { projectId_key: { projectId, key: SELECTION_STEP.key } }, select: { status: true, externalId: true } });
       const asked = row ? await lastOverride(tx, projectId) : null;
+      const newest: { id: string } | null = row ? await tx.auditEvent.findFirst({ where: { projectId, actor: "kk", action: OVERRIDE_ACTION }, orderBy: [{ occurredAt: "desc" }, { id: "desc" }], select: { id: true } }) : null;
       return {
+        request: newest?.id ?? null,
         requirements: doc.content, head: doc.commitSha, spentMicro: await spentMicro(tx, projectId), last: row?.externalId ?? null,
         kk: asked && String(row?.status) === "pending" ? asked.instructions : [], capMicro: asked?.capUsd == null ? null : Math.round(asked.capUsd * 1e6),
       };
@@ -267,6 +271,16 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
   const { repo, fileAt, previous } = selectionFiles(mod, selector, gh.http, owner);
   /** The file each paid answer was made from, as it stood on `main`. */
   const bases = new Map<string, string | null>();
+  /** The request of KK's each paid answer was made under (rule 27, "A paid answer is for its request"). */
+  const requests = new Map<string, string | null>();
+  /**
+   * A kept answer is only for the request it was made under: one made before KK's newer request (a run whose terminal row
+   * landed with its reply lost, then his request reset the row) is dropped, and the run starts again with his words.
+   * Read under the lock, before the write. An answer with no record here (none can be kept across a restart) is dropped too.
+   */
+  const sameRequest = (id: string, s: SelectionSource): void => {
+    if (!requests.has(id) || requests.get(id) !== s.request) throw new ProvisionSkip("provision-project-archived");
+  };
   /** A write whose reply was lost has still been made: the row says so, and then the job must not do it again. */
   const journal = async (id: string, status: "done" | "failed", write: () => Promise<void>): Promise<void> => {
     try { await write(); } catch (e) {
@@ -293,11 +307,13 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
   return new SelectionJob({
     // Rule 26: a project's name reaches KK's notice only through the same redaction; one it changes is left out.
     due: async () => (await rows.due()).map((p) => (mod.redactRequirements(p.name).lines.length === 0 ? p : { ...p, name: "" })),
-    ended: async (p) => (await store.getStep(p.id, SELECTION_STEP.key))?.status ?? null,
+    // Rule 27: a `pending` row is KK's open request, not an outcome, so the run has not ended (its delay notice is owed).
+    ended: async (p) => { const st = (await store.getStep(p.id, SELECTION_STEP.key))?.status ?? null; return st === "pending" ? null : st; },
     // Design note "An archive is never a failure" (Codex PR573-r3): read by the job after any error.
     archived: (p) => rows.isArchived(p.id),
     async select(p) {
       const s = await live(p.id);
+      requests.set(p.id, s.request);
       const cap = (s.capMicro ?? selector.DEFAULT_CAP) - s.spentMicro;
       if (cap <= 0) return { status: "no_selection", reason: "budget" };
       // Asked before anything is paid: Claude's answer would be lost if the rest cannot follow.
@@ -357,6 +373,7 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
       // With the standard's files, so the repo holds the catalogue this selection was made from, also after a deploy of DevOS.
       const s = await rows.source(p.id);
       if (!s) throw new Error("selection-project-waits");
+      sameRequest(p.id, s);
       const r = repo(p.slug);
       const { commit } = await mod.commitProjectFiles(r, { ...standards, [SELECTION_FILE]: file }, "DevOS: build standard selection", async () => {
         // Rule 27 (S5-c3-a), asked right before `main` moves at each try: a module added on `main` since the paid answer was
@@ -380,6 +397,9 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
     // The same gate as the commit (Codex PR571-r1): a project archived meanwhile gets no terminal row, so a restore selects it.
     fail: (p, reason) => store.withProjectLock(p.id, async () => {
       await stillLive(p.id);
+      const s = await rows.source(p.id);
+      if (!s) throw new Error("selection-project-waits");
+      sameRequest(p.id, s);
       await journal(p.id, "failed", () => store.markFailed(p.id, SELECTION_STEP, `selection_${reason}`));
     }),
     notify: (n) => w.notify(n),

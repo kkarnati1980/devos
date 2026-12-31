@@ -26,7 +26,7 @@ const UPLOAD = { sha: SHA, files: [{ path: "app/api/upload/route.ts", added: ['i
 const PLAIN = { sha: SHA, files: [{ path: "app/title.ts", added: ["export const title = 'Shop';"] }] };
 
 async function setup(selection = none()) {
-  const s = { notices: [], logs: [], moved: [], outcome: "allow", live: true, fail: 0, fake: fakeProviders(), store: new provision.MemoryStore() };
+  const s = { notices: [], logs: [], moved: [], outcome: "allow", live: true, fail: 0, stored: [], t: 1_000_000, fake: fakeProviders(), store: new provision.MemoryStore() };
   const gh = new provision.GitHubClient({ token: async () => "ghp_TESTONLY_not_a_real_token_0123456789", fetchImpl: s.fake.fetchImpl, sleep: async () => {} });
   await provision.runProvision(P.id, [provision.githubRepoStep(gh, P, "kkarnati1980"), provision.githubCoreStep(gh, P, "kkarnati1980", core, "v1", async () => {})], { store: s.store, authorize: provision.allowAll });
   s.put = (text) => provision.commitProjectFiles(new provision.CoreRepo(gh.http, "kkarnati1980", "devos-acme"), { [FILE]: text }, "x", async () => {});
@@ -38,7 +38,10 @@ async function setup(selection = none()) {
     files: s.files, mod: provision, selector, signals, store: s.store, names, log: (e) => s.logs.push(e.msg),
     rows: { source: async () => (s.live ? { last: commit } : null), isArchived: async () => false, moved: async (id, c) => { s.moved.push([id, c]); } },
     policy: { decide: async () => ({ enforcedOutcome: s.outcome }) },
-    notify: async (n) => { if (s.fail-- > 0) throw new Error("down"); const v = parseNotice(n); assert.equal(typeof v, "object", String(v)); s.notices.push(v); },
+    // M1.6 stores before it delivers: `storeThenFail` is a notice that was stored although its call failed.
+    notify: async (n) => { if (s.storeThenFail) { s.storeThenFail = false; s.stored.push(n); throw new Error("lost"); } if (s.fail-- > 0) throw new Error("down"); const v = parseNotice(n); assert.equal(typeof v, "object", String(v)); s.notices.push(v); s.stored.push(n); },
+    held: async (n) => s.stored.includes(n),
+    now: () => s.t, random: () => 0,
   });
   return s;
 }
@@ -85,14 +88,49 @@ test("AT-c27: what cannot be checked or committed is an error and tells nobody; 
   s.fail = 1;
   assert.ok((await s.d.checked(P, UPLOAD)).length > 0);
   assert.equal(s.notices.length, 0);
+  // Once per call at most, and only after its wait (ADR-0011 §9): not in the same call, nor before 5 minutes.
+  await s.d.checked(P, PLAIN);
+  assert.equal(s.notices.length, 0);
+  s.t += 5 * 60_000;
   await s.d.checked(P, PLAIN);
   assert.equal(s.notices.length, 1);
+});
+
+test("AT-c27: a notice that M1.6 stored although its call failed is never sent again; a failing one waits longer each time", async () => {
+  const s = await setup();
+  s.storeThenFail = true;
+  assert.ok((await s.d.checked(P, UPLOAD)).length > 0);
+  s.t += 60 * 60_000;
+  await s.d.checked(P, PLAIN);
+  assert.deepEqual([s.notices.length, s.stored.length], [0, 1]);
+  const t = await setup();
+  t.fail = 2;
+  await t.d.checked(P, UPLOAD);
+  t.t += 5 * 60_000;
+  await t.d.checked(P, PLAIN);
+  t.t += 5 * 60_000;
+  await t.d.checked(P, PLAIN);
+  assert.equal(t.notices.length, 0);
+  t.t += 5 * 60_000;
+  await t.d.checked(P, PLAIN);
+  assert.equal(t.notices.length, 1);
+});
+
+test("AT-c27 (F1, rule 26): a project name or a file name that the redaction changes is left out of KK's notice", async () => {
+  const s = await setup();
+  const key = ["sk", "live", "0123456789abcdefghijklmnopqrstuvwxyzAB"].join("_");
+  const path = `app/api/${key}/route.ts`;
+  await s.d.checked({ ...P, name: `Shop ${key}` }, { sha: SHA, files: [{ path, added: ['import busboy from "busboy";'] }] });
+  assert.equal(s.notices.length, 1);
+  const text = JSON.stringify(s.notices[0]);
+  assert.ok(!text.includes(key), text);
+  assert.ok(text.includes("your project") && text.includes("withheld"), text);
 });
 
 test("AT-c27: a commit whose reply was lost is told at the next try, and becomes the last one", async () => {
   const s = await setup();
   const real = s.d.d.mod.commitProjectFiles;
-  s.d.d.mod = { commitProjectFiles: async (...a) => { await real(...a); s.d.d.mod = provision; throw new Error("network"); } };
+  s.d.d.mod = { redactRequirements: provision.redactRequirements, commitProjectFiles: async (...a) => { await real(...a); s.d.d.mod = provision; throw new Error("network"); } };
   await assert.rejects(s.d.checked(P, UPLOAD), /network/);
   assert.deepEqual([s.notices, s.moved], [[], []]);
   assert.deepEqual(await s.d.checked(P, UPLOAD), []);

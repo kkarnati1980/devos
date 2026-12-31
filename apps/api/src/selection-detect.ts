@@ -3,13 +3,14 @@
 import type { NoticeInput } from "./notify.js";
 import { notArchived, policyAuthorizer, type ProvisionPolicy } from "./provision-runtime.js";
 import { SELECTION_FILE, autoAddedNotice, droppedSignalNotice } from "./selection-notice.js";
+import { NOTICE_RETRY_MS, RETRY_MAX_MS } from "./selection-job.js";
 import type { SelectionProject } from "./selection-job.js";
 import type { SelectionProvisionModule, SelectionRows, SelectionStore, selectionFiles } from "./selection-runtime.js";
 import type { DetectorModule, PrChange, SignalHit } from "./selector-port.js";
 
 export interface DetectorDeps {
   files: ReturnType<typeof selectionFiles>;
-  mod: Pick<SelectionProvisionModule, "commitProjectFiles">;
+  mod: Pick<SelectionProvisionModule, "commitProjectFiles" | "redactRequirements">;
   selector: DetectorModule;
   /** `readSignals` of this build's catalogue. */
   signals: unknown;
@@ -18,12 +19,17 @@ export interface DetectorDeps {
   policy: ProvisionPolicy;
   names: ReadonlyMap<string, string>;
   notify(n: NoticeInput): Promise<unknown>;
+  /** Whether M1.6's feed already holds this notice (`heldNotice`), read before a notice that failed is sent again. */
+  held(n: NoticeInput): Promise<boolean>;
+  /** Tests only. */
+  now?(): number;
+  random?(): number;
   log(e: { level: "info" | "warn"; msg: string; projectId?: string }): void;
 }
 
 export class SelectionDetector {
   /** Notices M1.6 did not take yet, and what KK was told of while this process runs: dropped groups, and the heads whose added groups were told. */
-  private owed: NoticeInput[] = [];
+  private owed: { n: NoticeInput; failures: number; until: number }[] = [];
   private readonly told = new Set<string>();
 
   constructor(private readonly d: DetectorDeps) {}
@@ -36,6 +42,11 @@ export class SelectionDetector {
     const { files, selector, store, rows } = this.d;
     await this.tell();
     const head = `${p.id} ${change.sha}`;
+    // Rule 26's gate for what leaves DevOS, as the job's: the project's name and each file a pull request named pass the
+    // same redaction as the requirements; one it changes is left out of the notice.
+    const redact = this.d.mod.redactRequirements;
+    const told = redact(p.name).lines.length === 0 ? p : { ...p, name: "" };
+    const safe = (hs: SignalHit[]): SignalHit[] => hs.map((h) => (redact(h.file).lines.length === 0 ? h : { ...h, file: "(a file whose name was withheld)" }));
     const { hits, added, news } = await store.withProjectLock(p.id, async () => {
       const s = await rows.source(p.id);
       if (!s || s.last === null) throw new Error("selection-not-in-force");
@@ -70,21 +81,37 @@ export class SelectionDetector {
     if (news.length > 0) {
       this.told.add(head);
       this.d.log({ level: "info", msg: "selection-auto-added", projectId: p.id });
-      this.owed.push(autoAddedNotice(p, news, this.d.names));
+      await this.send(autoAddedNotice(told, safe(news), this.d.names), 0);
     }
-    if (fresh.length > 0) this.owed.push(droppedSignalNotice(p, fresh, this.d.names));
-    await this.tell();
+    if (fresh.length > 0) await this.send(droppedSignalNotice(told, safe(fresh), this.d.names), 0);
     return added;
   }
 
+  /**
+   * Design note "What is owed is sent once" (rule 26), as the job does it: M1.6 stores a notice before it delivers it, so a
+   * resend is not safe by itself. A new notice is sent once; one that fails is owed, and is tried again only at the start of
+   * a later call, after a wait that doubles up to an hour (with jitter), and only when M1.6's feed does not hold it yet.
+   */
   private async tell(): Promise<void> {
-    const all = this.owed;
-    this.owed = [];
-    for (const n of all) {
-      try { await this.d.notify(n); } catch {
-        this.owed.push(n);
-        this.d.log({ level: "warn", msg: "selection-notice-failed", ...(n.projectId ? { projectId: n.projectId } : {}) });
-      }
+    const now = (this.d.now ?? Date.now)();
+    const due = this.owed.filter((o) => o.until <= now);
+    this.owed = this.owed.filter((o) => o.until > now);
+    for (const o of due) {
+      let held: boolean;
+      try { held = await this.d.held(o.n); } catch { this.owe(o.n, o.failures + 1); continue; }
+      if (!held) await this.send(o.n, o.failures);
     }
+  }
+
+  private async send(n: NoticeInput, failures: number): Promise<void> {
+    try { await this.d.notify(n); } catch {
+      this.owe(n, failures + 1);
+      this.d.log({ level: "warn", msg: "selection-notice-failed", ...(n.projectId ? { projectId: n.projectId } : {}) });
+    }
+  }
+
+  private owe(n: NoticeInput, failures: number): void {
+    const wait = Math.min(NOTICE_RETRY_MS * 2 ** (failures - 1), RETRY_MAX_MS);
+    this.owed.push({ n, failures, until: (this.d.now ?? Date.now)() + wait + Math.floor(wait * 0.2 * (this.d.random ?? Math.random)()) });
   }
 }
