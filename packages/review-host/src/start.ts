@@ -7,7 +7,7 @@ import { buildRulePack, createReviewServer, reviewGuidelinesSection } from "@dev
 import { listenPrivate, sweepBindDirs } from "@devos/sandbox";
 import { moduleList, parseSelection } from "@devos/selector";
 import { sweepReviews } from "./commit.js";
-import { githubRemote, parseConfig, readSecret, type ReviewConfig } from "./config.js";
+import { githubRemote, MODEL_USER, parseConfig, readSecret, type ReviewConfig } from "./config.js";
 import type { HouseRules } from "./input.js";
 import { proveSandbox } from "./prove.js";
 import { createRunners, type RunnerOptions } from "./runners.js";
@@ -16,6 +16,8 @@ export interface StartPaths {
   config: string;
   /** `rules.md` and `build-standard.json` (the catalogue) of the DevOS build this service came with. */
   house: string;
+  /** Tests only: the account database read for the model's user. */
+  passwd?: string;
 }
 /** Tests only: how the outside world is reached. */
 export interface StartOverrides { commit?: Partial<RunnerOptions["commit"]>; codex?: Partial<RunnerOptions["codex"]>; opus?: Partial<RunnerOptions["opus"]> }
@@ -35,6 +37,16 @@ function ownRoot(dir: string, gid: number): void {
   chmodSync(dir, 0o750);
 }
 
+/**
+ * The config's uid and gid are the model account's as the host has it now (Codex PR566-r2, F3): the unit's nft rules
+ * name the account, so a build whose numbers are stale (the account was made again) would run Codex outside them.
+ */
+function sameAccount(passwd: string, uid: number, gid: number): void {
+  const line = readFileSync(passwd, "utf8").split("\n").find((l) => l.startsWith(`${MODEL_USER}:`));
+  const m = line === undefined ? null : /^[^:]+:[^:]*:(\d+):(\d+):/.exec(line);
+  if (!m || Number(m[1]) !== uid || Number(m[2]) !== gid) throw new Error("account");
+}
+
 function houseRules(dir: string): HouseRules {
   const catalogue: unknown = JSON.parse(readFileSync(join(dir, "build-standard.json"), "utf8"));
   const guidelines = reviewGuidelinesSection(readFileSync(join(dir, "rules.md"), "utf8"));
@@ -47,6 +59,7 @@ export async function startReviewService(paths: StartPaths, log: Log, over: Star
   const step = async <T>(reason: string, fn: () => T | Promise<T>): Promise<T> => { try { return await fn(); } catch { throw new StartError(reason); } };
   const c: ReviewConfig = await step("config", () => parseConfig(readFileSync(paths.config, "utf8")));
   const rules = await step("rules", () => houseRules(paths.house));
+  await step("account", () => sameAccount(paths.passwd ?? "/etc/passwd", c.codex.uid, c.codex.gid));
   await step("root", () => ownRoot(c.root, c.codex.gid));
   const left = await step("sweep", () => sweepReviews(c.root));
   if (left.length > 0) log({ event: "review-sweep-left", names: left });

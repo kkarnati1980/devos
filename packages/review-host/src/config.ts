@@ -71,3 +71,6 @@ export function githubRemote(o: { owner: string; token: () => Promise<string> })
     };
   };
 }
+
+/** The account the model runs as; the unit's nft rules name it, so the service checks the config's uid against it. */
+export const MODEL_USER = "devos-reviewer";

@@ -3,7 +3,7 @@
 // interruption there leaves the running service as it was. Run from the new build itself, by root, under the install lock.
 import { lstat, mkdir, readFile, readdir, readlink, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { isToken, parseConfig, readSecret } from "./config.js";
+import { isToken, MODEL_USER, parseConfig, readSecret } from "./config.js";
 import { isKey } from "./keys.js";
 import { runProcess } from "./process.js";
 
@@ -28,7 +28,6 @@ export class InstallError extends Error {
 
 export const BUILD_ID = /^[0-9a-f]{12}-[0-9]{10}$/;
 export const UNIT = "devos-reviewd.service";
-const MODEL_USER = "devos-reviewer";
 const SOCKET_GROUP = "devos-review";
 const PROFILE = "devos-review-codex";
 const STEP_MS = 60_000;

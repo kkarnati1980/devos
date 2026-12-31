@@ -89,6 +89,9 @@ for (const [k, v] of Object.entries(KEYS)) writeFileSync(join(top, "keys", k), `
 let n = 0;
 /** A root runs the model as another user, as on the host; anyone else can only run it as itself. */
 const model = uid === 0 ? { uid: 65534, gid: 65534 } : { uid, gid: process.getgid() };
+/** The host's account database as the service reads it: the model's user with the numbers the config gives. */
+const passwd = join(top, "passwd");
+writeFileSync(passwd, `root:x:0:0::/root:/bin/sh\ndevos-reviewer:x:${model.uid}:${model.gid}::/nonexistent:/usr/sbin/nologin\n`);
 function setup(over = {}) {
   const dir = join(top, `s${n++}`);
   mkdirSync(join(dir, "run"), { recursive: true });
@@ -104,7 +107,7 @@ function setup(over = {}) {
 const overrides = (remoteOf = async () => ({ url: `file://${project}` })) => ({ commit: { protocols: "file", remoteOf }, codex: { ...net, open: open("/v1/responses") }, opus: { ...net, open: open("/v1/messages") } });
 async function started(over, o = overrides()) {
   const t = setup(over);
-  servers.push(t.server = await startReviewService({ config: t.file, house }, (l) => t.logs.push(l), o));
+  servers.push(t.server = await startReviewService({ config: t.file, house, passwd }, (l) => t.logs.push(l), o));
   return t;
 }
 const REQ = { projectSlug: "demo", base, head, contract: CONTRACT, kind: "review" };
@@ -183,8 +186,8 @@ test("an answer does not wait for its checkout's removal; the next commit does; 
 });
 
 test("the start is whole or not at all: a fixed reason, and no socket", async () => {
-  const refuse = async (t, reason, h = house) => {
-    await assert.rejects(startReviewService({ config: t.file, house: h }, () => {}, overrides()), (e) => { assert.equal(e.name, "StartError"); assert.equal(e.reason, reason); return true; });
+  const refuse = async (t, reason, h = house, pw = passwd) => {
+    await assert.rejects(startReviewService({ config: t.file, house: h, passwd: pw }, () => {}, overrides()), (e) => { assert.equal(e.name, "StartError"); assert.equal(e.reason, reason); return true; });
     assert.ok(!existsSync(t.config.socket));
   };
   const t = setup();
@@ -196,6 +199,14 @@ test("the start is whole or not at all: a fixed reason, and no socket", async ()
   copyFileSync(join(house, "rules.md"), join(broken, "rules.md"));
   writeFileSync(join(broken, "build-standard.json"), "{}");
   await refuse(setup(), "rules", broken);
+  // Codex PR566-r2 (F3): a config whose model numbers are not the account's as the host has it now does not start.
+  const other = join(top, "passwd-other");
+  writeFileSync(other, `devos-reviewer:x:${model.uid + 1}:${model.gid}::/nonexistent:/usr/sbin/nologin\n`);
+  await refuse(setup(), "account", house, other);
+  const noAccount = join(top, "passwd-none");
+  writeFileSync(noAccount, "root:x:0:0::/root:/bin/sh\n");
+  await refuse(setup(), "account", house, noAccount);
+  await refuse(setup(), "account", house, join(top, "nowhere-passwd"));
   const linked = setup();
   mkdirSync(join(linked.dir, "elsewhere"));
   symlinkSync(join(linked.dir, "elsewhere"), linked.config.root);
@@ -209,7 +220,7 @@ test("the start is whole or not at all: a fixed reason, and no socket", async ()
   // What an earlier service left is swept before the first request.
   const swept = setup();
   mkdirSync(join(swept.config.root, "review-old"), { recursive: true });
-  servers.push(await startReviewService({ config: swept.file, house }, () => {}, overrides()));
+  servers.push(await startReviewService({ config: swept.file, house, passwd }, () => {}, overrides()));
   assert.deepEqual(readdirSync(swept.config.root), []);
 });
 
