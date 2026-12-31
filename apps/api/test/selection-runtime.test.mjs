@@ -600,3 +600,35 @@ test("AT-c23: a kept answer whose row landed, overtaken by KK's newer request, i
   await s.job.tick();
   assert.equal(s.notices.length, told + 1, "told once");
 });
+
+test("AT-c23: a kept answer overtaken by KK's newer request and skipped as archived in the same tick is still told (pre-review)", async () => {
+  const s = await setup();
+  assert.equal(await s.job.tick(), 1);
+  kkAsks(s, [ADD]);
+  const markDone = s.journal.markDone.bind(s.journal);
+  const getStep = s.journal.getStep.bind(s.journal);
+  s.journal.markDone = async (...a) => { s.journal.markDone = markDone; await markDone(...a); s.journal.getStep = async () => { s.journal.getStep = getStep; throw new Error("db"); }; throw new Error("provision_db_timeout"); };
+  assert.equal(await s.job.tick(), 0);
+  const told = s.notices.length;
+  // KK asks again, so the project is due; Archive lands before the commit's gate.
+  kkAsks(s, [DROP]);
+  s.archived = true;
+  const now = Date.now;
+  try { Date.now = () => now() + 2 * 60 * 60_000; await s.job.tick(); } finally { Date.now = now; }
+  assert.ok(s.logs.includes("selection-skipped"), s.logs.join());
+  assert.equal(s.notices.length, told + 1, JSON.stringify(s.notices.map((n) => n.title)));
+  assert.match(s.notices.at(-1).title, /^Build rules chosen/);
+});
+
+test("AT-c23: trustedPrevious keeps every auto row the journalled file holds, while main may add one (rule 17, pre-review)", () => {
+  const redact = provision.redactRequirements;
+  const base = { catalogue: "1.0.0", requirements: "0".repeat(64) };
+  const rec = (module) => ({ module, signal: "It sends mail.", file: "src/mail.ts", sha: "b".repeat(40) });
+  const auto = (module) => ({ module, level: "lite", by: "auto", requirements: [], reason: "Auto-added." });
+  const journalled = { ...base, selected: [auto("SM-07")], unselected: [{ module: "SM-03", by: "spec", reason: "Not needed." }], autoAdded: [rec("SM-07")] };
+  const onMain = { ...base, selected: [auto("SM-03")], unselected: [{ module: "SM-07", by: "spec", reason: "Removed by a PR." }], autoAdded: [rec("SM-03")] };
+  const out = trustedPrevious(onMain, journalled, redact);
+  assert.deepEqual(out.autoAdded.map((r) => r.module).sort(), ["SM-03", "SM-07"]);
+  assert.deepEqual(out.selected.map((r) => [r.module, r.by]).sort(), [["SM-03", "auto"], ["SM-07", "auto"]]);
+  assert.equal(out.unselected.length, 0);
+});

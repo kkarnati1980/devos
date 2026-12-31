@@ -106,14 +106,26 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
    * Design note "An archive is never a failure": a kept answer whose row is written is told now and forgotten; with no row
    * it is forgotten (a restore selects again); when the row cannot be read it is kept, with no wait, for `settle`.
    */
+  private async afterSkip(p: P): Promise<boolean> {
+    const kept = this.results.get(p.id);
+    if (!kept) { this.forget(p.id); return false; }
+    let n: NoticeInput | null = null;
+    try { if (landed(await this.d.ended(kept.p), kept.r)) n = this.ending(kept.p, kept.r); } catch { n = null; }
+    this.forget(p.id);
+    if (n) await this.send(n);
+    return n !== null;
+  }
+
   private async afterArchive(p: P): Promise<boolean> {
-    const kept = this.results.get(p.id)?.r;
+    const held = this.results.get(p.id);
+    const kept = held?.r;
     if (!kept) { this.forget(p.id); return false; }
     let row: string | null;
-    try { row = await this.d.ended(p); } catch { this.waits.delete(p.id); this.archivedKept.add(p.id); return false; }
+    try { row = await this.d.ended(held!.p); } catch { this.waits.delete(p.id); this.archivedKept.add(p.id); return false; }
     if (!landed(row, kept)) { this.forget(p.id); return false; }
     let n: NoticeInput;
-    try { n = this.ending(p, kept); } catch { this.waits.delete(p.id); this.archivedKept.add(p.id); return false; }
+    // The project as it was when the answer was made: its notice names the request it was for (pre-review).
+    try { n = this.ending(held!.p, kept); } catch { this.waits.delete(p.id); this.archivedKept.add(p.id); return false; }
     this.forget(p.id);
     await this.send(n);
     return true;
@@ -157,9 +169,11 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
         return n !== null;
       }
       if (e instanceof ProvisionSkip) {
-        this.forget(p.id);
         this.d.log({ level: "info", msg: "selection-skipped", projectId: p.id });
-        return false;
+        // Design note "The selection in force is untrusted input", part (3) (pre-review): a kept answer may be skipped after
+        // KK's newer request made the project due again, its own terminal row landed with the reply lost. Its row is read
+        // first: landed, it is told; otherwise (or unreadable) it is forgotten, as every skip is.
+        return this.afterSkip(p);
       }
       // Whatever else failed, an archived project is a skip: no backoff and no delay notice. But the error may follow a
       // terminal row that landed with its reply lost ("A written row owes its notice"), so the row is read first.

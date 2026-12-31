@@ -257,15 +257,18 @@ export const WITHHELD_FILE = "withheld-by-devos";
 /**
  * Design note "The selection in force is untrusted input" (Codex PR577-r1). The file on `main` is repo content, so:
  * (1) KK's rows come only from `journalled`, the file DevOS committed last (rule 16): every module that either file
- * marks `kk` takes its rows (selected or not, and its auto-added row) from `journalled`, so a repo edit can neither forge
- * a KK instruction nor remove one; every other module keeps what `main` holds, as a build's pull request may add one.
+ * marks `kk`, and every module `journalled` auto-added (rule 17), takes its rows from `journalled`, so a repo edit can
+ * neither forge a KK instruction nor remove one or an auto row; every other module keeps what `main` holds, as a build's
+ * pull request may add one.
  * (2) Every free-text field (each reason, and each auto-added signal and file) is read by rule 23's redaction before the
  * models see it or DevOS commits it again; one that it changes is replaced whole by a fixed line (F1).
  */
 export function trustedPrevious(onMain: InForce | null, journalled: InForce, redact: SelectionProvisionModule["redactRequirements"]): InForce {
   const kkOf = (s: InForce) => [...s.selected, ...s.unselected].filter((r) => r.by === "kk").map((r) => r.module);
   const base = onMain ?? journalled;
-  const fromLast = new Set([...kkOf(journalled), ...(onMain ? kkOf(onMain) : [])]);
+  // Rule 17: a pull request never removes an auto row either, so each module the journalled file auto-added keeps its rows too.
+  const autoOf = (x: InForce) => x.selected.filter((r) => r.by === "auto").map((r) => r.module);
+  const fromLast = new Set([...kkOf(journalled), ...autoOf(journalled), ...(onMain ? kkOf(onMain) : [])]);
   const take = <R extends { module: string }>(a: readonly R[], b: readonly R[]): R[] => [...a.filter((r) => !fromLast.has(r.module)), ...b.filter((r) => fromLast.has(r.module))];
   const clean = (t: string, withheld: string): string => (redact(t).lines.length === 0 ? t : withheld);
   return {
@@ -372,6 +375,8 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
     // Design note "An archive is never a failure" (Codex PR573-r3): read by the job after any error.
     archived: (p) => rows.isArchived(p.id),
     async select(p) {
+      // An entry from an earlier run must not outlive it: `ended` reads this run's request, or none (pre-review).
+      requests.delete(p.id);
       const s = await live(p.id);
       requests.set(p.id, s.request);
       const cap = (s.capMicro ?? selector.DEFAULT_CAP) - s.spentMicro;
