@@ -112,7 +112,8 @@ export function fakeProviders() {
     }
     if (method === "GET" && (m = sub.match(/^git\/trees\/([0-9a-f]{40})$/))) {
       const t = g.trees.get(m[1]);
-      return t ? json(200, { sha: m[1], tree: t, truncated: false }) : json(404, { message: "Not Found" });
+      // As GitHub does, a blob's entry carries its size.
+      return t ? json(200, { sha: m[1], tree: t.map((e) => (e.type === "blob" && g.blobs.has(e.sha) ? { ...e, size: g.blobs.get(e.sha).length } : e)), truncated: false }) : json(404, { message: "Not Found" });
     }
     if (method === "POST" && state.gitEmpty409 && g.commits.size === 0) return empty();
     if (method === "POST" && sub === "git/blobs") {

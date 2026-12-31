@@ -170,7 +170,7 @@ export class PrismaSelectionRows implements SelectionRows {
 type Spec = typeof SELECTION_STEP;
 export interface SelectionRepo {
   mainHead(): Promise<string | null>;
-  treeOf(commit: string): Promise<Map<string, { sha: string }>>;
+  treeOf(commit: string): Promise<Map<string, { sha: string; size?: number }>>;
   blobContent(id: string): Promise<Buffer>;
 }
 export interface SelectionStore {
@@ -280,18 +280,36 @@ export function trustedPrevious(onMain: InForce | null, journalled: InForce, red
   };
 }
 
-/** A fixed-size digest of a selection file's bytes, or null for no file: what the job keeps to see that `main` changed. */
+/** The git blob id of a selection file's bytes, or null for no file: what the job keeps to see that `main` changed. */
 export function selectionDigest(text: string | null): string | null {
-  return text === null ? null : createHash("sha256").update(text, "utf8").digest("hex");
+  if (text === null) return null;
+  const bytes = Buffer.from(text, "utf8");
+  return createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 }
+/** The longest selection file the parser takes, in UTF-8 bytes (`LIMITS.document` characters of up to 4 bytes). */
+export const MAX_SELECTION_BYTES = 400_000;
+/** What a file too large to be a selection reads as: never valid, so the last selection DevOS made stands. */
+export const OVERSIZED = "\u0000oversized";
 
 /** How the job and the PR hook read a project's selection. */
 export function selectionFiles(mod: Pick<SelectionProvisionModule, "CoreRepo">, selector: Pick<SelectorModule, "parseSelection">, http: unknown, owner: string, redact: SelectionProvisionModule["redactRequirements"]) {
   const repo = (slug: string): SelectionRepo => new mod.CoreRepo(http, owner, `devos-${slug}`) as SelectionRepo;
+  /** The selection file's blob at `commit`: its git id, and whether it is small enough to read (Codex PR578-r1). */
+  const entryAt = async (r: SelectionRepo, commit: string | null): Promise<{ sha: string; size?: number } | undefined> =>
+    commit === null ? undefined : (await r.treeOf(commit)).get(SELECTION_FILE);
+  /**
+   * Design note "A file is known by its git id; its bytes are read only when they can be a selection" (Codex PR578-r1): a
+   * blob with no size, or one larger than the longest selection the parser takes, is never fetched; it reads as a file that
+   * is not valid (`OVERSIZED`), so the selection in force falls back to DevOS's last one (F3, bounded input).
+   */
   const fileAt = async (r: SelectionRepo, commit: string | null): Promise<string | null> => {
-    const blob = commit === null ? undefined : (await r.treeOf(commit)).get(SELECTION_FILE);
-    return blob ? (await r.blobContent(blob.sha)).toString("utf8") : null;
+    const blob = await entryAt(r, commit);
+    if (!blob) return null;
+    if (blob.size === undefined || blob.size > MAX_SELECTION_BYTES) return OVERSIZED;
+    return (await r.blobContent(blob.sha)).toString("utf8");
   };
+  /** The git id of the file at `commit`, read from the tree alone: what the commit's change check compares. */
+  const idAt = async (r: SelectionRepo, commit: string | null): Promise<string | null> => (await entryAt(r, commit))?.sha ?? null;
   /**
    * The selection in force: the one on `main`, which a build's pull request may have added a module to; when someone broke
    * that file, the one DevOS committed last. Design note "The selection in force is untrusted input" (Codex PR577-r1): it
@@ -301,14 +319,16 @@ export function selectionFiles(mod: Pick<SelectionProvisionModule, "CoreRepo">, 
   const previous = async (slug: string, last: string): Promise<{ digest: string | null; selection: InForce }> => {
     const r = repo(slug);
     const journalled = selector.parseSelection((await fileAt(r, last)) ?? "") as InForce;
-    const text = await fileAt(r, await r.mainHead());
+    const head = await r.mainHead();
+    const id = await idAt(r, head);
+    const text = await fileAt(r, head);
     let onMain: InForce | null = null;
-    try { if (text !== null) onMain = selector.parseSelection(text) as InForce; } catch { /* not a valid file */ }
+    try { if (text !== null && text !== OVERSIZED) onMain = selector.parseSelection(text) as InForce; } catch { /* not a valid file */ }
     // Design note "DevOS keeps no repo bytes past the call" (Codex PR577-r3): only a fixed-size digest of the file on `main`
     // leaves this call, never its text, so an oversized or invalid file is not held while the run goes on.
-    return { digest: selectionDigest(text), selection: trustedPrevious(onMain, journalled, redact) };
+    return { digest: id, selection: trustedPrevious(onMain, journalled, redact) };
   };
-  return { repo, fileAt, previous };
+  return { repo, fileAt, idAt, previous };
 }
 
 /** The job, or `{ off }` with a fixed code. */
@@ -329,7 +349,7 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
   const store = new mod.PrismaStore(w.db, { databaseUrl: w.databaseUrl }) as SelectionStore;
   const claude: MessagesQueryOptions = { apiKey: () => vault.reveal(ANTHROPIC_KEY_NAME), timeoutMs: ANALYST_MAX_SECONDS * 1000, ...w.claude };
 
-  const { repo, fileAt, previous } = selectionFiles(mod, selector, gh.http, owner, mod.redactRequirements);
+  const { repo, idAt, previous } = selectionFiles(mod, selector, gh.http, owner, mod.redactRequirements);
   /** The digest of the file each paid answer was made from, as it stood on `main`. Its entry ends with its run's row. */
   const bases = new Map<string, string | null>();
   /** The request of KK's each paid answer was made under (rule 27, "A paid answer is for its request"). */
@@ -453,8 +473,8 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
         // made is not in it, so the answer is dropped and the run starts again from the new file (a skip: no row). Our own
         // file, from a try whose reply was lost, is no change.
         if (s.last !== null) {
-          const now = await fileAt(r, await r.mainHead());
-          if (selectionDigest(now) !== bases.get(p.id) && now !== file) throw new ProvisionSkip("provision-project-archived");
+          const now = await idAt(r, await r.mainHead());
+          if (now !== bases.get(p.id) && now !== selectionDigest(file)) throw new ProvisionSkip("provision-project-archived");
         }
         // Design note "Eligibility is read where the write lands" (Codex PR572-r3): a pause does not take the project's lock,
         // so the lock alone does not prove the project may still get its file. Right before `main` moves, the lock and the
@@ -464,7 +484,13 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
       // Rule (3) of that note (Codex PR573-r1, PR573-r2): the lock and the project are read again before its terminal row, whether `main` moved on this
       // pass or already held the files. Paused after the ref moved: no row, the answer is kept, and on resume the commit finds
       // the files on `main` (nothing is written again) and the row follows. Archived: a skip, so a restore selects it again.
-      await stillLive(p.id);
+      // Design note "What main holds is journalled" (Codex PR578-r1): an override's commit that is on `main` is DevOS's
+      // selection in force (rule 15) even when the project was archived meanwhile, so its row is written: a restore must not
+      // run again from the earlier commit and tell KK that it stands. A first selection keeps rule (3): archived, no row.
+      try { await stillLive(p.id); } catch (e) {
+        if (!(e instanceof ProvisionSkip) || s.last === null) throw e;
+        await store.assertLockHeld(p.id);
+      }
       await journal(p.id, "done", () => store.markDone(p.id, SELECTION_STEP, commit));
       // The run's row is written: nothing of it is kept (Codex PR577-r3). A lost reply never gets here, so `ended` still reads it.
       bases.delete(p.id);

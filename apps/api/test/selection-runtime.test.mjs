@@ -652,20 +652,37 @@ test("AT-c23: that skip with the row unreadable holds the answer apart, and the 
   assert.match(s.notices.at(-1).title, /^Build rules chosen/);
 });
 
-test("AT-c23: the selection in force leaves its read as a fixed-size digest, never the file's bytes, even an oversized one (Codex PR577-r3)", async () => {
+test("AT-c23: the selection in force is known by its git id; a blob too large to be a selection is never read, and DevOS's last one stands (Codex PR577-r3, PR578-r1)", async () => {
   const s = await setup();
   await s.job.tick();
   const journalled = s.text(FILE);
-  const huge = "x".repeat(2_000_000);
-  const blobs = new Map([["j", journalled], ["m", huge]]);
+  const id = selectionDigest(journalled);
   class CoreRepo {
     async mainHead() { return "m"; }
-    async treeOf(c) { return new Map([[FILE, { sha: c === "m" ? "m" : "j" }]]); }
-    async blobContent(sha) { return Buffer.from(blobs.get(sha), "utf8"); }
+    async treeOf(c) { return new Map([[FILE, c === "m" ? { sha: "f".repeat(40), size: 50_000_000 } : { sha: id, size: Buffer.byteLength(journalled) }]]); }
+    async blobContent(sha) { if (sha !== id) throw new Error("an oversized blob was read"); return Buffer.from(journalled, "utf8"); }
   }
   const out = await selectionFiles({ CoreRepo }, selector, {}, "kkarnati1980", provision.redactRequirements).previous("acme", "j");
   assert.deepEqual(Object.keys(out).sort(), ["digest", "selection"]);
-  assert.equal(out.digest, createHash("sha256").update(huge, "utf8").digest("hex"));
+  assert.equal(out.digest, "f".repeat(40));
+  assert.deepEqual(out.selection.selected.map((r) => r.module).sort(), selector.parseSelection(journalled).selected.map((r) => r.module).sort());
+  // The id DevOS computes for its own file is git's blob id, as the tree gives it.
+  assert.ok(s.git().blobs.has(id), "selectionDigest is git's blob id of the committed file");
   assert.equal(selectionDigest(null), null);
-  assert.ok(JSON.stringify(out).length < huge.length / 10);
+  // A blob with no size is not read either.
+  class NoSize extends CoreRepo { async treeOf(c) { return new Map([[FILE, c === "m" ? { sha: "e".repeat(40) } : { sha: id, size: 1 }]]); } }
+  assert.equal((await selectionFiles({ CoreRepo: NoSize }, selector, {}, "kkarnati1980", provision.redactRequirements).previous("acme", "j")).digest, "e".repeat(40));
+});
+
+test("AT-c23: an override whose commit moved main before the project was archived is journalled: a restore does not run from the earlier commit (Codex PR578-r1)", async () => {
+  const s = await setup();
+  await s.job.tick();
+  const first = (await s.step()).externalId;
+  await ask(s, [ADD], null);
+  s.onFetch = (u, i) => { if (/\/git\/refs\/heads\/main$/.test(u) && i?.method === "PATCH") { s.onFetch = null; s.archived = true; } };
+  await s.job.tick();
+  const landed = s.git().main;
+  assert.notEqual(landed, first);
+  assert.deepEqual([(await s.step()).status, (await s.step()).externalId], ["done", landed], s.logs.join());
+  assert.ok(selector.parseSelection(s.text(FILE)).selected.some((r) => r.module === "SM-10"));
 });
