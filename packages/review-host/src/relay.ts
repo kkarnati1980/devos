@@ -13,6 +13,7 @@ export const CODEX_HOST = "api.openai.com";
 /** A review reads files in many short turns; more than this is a run that does not end. */
 export const MAX_CALLS = 200;
 const MAX_REQUEST_BYTES = 32 * 1_048_576;
+const MAX_RESPONSE_BYTES = 32 * 1_048_576;
 /** Tools Codex runs itself. Any other type (a web search, for one) runs at the provider, with a way out we do not see. */
 const isLocal = (t: unknown): boolean => {
   if (typeof t !== "object" || t === null) return false;
@@ -72,6 +73,37 @@ function ourCall(body: Buffer, model: string): Buffer | null {
   } catch { return null; }
 }
 
+/** Fields that carry what the model wrote; a key split across events can only be reassembled from these. */
+const MODEL_TEXT = new Set(["delta", "text", "arguments", "output", "refusal", "summary", "name", "input", "code"]);
+/** Every string in a value, in order; with `onlyModel`, only those under a model-text field. */
+function strings(v: unknown, onlyModel: boolean, under = false, out: string[] = []): string[] {
+  if (typeof v === "string") { if (!onlyModel || under) out.push(v); }
+  else if (Array.isArray(v)) for (const x of v) strings(x, onlyModel, under, out);
+  else if (typeof v === "object" && v !== null) for (const [k, x] of Object.entries(v)) strings(x, onlyModel, under || MODEL_TEXT.has(k), out);
+  return out;
+}
+
+/**
+ * Codex PR561-r3 (F1): the key is looked for in the raw bytes in every written form, in each event's strings, and in the
+ * strings of all events joined in order (all of them, and only the model-text fields), so halves of it in two
+ * `delta` events are met in one string. A provider that scatters the key through other text is outside this bound.
+ */
+export function answerHoldsKey(bytes: Buffer, forms: Buffer[], key: string): boolean {
+  if (forms.some((f) => bytes.includes(f))) return true;
+  const all: string[] = [];
+  const model: string[] = [];
+  for (const line of bytes.toString("utf8").split("\n")) {
+    if (!line.startsWith("data:")) continue;
+    let ev: unknown;
+    try { ev = JSON.parse(line.slice(5)); } catch { continue; }
+    const s = strings(ev, false);
+    if (s.some((t) => t.includes(key))) return true;
+    all.push(...s);
+    model.push(...strings(ev, true));
+  }
+  return all.join("").includes(key) || model.join("").includes(key);
+}
+
 export async function openRelay(o: RelayOptions): Promise<Relay> {
   const token = randomBytes(32).toString("hex");
   const want = Buffer.from(`Bearer ${token}`);
@@ -80,7 +112,6 @@ export async function openRelay(o: RelayOptions): Promise<Relay> {
   let closed = false;
   let leaked = false;
   const forms = keyForms(o.key);
-  const hold = Math.max(...forms.map((f) => f.length)) - 1;
   /** Asked until a call is paid for: the run has then started. */
   const mayPay = (): boolean => paid > 0 || o.mayStart();
   const server = createServer({ requestTimeout: 60_000 }, (req, res) => {
@@ -130,21 +161,22 @@ export async function openRelay(o: RelayOptions): Promise<Relay> {
       // An error's text is the provider's and could quote what it was sent; a redirect is never followed.
       if (noModelRan(status)) paid -= 1;
       if (status !== 200) { r.resume(); return refuse(status >= 400 ? status : 502); }
-      // Codex PR561-r2 (F1): no header of the provider's is passed on. Only the body goes through the key check below, so
-      // the answer's type is ours, fixed; Codex reads an event stream whatever the provider says it is.
-      res.writeHead(200, { "content-type": "text/event-stream" });
-      // The stream is passed on except its last `hold` bytes, which could be the start of the key; a chunk that completes a
-      // form of the key ends both sides before any of it is written, so the model never sees it.
-      let tail = Buffer.alloc(0);
-      const pass = (c: Buffer, last: boolean): void => {
-        const seen = Buffer.concat([tail, c]);
-        if (forms.some((f) => seen.includes(f))) { leaked = true; r.destroy(); res.destroy(); return; }
-        const cut = last ? seen.length : Math.max(0, seen.length - hold);
-        tail = Buffer.from(seen.subarray(cut));
-        if (cut > 0 && !res.write(seen.subarray(0, cut))) { r.pause(); res.once("drain", () => r.resume()); }
-      };
-      r.on("data", (c: Buffer) => pass(c, false));
-      r.on("end", () => { pass(Buffer.alloc(0), true); if (!leaked) res.end(); });
+      // Codex PR561-r2 (F1): no header of the provider's is passed on; the answer's type is ours, fixed, and written below.
+      // Design note "The answer is read whole" (PR561-r3): nothing of the provider's answer reaches Codex until all of it
+      // has been read and checked, so a key cannot be put together from pieces Codex has already been given.
+      const answer = new ByteBox(MAX_RESPONSE_BYTES);
+      let big = false;
+      r.on("data", (c: Buffer) => {
+        if (big) return;
+        if (!answer.add(c)) { big = true; r.destroy(); res.destroy(); }
+      });
+      r.on("end", () => {
+        if (big) return;
+        const bytes = answer.bytes();
+        if (answerHoldsKey(bytes, forms, o.key)) { leaked = true; res.destroy(); return; }
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(bytes);
+      });
     });
     // Counted when it is written: a provider that cannot be reached was sent nothing.
     writeOnceOpen(up, body, () => {

@@ -177,6 +177,15 @@ test("Codex PR561-r1 (F1): a provider answer that holds the key is cut before Co
   assert.equal(saved(), "data: one two\n\n");
 });
 
+test("Codex PR561-r3 (F1): a key split over two delta events is never given to Codex, and the run is charged", async () => {
+  const got = `const t = await fetch(url + "/responses", { method: "POST", headers: { authorization: "Bearer " + env.RELAY_TOKEN }, body: JSON.stringify({ model, store: false, stream: true, tools: [] }) }).then((r) => r.text()).catch(() => "cut"); save(t);`;
+  const half = Math.floor(KEY.length / 2);
+  const ev = (d) => `event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", item_id: "i", delta: d })}\n\n`;
+  const answer = (res) => { res.setHeader("content-type", "text/event-stream"); res.write(ev(KEY.slice(0, half))); setTimeout(() => res.end(ev(KEY.slice(half))), 20); };
+  await paid(review(`${got} say(${JSON.stringify(JSON.stringify(PASS))}); done();`, { answer }), "codex-answer-holds-key");
+  assert.equal(saved(), "cut", "nothing of that answer reached Codex");
+});
+
 test("Codex PR561-r2 (F1): the provider's headers never reach Codex, its content type included", async () => {
   const got = `const r = await fetch(url + "/responses", { method: "POST", headers: { authorization: "Bearer " + env.RELAY_TOKEN }, body: JSON.stringify({ model, store: false, stream: true, tools: [] }) }); save({ type: r.headers.get("content-type"), extra: r.headers.get("x-provider"), body: await r.text() });`;
   const answer = (res) => { res.setHeader("content-type", `text/event-stream; k=${KEY}`); res.setHeader("x-provider", KEY); res.end("data: one\n\n"); };
