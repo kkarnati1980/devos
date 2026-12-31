@@ -16,6 +16,7 @@ import { HostChallengeAdapter, SELECTION_TAG, buildSelectionEngine, reviewReader
 const { MemoryRunStore } = runEngineModule;
 const P1 = "4b7d1c1e-2f6a-4a8e-9d55-0c1f2a3b4c5d";
 const HEAD = "a".repeat(40);
+const IDS = ["FR-1", "FR-2", "FR-3"];
 const index = readFileSync(new URL("../../../docs/standards/index.md", import.meta.url), "utf8");
 const catalogue = /^Catalogue v(\S+)/m.exec(index)[1];
 // A made-up app, not the pilot. Nothing in it speaks of security.
@@ -43,6 +44,7 @@ async function setup({ claude, codex, ...over }) {
     s.claude.push(JSON.parse(init.body));
     const a = claude.shift();
     if (typeof a === "number") return new Response("", { status: a });
+    if (a === "unreadable") return new Response("not json", { status: 200 });
     return new Response(JSON.stringify({ id: "m", model: ANALYST_MODEL, stop_reason: "end_turn", usage: { input_tokens: 2_000, output_tokens: 1_000 }, content: [{ type: "text", text: JSON.stringify(a) }] }), { status: 200 });
   };
   let runs = 0;
@@ -64,8 +66,8 @@ async function setup({ claude, codex, ...over }) {
   const real = buildSelectionEngine(m, {}, policy, { apiKey: async () => "test-only-not-a-real-key", timeoutMs: 5_000, fetch }, { call: (req, opts) => requestChallenge(path, req, opts), head: HEAD, prices, estimateUsd, ...over });
   s.reserved = [];
   const engine = { execute: (i) => { s.reserved.push(i.reserveUsd); return real.execute(i); } };
-  const costs = s.costs = selectionCosts(Buffer.byteLength(requirements + index), estimateUsd);
-  s.run = () => select({ requirements, index, catalogue, head: HEAD, requirementIds: ["FR-1", "FR-2", "FR-3"], previous: null, mode: "intake", kk: [], cap: DEFAULT_CAP, costs }, selectionAsk({ rows, engine, projectId: P1, codexModel: "gpt-x", costs }), reviewReader);
+  const costs = s.costs = selectionCosts({ requirements, index, requirementIds: IDS }, estimateUsd);
+  s.run = () => select({ requirements, index, catalogue, head: HEAD, requirementIds: IDS, previous: null, mode: "intake", kk: [], cap: DEFAULT_CAP, costs }, selectionAsk({ rows, engine, projectId: P1, codexModel: "gpt-x", costs }), reviewReader);
   return s;
 }
 const CLAUDE_USD = 2_000 * 2 + 1_000 * 10;
@@ -117,6 +119,18 @@ test("AT-c9: a call that fails ends the selection, is never repeated, and costs 
   assert.deepEqual([s.claude.length, s.codex.length], [1, 0]);
 });
 
+test("Codex PR567-r1 (rule 22): a Claude call sent and never read is charged its worst case, with no telemetry row", async () => {
+  const s = await setup({ claude: ["unreadable"], codex: [] });
+  await assert.rejects(s.run(), /analyst-run-failed/);
+  assert.deepEqual([s.claude.length, s.codex.length], [1, 0]);
+  // No turn with made-up counts: there are no tokens to tag.
+  assert.equal(s.store.telemetry.length, 0);
+  assert.equal([...s.store.runs.values()].at(-1).status, "failed");
+  // Rule 15's worst case of what was sent: a token for every 2 bytes (2 micro-dollars each) and the whole answer (10 each).
+  const sent = Buffer.byteLength(JSON.stringify(s.claude[0]), "utf8");
+  assert.deepEqual(s.store.costs.map((c) => [c.provider, Math.round(c.usd * 1e6)]), [["anthropic", Math.ceil(sent / 2) * 2 + 8_000 * 10]]);
+});
+
 const ENVELOPE = { tools: [], readPaths: [], writePaths: [], network: false };
 const adapter = (call, over = {}) => new HostChallengeAdapter({ call, head: HEAD, prices, estimateUsd: 0.05, ...over });
 const error = (reason, more = {}) => async () => ({ status: "error", reason, ...more });
@@ -159,7 +173,19 @@ test("AT-c10: a run with tools, paths or network, or with no envelope, is refuse
 });
 
 test("the worst case of a call grows with the files and holds a whole answer", () => {
-  const c = selectionCosts(20_000, 0.05);
+  const data = { requirements: "r".repeat(19_990), index: "i".repeat(10), requirementIds: [] };
+  const c = selectionCosts(data, 0.05);
   assert.deepEqual(c, { evaluate: 26_000 + 80_000, challenge: 50_000, respond: 80_000 + 80_000 });
-  assert.ok(selectionCosts(20_001, 0.05).evaluate > c.evaluate);
+  assert.ok(selectionCosts({ ...data, index: "i".repeat(11) }, 0.05).evaluate > c.evaluate);
+});
+
+test("Codex PR567-r1: the requirement ids are counted as sent, so 1,000 ids raise every Claude call's worst case", () => {
+  const data = { requirements: "r".repeat(20_000), index: "", requirementIds: [] };
+  const ids = Array.from({ length: 1_000 }, (_, i) => `FR-${i + 1}`);
+  const idBytes = Buffer.byteLength(ids.join(" "));
+  const a = selectionCosts(data, 0.05), b = selectionCosts({ ...data, requirementIds: ids }, 0.05);
+  // 2 micro-dollars per input token (ANTHROPIC_PRICES) and a token for every 2 bytes: each id byte costs 1.
+  assert.equal(b.evaluate - a.evaluate, idBytes);
+  assert.ok(b.respond > a.respond);
+  assert.equal(b.challenge, a.challenge);
 });

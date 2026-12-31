@@ -3,7 +3,7 @@
 // asked as the analyst asks it; Codex through the host review service, so no OpenAI key is ever here (M3.4 decision 8).
 import type { CapabilityEnvelope } from "@devos/policy";
 import { MAX_REQUIREMENTS, ReviewError, parseChallenge, readJsonText, type CallOptions, type ChallengeCallResult, type ChallengeRequest, type ReviewUsage } from "@devos/review";
-import { ANALYST_ANSWER_MAX_TOKENS, ANTHROPIC_PRICES, buildAnalystEngine, type MessagesQueryOptions, type RunEngineModule } from "./analyst-adapter.js";
+import { ANALYST_ANSWER_MAX_TOKENS, ANTHROPIC_PRICES, buildAnalystEngine, costUsd, type MessagesQuery, type MessagesQueryOptions, type RunEngineModule } from "./analyst-adapter.js";
 import { ANALYST_MAX_COST_USD, ANALYST_MAX_SECONDS, ANALYST_MODEL, modelRun, type AnalystRunRows, type RunExecutor } from "./analyst-runner.js";
 import { costOf, type ReviewPrice } from "./review-run.js";
 import type { AskModel, CallCosts, ReviewReader } from "./selector-port.js";
@@ -93,20 +93,59 @@ export class HostChallengeAdapter {
   }
 }
 
+/**
+ * Codex PR567-r1 (rule 22, design note "A call with no usage is a cost, never a turn"): `messagesQuery` reports a request
+ * that was sent and never read as one turn with made-up counts (every byte a token, the whole answer), so that the
+ * analyst's run is charged fail-closed. Here that would be a `standard_selection` telemetry row with invented tokens. This
+ * wrapper takes that turn out before the adapter sees it: it is the only assistant message that comes before the reply's
+ * `system` message, and the query throws right after it. In its place the run gets a failed result whose cost is rule 15's
+ * worst case of the request (a token for every 2 bytes sent, the whole answer at the cap), so the ledger holds the
+ * estimate and no turn is written. Any other message, and any other error, passes unchanged.
+ */
+export function withoutUnreadTurn(query: MessagesQuery): MessagesQuery {
+  return async function* (args) {
+    let sawSystem = false;
+    let held: { type: string; [k: string]: unknown } | null = null;
+    try {
+      for await (const msg of query(args)) {
+        if (msg.type === "system") sawSystem = true;
+        if (msg.type === "assistant" && !sawSystem && held === null) { held = msg; continue; }
+        if (held !== null) { yield held; held = null; }
+        yield msg;
+      }
+    } catch (e) {
+      if (held === null) throw e;
+      const m = (held.message ?? {}) as { model?: unknown; usage?: { input_tokens?: unknown } };
+      const sent = m.usage?.input_tokens;
+      const bytes = typeof sent === "number" && Number.isSafeInteger(sent) && sent > 0 ? sent : 0;
+      const usd = costUsd(typeof m.model === "string" ? m.model : args.options.model, { input_tokens: Math.ceil(bytes / 2), output_tokens: ANALYST_ANSWER_MAX_TOKENS });
+      yield { type: "result", subtype: "sent-without-usage", is_error: true, total_cost_usd: usd };
+      return;
+    }
+    if (held !== null) yield held;
+  };
+}
+
 /** The engine of one selection run: its challenges name one commit. */
 export function buildSelectionEngine(m: RunEngineModule, db: unknown, policy: unknown, claude: MessagesQueryOptions, codex: CodexCallOptions): RunExecutor {
-  return buildAnalystEngine(m, db, policy, claude, () => new HostChallengeAdapter(codex));
+  return buildAnalystEngine(m, db, policy, claude, () => new HostChallengeAdapter(codex), withoutUnreadTurn);
 }
 
 /** Our own words, the selection and the objections around the two files, in bytes: 21 modules, each text at most 500 or 2 000 characters. */
 const ROUND_BYTES = 60_000;
 const EVALUATE_BYTES = 6_000;
 
+/** The data every prompt of the loop sends (packages/selector/src/prompts.ts): its three envelopes. */
+export interface SelectionData { requirements: string; index: string; requirementIds: readonly string[] }
+
 /**
  * Rule 15's worst case of each call, in micro-dollars. Claude: a token for every 2 bytes sent (English has about 4 to a
  * token) and a whole answer at the token cap. Codex: the estimate, as the host's model need not have a price.
+ * Codex PR567-r1: the bytes are those of every envelope the prompt holds, the requirement ids too, taken from the data
+ * itself, so no caller can leave one out.
  */
-export function selectionCosts(bytes: number, codexEstimateUsd: number): CallCosts {
+export function selectionCosts(data: SelectionData, codexEstimateUsd: number): CallCosts {
+  const bytes = Buffer.byteLength(data.requirements, "utf8") + Buffer.byteLength(data.index, "utf8") + Buffer.byteLength(data.requirementIds.join(" "), "utf8");
   const p = ANTHROPIC_PRICES[ANALYST_MODEL] as { input: number; output: number };
   // USD per million tokens is micro-dollars per token.
   const claude = (more: number): number => Math.ceil(((bytes + more) / 2) * p.input + ANALYST_ANSWER_MAX_TOKENS * p.output);

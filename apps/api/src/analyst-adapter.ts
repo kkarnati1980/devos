@@ -349,14 +349,16 @@ export interface RunEngineModule {
  * tool call is refused through the tool gate as well (the SDK's allowedTools only pre-approves). Any other
  * provider is refused: the analyst only runs Anthropic. S5-c2-b: the selection's engine also gives an adapter for `openai`.
  */
-export function buildAnalystEngine(m: RunEngineModule, db: unknown, policy: unknown, q: MessagesQueryOptions, openai?: () => unknown) {
+/** The query `ClaudeAgentSdkAdapter` runs: `messagesQuery`'s, or a caller's wrapper of it (S5-c2-b). */
+export type MessagesQuery = ReturnType<typeof messagesQuery>;
+export function buildAnalystEngine(m: RunEngineModule, db: unknown, policy: unknown, q: MessagesQueryOptions, openai?: () => unknown, wrap: (query: MessagesQuery) => MessagesQuery = (query) => query) {
   return new m.RunEngine({
     store: new m.PrismaRunStore(db),
     policy,
     adapterFor: (provider) => {
       if (provider === "openai" && openai) return openai();
       if (provider !== "anthropic") throw new AnalystApiError("analyst-provider-refused");
-      return new m.ClaudeAgentSdkAdapter({ query: messagesQuery(q), toolGate: async () => false });
+      return new m.ClaudeAgentSdkAdapter({ query: wrap(messagesQuery(q)), toolGate: async () => false });
     },
   });
 }
