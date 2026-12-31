@@ -561,7 +561,7 @@ test("AT-c23: an inherited reason, auto-added signal or file holding a secret-li
   const text = s.text(FILE);
   assert.ok(!text.includes(SECRET), "no commit holds it");
   const auto = selector.parseSelection(text).autoAdded.find((r) => r.module === "SM-07");
-  if (auto) assert.deepEqual([auto.signal, auto.file], [WITHHELD_SIGNAL, WITHHELD_FILE]);
+  assert.deepEqual([auto?.signal, auto?.file], [WITHHELD_SIGNAL, WITHHELD_FILE], "kept, withheld (rule 17)");
 });
 
 test("AT-c23: trustedPrevious takes every module either file marks kk from the journalled file, and the rest from main", () => {
