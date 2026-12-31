@@ -366,6 +366,12 @@ test("Codex PR569-r3 (design note \"Reported usage is never smaller than the cal
   for await (const x of withoutUnreadTurn(failedStop, mark)({ prompt: "p" })) out.push(x);
   assert.deepEqual([out.map((x) => x.subtype ?? x.type), mark.charged], [["system", "sent-without-usage"], true]);
   // Codex: a timed-out call that reports 0 output is charged the estimate, not its input alone.
+  // Null cache counts, as the Messages API may send them, are absent, not a reason to disbelieve the reply.
+  const nul = { charged: false };
+  const nulls = async function* () { yield { type: "system" }; yield { type: "assistant", message: { content: [], usage: { input_tokens: 9, output_tokens: 3, cache_read_input_tokens: null, cache_creation_input_tokens: null } } }; yield { type: "result" }; };
+  const kept = [];
+  for await (const x of withoutUnreadTurn(nulls, nul)({ prompt: "p" })) kept.push(x.type);
+  assert.deepEqual([kept, nul.charged], [["system", "assistant", "result"], false]);
   const a = adapter(async () => ({ status: "error", reason: "timeout", usage: { ...USAGE, outputTokens: 0 } }));
   await a.start({ prompt: "p" }, ENVELOPE);
   const ended = await a.result();

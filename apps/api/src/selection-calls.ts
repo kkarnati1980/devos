@@ -39,10 +39,10 @@ const isCount = (t: unknown): t is number => typeof t === "number" && Number.isS
  * written to it (Codex PR569-r1: a fully cached prompt reports 0 uncached input tokens and is a real, priced call).
  * Codex PR569-r2: a negative, fractional or missing count is not clamped to 0 and priced, which would charge less than
  * the call cost; the whole usage is disbelieved and the call takes the worst-case path. Optional cache counts may be
- * absent (undefined). A reply that holds text must count some output.
+ * absent (undefined or null, as the Messages API may send them). Codex PR569-r3: the output count must be above 0 too.
  */
 function believable(input: readonly unknown[], output: unknown, prompt: string): boolean {
-  if (!isCount(output) || !input.every((t) => t === undefined || isCount(t))) return false;
+  if (!isCount(output) || !input.every((t) => t === undefined || t === null || isCount(t))) return false;
   // Design note "Reported usage is never smaller than the call" (Codex PR569-r3): a provider that read a prompt and
   // came back counted some input and some output, whatever its stop reason or what text is left after filtering. So a
   // count of 0 on either side is no count, and the call is charged its worst case. This can only over-charge.
@@ -120,8 +120,9 @@ export class HostChallengeAdapter {
       const bad = e instanceof ReviewError && e.code === "bad_input" && !this.sent;
       return failed(bad ? "missing_input" : "provider_error", "selection-challenge-failed", bad ? 0 : this.o.estimateUsd, !bad);
     }
-    // Design note "The ledger is the only meter" (a): a reply that counts no input for a prompt that was sent is no
-    // believable count, so it is a call without usage, charged the estimate and marked so, with no turn written.
+    // Design notes "The ledger is the only meter" (a) and "Reported usage is never smaller than the call": a reply that
+    // counts no input or no output for a prompt that was sent is no believable count, so it is a call without usage,
+    // charged the estimate and marked so, with no turn written.
     const usage = "usage" in r && believable([r.usage.inputTokens, r.usage.cacheReadTokens, r.usage.cacheWriteTokens], r.usage.outputTokens, prompt) ? r.usage : null;
     const priced = usage ? costOf(usage, this.o.prices, Number.NaN) : Number.NaN;
     const estimated = Number.isNaN(priced);
@@ -168,8 +169,8 @@ export function withoutUnreadTurn(query: MessagesQuery, mark: NoUsageMark = { ch
     const noUsage = { type: "result", subtype: NO_USAGE, is_error: true, total_cost_usd: claudeWorstCase(Buffer.byteLength(args.prompt, "utf8")) / 1e6 };
     let sawSystem = false;
     let held: { type: string; [k: string]: unknown } | null = null;
-    // Design note "The ledger is the only meter" (a): a read reply that counts no input tokens for this prompt is no
-    // believable count. It is dropped like an unread one, and the reply's result becomes the worst-case charge.
+    // Design notes "The ledger is the only meter" (a) and "Reported usage is never smaller than the call": a read reply
+    // that counts no input or no output for this prompt is no believable count. It is dropped like an unread one, and the reply's result becomes the worst-case charge.
     let unbelievable = false;
     try {
       for await (const msg of query(args)) {
