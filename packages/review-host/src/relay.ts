@@ -327,11 +327,16 @@ function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudg
     charge(tally);
     const whole = new Join(k);
     groups.push(whole);
+    // Pre-review (low): the values of one event alone too, so member names between pieces hide nothing.
+    charge(tally);
+    const values = new Join(k);
+    groups.push(values);
     const fields = new Map<string, Join>();
     walk(ev, "", (name, s, isName) => {
       if (piece(s)) leaked = true;
       whole.feed(s);
       if (isName) return;
+      values.feed(s);
       join(fields, groupKey(name)).feed(s);
       join(byName, groupKey(name)).feed(s);
     });

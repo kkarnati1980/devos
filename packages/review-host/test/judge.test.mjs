@@ -75,3 +75,9 @@ test("Codex PR564-r1 (medium, F1): top-level deltas are joined on their own; a n
     `data: ${JSON.stringify({ type: `n${i}`, item: { delta: "z" } })}\n\n`).join("");
   assert.equal(judge(answer), "leaked");
 });
+
+test("pre-review (low): the values of one event are joined without its member names", () => {
+  const parts = KEY.match(/.{1,7}/g);
+  const ev = Object.fromEntries(parts.map((p, i) => [`f${i}`, p]));
+  assert.equal(judge(`data: ${JSON.stringify(ev)}\n\n`), "leaked");
+});
