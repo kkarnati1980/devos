@@ -116,13 +116,21 @@ const isHex = (c: number): boolean => isDigit(c) || (c >= 0x41 && c <= 0x46) || 
  * `SyntaxError` (a string that is not JSON is then text, unless it breaks a bound or repeats a name before its syntax error:
  * then it is refused, which fails closed); every other failure is a refusal.
  */
-export function boundedJson(s: string, tally: Tally): unknown {
+export function boundedJson(s: string, tally: Tally, visit?: Visit, paths?: Paths): unknown {
   const stack: (Set<string> | null)[] = [];
+  /** Codex PR565-r1 (F1): the path id of each open container, for `visit`. */
+  const ids: number[] = [];
   let i = 0;
   let want = true;
   /** The name of the member whose value comes next. */
   let name = "";
   const hex4 = (at: number): number => parseInt(s.slice(at, at + 4), 16);
+  /** The path id of the value that starts now: the root is 0, a member adds its name, an array item adds `[]`. */
+  const here = (): number => {
+    if (stack.length === 0 || paths === undefined) return 0;
+    const parent = ids[ids.length - 1] as number;
+    return intern(paths, stack[stack.length - 1] ? `${parent}.${JSON.stringify(name)}` : `${parent}[]`, tally);
+  };
   const bad = (): never => { throw new SyntaxError("json"); };
   const skip = (): void => { while (i < s.length && isWs(s.charCodeAt(i))) i++; };
   /** A string at `i`; returns where it started. */
@@ -186,10 +194,13 @@ export function boundedJson(s: string, tally: Tally): unknown {
     skip();
     const from = str();
     const k = JSON.parse(s.slice(from, i)) as string;
+    // Codex PR565-r1 (low): a field name of an event is held to `MAX_GROUP_KEY_CHARS` whatever its value, not its whole path.
+    if (paths !== undefined && k.length > MAX_GROUP_KEY_CHARS) throw new Refused();
     name = k;
     const names = stack[stack.length - 1] as Set<string>;
     if (names.has(k)) throw new Refused();
     names.add(k);
+    if (visit) visit(ids[ids.length - 1] as number, k, true);
     skip();
     if (s[i++] !== ":") bad();
     want = true;
@@ -204,34 +215,48 @@ export function boundedJson(s: string, tally: Tally): unknown {
         if (stack.length >= MAX_EVENT_DEPTH) throw new Refused();
         i++;
         skip();
-        if (s[i] === (c === "{" ? "}" : "]")) { i++; want = false; } else { stack.push(c === "{" ? new Set() : null); if (c === "{") member(); }
-      } else if (c === '"') { indexValue(); str(); want = false; } else { scalar(); want = false; }
+        if (s[i] === (c === "{" ? "}" : "]")) { i++; want = false; } else {
+          const at = visit ? here() : 0;
+          stack.push(c === "{" ? new Set() : null);
+          ids.push(at);
+          if (c === "{") member();
+        }
+      } else if (c === '"') {
+        indexValue();
+        const at = visit ? here() : 0;
+        const from = str();
+        if (visit) visit(at, JSON.parse(s.slice(from, i)) as string, false);
+        want = false;
+      } else { scalar(); want = false; }
     } else if (stack.length === 0) {
       if (i !== s.length) bad();
       return JSON.parse(s);
     } else {
       const c = s[i++];
       const top = stack[stack.length - 1];
-      if (c === ",") { if (top) member(); else want = true; } else if ((c === "}" && top) || (c === "]" && !top)) stack.pop(); else bad();
+      if (c === ",") { if (top) member(); else want = true; } else if ((c === "}" && top) || (c === "]" && !top)) { stack.pop(); ids.pop(); } else bad();
     }
   }
 }
 
 /**
- * "One reader, one budget, no joins", point 4: every string of a value, in order, visited in place with the path of the
- * field that holds it; `isName` marks a member name. Nothing is collected.
+ * "One reader, one budget, no joins", point 4: every string of a value, visited in place with the id of the field path
+ * that holds it; `isName` marks a member name. Nothing is collected.
  * Codex PR564-r2 (F1): the path runs from the event's root (`item.content[].text`); an array item takes its array's path
  * with `[]` added, so the parts of one array share a path, and a nested field of the same name (`item.content[].metadata.text`)
  * has a path of its own and never falls between two of them. Codex PR564-r3 (F1): each name is written as its JSON string
- * (`."part"."text"`), so a member literally named `part.text` (`."part.text"`) can never share a path with a nested one.
+ * (`."part"."text"`), so a member literally named `part.text` can never share a path with a nested one.
+ * Codex PR565-r1 (F1), design note "Strings in the order they were written": `boundedJson` calls `visit` during its one
+ * scan, so strings arrive in the provider's order. Nothing is read back from the object `JSON.parse` builds, whose members
+ * JavaScript reorders (integer-like names first, ascending).
  */
-function walk(v: unknown, path: string, visit: (path: string, s: string, isName: boolean) => void, depth = 0): void {
-  if (depth > MAX_EVENT_DEPTH) throw new Refused();
-  if (typeof v === "string") visit(path, v, false);
-  else if (Array.isArray(v)) for (const x of v) walk(x, `${path}[]`, visit, depth + 1);
-  else if (typeof v === "object" && v !== null) {
-    for (const k in v) { visit(path, k, true); walk((v as Record<string, unknown>)[k], `${path}.${JSON.stringify(k)}`, visit, depth + 1); }
-  }
+type Visit = (path: number, s: string, isName: boolean) => void;
+/** Path ids for one answer: `parentId.name` or `parentId[]` to a small integer, each new id charged. */
+type Paths = Map<string, number>;
+function intern(paths: Paths, k: string, tally: Tally): number {
+  let id = paths.get(k);
+  if (id === undefined) { charge(tally); id = paths.size + 1; paths.set(k, id); }
+  return id;
 }
 
 /** The written forms of the key with their failure tables, built once per answer. */
@@ -322,6 +347,9 @@ export type AnswerJudgement = "ok" | "leaked" | "bad";
  *    `bad` beats an earlier `leaked`.
  * 5. Codex PR564-r2: field joins are keyed by the field's path from the event root, never by its bare name, so a nested
  *    field that shares a name sits in a join of its own; a written form in the raw bytes is noted, and a later `bad` beats it.
+ * 6. Codex PR565-r1, design note "Strings in the order they were written": every join is fed during the scan of the event's
+ *    text, never from the object `JSON.parse` builds (it reorders integer-like member names); a field name longer than
+ *    `MAX_GROUP_KEY_CHARS` is `bad` whatever its value, and a field path is joined by a small id, not by its text.
  */
 export function judgeAnswer(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudgement {
   try { return judge(bytes, forms, key); } catch { return "bad"; }
@@ -343,6 +371,7 @@ function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudg
     return j;
   };
   const byPath = new Map<string, Join>();
+  const paths: Paths = new Map();
   const byPart = new Map<string, Join>();
   const byType = new Map<string, Join>();
   // Codex PR564-r1 (medium, F1): every top-level `delta` string of the answer, and nothing else, in one join; the
@@ -369,8 +398,6 @@ function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudg
     open = true;
     const data = line.slice(line.startsWith("data: ") ? 6 : 5);
     if (data === "[DONE]") continue;
-    let ev: unknown;
-    try { ev = boundedJson(data, tally); } catch { return "bad"; }
     charge(tally);
     const whole = new Join(k);
     groups.push(whole);
@@ -379,21 +406,24 @@ function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudg
     const values = new Join(k);
     groups.push(values);
     const fields = new Map<string, Join>();
-    walk(ev, "", (path, s, isName) => {
-      if (piece(s)) leaked = true;
-      whole.feed(s);
-      if (isName) return;
-      values.feed(s);
-      // Codex PR564-r2 (F1): the values of one field path, in this event and over the answer, not of a bare field name.
-      join(fields, groupKey(path)).feed(s);
-      join(byPath, groupKey(path)).feed(s);
-    });
-    // A string that is itself JSON is read too, after the event's own strings, as Codex will read it once more.
-    walk(ev, "", (_n, t) => {
+    let ev: unknown;
+    try {
+      // Codex PR565-r1 (F1): the strings come from the scan itself, in the order the provider wrote them.
+      ev = boundedJson(data, tally, (path, s, isName) => {
+        if (piece(s)) leaked = true;
+        whole.feed(s);
+        if (isName) return;
+        values.feed(s);
+        // Codex PR564-r2 (F1): the values of one field path, in this event and over the answer, not of a bare field name.
+        join(fields, `p${path}`).feed(s);
+        join(byPath, `p${path}`).feed(s);
+      }, paths);
+    } catch { return "bad"; }
+    // A string that is itself JSON is read too, after the event's own strings, as Codex will read it once more. The
+    // second scan of the event visits its strings in the same order; its tokens were charged by the first scan.
+    boundedJson(data, { n: Number.NEGATIVE_INFINITY }, (_n, t) => {
       if (!mayBeJson(t)) return;
-      let inner: unknown;
-      try { inner = boundedJson(t, tally); } catch (e) { if (e instanceof SyntaxError) return; throw e; } // text, not JSON; too big or repeated names: `bad`
-      walk(inner, "", (_m, x) => { if (piece(x)) leaked = true; whole.feed(x); });
+      try { boundedJson(t, tally, (_m, x) => { if (piece(x)) leaked = true; whole.feed(x); }); } catch (e) { if (e instanceof SyntaxError) return; throw e; } // text, not JSON; too big or repeated names: `bad`
     });
     if (typeof ev !== "object" || ev === null || Array.isArray(ev)) continue;
     const e = ev as Record<string, unknown>;

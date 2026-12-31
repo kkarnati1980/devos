@@ -146,3 +146,23 @@ test("Codex PR564-r3 (medium): an index member's value is a number at every dept
   }
   assert.equal(judge(`data: {"type":"x","item":{"content_index":2,"after":"s"},"list":["0",{}]}\n\n`), "ok");
 });
+
+test("Codex PR565-r1 (medium, F1): strings are joined in the order the provider wrote them, not in JavaScript's member order", () => {
+  const pieces = KEY.match(/.{1,6}/g);
+  // Integer-like member names written in descending order: JSON.parse enumerates them ascending, so a reader of the
+  // parsed object would see the pieces reversed.
+  const desc = (ps) => `data: {"type":"x",${ps.map((p, i) => `"${ps.length - 1 - i}":${JSON.stringify(p)}`).join(",")}}\n\n`;
+  assert.equal(judge(desc(pieces)), "leaked");
+  assert.equal(judge(desc([...pieces].reverse())), "ok");
+  // The same inside an array of objects and nested one level down.
+  const nested = `data: {"type":"x","item":{${pieces.map((p, i) => `"${pieces.length - 1 - i}":${JSON.stringify(p)}`).join(",")}}}\n\n`;
+  assert.equal(judge(nested), "leaked");
+});
+
+test("Codex PR565-r1 (low): an event's field name is held to the limit whatever its value; a long path is not", () => {
+  const name = "n".repeat(MAX_GROUP_KEY_CHARS);
+  assert.equal(judge(`data: ${JSON.stringify({ type: "x", [name]: "v" })}\n\n`), "ok");
+  assert.equal(judge(`data: ${JSON.stringify({ type: "x", a: { [name]: { [name]: "v" } } })}\n\n`), "ok");
+  assert.equal(judge(`data: ${JSON.stringify({ type: "x", [name + "n"]: 1 })}\n\n`), "bad");
+  assert.equal(judge(`data: ${JSON.stringify({ type: "x", [name + "n"]: "v" })}\n\n`), "bad");
+});
