@@ -220,3 +220,28 @@ test("heldNotice matches kind, project, title and body only", async () => {
   assert.equal(await heldNotice({ store: { feed } }, n), true);
   for (const k of ["kind", "title", "body", "projectId"]) assert.equal(await heldNotice({ store: { feed } }, { ...n, [k]: "other" }), false, k);
 });
+
+test("AT-c19: a failed call's wait gets up to a fifth more (jitter), and a delay notice still owed is dropped once the run ends (Codex PR572-r1)", async () => {
+  let down = true;
+  let bell = false;
+  const w = world([A], { select: async (p) => { if (down) throw new Error("down"); return chosen(p); }, notify: async () => { if (!bell) throw new Error("down"); } });
+  w.job = new SelectionJob({ ...w.job.d, random: () => 0.99 });
+  await w.job.tick();
+  w.clock = 5 * MIN + 59 * 1000;
+  await w.job.tick();
+  assert.equal(w.calls.filter((c) => c[0] === "select").length, 1, "not before 5 minutes and a fifth");
+  w.clock = 6 * MIN;
+  await w.job.tick();
+  assert.equal(w.calls.filter((c) => c[0] === "select").length, 2);
+  // On to the fifth failure: the delay notice fails and is owed.
+  for (; w.titles().length === 0; w.clock += MIN) await w.job.tick();
+  assert.deepEqual(w.titles(), ["Choosing build rules is delayed for A"]);
+  // The run then succeeds while the bell is still down; the bell comes back later.
+  down = false;
+  for (let i = 0; i < 3 && w.titles().at(-1) !== "Build rules chosen for A"; i++) { w.clock += 2 * 60 * MIN; await w.job.tick(); }
+  const at = w.titles().lastIndexOf("Build rules chosen for A");
+  assert.ok(at > 0, "the outcome was told");
+  bell = true;
+  for (let i = 0; i < 3; i++) { w.clock += 2 * 60 * MIN; await w.job.tick(); }
+  assert.deepEqual(w.titles().slice(at + 1), ["Build rules chosen for A"], "only the outcome is sent again; the old delay notice never");
+});

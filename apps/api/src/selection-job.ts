@@ -44,6 +44,8 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
   private readonly results = new Map<string, { p: P; r: SelectionOutcome }>();
   /** Notices M1.6 did not take yet, oldest first, each with when it may be tried again. */
   private owed: { n: NoticeInput; failures: number; until: number }[] = [];
+  /** The delay notices, by their project. */
+  private readonly delays = new WeakMap<NoticeInput, string>();
 
   constructor(private readonly d: SelectionJobDeps<P>) {}
 
@@ -89,10 +91,14 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
         return false;
       }
       const failures = (this.waits.get(p.id)?.failures ?? 0) + 1;
-      this.waits.set(p.id, { failures, until: this.now() + Math.min(RETRY_FIRST_MS * 2 ** (failures - 1), RETRY_MAX_MS) });
+      this.waits.set(p.id, { failures, until: this.later(RETRY_FIRST_MS, failures) });
       // Only a fixed code: an error's text may quote a provider.
       this.d.log({ level: "warn", msg: "selection-failed", projectId: p.id });
-      if (failures === TELL_AFTER) await this.send(waitingNotice(p));
+      if (failures === TELL_AFTER) {
+        const n = waitingNotice(p);
+        this.delays.set(n, p.id);
+        await this.send(n);
+      }
       return false;
     }
     this.forget(p.id);
@@ -123,9 +129,17 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
     }
   }
 
+  /** A delay notice still owed is dropped once its project's run has ended (Codex PR572-r1): it would arrive after the outcome. */
   private forget(id: string): void {
     this.waits.delete(id);
     this.results.delete(id);
+    this.owed = this.owed.filter((o) => this.delays.get(o.n) !== id);
+  }
+
+  /** Exponential backoff with jitter (ADR-0011 §9): `first`, doubling up to RETRY_MAX_MS, plus up to a fifth more. */
+  private later(first: number, failures: number): number {
+    const wait = Math.min(first * 2 ** (failures - 1), RETRY_MAX_MS);
+    return this.now() + wait + Math.floor(wait * 0.2 * (this.d.random ?? Math.random)());
   }
 
   /**
@@ -144,8 +158,7 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
   }
 
   private owe(n: NoticeInput, failures: number): void {
-    const wait = Math.min(NOTICE_RETRY_MS * 2 ** (failures - 1), RETRY_MAX_MS);
-    this.owed.push({ n, failures, until: this.now() + wait + Math.floor(wait * 0.2 * (this.d.random ?? Math.random)()) });
+    this.owed.push({ n, failures, until: this.later(NOTICE_RETRY_MS, failures) });
   }
 
   private async retry(): Promise<void> {
