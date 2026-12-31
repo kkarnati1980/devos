@@ -194,6 +194,8 @@ test("Codex PR561-r3 (F1): the answer is judged whole; a key in pieces over even
     "a delta that is an 8-character slice of the key": [delta(KEY.slice(3, 11)), DONE],
     // Pre-review (medium): 7-character parts of one message, and summary parts interleaved by `summary_index`.
     "the parts of one message": [ev({ type: "response.output_item.done", item: { type: "message", content: KEY.match(/.{1,7}/g).map((p) => ({ type: "output_text", text: p })) } })],
+    "deltas of other items with other deltas between": KEY.match(/.{1,7}/g).flatMap((p, i) => [delta(p, `i${i}`, { output_index: i }), ev({ type: "response.reasoning_summary_text.delta", item_id: "r", delta: "z" })]),
+    "a key inside a tool call's arguments": [ev({ type: "response.output_item.done", item: { type: "function_call", name: "exec_command", arguments: JSON.stringify({ cmd: ["echo", KEY.slice(0, h)], more: KEY.slice(h) }) } })],
     "summary parts interleaved": KEY.match(/.{1,7}/g).flatMap((p, i) => [ev({ type: "response.reasoning_summary_text.delta", item_id: "r", output_index: 0, summary_index: 0, delta: p }), ev({ type: "response.reasoning_summary_text.delta", item_id: "r", output_index: 0, summary_index: 1, delta: String(i) })]),
   };
   for (const [what, parts] of Object.entries(leaks)) {

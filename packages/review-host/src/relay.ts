@@ -109,8 +109,9 @@ export type AnswerJudgement = "ok" | "leaked" | "bad";
  * 2. It is `leaked` when the raw bytes hold a written form of the key; when any line or any string of any event (names
  *    included) holds it, or is a piece of it of `KEY_PIECE` or more characters; or when one of these joins, in order, holds
  *    it: the strings of one event; the values of one field name, in one event and over the whole answer (the `text` of a
- *    message's parts, say); all `delta` strings; and the `delta` strings of one `item_id`, `output_index`, `content_index`
- *    and `summary_index`. So halves of the key in two events, two items, two parts of one message, or with other events
+ *    message's parts, say); all `delta` strings; the `delta` strings of one event `type`; and those of one `item_id`,
+ *    `output_index`, `content_index` and `summary_index`. A string that is itself JSON (a tool call's `arguments`) is read
+ *    once more, as Codex reads it. So halves of the key in two events, two items, two parts of one message, or with other events
  *    between them are met in one string. A provider that scatters the key through unrelated text is outside this bound.
  */
 export function judgeAnswer(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudgement {
@@ -121,6 +122,7 @@ export function judgeAnswer(bytes: Buffer, forms: readonly Buffer[], key: string
   const joins: string[][] = [];
   const byName = new Map<string, string[]>();
   const byPart = new Map<string, string[]>();
+  const byType = new Map<string, string[]>();
   const push = (m: Map<string, string[]>, k: string, v: string): void => { const l = m.get(k) ?? []; l.push(v); m.set(k, l); };
   let leaked = false;
   for (const raw of text.split("\n")) {
@@ -132,7 +134,9 @@ export function judgeAnswer(bytes: Buffer, forms: readonly Buffer[], key: string
     if (data === "[DONE]") continue;
     let ev: unknown;
     try { ev = JSON.parse(data); } catch { return "bad"; }
+    // A string that is itself JSON (a tool call's `arguments`) is read too, as Codex will read it once more.
     const all = strings(ev);
+    for (const t of [...all]) if (/^\s*[[{"]/.test(t)) { try { all.push(...strings(JSON.parse(t))); } catch { /* text, not JSON */ } }
     if (all.some(piece)) leaked = true;
     joins.push(all);
     const fields = new Map<string, string[]>();
@@ -142,8 +146,9 @@ export function judgeAnswer(bytes: Buffer, forms: readonly Buffer[], key: string
     const e = ev as Record<string, unknown>;
     if (typeof e.delta !== "string") continue;
     push(byPart, JSON.stringify([e.item_id ?? null, e.output_index ?? null, e.content_index ?? null, e.summary_index ?? null]), e.delta);
+    push(byType, JSON.stringify(e.type ?? null), e.delta);
   }
-  joins.push(...byName.values(), ...byPart.values());
+  joins.push(...byName.values(), ...byPart.values(), ...byType.values());
   if (leaked || joins.some((l) => l.join("").includes(key))) return "leaked";
   return "ok";
 }
