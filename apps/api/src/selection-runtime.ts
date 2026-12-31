@@ -4,7 +4,7 @@
 import { createConnection } from "node:net";
 import { requestChallenge } from "@devos/review";
 import { ANTHROPIC_KEY_NAME, type MessagesQueryOptions, type RunEngineModule } from "./analyst-adapter.js";
-import { ANALYST_MAX_SECONDS, PrismaAnalystRunRows, type AnalystRowsDb, type AnalystRunRows } from "./analyst-runner.js";
+import { ANALYST_MAX_SECONDS, AnalystRunError, PrismaAnalystRunRows, type AnalystRowsDb, type AnalystRunRows } from "./analyst-runner.js";
 import type { NoticeInput } from "./notify.js";
 import { GITHUB_OWNER, notArchived, policyAuthorizer, vaultToken, type ProvisionPolicy, type ProvisionVault } from "./provision-runtime.js";
 import { ProvisionSkip } from "./provision-sweep.js";
@@ -237,7 +237,15 @@ export function buildSelectionJob(w: SelectionWiring): SelectionJob | { off: str
       const out = await selector.select(
         { requirements: s.requirements, index, catalogue, head: s.head, requirementIds: ids, previous: null, mode: "intake", kk: [], cap, costs },
         // A project that was archived or paused meanwhile pays for no further call.
-        async (call) => { await live(p.id); return ask(call); },
+        async (call) => {
+          await live(p.id);
+          // Design note "An archive is never a failure" (Codex PR574-r1): Archive cancels the project's runs before its stage
+          // is written, so a cancelled run is the archive's own stop, read from the run and not from the stage: a skip.
+          try { return await ask(call); } catch (e) {
+            if (e instanceof AnalystRunError && e.code === "analyst-run-cancelled") throw new ProvisionSkip("provision-project-archived");
+            throw e;
+          }
+        },
         reviewReader,
       );
       return gateSelection(out, mod.redactRequirements, selector.renderSelection);

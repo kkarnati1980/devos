@@ -329,3 +329,14 @@ test("AT-c19: an archive that cancels the project's run mid-call is a skip: no f
   assert.equal(await s.job.tick(), 1, s.logs.join());
   assert.deepEqual([(await s.step()).status, s.notices.length], ["done", 1]);
 });
+
+test("AT-c19: a run that Archive cancels before the stage is written is a skip, not a failure (Codex PR574-r1)", async () => {
+  const s = await setup();
+  const stopped = s.runs.isRunStopped.bind(s.runs);
+  s.runs.isRunStopped = async (id) => id === "run-1" || stopped(id);
+  assert.equal(await s.job.tick(), 0);
+  assert.deepEqual([s.logs, await s.step(), s.notices], [["selection-skipped"], null, []]);
+  // Not archived after all (or restored): due at once, with no wait.
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  assert.equal((await s.step()).status, "done");
+});

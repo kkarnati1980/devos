@@ -45,6 +45,8 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
   private running = false;
   private stopped = false;
   private readonly waits = new Map<string, { failures: number; until: number }>();
+  /** Kept answers of projects found archived whose row could not be read (Codex PR574-r1): never reused, only told or forgotten. */
+  private readonly archivedKept = new Set<string>();
   /** Paid for, and not journalled yet. */
   private readonly results = new Map<string, { p: P; r: SelectionOutcome }>();
   /** Notices M1.6 did not take yet, oldest first, each with when it may be tried again. */
@@ -89,10 +91,10 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
     const kept = this.results.get(p.id)?.r;
     if (!kept) { this.forget(p.id); return false; }
     let row: string | null;
-    try { row = await this.d.ended(p); } catch { this.waits.delete(p.id); return false; }
+    try { row = await this.d.ended(p); } catch { this.waits.delete(p.id); this.archivedKept.add(p.id); return false; }
     if (row !== (kept.status === "selected" ? "done" : "failed")) { this.forget(p.id); return false; }
     let n: NoticeInput;
-    try { n = this.ending(p, kept); } catch { this.waits.delete(p.id); return false; }
+    try { n = this.ending(p, kept); } catch { this.waits.delete(p.id); this.archivedKept.add(p.id); return false; }
     this.forget(p.id);
     await this.send(n);
     return true;
@@ -104,6 +106,8 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
   }
 
   private async one(p: P): Promise<boolean> {
+    // An archived answer whose row is still unknown is never reused; `settle` tells or forgets it first.
+    if (this.archivedKept.has(p.id)) return false;
     let notice: NoticeInput;
     try {
       const r = this.results.get(p.id)?.r ?? (await this.d.select(p));
@@ -151,10 +155,15 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
    */
   private async settle(due: ReadonlySet<string>): Promise<void> {
     for (const [id, { p, r }] of [...this.results]) {
-      if (due.has(id)) continue;
+      const archived = this.archivedKept.has(id);
+      if (due.has(id) && !archived) continue;
       let row: string | null;
       try { row = await this.d.ended(p); } catch { continue; }
-      if (row !== (r.status === "selected" ? "done" : "failed")) continue;
+      if (row !== (r.status === "selected" ? "done" : "failed")) {
+        // Archived with no row: forgotten, so a restore selects again (Codex PR574-r1). Otherwise kept (paused, or a run open).
+        if (archived) this.forget(id);
+        continue;
+      }
       let n: NoticeInput;
       try { n = this.ending(p, r); } catch { continue; }
       this.forget(id);
@@ -164,6 +173,7 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
 
   /** A delay notice still owed is dropped once its project's run has ended (Codex PR572-r1): it would arrive after the outcome. */
   private forget(id: string): void {
+    this.archivedKept.delete(id);
     this.waits.delete(id);
     this.results.delete(id);
     this.owed = this.owed.filter((o) => this.delays.get(o.n) !== id);

@@ -288,3 +288,17 @@ test("AT-c19: a row that landed with its reply lost, then archived, is still tol
   await w.job.tick();
   assert.equal(w.titles().length, 1);
 });
+
+test("AT-c19: an archived answer whose row could not be read is never reused: no row, then restored, it is selected again (Codex PR574-r1)", async () => {
+  let readable = false;
+  let archived = true;
+  const w = world([A], { commit: async () => { if (archived) throw new Error("reply lost"); }, isArchived: async () => archived, ended: async () => { if (!readable) throw new Error("db"); return null; } });
+  await w.job.tick();
+  archived = false;
+  // Restored while the row is still unreadable: the kept answer is not committed.
+  await w.job.tick();
+  assert.deepEqual(w.names(), ["select", "commit"]);
+  readable = true;
+  assert.equal(await w.job.tick(), 1);
+  assert.deepEqual(w.names(), ["select", "commit", "select", "commit", "notify"]);
+});
