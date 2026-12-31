@@ -47,6 +47,7 @@ async function setup({ claude, codex, envelope, ...over }) {
     if (a === "unreadable") return new Response("not json", { status: 200 });
     if (a && a.nullContent) return new Response(JSON.stringify({ id: "m", model: ANALYST_MODEL, stop_reason: "end_turn", usage: { input_tokens: 2_000, output_tokens: 1_000 }, content: [null] }), { status: 200 });
     if (a && a.negative) return new Response(JSON.stringify({ id: "m", model: ANALYST_MODEL, stop_reason: "end_turn", usage: { input_tokens: 2_000, output_tokens: -1 }, content: [{ type: "text", text: JSON.stringify(a.negative) }] }), { status: 200 });
+    if (a && a.stop) return new Response(JSON.stringify({ id: "m", model: ANALYST_MODEL, stop_reason: "max_tokens", usage: { input_tokens: 2_000, output_tokens: a.stop.output }, content: [{ type: "text", text: JSON.stringify(evaluation) }] }), { status: 200 });
     if (a && a.zero) return new Response(JSON.stringify({ id: "m", model: ANALYST_MODEL, stop_reason: "end_turn", usage: { input_tokens: 0, output_tokens: 0 }, content: [{ type: "text", text: JSON.stringify(a.zero) }] }), { status: 200 });
     return new Response(JSON.stringify({ id: "m", model: ANALYST_MODEL, stop_reason: "end_turn", usage: { input_tokens: 2_000, output_tokens: 1_000 }, content: [{ type: "text", text: JSON.stringify(a) }] }), { status: 200 });
   };
@@ -342,4 +343,31 @@ test("Codex PR569-r2: a reply with a negative or fractional count is disbelieved
   for await (const e of a.events()) events.push(e.type);
   const ended = await a.result();
   assert.deepEqual([ended.status, ended.costUsd, ended.costEstimated, events.includes("usage")], ["succeeded", 0.05, true, false]);
+});
+
+test("Codex PR569-r3 (design note \"Reported usage is never smaller than the call\"): a max_tokens reply that counts no output is charged its worst case, through messagesQuery", async () => {
+  // The real messagesQuery drops the text of a failed stop, so the rule cannot hang on the text: 0 output for a sent prompt is no count.
+  const s = await setup({ claude: [{ stop: { output: 0 } }], codex: [] });
+  await assert.rejects(s.run(), /analyst-run-failed/);
+  assert.deepEqual([s.claude.length, s.store.telemetry.length], [1, 0]);
+  const sent = Buffer.byteLength(s.claude[0].messages[0].content, "utf8");
+  assert.deepEqual(s.store.costs.map((c) => [c.provider, Math.round(c.usd * 1e6)]), [["anthropic", sent + 8_000 * 10]]);
+  assert.equal(s.store.events.filter((e) => e.type === "error").at(-1).payload.costEstimated, true);
+  assert.equal(ledger(s), Math.round(s.store.costs[0].usd * 1e6));
+  // The same failed stop with a believable count is charged what it reports, measured, and writes its row.
+  const m = await setup({ claude: [{ stop: { output: 8_000 } }], codex: [] });
+  await assert.rejects(m.run(), /analyst-run-failed/);
+  assert.deepEqual(m.store.costs.map((c) => [c.provider, Math.round(c.usd * 1e6)]), [["anthropic", 2_000 * 2 + 8_000 * 10]]);
+  assert.equal(m.store.telemetry.length, 1);
+  // The wrapper's own rule, whatever the stop: 0 output for a sent prompt is a call without usage.
+  const mark = { charged: false };
+  const failedStop = async function* () { yield { type: "system" }; yield { type: "assistant", message: { content: [], usage: { input_tokens: 2_000, output_tokens: 0 } } }; yield { type: "result", subtype: "stop-max_tokens", is_error: true }; };
+  const out = [];
+  for await (const x of withoutUnreadTurn(failedStop, mark)({ prompt: "p" })) out.push(x);
+  assert.deepEqual([out.map((x) => x.subtype ?? x.type), mark.charged], [["system", "sent-without-usage"], true]);
+  // Codex: a timed-out call that reports 0 output is charged the estimate, not its input alone.
+  const a = adapter(async () => ({ status: "error", reason: "timeout", usage: { ...USAGE, outputTokens: 0 } }));
+  await a.start({ prompt: "p" }, ENVELOPE);
+  const ended = await a.result();
+  assert.deepEqual([ended.costUsd, ended.costEstimated], [0.05, true]);
 });
