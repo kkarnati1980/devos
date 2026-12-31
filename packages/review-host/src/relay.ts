@@ -154,12 +154,17 @@ function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudg
     try { ev = JSON.parse(data); } catch { return "bad"; }
     // A string that is itself JSON (a tool call's `arguments`) is read too, as Codex will read it once more.
     const all = strings(ev);
-    for (const t of [...all]) if (/^\s*[[{"]/.test(t)) { try { all.push(...strings(JSON.parse(t))); } catch { /* text, not JSON */ } }
+    for (const t of [...all]) if (/^\s*[[{"]/.test(t)) {
+      let inner: unknown;
+      try { inner = JSON.parse(t); } catch { continue; } // text, not JSON
+      // Pre-review (medium): JSON held in a string is bounded like the event; a deeper one is `bad` (TooDeep), never text.
+      for (const x of strings(inner)) all.push(x);
+    }
     if (all.some(piece)) leaked = true;
     joins.push(all);
     const fields = new Map<string, string[]>();
     for (const [k, v] of named(ev, "", [])) { push(fields, k, v); push(byName, k, v); }
-    joins.push(...fields.values());
+    for (const l of fields.values()) joins.push(l);
     if (typeof ev !== "object" || ev === null || Array.isArray(ev)) continue;
     const e = ev as Record<string, unknown>;
     if (typeof e.delta !== "string") continue;
@@ -170,7 +175,8 @@ function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudg
     }
     push(byType, JSON.stringify(e.type ?? null), e.delta);
   }
-  joins.push(...byName.values(), ...byPart.values(), ...byType.values());
+  // Loops, not spreads: the number of names and items is the provider's.
+  for (const m of [byName, byPart, byType]) for (const l of m.values()) joins.push(l);
   if (leaked || joins.some((l) => { const j = l.join(""); return texts.some((f) => j.includes(f)); })) return "leaked";
   return "ok";
 }

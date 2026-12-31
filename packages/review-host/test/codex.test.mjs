@@ -238,6 +238,11 @@ test("Codex PR563-r1 (F1, F3): one item's parts with other items between, an esc
   const deep = `data: ${"[".repeat(200_000)}${"]".repeat(200_000)}\n\n`;
   await paid(review(say, { answer: sends([deep]) }), "codex-bad-answer");
   assert.equal(saved(), "cut");
+  // Pre-review (medium): JSON held in a string (a tool call's arguments) nested past the bound is `bad`, not plain text.
+  const spelled = `"${[...KEY].map((c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`).join("")}"`; // no form of the key in its bytes
+  const args = `${"[".repeat(70)}${spelled}${"]".repeat(70)}`;
+  await paid(review(say, { answer: sends([ev({ type: "response.output_item.done", item: { type: "function_call", arguments: args } }), DONE]) }), "codex-bad-answer");
+  assert.equal(saved(), "cut");
   const nested = (d) => (d === 0 ? "x" : [nested(d - 1)]);
   await review(say, { answer: sends([`data: ${JSON.stringify({ type: "x", v: nested(60) })}\n\n`, DONE]) });
   assert.ok(saved().startsWith("data: "), "an event within the depth bound is passed on");
