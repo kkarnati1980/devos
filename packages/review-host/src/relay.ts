@@ -85,6 +85,12 @@ const KEY_PIECE = 8;
  */
 export const MAX_EVENT_DEPTH = 64;
 class TooDeep extends Error {}
+/**
+ * Pre-review (medium, F3; the PR560-r1 class "one bound for what is held, not only for bytes"): how many strings the judge
+ * keeps for one answer, counted as it reads them. Each kept string is in several joins, so 8 MiB of short strings would
+ * cost hundreds of MB; an answer over this count is `bad` (charged, cut). A review's turn is a few thousand events.
+ */
+export const MAX_ANSWER_STRINGS = 400_000;
 
 /** Every string in a value, names included, in order. Deeper than `MAX_EVENT_DEPTH` throws `TooDeep`. */
 function strings(v: unknown, out: string[] = [], depth = 0): string[] {
@@ -143,6 +149,8 @@ function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudg
   const byType = new Map<string, string[]>();
   const push = (m: Map<string, string[]>, k: string, v: string): void => { const l = m.get(k) ?? []; l.push(v); m.set(k, l); };
   let leaked = false;
+  let kept = 0;
+  const keep = (n: number): boolean => (kept += n) <= MAX_ANSWER_STRINGS;
   for (const raw of text.split("\n")) {
     const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
     if (line.includes("\r") || !LINE_RE.test(line)) return "bad";
@@ -154,16 +162,21 @@ function judge(bytes: Buffer, forms: readonly Buffer[], key: string): AnswerJudg
     try { ev = JSON.parse(data); } catch { return "bad"; }
     // A string that is itself JSON (a tool call's `arguments`) is read too, as Codex will read it once more.
     const all = strings(ev);
+    if (!keep(all.length)) return "bad";
     for (const t of [...all]) if (/^\s*[[{"]/.test(t)) {
       let inner: unknown;
       try { inner = JSON.parse(t); } catch { continue; } // text, not JSON
       // Pre-review (medium): JSON held in a string is bounded like the event; a deeper one is `bad` (TooDeep), never text.
-      for (const x of strings(inner)) all.push(x);
+      const more = strings(inner);
+      if (!keep(more.length)) return "bad";
+      for (const x of more) all.push(x);
     }
     if (all.some(piece)) leaked = true;
     joins.push(all);
     const fields = new Map<string, string[]>();
-    for (const [k, v] of named(ev, "", [])) { push(fields, k, v); push(byName, k, v); }
+    const pairs = named(ev, "", []);
+    if (!keep(pairs.length)) return "bad";
+    for (const [k, v] of pairs) { push(fields, k, v); push(byName, k, v); }
     for (const l of fields.values()) joins.push(l);
     if (typeof ev !== "object" || ev === null || Array.isArray(ev)) continue;
     const e = ev as Record<string, unknown>;

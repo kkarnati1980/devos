@@ -243,6 +243,11 @@ test("Codex PR563-r1 (F1, F3): one item's parts with other items between, an esc
   const args = `${"[".repeat(70)}${spelled}${"]".repeat(70)}`;
   await paid(review(say, { answer: sends([ev({ type: "response.output_item.done", item: { type: "function_call", arguments: args } }), DONE]) }), "codex-bad-answer");
   assert.equal(saved(), "cut");
+  // Pre-review (medium, F3): an answer of many short strings under the byte bound is `bad`, never held in hundreds of MB.
+  const { MAX_ANSWER_STRINGS } = await import("../dist/index.js");
+  const many = `data: ${JSON.stringify({ type: "x", v: Array.from({ length: MAX_ANSWER_STRINGS }, (_, i) => String(i % 10)) })}\n\n`;
+  await paid(review(say, { answer: sends([many, DONE]) }), "codex-bad-answer");
+  assert.equal(saved(), "cut");
   const nested = (d) => (d === 0 ? "x" : [nested(d - 1)]);
   await review(say, { answer: sends([`data: ${JSON.stringify({ type: "x", v: nested(60) })}\n\n`, DONE]) });
   assert.ok(saved().startsWith("data: "), "an event within the depth bound is passed on");
