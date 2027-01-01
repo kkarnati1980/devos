@@ -124,7 +124,8 @@ test("AT11 CLI: failed status reads back off with jitter; a success resets to th
   assert.deepEqual(await probeOnce(d), { code: 0, result: "pass" });
   // 3 failures: 1.5 s, 3 s, 6 s (jitter 0.5 of [b/2, b)); a success: 2 s; a failure: 1.5 s again; then the end.
   assert.deepEqual(calls.slept.slice(0, 5), [1_500, 3_000, 6_000, 2_000, 1_500]);
-  assert.equal(statusBackoff(10, 0.999999) < 16_000, true, "the backoff is capped at 16 s");
+  assert.equal(statusBackoff(10, 0), 8_000, "the backoff is capped at 16 s");
+  assert.ok(statusBackoff(10, 0.999999) < 16_000);
   assert.equal(statusBackoff(1, 0), 1_000);
 });
 
