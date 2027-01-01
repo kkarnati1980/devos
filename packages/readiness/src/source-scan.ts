@@ -438,7 +438,8 @@ function unreadableForms(code: string): boolean {
   let spelled = "";
   const marked: boolean[] = [];
   let last = 0;
-  for (const m of code.matchAll(/\\u(?:\{([0-9a-fA-F]{1,6})\}|([0-9a-fA-F]{4}))/g)) {
+  for (const m of code.matchAll(/\\u(?:\{([0-9a-fA-F]+)\}|([0-9a-fA-F]{4}))/g)) {
+    // Pre-review: JavaScript takes any number of leading zeros in `\u{…}` (`f\u{0000065}tch` is `fetch`).
     const c = Number.parseInt(m[1] ?? m[2]!, 16);
     if (c > 0x10ffff || !/[\p{ID_Continue}$]/u.test(String.fromCodePoint(c))) continue;
     const plain = code.slice(last, m.index);
