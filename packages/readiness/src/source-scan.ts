@@ -311,7 +311,7 @@ export function specifiers(text: string): string[] {
   }
   return out;
 }
-const PLAIN = /^(?:node:)?[A-Za-z0-9_@./+-]*$/;
+const PLAIN = /^(?:node:|#)?[A-Za-z0-9_@./+-]*$/; // a `#` name is judged by its package.json's `imports` map
 /**
  * Codex PR588-r2, b-1 design (2), "a server file may load only what the floor check reads". Node finds a module by more
  * than its name (a directory's package.json `main`, an extensionless file, any extension under `require`), and each
@@ -393,12 +393,14 @@ function badGlob(path: string, g: unknown): boolean {
 }
 
 /**
- * b-1 design (3), "the image is started only as the template starts it" (Opus design pass after two pre-reviews): what
- * the image runs is set by its Dockerfile and compose file (`CMD`, `ENTRYPOINT`, `SHELL`, `WORKDIR`, `COPY`,
- * `HEALTHCHECK`, `command`, hooks, anchors, `extends`, `env_file`, `NODE_OPTIONS`...), and a reader of those is one more
- * loader to get right. So, as for `src/safe-fetch.mjs`, the rule is the bytes: the checkout's `Dockerfile` and
- * `compose.yaml` must be the template core's own, and any other Dockerfile or compose file outside `public/` and `test/`
- * is an F2-1 `unjudged_launch` finding as it stands. No add-on changes either file (S3).
+ * b-1 design (3), "the image is started only as DevOS starts it" (Opus design pass after two pre-reviews): what the image
+ * runs is set by its Dockerfile and its deploy Compose (`CMD`, `ENTRYPOINT`, `SHELL`, `WORKDIR`, `COPY`, `HEALTHCHECK`,
+ * `command`, hooks, anchors, `extends`, `env_file`, `NODE_OPTIONS`...), and a reader of those is one more loader to get
+ * right. So, as for `src/safe-fetch.mjs`, the rule is the bytes. Coolify builds the root `Dockerfile` (the deploy Compose
+ * keeps `build: .`) and runs `deploy/compose.<env>.devos.yaml`, which M2.4's `github/deploy_compose` step generated
+ * (`deployed`: their blob ids, from that step). The root `Dockerfile` and `compose.yaml` must be the template core's own
+ * (no add-on changes either, S3), each deploy file must be the one DevOS generated, and any other Dockerfile or compose
+ * file outside `public/` and `test/` is an F2-1 `unjudged_launch` finding as it stands.
  */
 const DOCKERFILE = /(?:^|\/)(?:(?:Docker|Container)file(?:\.[^/]*)?|[^/]+\.(?:docker|container)file)$/i;
 const COMPOSE = /(?:^|\/)(?:docker-)?compose(?:\.[^/]*)?\.ya?ml$/i;
@@ -423,9 +425,10 @@ const blobId = (bytes: Buffer): string => createHash("sha1").update(`blob ${byte
 /**
  * F2-1: S3's static check over the commit's files. `floorCheck` is the path of DevOS's own `scripts/template/floor-check.mjs`,
  * `template` that of its `templates/golden-path`: the file that the check exempts must be the template's own, byte for byte.
+ * `deployed` maps each deploy Compose path to the blob id that DevOS generated for it (b-1 design (3)).
  * The check runs as a program, because text of the app can keep a pattern busy for ever and only a program can be stopped.
  */
-export async function rawClientScan(src: SourceInput, floorCheck: string, template: string): Promise<ScanResult> {
+export async function rawClientScan(src: SourceInput, floorCheck: string, template: string, deployed: ReadonlyMap<string, string>): Promise<ScanResult> {
   const files = await tree(src);
   return withScratch("s6-source-", "the commit's files could not be written", async (dir) => {
     const work = join(dir, "tree"), report = join(dir, "report.json");
@@ -443,8 +446,9 @@ export async function rawClientScan(src: SourceInput, floorCheck: string, templa
     for (const f of files) {
       const path = shown(f.path);
       if (CLIENT_DIR.test(path) || !(DOCKERFILE.test(path) || COMPOSE.test(path))) continue;
-      const own = LAUNCH[path];
-      if (own === undefined || !f.mode.startsWith("100") || f.id !== blobId(readFileSync(join(template, "core", own)))) odd.push(at("unjudged_launch", f));
+      const own = LAUNCH[path], made = deployed.get(path);
+      const id = made ?? (own === undefined ? undefined : blobId(readFileSync(join(template, "core", own))));
+      if (id === undefined || !f.mode.startsWith("100") || f.id !== id) odd.push(at("unjudged_launch", f));
     }
     const client = files.find((f) => f.path === SAFE_FETCH);
     if (client && client.id !== blobId(readFileSync(join(template, "core", SAFE_FETCH)))) odd.push(at("safe_fetch_changed", client));
