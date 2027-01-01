@@ -50,6 +50,8 @@ export interface SelectionSource {
   last: string | null;
   /** What KK asked for, while no run has finished it (rule 27). */
   kk: readonly KkInstruction[];
+  /** Whether a request of KK's is open (the row is `pending`), a cap-only one too, whose `kk` is empty (Codex PR580-r2). */
+  open: boolean;
   /** The cap KK set, in micro-dollars. */
   capMicro: number | null;
   /** The id of KK's newest request (its audit row); null before his first. A paid answer is for the request it was made under (rule 27). */
@@ -141,6 +143,7 @@ export class PrismaSelectionRows implements SelectionRows {
       return {
         request: newest?.id ?? null,
         requirements: doc.content, head: doc.commitSha, spentMicro: await spentMicro(tx, projectId), last: row?.externalId ?? null,
+        open: String(row?.status) === "pending",
         kk: asked && String(row?.status) === "pending" ? asked.instructions : [], capMicro: asked?.capUsd == null ? null : Math.round(asked.capUsd * 1e6),
       };
     });
