@@ -277,7 +277,7 @@ test("AT-c27 (F3, Codex PR580-r1): an oversized change is refused before any pat
   s.d.d.mod = { ...provision, redactRequirements: (t) => { redacted++; return provision.redactRequirements(t); } };
   const files = Array.from({ length: selector.BOUNDS?.files ? selector.BOUNDS.files + 1 : 20_001 }, (_, i) => ({ path: `app/f${i}.ts`, added: [] }));
   const before = redacted;
-  await assert.rejects(s.d.checked(P, { sha: SHA, files }));
+  await assert.rejects(s.d.checked(P, { sha: SHA, files }), /more than 20000 files/);
   // The project name is read once at the start; no file path is.
   assert.ok(redacted - before <= 1, `redacted ${redacted - before} texts`);
 });
