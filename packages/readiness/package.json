@@ -1,0 +1,25 @@
+{
+  "name": "@devos/readiness",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "DevOS readiness report (S6): what one commit of an app proves of the floor and its selected modules.",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsc -p tsconfig.json && node --test \"test/*.test.mjs\""
+  },
+  "devDependencies": {
+    "@types/node": "^22.7.0",
+    "typescript": "^5.6.3",
+    "yaml": "2.8.1"
+  }
+}
