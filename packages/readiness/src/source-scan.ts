@@ -331,7 +331,8 @@ const intoClientCode = (from: string, name: string): boolean => {
   if (!PLAIN.test(name)) return true;
   if (name.startsWith("node:")) return false;
   if (name.startsWith("/")) return true; // pre-review of b-1 design (2): an absolute name may lead to any file of the image
-  if (!name.startsWith(".")) return false; // a package: one committed under node_modules is `not_scanned`; a `#` name is its package.json's map
+  // Pre-review: a package name with a `.` or `..` part (`pkg/../../public/x.mjs`) leads out of the package.
+  if (!name.startsWith(".")) return name.split("/").some((p) => p === "." || p === ".."); // a package: one committed under node_modules is `not_scanned`; a `#` name is its package.json's map
   return !LOADABLE.test(name) || leadsOut(from, name);
 };
 /**
@@ -350,7 +351,7 @@ function packageReaches(path: string, text: string): boolean {
   const badFile = (field: string) => (t: unknown): boolean => {
     if (t === null || t === false) return false; // a blocked path: nothing is loaded
     if (typeof t !== "string") return true;
-    if (field === "imports" && !t.startsWith(".") && !t.startsWith("/")) return !PLAIN.test(t); // a package
+    if (field === "imports" && !t.startsWith(".") && !t.startsWith("/")) return intoClientCode(path, t); // a package
     const name = t.startsWith(".") || t.startsWith("/") || field === "imports" || field === "exports" ? t : `./${t}`;
     if (!name.startsWith(".")) return true; // an absolute target, or an `exports` one without `./`
     const star = name.indexOf("*");
@@ -392,44 +393,16 @@ function badGlob(path: string, g: unknown): boolean {
 }
 
 /**
- * Pre-review of b-1 design (2), b-1 design (3), "the image starts only a module the floor check reads": `node` runs any
- * file it is given as a program, whatever its extension, and its options and `NODE_OPTIONS`/`NODE_PATH` load more, so
- * what the image starts is judged too. A Dockerfile's `CMD` and `ENTRYPOINT`, and a compose file's `command` and
- * `entrypoint`, count only as exactly `node` and one plain relative file name that ends in an extension `floorCheck`
- * reads and does not lead under `public/` or `test/` or out; any other form is an `unjudged_launch` finding. Naming
- * `NODE_OPTIONS` or `NODE_PATH` in any server-side file is one too. Only `node` is allowed: a shell or `npm` could start
- * anything. A `RUN` step is build time, not the server, and is not judged.
+ * b-1 design (3), "the image is started only as the template starts it" (Opus design pass after two pre-reviews): what
+ * the image runs is set by its Dockerfile and compose file (`CMD`, `ENTRYPOINT`, `SHELL`, `WORKDIR`, `COPY`,
+ * `HEALTHCHECK`, `command`, hooks, anchors, `extends`, `env_file`, `NODE_OPTIONS`...), and a reader of those is one more
+ * loader to get right. So, as for `src/safe-fetch.mjs`, the rule is the bytes: the checkout's `Dockerfile` and
+ * `compose.yaml` must be the template core's own, and any other Dockerfile or compose file outside `public/` and `test/`
+ * is an F2-1 `unjudged_launch` finding as it stands. No add-on changes either file (S3).
  */
-const RUNS = /\.(?:m?js|cjs|m?ts|cts|tsx|jsx)$/;
 const DOCKERFILE = /(?:^|\/)(?:(?:Docker|Container)file(?:\.[^/]*)?|[^/]+\.(?:docker|container)file)$/i;
 const COMPOSE = /(?:^|\/)(?:docker-)?compose(?:\.[^/]*)?\.ya?ml$/i;
-const nodeProgram = (path: string, words: unknown): boolean =>
-  Array.isArray(words) && words.length === 2 && words[0] === "node" && typeof words[1] === "string" && PLAIN.test(words[1]) &&
-  !words[1].startsWith("/") && RUNS.test(words[1]) && !leadsOut(path, words[1].startsWith(".") ? words[1] : `./${words[1]}`);
-const launchWords = (value: string): unknown => {
-  const v = value.trim();
-  if (v.startsWith("[")) { try { return JSON.parse(v); } catch { return undefined; } }
-  if (/["'\\$`;&|<>(){}]/.test(v)) return undefined; // shell syntax: not judged, so not allowed
-  return v.split(/\s+/);
-};
-export function launchReaches(path: string, text: string): boolean {
-  if (CLIENT_DIR.test(path)) return false;
-  if (/\bNODE_(?:OPTIONS|PATH)\b/.test(text)) return true;
-  if (DOCKERFILE.test(path)) {
-    const lines = text.replace(/\\\r?\n/g, " ").split(/\r?\n/);
-    return lines.some((l) => {
-      const m = /^\s*(CMD|ENTRYPOINT)\b(.*)$/i.exec(l);
-      return m !== null && !nodeProgram(path, launchWords(m[2]!));
-    });
-  }
-  if (COMPOSE.test(path)) {
-    return text.split(/\r?\n/).some((l) => {
-      const m = /^\s*["']?(command|entrypoint)["']?\s*:(.*)$/.exec(l);
-      return m !== null && !nodeProgram(path, launchWords(m[2]!.replace(/\s+#.*$/, "")));
-    });
-  }
-  return false;
-}
+const LAUNCH: Readonly<Record<string, string>> = { Dockerfile: "Dockerfile", "compose.yaml": "compose.yaml" };
 
 function reachesClientCode(path: string, text: string): boolean {
   if (CLIENT_DIR.test(path)) return false;
@@ -467,6 +440,12 @@ export async function rawClientScan(src: SourceInput, floorCheck: string, templa
       else if (f.mode === "120000") odd.push(at("symbolic_link", f)); // code under a second name, which the check may skip under its first
       else byId.set(f.id, [...(byId.get(f.id) ?? []), f]);
     }
+    for (const f of files) {
+      const path = shown(f.path);
+      if (CLIENT_DIR.test(path) || !(DOCKERFILE.test(path) || COMPOSE.test(path))) continue;
+      const own = LAUNCH[path];
+      if (own === undefined || !f.mode.startsWith("100") || f.id !== blobId(readFileSync(join(template, "core", own)))) odd.push(at("unjudged_launch", f));
+    }
     const client = files.find((f) => f.path === SAFE_FETCH);
     if (client && client.id !== blobId(readFileSync(join(template, "core", SAFE_FETCH)))) odd.push(at("safe_fetch_changed", client));
     // No link is written, so nothing here leads out of `work`.
@@ -477,7 +456,6 @@ export async function rawClientScan(src: SourceInput, floorCheck: string, templa
         inTime();
         const code = bytes.toString("utf8");
         if (reachesClientCode(shown(f.path), code)) reaching.push(at("imports_client_code", f));
-        if (launchReaches(shown(f.path), code)) reaching.push(at("unjudged_launch", f));
         // Codex PR588-r4 (pre-review): JavaScript also ends a line at a lone CR, U+2028 and U+2029, which neither this
         // reader nor `floorCheck` does, so text after a `//` comment would go unread. Such a line end fails closed.
         if (!CLIENT_DIR.test(shown(f.path)) && /\.(?:[cm]?[jt]sx?)$/i.test(f.path) && /\r(?!\n)|[\u2028\u2029]/.test(code)) reaching.push(at("unreadable_line_end", f));

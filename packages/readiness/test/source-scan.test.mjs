@@ -274,23 +274,25 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
   // b-1 design (2): what may still be loaded by its package, and what the floor check reads.
   const maps = await clients(project({ steps: [helper, (s) => { s.put("src/lib/package.json", JSON.stringify({ main: "index.cjs", bin: { a: "./cli" }, imports: { "#p": "some-pkg", "#l": "./index.cjs" }, exports: { ".": "./index.cjs", "./f/*": "./f/*.mjs", "./no": null }, dependencies: { a: "^1.0.0", b: "file:./vendor/b" } })); s.put("src/lib/index.cjs", "module.exports = 1;\n"); s.put("src/lib/cli", "console.log(1);\n"); s.put("src/y.cjs", 'require("./lib/index.cjs");\nrequire("./data.json");\n'); }] }));
   assert.deepEqual(maps.findings, []);
-  // b-1 design (3): the image starts only `node` and one module that the floor check reads.
+  // b-1 design (3): the image is started only as the template starts it: its Dockerfile and compose file are the template's bytes.
   for (const [file, text] of [
     ["Dockerfile", 'FROM node:22-alpine\nCMD ["node", "src/main.txt"]\n'],
-    ["Dockerfile", 'FROM node:22-alpine\nCMD ["node", "src/Main.JS"]\n'],
-    ["Dockerfile", 'FROM node:22-alpine\nCMD ["node", "public/app.mjs"]\n'],
-    ["Dockerfile", 'FROM node:22-alpine\nCMD ["node", "-r", "./src/boot.dat", "src/server.mjs"]\n'],
-    ["Dockerfile", 'FROM node:22-alpine\nENV NODE_OPTIONS="--require ./src/boot.dat"\nCMD ["node", "src/server.mjs"]\n'],
-    ["Dockerfile", 'FROM node:22-alpine\nENTRYPOINT ["sh", "-c"]\nCMD ["node", "src/server.mjs"]\n'],
-    ["Dockerfile", 'FROM node:22-alpine\nCMD node \\\n  --import ./test/x.mjs src/server.mjs\n'],
-    ["compose.yaml", 'services:\n  app:\n    command: ["node", "--import", "./test/x.mjs", "src/server.mjs"]\n'],
-    ["compose.yaml", 'services:\n  app:\n    environment:\n      NODE_PATH: /app/public\n'],
+    ["Dockerfile", (d) => d.replace('CMD ["node", "src/server.mjs"]', '# escape=`\nCMD ["node", "public/app.mjs"]')],
+    ["Dockerfile", (d) => `${d}HEALTHCHECK CMD node public/evil.mjs\n`],
+    ["compose.yaml", (d) => `${d}x-b: &b {command: ["node", "public/evil.mjs"]}\n`],
+    ["compose.override.yaml", 'services:\n  app:\n    command: ["node", "--import", "./test/x.mjs", "src/server.mjs"]\n'],
+    ["deploy/Dockerfile", 'FROM node:22-alpine\nCMD ["node", "src/server.mjs"]\n'],
+    ["docker-compose.yml", "services: {}\n"],
   ]) {
-    const r = await clients(project({ steps: [helper, (s) => s.put(file, text)] }));
+    const r = await clients(project({ steps: [helper, ({ dir, put }) => put(file, typeof text === "string" ? text : text(readFileSync(join(dir, file), "utf8")))] }));
     assert.deepEqual([r.ok, r.findings.map((f) => [f.rule, f.file])], [false, [["unjudged_launch", file]]], `${file}: ${text}`);
   }
-  const launches = await clients(project({ steps: [helper, (s) => { s.put("Dockerfile", 'FROM node:22-alpine\nRUN npm ci\nCMD node src/server.mjs\n'); s.put("compose.override.yaml", "services:\n  app:\n    command: node src/server.mjs # start\n"); }] }));
-  assert.deepEqual(launches.findings, []);
+  assert.deepEqual((await clients(project({ steps: [helper, (s) => s.put("public/compose.yaml", "services: {}\n")] }))).findings, []);
+  // Pre-review: a package name with a `.` or `..` part leads out of the package.
+  for (const [file, text] of [["src/x.mjs", 'import "pkg/../../public/evil.mjs";\n'], ["package.json", JSON.stringify({ name: "a", imports: { "#x": "pkg/../../public/x.mjs" } })]]) {
+    const r = await clients(project({ steps: [helper, (s) => s.put(file, text)] }));
+    assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["imports_client_code", file]], text);
+  }
   // An extensionless file outside public/ and test/ can be run by `node`, so the floor check reads it as code.
   const unnamed = await clients(project({ steps: [helper, (s) => { s.put("src/helper", 'export const x = () => fetch("http://10.0.0.1/");\n'); s.put("public/tool", "fetch(1);\n"); }] }));
   assert.deepEqual(unnamed.findings.map((f) => [f.rule, f.file]), [["raw_http_client", "src/helper"]]);
