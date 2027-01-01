@@ -307,10 +307,9 @@ export function selectionFiles(mod: Pick<SelectionProvisionModule, "CoreRepo">, 
     if (!blob) return null;
     if (blob.size === undefined || blob.size > MAX_SELECTION_BYTES) return OVERSIZED;
     // Codex PR579-r1: bytes that are not valid UTF-8 are not a selection; they never decode to U+FFFD and pass the parser.
-    try { return new TextDecoder("utf-8", { fatal: true }).decode(await r.blobContent(blob.sha)); } catch (e) {
-      if (e instanceof TypeError) return OVERSIZED;
-      throw e;
-    }
+    const bytes = await r.blobContent(blob.sha);
+    // Only the decode is a file that is not valid: a failed read stays the read's own error. The bytes are kept as they are (BOM too).
+    try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); } catch { return OVERSIZED; }
   };
   /** The git id of the file at `commit`, read from the tree alone: what the commit's change check compares. */
   const idAt = async (r: SelectionRepo, commit: string | null): Promise<string | null> => (await entryAt(r, commit))?.sha ?? null;
