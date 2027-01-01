@@ -303,34 +303,90 @@ export function specifiers(text: string): string[] {
     if (open) { out.push("\0"); break; }
     const q = text[i];
     if (q !== '"' && q !== "'" && q !== "`") continue;
+    // Codex PR588-r2: a backtick literal may hold a line end, which Node's URL parsing drops, so it is read to its own close
+    // and the line end makes it a name that is not plain. A quote ends at a line end (a `\` before it is not plain either).
     let j = i + 1;
-    while (j < text.length && text[j] !== q && text[j] !== "\n") j += 1;
+    while (j < text.length && text[j] !== q && (q === "`" || text[j] !== "\n")) j += 1;
     out.push(text.slice(i + 1, j)); // the reader never moves on past what it read: that text may hold a real name too
   }
   return out;
 }
 const PLAIN = /^(?:node:)?[A-Za-z0-9_@./+-]*$/;
-const intoClientCode = (from: string, name: string): boolean => {
-  if (!PLAIN.test(name)) return true;
-  if (name.startsWith("node:")) return false;
+/**
+ * Codex PR588-r2, b-1 design (2), "a server file may load only what the floor check reads". Node finds a module by more
+ * than its name (a directory's package.json `main`, an extensionless file, any extension under `require`), and each
+ * such rule was one more way past a reader of names. So the rule no longer follows Node: a file name that server code
+ * loads must end in an extension that `floorCheck` reads as code (or `.json`, which Node parses and never runs). A
+ * directory, an extensionless name or any other extension is a finding as it stands. What Node may still run without
+ * such a name, an extensionless file given to `node` as a program, is judged by `floorCheck` as code (`rawClientScan`).
+ */
+const LOADABLE = /\.(?:m?js|cjs|m?ts|cts|tsx|jsx|json)$/;
+/** Whether the file name `name`, as written in `from` (plain, relative or absolute), leads under `public/`, `test/` or out. */
+const leadsOut = (from: string, name: string): boolean => {
   if (name.startsWith("/")) return /(?:^|\/)(?:public|test)(?:\/|$)/.test(name);
-  if (!name.startsWith(".")) return false; // a package: one committed under node_modules is `not_scanned`
   const at = posix.normalize(posix.join(posix.dirname(from), name));
   return at === ".." || at.startsWith("../") || CLIENT_DIR.test(at);
 };
+const intoClientCode = (from: string, name: string): boolean => {
+  if (!PLAIN.test(name)) return true;
+  if (name.startsWith("node:")) return false;
+  if (!name.startsWith(".") && !name.startsWith("/")) return false; // a package: one committed under node_modules is `not_scanned`; a `#` name is its package.json's map
+  return !LOADABLE.test(name) || leadsOut(from, name);
+};
+/**
+ * A package.json's fields that Node loads a file by (`main`, `bin`, and every target of `imports` and `exports`) are judged
+ * as such names, `main` and `bin` also when written without `./`. An `imports` target that is a package name stays a
+ * package. A `bin` target may have no extension (it is judged as code, see `UNNAMED`). A `*` pattern counts only right after a `/` and right
+ * before the extension, and only where standing for `public/…` or `test/…` would not lead there. A `file:`,
+ * `link:` or `portal:` dependency installs a folder under a bare name, so it must not lead under `public/` or `test/` or out.
+ */
+function packageReaches(path: string, text: string): boolean {
+  let json: unknown;
+  try { json = JSON.parse(text); } catch { return false; } // not JSON: Node cannot read it as a package either
+  if (!json || typeof json !== "object" || Array.isArray(json)) return false;
+  const pkg = json as Record<string, unknown>;
+  const targets = (v: unknown): unknown[] => (v && typeof v === "object" ? Object.values(v).flatMap(targets) : [v]);
+  const badFile = (field: string) => (t: unknown): boolean => {
+    if (t === null || t === false) return false; // a blocked path: nothing is loaded
+    if (typeof t !== "string") return true;
+    if (field === "imports" && !t.startsWith(".") && !t.startsWith("/")) return !PLAIN.test(t); // a package
+    const name = t.startsWith(".") || t.startsWith("/") || field === "imports" || field === "exports" ? t : `./${t}`;
+    if (!name.startsWith(".")) return true; // an absolute target, or an `exports` one without `./`
+    const star = name.indexOf("*");
+    if (star < 0) {
+      if (field === "bin" && PLAIN.test(name) && UNNAMED(posix.normalize(posix.join(posix.dirname(path), name)))) return leadsOut(path, name);
+      return intoClientCode(path, name);
+    }
+    const before = name.slice(0, star), after = name.slice(star + 1);
+    if (!PLAIN.test(before + after) || !before.endsWith("/") || !/^\.[A-Za-z0-9]+$/.test(after) || !LOADABLE.test(after)) return true;
+    // Node refuses a `.` or `..` part in what `*` stands for, so it can still reach these folders only by naming them.
+    return ["x", "public/x", "test/x"].some((part) => leadsOut(path, `${before}${part}${after}`));
+  };
+  const files = ["main", "bin", "imports", "exports"].some((k) => k in pkg && targets(pkg[k]).some(badFile(k)));
+  const badDep = (v: unknown): boolean => {
+    if (typeof v !== "string") return true;
+    const m = /^(?:file|link|portal):(.*)$/.exec(v);
+    if (!m) return false;
+    const dir = m[1]!.startsWith(".") || m[1]!.startsWith("/") ? m[1]! : `./${m[1]!}`;
+    return !PLAIN.test(dir) || leadsOut(path, dir);
+  };
+  const deps = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"].some((k) => {
+    const m = pkg[k];
+    return m !== null && typeof m === "object" && Object.values(m).some(badDep);
+  });
+  return files || deps;
+}
 function reachesClientCode(path: string, text: string): boolean {
   if (CLIENT_DIR.test(path)) return false;
   if (/\.py$/i.test(path)) return /^\s*(?:from|import)\s+\.*\s*(?:public|test)\b/m.test(text);
-  if (/(?:^|\/)package\.json$/.test(path)) {
-    let json: unknown;
-    try { json = JSON.parse(text); } catch { return false; } // not JSON: no map
-    const targets = (v: unknown): string[] => (typeof v === "string" ? [v] : v && typeof v === "object" ? Object.values(v).flatMap(targets) : []);
-    const maps = json && typeof json === "object" ? [(json as { imports?: unknown }).imports, (json as { exports?: unknown }).exports] : [];
-    return maps.flatMap(targets).some((t) => t.startsWith(".") && intoClientCode(path, t));
-  }
+  if (/(?:^|\/)package\.json$/.test(path)) return packageReaches(path, text);
   if (!/\.(?:[cm]?[jt]sx?)$/i.test(path)) return false;
   return specifiers(text).some((name) => intoClientCode(path, name));
 }
+
+/** A file that has no extension, outside the folders where fetch is allowed, and the suffix under which `floorCheck` reads it. */
+const UNNAMED = (path: string): boolean => !CLIENT_DIR.test(path) && posix.extname(posix.basename(path).replace(/^\.+/, "")) === "";
+const AS_CODE = ".s6-no-extension.mjs";
 
 /** The one file that `floorCheck` does not judge, because it holds the only client allowed. */
 const SAFE_FETCH = "src/safe-fetch.mjs";
@@ -369,7 +425,9 @@ export async function rawClientScan(src: SourceInput, floorCheck: string, templa
         // Codex PR588-r4 (pre-review): JavaScript also ends a line at a lone CR, U+2028 and U+2029, which neither this
         // reader nor `floorCheck` does, so text after a `//` comment would go unread. Such a line end fails closed.
         if (!CLIENT_DIR.test(shown(f.path)) && /\.(?:[cm]?[jt]sx?)$/i.test(f.path) && /\r(?!\n)|[\u2028\u2029]/.test(code)) reaching.push(at("unreadable_line_end", f));
-        const to = join(work, shown(f.path));
+        // b-1 design (2): a file with no extension outside public/ and test/ can be run by `node` as a program, so
+        // `floorCheck`, which reads code by its extension, reads it under a name that has one.
+        const to = join(work, shown(f.path) + (UNNAMED(shown(f.path)) ? AS_CODE : ""));
         mkdirSync(dirname(to), { recursive: true });
         writeFileSync(to, bytes, { flag: "wx" });
       }
@@ -377,7 +435,7 @@ export async function rawClientScan(src: SourceInput, floorCheck: string, templa
     const r = await run(process.execPath, ["--input-type=module", "-e", CHECK, work, report, floorCheck], { timeoutMs: src.timeoutMs });
     if (r.code !== 0 || !existsSync(report)) failed("floor-check did not finish");
     const { fails } = JSON.parse(readFileSync(report, "utf8")) as { fails: string[] };
-    const read = new Map([...byId.values()].flat().map((f) => [shown(f.path), f]));
+    const read = new Map([...byId.values()].flat().map((f) => [shown(f.path) + (UNNAMED(shown(f.path)) ? AS_CODE : ""), f]));
     const hits = new Map<string, Finding>(); // one per file, however many ways it reaches the network
     for (const line of fails) {
       if (!line.startsWith("FAIL F2-1 ")) continue;
@@ -397,7 +455,10 @@ function addonTest(template: string, module: string, check: string): string | un
   let manifest: { checks?: Record<string, unknown> };
   try { manifest = JSON.parse(readFileSync(join(template, "addons", module, "addon.json"), "utf8")) as typeof manifest; } catch { return failed(`the add-on manifest of ${module} could not be read`); }
   if (manifest === null || typeof manifest !== "object") return failed(`the add-on manifest of ${module} is not understood`);
-  const file = manifest.checks?.[check];
+  // Codex PR588-r2: a manifest without a `checks` map is as broken as a missing one.
+  const checks = manifest.checks;
+  if (checks === null || typeof checks !== "object" || Array.isArray(checks)) return failed(`the add-on manifest of ${module} is not understood`);
+  const file = checks[check];
   return file === undefined ? undefined : typeof file === "string" ? file : failed(`the add-on manifest of ${module} is not understood`);
 }
 

@@ -239,6 +239,20 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
     // Codex PR588-r3 (pre-review): the reader does not know the app's strings, so no comment it skips hides a name.
     ["src/x.mjs", 'const s = "from /*";\nimport { get } from "../public/h.mjs";\nexport const x = () => get("http://10.0.0.1/");\n'],
     ["src/x.mjs", 'const s = "from /*";\nimport { get } from "../public/h.mjs";\nconst t = "*/";\n'],
+    // Codex PR588-r2, b-1 design (2): a server file may load only a name that ends in an extension the floor check reads.
+    ["src/x.mjs", 'export const x = () => import(`../pub\nlic/h.mjs`);\n'],
+    ["src/x.mjs", 'import { get } from "../pub\\\nlic/h.mjs";\n'],
+    ["src/x.cjs", 'const { get } = require("./lib");\n'],
+    ["src/x.mjs", 'import "./helper";\n'],
+    ["src/x.cjs", 'require("./notes.txt");\n'],
+    ["src/x.cjs", 'require("./addon.node");\n'],
+    ["src/lib/package.json", JSON.stringify({ main: "../../public/h.cjs" })],
+    ["package.json", JSON.stringify({ name: "a", main: "public/h.mjs" })],
+    ["package.json", JSON.stringify({ name: "a", exports: { "./*": "./*.mjs" } })],
+    ["package.json", JSON.stringify({ name: "a", exports: { "./x/*": "./src/*" } })],
+    ["package.json", JSON.stringify({ name: "a", imports: { "#h": "../outside.mjs" } })],
+    ["package.json", JSON.stringify({ name: "a", bin: { a: "./public/cli" } })],
+    ["package.json", JSON.stringify({ name: "a", dependencies: { h: "file:./public" } })],
   ]) {
     const r = await clients(project({ steps: [helper, (s) => s.put(file, text)] }));
     assert.deepEqual([r.ok, r.findings.map((f) => [f.rule, f.file])], [false, [["imports_client_code", file]]], `${file}: ${text}`);
@@ -251,6 +265,12 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
   // Browser code and tests may load each other, and server code its own modules.
   const fine = await clients(project({ steps: [helper, (s) => { s.put("public/a.mjs", 'import { get } from "./h.mjs";\n'); s.put("test/a.test.mjs", 'import "../public/h.mjs";\n'); s.put("src/y.mjs", 'import "./safe-fetch.mjs";\nimport "node:path";\n'); }] }));
   assert.deepEqual(fine.findings, []);
+  // b-1 design (2): what may still be loaded by its package, and what the floor check reads.
+  const maps = await clients(project({ steps: [helper, (s) => { s.put("src/lib/package.json", JSON.stringify({ main: "index.cjs", bin: { a: "./cli" }, imports: { "#p": "some-pkg", "#l": "./index.cjs" }, exports: { ".": "./index.cjs", "./f/*": "./f/*.mjs", "./no": null }, dependencies: { a: "^1.0.0", b: "file:./vendor/b" } })); s.put("src/lib/index.cjs", "module.exports = 1;\n"); s.put("src/lib/cli", "console.log(1);\n"); s.put("src/y.cjs", 'require("./lib/index.cjs");\nrequire("./data.json");\n'); }] }));
+  assert.deepEqual(maps.findings, []);
+  // An extensionless file outside public/ and test/ can be run by `node`, so the floor check reads it as code.
+  const unnamed = await clients(project({ steps: [helper, (s) => { s.put("src/helper", 'export const x = () => fetch("http://10.0.0.1/");\n'); s.put("public/tool", "fetch(1);\n"); }] }));
+  assert.deepEqual(unnamed.findings.map((f) => [f.rule, f.file]), [["raw_http_client", "src/helper"]]);
   // The names are read in one pass: app text cannot make the reading slow.
   const many = `${"import /* import ".repeat(200_000)}\n${"from ".repeat(400_000)}\n${"import(".repeat(200_000)}`;
   const started = performance.now();
@@ -342,8 +362,10 @@ test("AT8: a missing add-on manifest or template test fails closed, never as the
   const manifest = JSON.parse(readFileSync(join(broken, "addons", "SM-01", "addon.json"), "utf8"));
   rmSync(join(broken, "addons", "SM-01", "files", manifest.checks["SM-01-L1"]));
   await assert.rejects(templateTests(p, broken, [c("SM-01-L1")]), { name: "ReadinessError", code: "scan_failed" });
-  writeFileSync(join(broken, "addons", "SM-01", "addon.json"), "null");
-  await assert.rejects(templateTests(p, broken, [c("SM-01-L1")]), { name: "ReadinessError", code: "scan_failed" });
+  for (const bad of ["null", "{}", '{"checks":null}', '{"checks":[]}']) {
+    writeFileSync(join(broken, "addons", "SM-01", "addon.json"), bad);
+    await assert.rejects(templateTests(p, broken, [c("SM-01-L1")]), { name: "ReadinessError", code: "scan_failed" }, bad);
+  }
   // A Full module has no add-on: its test is the app's own.
   assert.deepEqual(await templateTests(p, TEMPLATE, [c("SM-C1-1")]), []);
 });
