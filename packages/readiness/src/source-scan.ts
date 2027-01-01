@@ -483,13 +483,15 @@ function runtimeValueUse(code: string): boolean {
 const SLOPPY_THIS = /(?<![\w$.#])this[\s)]*(?:\?\.\s*)?\[/;
 // Pre-review of v2: a runtime object named through another (`globalThis.process`, `process.mainModule`, `module.require`)
 // is a second name; and a code-building member (`globalThis.eval`, `.Function`, `.WebAssembly`), which `floorCheck`'s bare
-// word rule does not see after a dot, builds a client from strings. Both are findings as they stand.
-const RUNTIME_REACH = /(?<![\w$])(?:process|module|require|exports|globalThis|global|self)\s*\??\.\s*(?:process|module|require|globalThis|global|self|mainModule)(?![\w$])|\.\s*(?:eval|Function|WebAssembly)(?![\w$])|\[\s*["'`](?:eval|Function|WebAssembly)|\.\s*constructor(?![\w$])|\[\s*["'`]constructor|(?<![\w$])(?:_load|Reflect|getOwnPropertyDescriptors?|getBuiltinModule)(?![\w$])|Object\s*\.\s*(?:entries|values|keys|assign)\s*\(\s*(?:process|module|require|exports|globalThis|global|self)(?![\w$])/;
+// word rule does not see after a dot, builds a client from strings; so does `.require` on any object (`module.children[0].require`).
+// All are findings as they stand.
+const RUNTIME_REACH = /(?<![\w$])(?:process|module|require|exports|globalThis|global|self)\s*\??\.\s*(?:process|module|require|globalThis|global|self|mainModule)(?![\w$])|\.\s*(?:eval|Function|WebAssembly|require)(?![\w$])|\[\s*["'`](?:eval|Function|WebAssembly)|\.\s*constructor(?![\w$])|\[\s*["'`]constructor|(?<![\w$])(?:_load|Reflect|getOwnPropertyDescriptors?|getBuiltinModule)(?![\w$])|Object\s*\.\s*(?:entries|values|keys|assign)\s*\(\s*(?:process|module|require|exports|globalThis|global|self)(?![\w$])/;
 function unreadableForms(path: string, code: string, own: boolean): boolean {
   if (code.includes("<!--") || code.includes("-->") || STARTS.test(code)) return true;
   if (own) return false;
   if (spellsIdentifier(code) || runtimeValueUse(code) || RUNTIME_REACH.test(code)) return true;
-  if (specifiers(code).some((n) => /^(?:node:)?process$/.test(n))) return true;
+  // Pre-review of v2: `inspector` and `repl` evaluate a string the app builds, as `eval` does.
+  if (specifiers(code).some((n) => /^(?:node:)?(?:process|inspector(?:\/promises)?|repl)$/.test(n))) return true;
   return !/\.m[jt]s$/i.test(path) && SLOPPY_THIS.test(code);
 }
 
