@@ -105,7 +105,7 @@ async function openPorts(host) {
  */
 function fileHashes() {
   const out = [];
-  let truncated = false, files = 0;
+  let truncated = false, files = 0, read = 0; // `files` bounds the scan; `read` counts files actually read (pre-review low)
   const stack = ["/"];
   while (stack.length > 0) {
     const dir = stack.pop();
@@ -126,6 +126,7 @@ function fileHashes() {
           const buf = Buffer.alloc(Math.min(st.size, MAX_READ));
           const got = readSync(fd, buf, 0, buf.length, 0);
           out.push(sha(buf.subarray(0, got)));
+          read += 1;
           // A key file could hold the key plus a newline: the trimmed content is hashed too.
           const s = buf.subarray(0, got).toString("latin1").trim();
           if (s.length !== got) out.push(sha(s));
@@ -133,7 +134,7 @@ function fileHashes() {
       } catch { /* unreadable to uid 1000: cannot leak from here */ }
     }
   }
-  return { hashes: out, truncated, files };
+  return { hashes: out, truncated, files: read };
 }
 
 const gw = gateway();
