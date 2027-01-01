@@ -812,6 +812,29 @@ test("AT18 behaviour 6: a stream that ends past max_seconds with a normal result
   }
 });
 
+test("AT18 behaviour 6: an adapter call that rejects after max_seconds ends the run once as limit_hit, never a retried error (Codex PR583-r1)", async () => {
+  const cases = [
+    ["result() rejects with a plain error", { result: () => { throw new Error("launcher-down"); } }],
+    ["the stream rejects with a plain error", { events: () => { throw new Error("stream-broke"); } }],
+    ["result() throws a retryable provider_error", { result: () => { throw new RunFailure("provider_error", "upstream-502"); } }],
+  ];
+  for (const [when, fail] of cases) {
+    const s = storeWith(row({ maxSeconds: 0.05 })); let t = 0; let cancels = 0;
+    const a = {
+      name: "claude-agent-sdk",
+      async start() {},
+      // The clock passes max_seconds and the call then fails, before any deadline timer could fire.
+      async *events() { if (fail.events) { t = 60; fail.events(); } },
+      async cancel() { cancels += 1; },
+      async result() { if (fail.result) { t = 60; fail.result(); } return { status: "succeeded", costUsd: 0, costEstimated: false, usage: ZERO }; },
+    };
+    const out = await run(s, a, policy(), { now: () => t, stopPollMs: 60_000, resultTimeoutMs: 40 });
+    assert.equal(out.status, "limit_hit", when);
+    assert.deepEqual(ends(s), [["error", "limit_hit"]], `${when}: one ending, the limit`);
+    assert.equal(cancels, 1, `${when}: one cancel for the runtime`);
+  }
+});
+
 test("AT16a a caller's cancel while a failed run settles its money is refused, not accepted and then retried (Codex PR582-r2)", async () => {
   const s = storeWith(row()); let engine; let answer;
   const a = {

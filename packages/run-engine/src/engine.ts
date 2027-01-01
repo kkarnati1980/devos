@@ -586,9 +586,17 @@ export class RunEngine {
       // queue, so its ending is fixed here, before the first await: a caller's cancel() from now on answers false instead of
       // being accepted and then thrown over (pre-review of PR582 r3, the same class as Codex PR582-r2-b).
       if (!(thrown instanceof AdapterError) && !(e instanceof RunFailure) && streamError.type === "internal") this.active.delete(run.id);
-      if (e instanceof Timeout && (e.deadlineCap || this.now() >= deadline) && !limit) {
+      // Codex PR583-r1, design note rule (1): the deadline is read for every adapter error, not only a Timeout. An adapter
+      // call that rejects after max_seconds (a plain error before the deadline timer fired) is the run's limit, ended once
+      // as limit_hit, never an adapter error the queue would run and pay for again (behaviour 6, AT16a). The same holds for
+      // a typed failure the adapter threw (a provider_error is retryable), except a sandbox_error, whose runtime is gone; the
+      // engine's own RunFailures here are cancels, which keep their ending. The store's own error keeps going to the queue:
+      // its ending was fixed above.
+      const pastDeadline = this.now() >= deadline;
+      const ofTheAdapter = thrown instanceof AdapterError || (e instanceof RunFailure && e.type !== "sandbox_error" && e.type !== "cancelled");
+      if (!limit && ((e instanceof Timeout && (e.deadlineCap || pastDeadline)) || (ofTheAdapter && pastDeadline))) {
         limit = "timeout"; // the run's max_seconds, not just an adapter call, ran out
-        owe("limit"); // a Timeout is never a sandbox_error, so the cancel below is owed in any case once the start was called
+        owe("limit"); // neither error is a sandbox_error, so the cancel below is owed in any case once the start was called
       }
       // Only a runtime this attempt started can need stopping. A cancel for one never started (the last read before the
       // start failed) would make the launcher refuse the queue's retry of the run (PR537-r1).
