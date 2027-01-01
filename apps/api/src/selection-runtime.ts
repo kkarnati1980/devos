@@ -66,6 +66,8 @@ export interface SelectionRows {
   runCancelled(runId: string): Promise<boolean>;
   /** The id of KK's newest request (its audit row), in any stage, archived too; null before his first. */
   newestRequest(projectId: string): Promise<string | null>;
+  /** The commit of the last finished selection is now this one (the PR hook's); a row that waits for a new choice stays as it is. */
+  moved(projectId: string, commit: string): Promise<boolean>;
 }
 
 type Tx = { $queryRaw(s: TemplateStringsArray, ...v: unknown[]): Promise<unknown>; project: any; requirementsDoc: any; costEntry: any; budgetReservation: any; run: any; provisionStep: any; auditEvent: any };
@@ -165,6 +167,15 @@ export class PrismaSelectionRows implements SelectionRows {
     });
   }
 
+
+  /**
+   * Codex PR576-r2: the hook's commit becomes the last one of the selection in force, `done` or a `failed` override that
+   * keeps an earlier one; never of a request that is open (`pending`). True when a row took it.
+   */
+  async moved(projectId: string, commit: string): Promise<boolean> {
+    const r: { count: number } = await this.tx(async (tx) => tx.provisionStep.updateMany({ where: { projectId, key: SELECTION_STEP.key, status: { in: ["done", "failed"] }, externalId: { not: null } }, data: { externalId: commit } }));
+    return r.count > 0;
+  }
 }
 
 type Spec = typeof SELECTION_STEP;

@@ -204,3 +204,21 @@ test("AT-c26: the panel's state: nothing before the first run has ended, then it
   await db.project.update({ where: { id: p.id }, data: { pausedAt: new Date() } });
   assert.deepEqual(await overrides.state(p.slug), { projectId: p.id, paused: true, status: "failed", code: "selection_refused", inForce: true, kept: ["SM-13"], capUsd: 1.25, spentUsd: 0.47 });
 });
+
+test("AT-c27: the PR hook's commit becomes the last one of a finished selection, and never ends a request that is open", async () => {
+  const p = await project();
+  await step(p, { status: "done", externalId: HEAD });
+  assert.equal(await rows.moved(p.id, "d".repeat(40)), true);
+  assert.equal((await rows.source(p.id)).last, "d".repeat(40));
+  await overrides.request(p.id, { instructions: [ADD], capUsd: null });
+  assert.equal(await rows.moved(p.id, "e".repeat(40)), false, "an open request takes no commit, so the hook asks again");
+  assert.deepEqual([await isDue(p), (await rows.source(p.id)).last], [true, "d".repeat(40)]);
+  // The run for his request names it in its notices ("Every notice names what it is about").
+  const due = (await rows.due()).find((x) => x.id === p.id);
+  assert.deepEqual([due.again, due.request], [true, (await rows.source(p.id)).request]);
+  assert.match(due.request, /^[0-9a-f]{8}-/);
+  // Codex PR576-r2: a failed override keeps the earlier selection in force, so the hook's commit becomes its last one.
+  await step(p, { status: "failed", lastError: "selection_refused" });
+  assert.equal(await rows.moved(p.id, "f".repeat(40)), true);
+  assert.equal((await rows.source(p.id)).last, "f".repeat(40));
+});
