@@ -427,7 +427,7 @@ function reachesClientCode(path: string, text: string): boolean {
  * is a finding. A `\u` escape can spell an identifier (`r\u0065quire`, `f\u0065tch`); the template writes such escapes
  * in strings and comments, so a file is a finding only when spelling its escapes out adds a word the readers look for.
  */
-const WATCHED = /\b(?:import|require|from|fetch|eval|Function|WebAssembly|process|globalThis|global|self|window|WebSocket|EventSource|XMLHttpRequest|getBuiltinModule|_linkedBinding|module)\b/g;
+const WATCHED = /\b(?:import|require|from|fetch|eval|Function|WebAssembly|process|globalThis|global|self|window|WebSocket|EventSource|XMLHttpRequest|getBuiltinModule|_linkedBinding|binding|module)\b/g;
 /** Pre-review: what starts a file as a program or loads native code by a path built at run time (`cluster`, `process.execve`, `process.dlopen`). */
 const STARTS = /\b(?:execve|dlopen|setupPrimary|setupMaster)\b|["'`](?:node:)?cluster["'`]/;
 function unreadableForms(code: string): boolean {

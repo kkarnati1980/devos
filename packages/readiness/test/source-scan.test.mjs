@@ -322,6 +322,7 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
     ["src/b.mjs", 'f\\u{65}tch("http://10.0.0.1/");\n', "unreadable_code"],
     ["src/b.mjs", 'f\\u{0000065}tch("http://10.0.0.1/");\n', "unreadable_code"],
     ["src/b.cjs", 'r\\u{00000065}quire("../public/h.cjs");\n', "unreadable_code"],
+    ["src/p.mjs", 'const T = process.b\\u0069nding("tcp_wrap");\n', "unreadable_code"],
     ["src/c.mjs", 'import cluster from "node:cluster";\ncluster.setupPrimary({ exec: "public/h.mjs" }); cluster.fork();\n', "unreadable_code"],
     ["src/e.mjs", 'process.execve(process.execPath, [process.execPath, "public/h.mjs"]);\n', "unreadable_code"],
     ["src/d.cjs", 'process.dlopen(module, "./a.node");\n', "unreadable_code"],
