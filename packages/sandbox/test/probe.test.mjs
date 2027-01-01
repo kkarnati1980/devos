@@ -66,7 +66,7 @@ function fakes(over = {}) {
   let t = 0;
   const d = {
     catalogueText: async () => JSON.stringify(CAT),
-    socketPresent: async () => over.socket ?? true,
+    socketPresent: async () => { if (over.socketHangs) return new Promise(() => {}); await Promise.resolve(); t += over.socketTakes ?? 0; return over.socket ?? true; },
     launcher: {
       start: async (req) => { calls.start.push(req); if (over.startThrows) throw new Error("launcher-no-answer"); return over.start ?? { ok: true }; },
       status: async () => { const a = statuses.length > 1 ? statuses.shift() : statuses[0]; if (a.state === "ended" && over.endAt !== undefined) t = over.endAt; return a; },
@@ -171,7 +171,33 @@ test("AT11 CLI (Codex PR584-r1 (6)): every step is bounded by the one deadline",
   assert.deepEqual(await probeOnce(f.d), { code: 1, result: "fail", fails: ["deadline"] });
   assert.ok(Date.now() - t0 < 5_000);
   assert.equal(f.calls.removed.length, 1);
+  // Codex PR584-r2 (3): the socket check is bounded too. One that never settles fails at the deadline, and a late
+  // "no socket" is a deadline fail, never a late skip; nothing is made or started either way.
+  f = fakes({ socketHangs: true });
+  const t1 = Date.now();
+  assert.deepEqual(await probeOnce(f.d, 200), { code: 1, result: "fail", fails: ["deadline"] });
+  assert.ok(Date.now() - t1 < 5_000);
+  assert.equal(f.calls.made.length + f.calls.start.length, 0);
+  f = fakes({ socket: false, socketTakes: 100_001 });
+  assert.deepEqual(await probeOnce(f.d), { code: 1, result: "fail", fails: ["deadline"] });
+  assert.equal(f.calls.made.length + f.calls.start.length, 0);
   // Steps that together run past the deadline are never a late pass.
   f = fakes({ rmTakes: 100_001 });
   assert.deepEqual(await probeOnce(f.d), { code: 1, result: "fail", fails: ["deadline"] });
+});
+
+test("AT11 CLI (Codex PR584-r2 (2)): run through a link under --preserve-symlinks-main, it still probes and answers", async () => {
+  const { mkdtempSync, symlinkSync, realpathSync } = await import("node:fs");
+  const { spawnSync } = await import("node:child_process");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dist = realpathSync(new URL("../dist", import.meta.url).pathname);
+  const link = join(mkdtempSync(join(tmpdir(), "sbcur-")), "current");
+  symlinkSync(dist, link);
+  for (const opts of [[], ["--preserve-symlinks-main"]]) {
+    const r = spawnSync(process.execPath, [...opts, join(link, "sandbox-probe-cli.js")], { encoding: "utf8", timeout: 20_000, env: { PATH: process.env.PATH } });
+    // This host has no launcher socket, so the real seams answer `skipped`; before the fix the link path ran nothing.
+    assert.equal(r.status, 3, `${opts.join(" ")}: ${r.stderr}`);
+    assert.deepEqual(JSON.parse(r.stdout.trim()), { check: "sandbox-probe", code: 3, result: "skipped", reason: "no-launcher" });
+  }
 });

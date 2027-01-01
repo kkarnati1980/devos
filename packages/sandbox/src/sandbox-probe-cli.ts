@@ -73,7 +73,11 @@ export async function probeOnce(d: ProbeDeps, totalMs = PROBE_TOTAL_MS): Promise
     try { return await Promise.race([p, t]); } finally { clearTimeout(timer); }
   };
   const fail = (fails: CliFail[]): ProbeResult => ({ code: 1, result: "fail", fails: [...new Set(fails)] });
-  if (!(await d.socketPresent())) return { code: 3, result: "skipped", reason: "no-launcher" };
+  // Codex PR584-r2 (3): the socket check is a host step like any other, so it is bounded by the same deadline.
+  let present: boolean | typeof TIMED_OUT;
+  try { present = await bounded(d.socketPresent()); } catch { present = false; }
+  if (present === TIMED_OUT || left() <= 0) return fail(["deadline"]);
+  if (!present) return { code: 3, result: "skipped", reason: "no-launcher" };
   let cat;
   try {
     const text = await bounded(d.catalogueText());
@@ -181,8 +185,10 @@ export function hostDeps(): ProbeDeps {
   };
 }
 
-// Node runs the main module by its real path, and the check names it through the `current` link.
-const isMain = ((): boolean => { try { return process.argv[1] !== undefined && fileURLToPath(import.meta.url) === realpathSync(process.argv[1]); } catch { return false; } })();
+// Codex PR584-r2 (2): the check names this file through the `current` link, and Node gives it either its real path or,
+// under `--preserve-symlinks-main` (a manager-wide NODE_OPTIONS, decision B), the link path. Both sides are resolved, so
+// the guard holds either way; and the check itself passes only on this file's own `pass` line (sandbox-probe.sh).
+const isMain = ((): boolean => { try { return process.argv[1] !== undefined && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]); } catch { return false; } })();
 if (isMain) {
   const r = await probeOnce(hostDeps()).catch(() => ({ code: 1 as const, result: "fail" as const, fails: ["launcher" as const] }));
   process.stdout.write(`${JSON.stringify({ check: "sandbox-probe", ...r })}\n`);
