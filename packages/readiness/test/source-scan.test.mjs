@@ -323,6 +323,12 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
     ["src/b.mjs", 'f\\u{0000065}tch("http://10.0.0.1/");\n', "unreadable_code"],
     ["src/b.cjs", 'r\\u{00000065}quire("../public/h.cjs");\n', "unreadable_code"],
     ["src/p.mjs", 'const T = process.b\\u0069nding("tcp_wrap");\n', "unreadable_code"],
+    // b-1 design (5): the app picks a local name, so any escape that spells an identifier character is a finding,
+    // in code, in a string, in a comment or after a regular expression that a reader could take for a quote.
+    ["src/h.mjs", 'import h from "node:http";\nh\\u0074tp.request("http://10.0.0.1/");\n', "unreadable_code"],
+    ["src/h.mjs", 'import * as q from "node:http";\nconst r = /"/; q.g\\u0065t("x"); const s = "y";\n', "unreadable_code"],
+    ["src/h.mjs", 'export const a = "caf\\u00e9"; // "timeout\\u004ds"\n', "unreadable_code"],
+    ["src/h.mjs", 'export const \\u{24}x = 1;\n', "unreadable_code"],
     ["src/c.mjs", 'import cluster from "node:cluster";\ncluster.setupPrimary({ exec: "public/h.mjs" }); cluster.fork();\n', "unreadable_code"],
     ["src/e.mjs", 'process.execve(process.execPath, [process.execPath, "public/h.mjs"]);\n', "unreadable_code"],
     ["src/d.cjs", 'process.dlopen(module, "./a.node");\n', "unreadable_code"],
@@ -330,8 +336,8 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
     const r = await clients(project({ steps: [helper, (s) => s.put(file, text)] }));
     assert.ok(!r.ok && r.findings.some((f) => f.rule === rule && f.file === file), `${file}: ${text}`);
   }
-  assert.deepEqual((await clients(project({ steps: [helper, (s) => s.put("src/y.mjs", 'export const a = "\\u0000x", b = /[\\u0000-\\u007f]/; // "timeout\\u004ds"\n')] }))).findings, []);
-  // Every add-on's own server code passes these rules (it writes `\u` escapes in strings and comments).
+  assert.deepEqual((await clients(project({ steps: [helper, (s) => s.put("src/y.mjs", 'export const a = "\\u0000x", b = /[\\u0000-\\u007f]/; // "\\u2028"\n')] }))).findings, []);
+  // Every add-on's own server code passes these rules: its files are the template's own (b-1 design (5)).
   const all = Array.from({ length: 18 }, (_, i) => `SM-${String(i + 1).padStart(2, "0")}`);
   assert.deepEqual((await clients(project({ select: all }))).findings, []);
   // A `#` name is judged by its package.json's map, not as a name that is not plain.

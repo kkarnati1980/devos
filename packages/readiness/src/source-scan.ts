@@ -3,7 +3,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { builtinModules } from "node:module";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { devNull, tmpdir } from "node:os";
 import { dirname, join, posix } from "node:path";
 import { EDITED_CHECKS, provenBy, ReadinessError, type StandardCheck } from "./index.js";
@@ -424,34 +424,51 @@ function reachesClientCode(path: string, text: string): boolean {
 /**
  * Pre-review of b-1 design (3): two JavaScript forms that neither this reader nor `floorCheck` knows, judged as for the
  * line ends above. An HTML-like comment (`<!--`, `-->`) hides the text after it in a CommonJS file, so any in server code
- * is a finding. A `\u` escape can spell an identifier (`r\u0065quire`, `f\u0065tch`); the template writes such escapes
- * in strings and comments, so a file is a finding only when spelling its escapes out adds a word the readers look for.
+ * is a finding. An escape that spells an identifier is judged by b-1 design (5) below.
  */
-const WATCHED = /\b(?:import|require|from|fetch|eval|Function|WebAssembly|process|globalThis|global|self|window|WebSocket|EventSource|XMLHttpRequest|getBuiltinModule|_linkedBinding|binding|module)\b/g;
 /** Pre-review: what starts a file as a program or loads native code by a path built at run time (`cluster`, `process.execve`, `process.dlopen`). */
 const STARTS = /\b(?:execve|dlopen|setupPrimary|setupMaster)\b|["'`](?:node:)?cluster["'`]/;
-function unreadableForms(code: string): boolean {
-  if (code.includes("<!--") || code.includes("-->") || STARTS.test(code)) return true;
+/**
+ * b-1 design (5), pre-review of design (4) (`h\u0074tp.request`, where the app picks the local name, so no word list can
+ * cover it): an escape that spells an identifier character (ID_Continue, `$`, ZWNJ, ZWJ) is `unreadable_code` wherever it
+ * is in a server code file, with no word list and no reading of strings, comments or regular expressions, whose bounds a
+ * reader of this size can be misled about. Escapes of other characters (`\u0000`, `\u007f`) are left alone. A file that
+ * is byte for byte one of the template's own code files (core or add-on, `ownCode`) is the template's, judged by S3.
+ */
+const ID_ESCAPE = /\\u(?:\{([0-9a-fA-F]+)\}|([0-9a-fA-F]{4}))/g;
+function spellsIdentifier(code: string): boolean {
   if (!code.includes("\\u")) return false;
-  // b-1 design (4), Codex PR588-r3: no counting. The escapes are spelled out, each spelled character is marked, and a
-  // watched word that holds a marked character is a finding wherever it is, so no other text can offset it.
-  let spelled = "";
-  const marked: boolean[] = [];
-  let last = 0;
-  for (const m of code.matchAll(/\\u(?:\{([0-9a-fA-F]+)\}|([0-9a-fA-F]{4}))/g)) {
-    // Pre-review: JavaScript takes any number of leading zeros in `\u{…}` (`f\u{0000065}tch` is `fetch`).
+  for (const m of code.matchAll(ID_ESCAPE)) {
+    // JavaScript takes any number of leading zeros in `\u{…}` (`f\u{0000065}tch` is `fetch`).
     const c = Number.parseInt(m[1] ?? m[2]!, 16);
-    if (c > 0x10ffff || !/[\p{ID_Continue}$]/u.test(String.fromCodePoint(c))) continue;
-    const plain = code.slice(last, m.index);
-    spelled += plain; for (let i = 0; i < plain.length; i++) marked.push(false);
-    const ch = String.fromCodePoint(c);
-    spelled += ch; for (let i = 0; i < ch.length; i++) marked.push(true);
-    last = m.index + m[0].length;
+    if (c > 0x10ffff) continue;
+    if (c === 0x200c || c === 0x200d || /[\p{ID_Continue}$]/u.test(String.fromCodePoint(c))) return true;
   }
-  const rest = code.slice(last);
-  spelled += rest; for (let i = 0; i < rest.length; i++) marked.push(false);
-  for (const w of spelled.matchAll(WATCHED)) for (let i = w.index; i < w.index + w[0].length; i++) if (marked[i]) return true;
   return false;
+}
+function unreadableForms(code: string, own: boolean): boolean {
+  if (code.includes("<!--") || code.includes("-->") || STARTS.test(code)) return true;
+  return !own && spellsIdentifier(code);
+}
+
+const CODE_FILE = /\.(?:[cm]?[jt]sx?)$/i;
+/** The blob ids of the template's own code files (core and every add-on's `files`), for b-1 design (5). */
+function ownCode(template: string): Set<string> {
+  const ids = new Set<string>();
+  const walk = (dir: string): void => {
+    let names: string[];
+    try { names = readdirSync(dir); } catch { return failed("the template's files could not be read"); }
+    for (const n of names) {
+      const p = join(dir, n);
+      if (statSync(p).isDirectory()) walk(p);
+      else if (CODE_FILE.test(n)) ids.add(blobId(readFileSync(p)));
+    }
+  };
+  walk(join(template, "core"));
+  let addons: string[];
+  try { addons = readdirSync(join(template, "addons")); } catch { return failed("the template's add-ons could not be read"); }
+  for (const a of addons) if (existsSync(join(template, "addons", a, "files"))) walk(join(template, "addons", a, "files"));
+  return ids;
 }
 
 /** A file that has no extension, outside the folders where fetch is allowed, and the suffix under which `floorCheck` reads it. */
@@ -498,6 +515,7 @@ export async function rawClientScan(src: SourceInput, floorCheck: string, templa
     if (client && client.id !== blobId(readFileSync(join(template, "core", SAFE_FETCH)))) odd.push(at("safe_fetch_changed", client));
     // No link is written, so nothing here leads out of `work`.
     const inTime = deadline(src);
+    const own = ownCode(template);
     const reaching: Finding[] = [];
     await eachBlob(src, [...byId.keys()], (id, bytes) => {
       for (const f of byId.get(id)!) {
@@ -509,7 +527,7 @@ export async function rawClientScan(src: SourceInput, floorCheck: string, templa
         if (!CLIENT_DIR.test(shown(f.path)) && /\.(?:[cm]?[jt]sx?)$/i.test(f.path) && /\r(?!\n)|[\u2028\u2029]/.test(code)) reaching.push(at("unreadable_line_end", f));
         // b-1 design (2): a file with no extension outside public/ and test/ can be run by `node` as a program, so
         // `floorCheck`, which reads code by its extension, reads it under a name that has one.
-        if (!CLIENT_DIR.test(shown(f.path)) && /\.(?:[cm]?[jt]sx?)$/i.test(f.path) && unreadableForms(code)) reaching.push(at("unreadable_code", f));
+        if (!CLIENT_DIR.test(shown(f.path)) && /\.(?:[cm]?[jt]sx?)$/i.test(f.path) && unreadableForms(code, own.has(id))) reaching.push(at("unreadable_code", f));
         const to = join(work, shown(f.path) + (UNNAMED(shown(f.path)) ? AS_CODE : ""));
         mkdirSync(dirname(to), { recursive: true });
         writeFileSync(to, bytes, { flag: "wx" });
