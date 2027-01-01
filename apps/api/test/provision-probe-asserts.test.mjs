@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import * as realProvision from "@devos/provision";
-import { probeLiveAsserts, liveAssertsFor, composeMatches, envPhase, capCodes, readProbeSteps, COOLIFY_DESCRIPTION_MAX, ASSERT_DETAIL_MAX } from "../dist/provision-probe-asserts.js";
+import { probeLiveAsserts, liveAssertsFor, composeMatches, composeDiffAt, COMPOSE_DIFF_MAX, envPhase, capCodes, readProbeSteps, COOLIFY_DESCRIPTION_MAX, ASSERT_DETAIL_MAX } from "../dist/provision-probe-asserts.js";
 import { probeStep } from "../dist/provision-probe.js";
 import { safeDetail } from "../dist/provision-probe-cli.js";
 
@@ -106,8 +106,8 @@ test("d3c-2b: the app description must keep the marker and fit Coolify's limit",
 
 test("d3c-2b: the stored Compose must equal the committed file at the journalled commit", async () => {
   const raw = (r) => ({ [`cf:/api/v1/applications/${APP.preview}`]: { status: 200, body: { description: `x ${MARKER}`, docker_compose_raw: r } } });
-  assert.deepEqual(await run(world(raw(compose("production").toString("utf8")))), ["app-compose-differs:preview"]);
-  assert.deepEqual(await run(world(raw(null))), ["app-compose-differs:preview"]);
+  assert.deepEqual(await run(world(raw(compose("production").toString("utf8")))), ["app-compose-differs:preview:services.app.image"]);
+  assert.deepEqual(await run(world(raw(null))), ["app-compose-differs:preview:absent"]);
   // Part 11: Coolify leaves the field out for a token without read:sensitive; that is its own code.
   assert.deepEqual(await run(world({ [`cf:/api/v1/applications/${APP.preview}`]: { status: 200, body: { description: `x ${MARKER}` } } })), ["app-compose-hidden:preview"]);
   // Stored as sent (base64) or re-serialized (same document, other key order and layout) both match.
@@ -115,7 +115,7 @@ test("d3c-2b: the stored Compose must equal the committed file at the journalled
   assert.deepEqual(await run(world(raw("services: {app: {ports: [{target: 3000}], image: core-preview}}\n"))), []);
   // The file missing from the commit's tree differs; an unreadable tree is its own code.
   const w = world({ [`gh:/repos/kk/devos-devos-probe-m24/git/trees/${TREE}?recursive=1`]: { status: 200, body: { truncated: false, tree: [] } } });
-  assert.deepEqual(await run(w), ["app-compose-differs:preview", "app-compose-differs:production"]);
+  assert.deepEqual(await run(w), ["app-compose-differs:preview:no-file", "app-compose-differs:production:no-file"]);
   const w2 = world({ [`gh:/repos/kk/devos-devos-probe-m24/git/commits/${COMMIT}`]: new Error("github body") });
   assert.deepEqual(await run(w2), ["compose-unreadable:preview", "compose-unreadable:production"]);
   // A blob whose content does not match its id (CoreRepo's check) is unreadable, never "equal".
@@ -152,7 +152,8 @@ test("d3c-2b: no value or provider body ever appears in the result", async () =>
   const out = await run(w);
   assert.ok(out.length > 0);
   assert.ok(!JSON.stringify(out).includes(secret));
-  for (const c of out) assert.match(c, /^[a-z0-9-]+(:[a-z]+(\/[A-Z_]+)?|:[a-z_]+\/[a-z_]+)?$/);
+  // DEVOS-328: a differing Compose adds where it differs, in key names only (checked on its own below).
+  for (const c of out) assert.match(c, /^[a-z0-9-]+(:[a-z]+(\/[A-Z_]+)?|:[a-z_]+\/[a-z_]+|:[a-z]+:[a-z-]+)?$/);
 });
 
 test("d3c-2b: only recorded ids are used; a missing or malformed journal row is its own code and reads nothing for it", async () => {
@@ -341,4 +342,31 @@ test("DEVOS-110: the CLI's live-assert wiring uses the purge kit's module and cl
   // (capCodes folds the tail into one "more-<n>" code; pre-review low 2: the exact list.)
   assert.deepEqual(codes, ["journal-missing:coolify/application/preview", "journal-missing:coolify/application/production", "more-2"]);
   assert.deepEqual(other.reads, [], "no provider read without a journalled id");
+});
+
+test("DEVOS-328: a Compose that differs names where, by key names only, never a value", async () => {
+  const p = realProvision.parseCompose;
+  const base = compose("production");
+  assert.equal(composeDiffAt(null, base, p), "absent");
+  assert.equal(composeDiffAt("", base, p), "absent");
+  assert.equal(composeDiffAt("not: [valid", base, p), "unparsed");
+  assert.equal(composeDiffAt("x", base, (b) => b.toString("utf8")), "root");
+  assert.equal(composeDiffAt("services:\n  app:\n    image: core-production\n    ports:\n      - target: 3000\n    labels: [secret-value-123]\n", base, p), "services.app.labels.added");
+  assert.equal(composeDiffAt("services:\n  app:\n    image: core-production\n", base, p), "services.app.ports.missing");
+  assert.equal(composeDiffAt("services:\n  app:\n    image: core-production\n    ports:\n      - target: 4000\n", base, p), "services.app.ports.0");
+  // A key that is not short and plain is never printed; a value never is either.
+  const odd = "services:\n  'app token=abc':\n    image: x\n";
+  const got = composeDiffAt(odd, Buffer.from(odd.replace("image: x", "image: y")), p);
+  assert.ok(!got.includes("abc") && !got.includes("token"), got);
+  assert.equal(got, "services._.image");
+  // Deep or long paths are cut to fit, so capCodes keeps the code with its environment.
+  const k = "a".repeat(24);
+  const deep = (v) => `services:\n  ${k}:\n    ${k}:\n      ${k}:\n        ${k}: ${v}\n`;
+  const long = composeDiffAt(deep(1), Buffer.from(deep(2)), p);
+  assert.ok(long.length <= COMPOSE_DIFF_MAX && long.startsWith(`services.${k}.`), long);
+  const code = `app-compose-differs:production:${long}`;
+  assert.deepEqual(capCodes([code]), [code]);
+  assert.match(code, /^[A-Za-z0-9_:.,\/-]{1,120}$/);
+  // Stored as the same document still matches, so no detail is asked for.
+  assert.equal(composeMatches(base.toString("utf8"), base, p), true);
 });

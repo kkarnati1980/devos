@@ -75,6 +75,43 @@ export function composeMatches(stored: unknown, committed: Buffer, parse: (b: Bu
 }
 
 /**
+ * DEVOS-328: where a stored Compose that `composeMatches` refused first differs from the committed one, so a failed cycle
+ * names its cause. Only key names and kinds are printed, never a value (ADR-0011: escaped output, no provider body). The
+ * walk goes in sorted key order, at most `COMPOSE_DIFF_DEPTH` levels, and a key that is not short and plain prints `_`.
+ * `absent`: the stored value is not a string, or is empty. `unparsed`: one of the two is not YAML. `root`: they differ at the
+ * top. A last part `missing` is a key Coolify dropped, `added` one it added.
+ */
+export const COMPOSE_DIFF_DEPTH = 4;
+/** With `app-compose-differs:production:` (31) the code stays within `ASSERT_DETAIL_MAX`, so `capCodes` keeps it. */
+export const COMPOSE_DIFF_MAX = 60;
+const PLAIN_KEY = /^[A-Za-z0-9_-]{1,24}$/;
+const fit = (parts: string[]): string => {
+  const out: string[] = [];
+  for (const p of parts) { if ([...out, p].join(".").length > COMPOSE_DIFF_MAX) break; out.push(p); }
+  return out.join(".");
+};
+export function composeDiffAt(stored: unknown, committed: Buffer, parse: (b: Buffer) => unknown): string {
+  if (typeof stored !== "string" || stored === "") return "absent";
+  let a: unknown, b: unknown;
+  try { a = parse(Buffer.from(stored, "utf8")); b = parse(committed); } catch { return "unparsed"; }
+  const kind = (v: unknown) => (Array.isArray(v) ? "list" : v && typeof v === "object" ? "map" : "value");
+  const path: string[] = [];
+  for (let depth = 0; depth < COMPOSE_DIFF_DEPTH; depth++) {
+    if (kind(a) !== kind(b) || kind(a) === "value") break;
+    const ao = a as Record<string, unknown>, bo = b as Record<string, unknown>;
+    const keys = [...new Set([...Object.keys(ao), ...Object.keys(bo)])].sort();
+    const k = keys.find((x) => !Object.prototype.hasOwnProperty.call(ao, x) || !Object.prototype.hasOwnProperty.call(bo, x) || canonical(ao[x]) !== canonical(bo[x]));
+    if (k === undefined) break;
+    const name = Array.isArray(a) ? k : PLAIN_KEY.test(k) ? k : "_";
+    if (!Object.prototype.hasOwnProperty.call(ao, k)) return fit([...path, name, "missing"]);
+    if (!Object.prototype.hasOwnProperty.call(bo, k)) return fit([...path, name, "added"]);
+    path.push(name);
+    a = ao[k]; b = bo[k];
+  }
+  return path.length ? fit(path) : "root";
+}
+
+/**
  * Decision 4: an env var is runtime-only when no build-time flag is set and no runtime flag is cleared. Coolify v4
  * releases name the flags `is_build_time`, or `is_buildtime` / `is_runtime`; an entry with none of them cannot be
  * confirmed, so it fails closed (`unknown`).
@@ -199,8 +236,11 @@ export async function probeLiveAsserts(d: AssertDeps): Promise<string[]> {
         try {
           tree ??= repo.treeOf(commit);
           const entry = (await tree).get(`deploy/compose.${env}.devos.yaml`);
-          if (!entry) codes.push(`app-compose-differs:${env}`);
-          else if (!composeMatches(app.docker_compose_raw, await repo.blobContent(entry.sha), d.mod.parseCompose)) codes.push(`app-compose-differs:${env}`);
+          if (!entry) codes.push(`app-compose-differs:${env}:no-file`);
+          else {
+            const blob = await repo.blobContent(entry.sha);
+            if (!composeMatches(app.docker_compose_raw, blob, d.mod.parseCompose)) codes.push(`app-compose-differs:${env}:${composeDiffAt(app.docker_compose_raw, blob, d.mod.parseCompose)}`);
+          }
         } catch {
           codes.push(`compose-unreadable:${env}`);
         }
