@@ -330,7 +330,8 @@ const leadsOut = (from: string, name: string): boolean => {
 const intoClientCode = (from: string, name: string): boolean => {
   if (!PLAIN.test(name)) return true;
   if (name.startsWith("node:")) return false;
-  if (!name.startsWith(".") && !name.startsWith("/")) return false; // a package: one committed under node_modules is `not_scanned`; a `#` name is its package.json's map
+  if (name.startsWith("/")) return true; // pre-review of b-1 design (2): an absolute name may lead to any file of the image
+  if (!name.startsWith(".")) return false; // a package: one committed under node_modules is `not_scanned`; a `#` name is its package.json's map
   return !LOADABLE.test(name) || leadsOut(from, name);
 };
 /**
@@ -363,19 +364,73 @@ function packageReaches(path: string, text: string): boolean {
     return ["x", "public/x", "test/x"].some((part) => leadsOut(path, `${before}${part}${after}`));
   };
   const files = ["main", "bin", "imports", "exports"].some((k) => k in pkg && targets(pkg[k]).some(badFile(k)));
+  // Pre-review of b-1 design (2): npm also installs a bare path (`./x`, `../x`, `/x`, `~/x`) or a local tarball as a folder.
   const badDep = (v: unknown): boolean => {
     if (typeof v !== "string") return true;
     const m = /^(?:file|link|portal):(.*)$/.exec(v);
-    if (!m) return false;
-    const dir = m[1]!.startsWith(".") || m[1]!.startsWith("/") ? m[1]! : `./${m[1]!}`;
+    const spec = m ? m[1]! : v;
+    if (!m && !/^[./~]/.test(spec) && !/\.(?:tgz|tar\.gz|tar)$/i.test(spec)) return false; // a registry, git or workspace spec
+    if (spec.startsWith("/") || spec.startsWith("~")) return true;
+    const dir = spec.startsWith(".") ? spec : `./${spec}`;
     return !PLAIN.test(dir) || leadsOut(path, dir);
   };
+  const ws = Array.isArray(pkg.workspaces) ? pkg.workspaces : pkg.workspaces && typeof pkg.workspaces === "object" ? (pkg.workspaces as { packages?: unknown }).packages : undefined;
+  if (ws !== undefined && (!Array.isArray(ws) || ws.some((g) => badGlob(path, g)))) return true;
   const deps = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"].some((k) => {
     const m = pkg[k];
     return m !== null && typeof m === "object" && Object.values(m).some(badDep);
   });
   return files || deps;
 }
+/** A workspace folder glob, judged like a folder name: a `*` may stand for `public` or `test`, so it is tried as them. */
+function badGlob(path: string, g: unknown): boolean {
+  if (typeof g !== "string") return true;
+  if (g.startsWith("!")) return false; // an exclusion links nothing
+  if (!/^[A-Za-z0-9_@./+*-]*$/.test(g) || g.startsWith("/")) return true;
+  const dir = g.startsWith(".") ? g : `./${g}`;
+  return ["x", "public", "test"].some((part) => leadsOut(path, `${dir.replace(/\*+/g, part)}/x`));
+}
+
+/**
+ * Pre-review of b-1 design (2), b-1 design (3), "the image starts only a module the floor check reads": `node` runs any
+ * file it is given as a program, whatever its extension, and its options and `NODE_OPTIONS`/`NODE_PATH` load more, so
+ * what the image starts is judged too. A Dockerfile's `CMD` and `ENTRYPOINT`, and a compose file's `command` and
+ * `entrypoint`, count only as exactly `node` and one plain relative file name that ends in an extension `floorCheck`
+ * reads and does not lead under `public/` or `test/` or out; any other form is an `unjudged_launch` finding. Naming
+ * `NODE_OPTIONS` or `NODE_PATH` in any server-side file is one too. Only `node` is allowed: a shell or `npm` could start
+ * anything. A `RUN` step is build time, not the server, and is not judged.
+ */
+const RUNS = /\.(?:m?js|cjs|m?ts|cts|tsx|jsx)$/;
+const DOCKERFILE = /(?:^|\/)(?:(?:Docker|Container)file(?:\.[^/]*)?|[^/]+\.(?:docker|container)file)$/i;
+const COMPOSE = /(?:^|\/)(?:docker-)?compose(?:\.[^/]*)?\.ya?ml$/i;
+const nodeProgram = (path: string, words: unknown): boolean =>
+  Array.isArray(words) && words.length === 2 && words[0] === "node" && typeof words[1] === "string" && PLAIN.test(words[1]) &&
+  !words[1].startsWith("/") && RUNS.test(words[1]) && !leadsOut(path, words[1].startsWith(".") ? words[1] : `./${words[1]}`);
+const launchWords = (value: string): unknown => {
+  const v = value.trim();
+  if (v.startsWith("[")) { try { return JSON.parse(v); } catch { return undefined; } }
+  if (/["'\\$`;&|<>(){}]/.test(v)) return undefined; // shell syntax: not judged, so not allowed
+  return v.split(/\s+/);
+};
+export function launchReaches(path: string, text: string): boolean {
+  if (CLIENT_DIR.test(path)) return false;
+  if (/\bNODE_(?:OPTIONS|PATH)\b/.test(text)) return true;
+  if (DOCKERFILE.test(path)) {
+    const lines = text.replace(/\\\r?\n/g, " ").split(/\r?\n/);
+    return lines.some((l) => {
+      const m = /^\s*(CMD|ENTRYPOINT)\b(.*)$/i.exec(l);
+      return m !== null && !nodeProgram(path, launchWords(m[2]!));
+    });
+  }
+  if (COMPOSE.test(path)) {
+    return text.split(/\r?\n/).some((l) => {
+      const m = /^\s*["']?(command|entrypoint)["']?\s*:(.*)$/.exec(l);
+      return m !== null && !nodeProgram(path, launchWords(m[2]!.replace(/\s+#.*$/, "")));
+    });
+  }
+  return false;
+}
+
 function reachesClientCode(path: string, text: string): boolean {
   if (CLIENT_DIR.test(path)) return false;
   if (/\.py$/i.test(path)) return /^\s*(?:from|import)\s+\.*\s*(?:public|test)\b/m.test(text);
@@ -422,6 +477,7 @@ export async function rawClientScan(src: SourceInput, floorCheck: string, templa
         inTime();
         const code = bytes.toString("utf8");
         if (reachesClientCode(shown(f.path), code)) reaching.push(at("imports_client_code", f));
+        if (launchReaches(shown(f.path), code)) reaching.push(at("unjudged_launch", f));
         // Codex PR588-r4 (pre-review): JavaScript also ends a line at a lone CR, U+2028 and U+2029, which neither this
         // reader nor `floorCheck` does, so text after a `//` comment would go unread. Such a line end fails closed.
         if (!CLIENT_DIR.test(shown(f.path)) && /\.(?:[cm]?[jt]sx?)$/i.test(f.path) && /\r(?!\n)|[\u2028\u2029]/.test(code)) reaching.push(at("unreadable_line_end", f));

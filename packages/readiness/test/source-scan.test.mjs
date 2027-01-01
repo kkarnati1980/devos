@@ -253,6 +253,12 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
     ["package.json", JSON.stringify({ name: "a", imports: { "#h": "../outside.mjs" } })],
     ["package.json", JSON.stringify({ name: "a", bin: { a: "./public/cli" } })],
     ["package.json", JSON.stringify({ name: "a", dependencies: { h: "file:./public" } })],
+    // Pre-review of b-1 design (2): an absolute name, a bare path dependency and a workspace glob.
+    ["src/x.mjs", 'import get from "/usr/local/lib/node_modules/npm/node_modules/minipass-fetch/lib/index.js";\n'],
+    ["package.json", JSON.stringify({ name: "a", dependencies: { lib: "./public/lib" } })],
+    ["package.json", JSON.stringify({ name: "a", dependencies: { lib: "~/lib" } })],
+    ["package.json", JSON.stringify({ name: "a", workspaces: ["public/w"] })],
+    ["package.json", JSON.stringify({ name: "a", workspaces: { packages: ["*"] } })],
   ]) {
     const r = await clients(project({ steps: [helper, (s) => s.put(file, text)] }));
     assert.deepEqual([r.ok, r.findings.map((f) => [f.rule, f.file])], [false, [["imports_client_code", file]]], `${file}: ${text}`);
@@ -268,6 +274,23 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
   // b-1 design (2): what may still be loaded by its package, and what the floor check reads.
   const maps = await clients(project({ steps: [helper, (s) => { s.put("src/lib/package.json", JSON.stringify({ main: "index.cjs", bin: { a: "./cli" }, imports: { "#p": "some-pkg", "#l": "./index.cjs" }, exports: { ".": "./index.cjs", "./f/*": "./f/*.mjs", "./no": null }, dependencies: { a: "^1.0.0", b: "file:./vendor/b" } })); s.put("src/lib/index.cjs", "module.exports = 1;\n"); s.put("src/lib/cli", "console.log(1);\n"); s.put("src/y.cjs", 'require("./lib/index.cjs");\nrequire("./data.json");\n'); }] }));
   assert.deepEqual(maps.findings, []);
+  // b-1 design (3): the image starts only `node` and one module that the floor check reads.
+  for (const [file, text] of [
+    ["Dockerfile", 'FROM node:22-alpine\nCMD ["node", "src/main.txt"]\n'],
+    ["Dockerfile", 'FROM node:22-alpine\nCMD ["node", "src/Main.JS"]\n'],
+    ["Dockerfile", 'FROM node:22-alpine\nCMD ["node", "public/app.mjs"]\n'],
+    ["Dockerfile", 'FROM node:22-alpine\nCMD ["node", "-r", "./src/boot.dat", "src/server.mjs"]\n'],
+    ["Dockerfile", 'FROM node:22-alpine\nENV NODE_OPTIONS="--require ./src/boot.dat"\nCMD ["node", "src/server.mjs"]\n'],
+    ["Dockerfile", 'FROM node:22-alpine\nENTRYPOINT ["sh", "-c"]\nCMD ["node", "src/server.mjs"]\n'],
+    ["Dockerfile", 'FROM node:22-alpine\nCMD node \\\n  --import ./test/x.mjs src/server.mjs\n'],
+    ["compose.yaml", 'services:\n  app:\n    command: ["node", "--import", "./test/x.mjs", "src/server.mjs"]\n'],
+    ["compose.yaml", 'services:\n  app:\n    environment:\n      NODE_PATH: /app/public\n'],
+  ]) {
+    const r = await clients(project({ steps: [helper, (s) => s.put(file, text)] }));
+    assert.deepEqual([r.ok, r.findings.map((f) => [f.rule, f.file])], [false, [["unjudged_launch", file]]], `${file}: ${text}`);
+  }
+  const launches = await clients(project({ steps: [helper, (s) => { s.put("Dockerfile", 'FROM node:22-alpine\nRUN npm ci\nCMD node src/server.mjs\n'); s.put("compose.override.yaml", "services:\n  app:\n    command: node src/server.mjs # start\n"); }] }));
+  assert.deepEqual(launches.findings, []);
   // An extensionless file outside public/ and test/ can be run by `node`, so the floor check reads it as code.
   const unnamed = await clients(project({ steps: [helper, (s) => { s.put("src/helper", 'export const x = () => fetch("http://10.0.0.1/");\n'); s.put("public/tool", "fetch(1);\n"); }] }));
   assert.deepEqual(unnamed.findings.map((f) => [f.rule, f.file]), [["raw_http_client", "src/helper"]]);
