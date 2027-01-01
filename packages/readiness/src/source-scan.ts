@@ -422,8 +422,10 @@ function reachesClientCode(path: string, text: string): boolean {
  * in strings and comments, so a file is a finding only when spelling its escapes out adds a word the readers look for.
  */
 const WATCHED = /\b(?:import|require|from|fetch|eval|Function|WebAssembly|process|globalThis|global|self|window|WebSocket|EventSource|XMLHttpRequest|getBuiltinModule|_linkedBinding|module)\b/g;
+/** Pre-review: what starts a file as a program or loads native code by a path built at run time (`cluster`, `process.execve`, `process.dlopen`). */
+const STARTS = /\b(?:execve|dlopen|setupPrimary|setupMaster)\b|["'`](?:node:)?cluster["'`]/;
 function unreadableForms(code: string): boolean {
-  if (code.includes("<!--") || code.includes("-->")) return true;
+  if (code.includes("<!--") || code.includes("-->") || STARTS.test(code)) return true;
   if (!code.includes("\\u")) return false;
   const spelled = code.replace(/\\u(?:\{([0-9a-fA-F]{1,6})\}|([0-9a-fA-F]{4}))/g, (m, a: string | undefined, b: string | undefined) => {
     const c = Number.parseInt(a ?? b!, 16);
