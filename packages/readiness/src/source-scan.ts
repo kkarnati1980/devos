@@ -465,8 +465,11 @@ const RUNTIME_NAME = /(?<![\w$#@])(?<!(?:^|[^.])\.\s*)(process|module|require|ex
 function runtimeValueUse(code: string): boolean {
   for (const m of code.matchAll(RUNTIME_NAME)) {
     const before = code.slice(Math.max(0, m.index - 32), m.index);
-    if (/(?:(?<![\w$])typeof|[!=]==?|(?<![\w$])(?:const|let|var|function|class))\s*$/.test(before)) continue;
-    const a = code.slice(m.index + m[0].length, m.index + m[0].length + 64).replace(/^[ \t]*/, "");
+    const rest = code.slice(m.index + m[0].length, m.index + m[0].length + 64);
+    // Pre-review of v2: `typeof`, a comparison or a declaration before the name binds more loosely than a member access
+    // or a call, so it exempts the name only when no `[`, `(`, template, comment or `?.[` follows, even on a later line.
+    if (/(?:(?<![\w$])typeof|[!=]==?|(?<![\w$])(?:const|let|var|function|class))\s*$/.test(before) && !/^\s*(?:[[(`/]|\?\.\s*[[(])/.test(rest)) continue;
+    const a = rest.replace(/^[ \t]*/, "");
     if (/^\.(?!\.)/.test(a) || /^\?\.\s*[\p{ID_Start}$_]/u.test(a) || /^[!=]==?/.test(a) || /^['"]/.test(a)) continue;
     if (m[1] === "require" && a.startsWith("(")) continue;
     if (/^[\p{L}\p{N}_$]/u.test(a) && !/^(?:as|satisfies)(?![\w$])/.test(a)) continue;
@@ -478,7 +481,10 @@ function runtimeValueUse(code: string): boolean {
 }
 /** Design (6) v2: importing the `process` module only gives the global a second name, and a sloppy-mode `this` is `globalThis`. */
 const SLOPPY_THIS = /(?<![\w$.#])this[\s)]*(?:\?\.\s*)?\[/;
-const RUNTIME_REACH = /\.\s*constructor(?![\w$])|\[\s*["'`]constructor|(?<![\w$])(?:_load|Reflect|getOwnPropertyDescriptors?|getBuiltinModule)(?![\w$])|Object\s*\.\s*(?:entries|values|keys|assign)\s*\(\s*(?:process|module|require|exports|globalThis|global|self)(?![\w$])/;
+// Pre-review of v2: a runtime object named through another (`globalThis.process`, `process.mainModule`, `module.require`)
+// is a second name; and a code-building member (`globalThis.eval`, `.Function`, `.WebAssembly`), which `floorCheck`'s bare
+// word rule does not see after a dot, builds a client from strings. Both are findings as they stand.
+const RUNTIME_REACH = /(?<![\w$])(?:process|module|require|exports|globalThis|global|self)\s*\??\.\s*(?:process|module|require|globalThis|global|self|mainModule)(?![\w$])|\.\s*(?:eval|Function|WebAssembly)(?![\w$])|\[\s*["'`](?:eval|Function|WebAssembly)|\.\s*constructor(?![\w$])|\[\s*["'`]constructor|(?<![\w$])(?:_load|Reflect|getOwnPropertyDescriptors?|getBuiltinModule)(?![\w$])|Object\s*\.\s*(?:entries|values|keys|assign)\s*\(\s*(?:process|module|require|exports|globalThis|global|self)(?![\w$])/;
 function unreadableForms(path: string, code: string, own: boolean): boolean {
   if (code.includes("<!--") || code.includes("-->") || STARTS.test(code)) return true;
   if (own) return false;
