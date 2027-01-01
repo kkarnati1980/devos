@@ -170,7 +170,6 @@ export class PrismaSelectionRows implements SelectionRows {
     });
   }
 
-
   /**
    * Codex PR576-r2: the hook's commit becomes the last one of the selection in force, `done` or a `failed` override that
    * keeps an earlier one; never of a request that is open (`pending`). True when a row took it.

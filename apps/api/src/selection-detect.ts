@@ -5,7 +5,7 @@ import { notArchived, policyAuthorizer, type ProvisionPolicy } from "./provision
 import { SELECTION_FILE, autoAddedNotice, droppedSignalNotice } from "./selection-notice.js";
 import { NOTICE_RETRY_MS, RETRY_MAX_MS } from "./selection-job.js";
 import type { SelectionProject } from "./selection-job.js";
-import { selectionDigest, type SelectionProvisionModule, type SelectionRows, type SelectionStore, type selectionFiles } from "./selection-runtime.js";
+import { selectionDigest, type SelectionProvisionModule, type SelectionRows, type SelectionSource, type SelectionStore, type selectionFiles } from "./selection-runtime.js";
 import type { DetectorModule, PrChange, SelectedRow, SignalHit } from "./selector-port.js";
 
 export interface DetectorDeps {
@@ -25,6 +25,17 @@ export interface DetectorDeps {
   now?(): number;
   random?(): number;
   log(e: { level: "info" | "warn"; msg: string; projectId?: string }): void;
+}
+
+/**
+ * Every gate on the project's row, in one place (design note "Every gate is read again where the write lands", Codex
+ * PR580-r3): a selection in force, and no request of KK's open (rule 29). `checked` runs it at the start and again inside
+ * the pre-write callback, where the file lands. Gives the commit of the selection in force.
+ */
+function gate(s: SelectionSource): string {
+  if (s.last === null) throw new Error("selection-not-in-force");
+  if (s.open) throw new Error("selection-override-open");
+  return s.last;
 }
 
 export class SelectionDetector {
@@ -51,13 +62,16 @@ export class SelectionDetector {
     const safe = (hs: SignalHit[]): SignalHit[] => hs.map((h) => (redact(h.file).lines.length === 0 ? h : { ...h, file: "(file-name-withheld)" }));
     const { hits, added, news } = await store.withProjectLock(p.id, async () => {
       const s = await rows.source(p.id);
-      if (!s || s.last === null) throw new Error("selection-not-in-force");
+      if (!s) throw new Error("selection-not-in-force");
       // Design note "While KK's request is open, the file is his run's" (Codex PR580-r2, rule 29): an override whose commit is
       // on `main` but whose `done` row is not written yet leaves the journal at the earlier commit, whose KK rows `previous`
       // would restore. So no commit while any request is open, a cap-only one too (pre-review): the check fails and is asked
       // again (rule 8) once it is done, and no paid answer is dropped because the hook changed the file under it.
-      if (s.open) throw new Error("selection-override-open");
-      const before = await files.previous(p.slug, s.last);
+      // Design note "Every gate is read again where the write lands" (Codex PR580-r3): `gate` is the one place that reads the
+      // row's fields (`last`, `open`); it runs here and again inside the pre-write callback, so no field is checked at the
+      // start and forgotten where the file lands.
+      const last = gate(s);
+      const before = await files.previous(p.slug, last);
       // Design note "What leaves DevOS is redacted from the raw text" (Codex PR576-r1, PR576-r2): a file name comes from the
       // pull request and is committed in `autoAdded`. The redaction reads each raw path, never the detector's cell (`?` for
       // `=` or `:` hides a keyword-and-separator credential). A group found in a clean file keeps that file's cell; a group
@@ -96,9 +110,10 @@ export class SelectionDetector {
         if (now !== before.digest && now !== selectionDigest(file)) throw new Error("selection-changed");
         await store.assertLockHeld(p.id);
         // Eligibility is read where the write lands (rule 26, Codex PR576-r1): Pause and Archive take no provisioning lock.
-        if ((await rows.isArchived(p.id)) || !(await rows.source(p.id))) throw new Error("selection-project-not-live");
-        // Codex PR580-r3: a request KK opens while the file uploads takes no lock either, so `open` is read here too.
-        if ((await rows.source(p.id))?.open) throw new Error("selection-override-open");
+        // A request KK opens while the file uploads takes no lock either, so `gate` reads the row again here (Codex PR580-r3).
+        const row = (await rows.isArchived(p.id)) ? null : await rows.source(p.id);
+        if (!row) throw new Error("selection-project-not-live");
+        gate(row);
       });
       // Only where a broken file is replaced from (rule 27), so a failure here does not undo the commit.
       await moved(commit);

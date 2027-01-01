@@ -101,7 +101,6 @@ function found(hits: readonly SignalHit[], names: ReadonlyMap<string, string>, e
   return told.length < hits.length ? [...lines, `${hits.length - told.length} more${more}`] : lines;
 }
 
-/** AT5: a pull request brought in something the spec did not foresee, so its rules are added. */
 /**
  * The groups and commits a signal notice is about, in its body (Codex PR576-r1): M1.6's feed check (`heldNotice`) compares
  * kind, project, title and body, so two notices about different pull requests or groups must differ there.
@@ -111,6 +110,8 @@ function which(hits: readonly SignalHit[]): string {
   const shas = [...new Set(hits.map((h) => h.sha.slice(0, 7)))].sort();
   return ` (${ids.join(", ")}; commit ${shas.join(", ")}.)`;
 }
+
+/** AT5: a pull request brought in something the spec did not foresee, so its rules are added. */
 export function autoAddedNotice(p: NoticeProject, hits: readonly SignalHit[], names: ReadonlyMap<string, string>): NoticeInput {
   return notice(p, `Build rules added for ${projectName(p)}`,
     `The code of ${projectName(p)} now does something the requirements did not mention, so DevOS added the basic build rules for it. This is for your information. There is nothing to approve.${which(hits)}`, found(hits, names, ELSEWHERE, `: see ${SELECTION_FILE}`));
