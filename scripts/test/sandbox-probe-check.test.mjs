@@ -55,6 +55,7 @@ test("sandbox-probe (Codex PR584-r2 (1)): no socket is read against the unit; ac
     [{ FAKE_SD_STATE: "active", FAKE_SD_SINCE: sdTime(5 * 60_000) }, 3, /starting/],
     [{ FAKE_SD_STATE: "inactive", FAKE_SD_SINCE: "" }, 3, /not running \(inactive\)/],
     [{ FAKE_SD_STATE: "failed", FAKE_SD_SINCE: "" }, 3, /not running \(failed\)/],
+    [{ FAKE_SD_STATE: "deactivating", FAKE_SD_SINCE: "" }, 3, /not running \(deactivating\)/],
     [{ FAKE_SD_STATE: "active", FAKE_SD_SINCE: "" }, 1, /state-unreadable/],
     [{ FAKE_SD_STATE: "active", FAKE_SD_SINCE: "not a time" }, 1, /state-unreadable/],
     [{ FAKE_SD_FAIL: "1" }, 1, /state-unreadable/],

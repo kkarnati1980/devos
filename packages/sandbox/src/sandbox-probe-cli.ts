@@ -165,7 +165,8 @@ export function hostDeps(): ProbeDeps {
       const st = await fsp.lstat(root);
       if (!st.isDirectory() || st.uid !== 0 || (st.mode & 0o022) !== 0) throw new Error("worktree-root");
       await fsp.mkdir(dir, { mode: 0o700 });
-      await fsp.chown(dir, SANDBOX_UID, SANDBOX_UID);
+      // A worktree made but not handed over is removed before the failure is reported (Codex PR584-r3, low).
+      try { await fsp.chown(dir, SANDBOX_UID, SANDBOX_UID); } catch (e) { await fsp.rmdir(dir).catch(() => undefined); throw e; }
     },
     readReport: async (file, max) => {
       // The directory is the sandbox's: the report may be a link or a fifo it made, so it is opened without following a

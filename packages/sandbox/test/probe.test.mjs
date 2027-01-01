@@ -25,6 +25,9 @@ test("AT11 judge: each failed condition is its own fixed code", () => {
     [input({}, { v: 2 }), "bad-report"],
     [input({}, { hashes: [] }), "bad-report"],
     [input({}, { hashes: ["x"] }), "bad-report"],
+    [input({}, { files: 0 }), "bad-report"],
+    [input({}, { files: "2" }), "bad-report"],
+    [input({}, { files: undefined }), "bad-report"],
     [input({}, { example: 200 }), "example-not-refused"],
     // Codex PR584-r1 (3): an origin's own 403 over an opened tunnel is not the proxy's refusal.
     [input({}, { example: 403 }), "example-not-refused"],

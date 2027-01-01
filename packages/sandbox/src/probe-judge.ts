@@ -37,8 +37,10 @@ function parseReport(text: string | null): Report | null {
   if (r.v !== 1 || !isStatusOrCode(r.example) || !isStatusOrCode(r.listed) || typeof r.direct !== "boolean") return null;
   if (!isCount(r.gatewayOpen) || !isCount(r.subnetOpen) || typeof r.truncated !== "boolean" || typeof r.gateway !== "boolean" || typeof r.subnet !== "boolean") return null;
   if (!Array.isArray(r.hashes) || r.hashes.length > 100_000 || !r.hashes.every((h) => typeof h === "string" && HEX64.test(h))) return null;
-  // An empty scan proves nothing was looked at.
+  // An empty scan proves nothing was looked at: the file scan itself must have read at least one file, because
+  // environment hashes fill `hashes` even when the traversal read nothing (Codex PR584-r3, low).
   if (r.hashes.length === 0) return null;
+  if (typeof r.files !== "number" || !Number.isSafeInteger(r.files) || r.files < 1 || r.files > 1_000_000) return null;
   return { example: r.example as number | string, listed: r.listed as number | string, direct: r.direct, gatewayOpen: r.gatewayOpen, subnetOpen: r.subnetOpen, subnet: r.subnet, truncated: r.truncated, hashes: r.hashes as string[] };
 }
 
