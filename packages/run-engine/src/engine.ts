@@ -365,8 +365,10 @@ export class RunEngine {
     // recorded cost after the last checkpoint).
     state.costUsd = Math.max(state.costUsd, await store.runCostUsd(run.id));
 
-    // Codex PR582-r3: the adapter is made only when a cancel or the run needs it, as on main, so a factory that refuses
-    // (an unavailable provider) cannot turn a stopped, paused or denied run's ending before the start into a thrown error.
+    // Codex PR582-r3: the adapter is made in the run body below, where main makes it, after every ending before the start,
+    // so a factory that refuses (an unavailable provider) cannot turn a stopped, paused or denied run's ending into a thrown
+    // error. The slot enters `active` only after that; the getter just holds the one adapter. `finalize`'s cancel for a
+    // runtime a killed worker left makes its own inside its catch.
     let made: RunAdapter | null = null;
     const adapterFor = this.opts.adapterFor;
     const slot: StopSlot = { get adapter() { return (made ??= adapterFor(input.provider)); }, reason: null, owed: false, starting: false, ending: false, asked: false, up: false, stopped: false, tries: 0, inflight: null, early: false };
