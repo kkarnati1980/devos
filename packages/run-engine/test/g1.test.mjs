@@ -301,3 +301,16 @@ test("PR21-r2 a probe run is closed only once its queue job is confirmed gone; o
   assert.equal(held.out.reason, "probe-run-unfinished");
   assert.equal(db.rows.run.length, 1, "no second probe while the old job can still run");
 });
+
+test("AT1 M1.5 rule 7: a probe the engine leaves at max_turns is closed and charged its real cost, not the reservation (Codex PR582-r1)", async () => {
+  const { store, pstore, policy, runId } = setup(PROBE_MODEL);
+  store.runs.get(runId).maxTurns = 2;
+  const engine = new RunEngine({ store, policy, resultTimeoutMs: 10_000, adapterFor: (p) => new ProbeGateAdapter(p, () => { throw new Error("normal adapter must not be used"); }, fast) });
+  const t0 = Date.now();
+  const out = await engine.execute({ runId, provider: "anthropic", prompt: "g1 probe", cwd: "/tmp", reserveUsd: PROBE_RESERVE_USD, reserveTokens: 1000 });
+  assert.ok(Date.now() - t0 < 6_000, "the result settles when the stream is left, not after the result's timeout");
+  assert.equal(out.status, "limit_hit");
+  assert.equal(store.costs.length, 1, "exactly one cost entry");
+  assert.ok(store.costs[0].usd < PROBE_RESERVE_USD, `the probe's own cost, not the reservation (${store.costs[0].usd})`);
+  assert.equal(pstore.reservations.filter((r) => r.status === "reserved").length, 0, "no reservation left open");
+});
