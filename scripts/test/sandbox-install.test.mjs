@@ -32,6 +32,7 @@ const SCRIPT = path.join(REPO, "scripts/server/install-sandboxd.sh");
 const PKG = path.join(REPO, "packages/sandbox");
 const AGENT = "ghcr.io/devos/sandbox-agent@sha256:" + "a".repeat(64);
 const EGRESS = "ghcr.io/devos/sandbox-egress@sha256:" + "b".repeat(64);
+const PROBE = "ghcr.io/devos/sandbox-probe@sha256:" + "c".repeat(64);
 const REAL_MKDIR = spawnSync("sh", ["-c", "command -v mkdir"], { encoding: "utf8" }).stdout.trim();
 const REAL_RM = spawnSync("sh", ["-c", "command -v rm"], { encoding: "utf8" }).stdout.trim();
 const REAL_SLEEP = spawnSync("sh", ["-c", "command -v sleep"], { encoding: "utf8" }).stdout.trim();
@@ -92,6 +93,21 @@ if [ "$1" = image ] && [ -n "$KILL_SUBSHELL" ]; then case "$KILL_SUBSHELL:$4" in
 if [ "$1" = build ] && [ -n "$KILL_AT_BUILD" ]; then kill -TERM "$(cut -d' ' -f4 /proc/$PPID/stat)"; sleep 1; fi
 if [ "$1" = build ] && [ -n "$FAIL_BUILD" ]; then case "$*" in *"$FAIL_BUILD"*) exit 1 ;; esac; fi
 [ "$1" = network ] && [ -n "$FAIL_NET" ] && exit 1
+# The shared egress bridge (Codex PR584-r1 (1)). EGRESS_NET: \`missing\` (not listed, and inspect fails, until \`network create\` ran),
+# \`bad\` (an existing bridge carrying a run label), \`nocreate\` (missing, and the create fails); otherwise it exists.
+if [ "$1 $2" = "network inspect" ]; then
+  case "$EGRESS_NET" in
+    bad) echo 'bridge|false|{"io.devos.sandbox.run":"0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0"}|{"com.docker.network.bridge.enable_icc":"false"}' ;;
+    missing|nocreate) [ -e "${dir}/egress-made" ] || exit 1; echo 'bridge|false|{"io.devos.sandbox.egress":"1"}|{"com.docker.network.bridge.enable_icc":"false"}' ;;
+    *) echo 'bridge|false|{"io.devos.sandbox.egress":"1"}|{"com.docker.network.bridge.enable_icc":"false"}' ;;
+  esac
+  exit 0
+fi
+if [ "$1 $2" = "network ls" ]; then
+  case "$EGRESS_NET" in missing|nocreate) [ -e "${dir}/egress-made" ] && echo 0123456789abcdef ;; *) echo 0123456789abcdef ;; esac
+  exit 0
+fi
+if [ "$1 $2" = "network create" ]; then [ "$EGRESS_NET" = nocreate ] && exit 1; : > "${dir}/egress-made"; exit 0; fi
 case "$1" in
   cp)
     case "$2" in
@@ -109,6 +125,7 @@ case "$1" in
     if [ "$4" = "{{json .Config}}" ]; then
       case "$5" in
         ghcr.io/devos/sandbox-agent@*) [ "$BAD_CONFIG" = agent ] && echo '{"Env":["PATH=/usr/bin","NODE_ENV=production"]}' || echo '{"Env":["PATH=/usr/local/bin:/usr/bin","NODE_VERSION=22.11.0","YARN_VERSION=1.22.22"],"Volumes":null}' ;;
+        ghcr.io/devos/sandbox-probe@*) [ "$BAD_CONFIG" = probe ] && echo '{"Env":["PATH=/usr/bin","SECRET=x"]}' || echo '{"Env":["PATH=/usr/local/bin:/usr/bin","NODE_VERSION=22.11.0","YARN_VERSION=1.22.22"],"Volumes":null}' ;;
         ghcr.io/devos/sandbox-egress@*) [ "$BAD_CONFIG" = egress ] && echo '{"Env":["PATH=/usr/bin"],"Volumes":{"/data":{}}}' || echo '{"Env":["PATH=/usr/local/bin:/usr/bin","NODE_VERSION=22.11.0"],"Volumes":null}' ;;
         *) exit 1 ;;
       esac
@@ -120,6 +137,7 @@ case "$1" in
     case "$5" in
       ghcr.io/devos/sandbox-agent:i-*) own="${AGENT}"; repo=ghcr.io/devos/sandbox-agent ;;
       ghcr.io/devos/sandbox-egress:i-*) own="${EGRESS}"; repo=ghcr.io/devos/sandbox-egress ;;
+      ghcr.io/devos/sandbox-probe:i-*) own="${PROBE}"; repo=ghcr.io/devos/sandbox-probe ;;
       *) exit 1 ;;
     esac
     case "$DIGESTS" in
@@ -283,7 +301,7 @@ test("c2-b-ii-a-1b-i-s: a good staging run builds from the pinned bases, pins th
   // run's own tags are removed on exit.
   nothingInstalled(s, "good");
   const build = /:(i-[0-9]{14}-[0-9a-f]{8}) /.exec(calls.find((c) => c.includes("role.Dockerfile")))[1];
-  assert.equal(calls.at(-1), `docker rmi devos-sandboxd-build:${build} ghcr.io/devos/sandbox-agent:${build} ghcr.io/devos/sandbox-egress:${build}`);
+  assert.equal(calls.at(-1), `docker rmi devos-sandboxd-build:${build} ghcr.io/devos/sandbox-agent:${build} ghcr.io/devos/sandbox-egress:${build} ghcr.io/devos/sandbox-probe:${build}`);
   // The launcher's build is tagged under this run's own tag too, and extracted from it (pre-review low 2).
   assert.ok(calls.some((c) => new RegExp(`^docker build .*sandboxd\\.Dockerfile .* -t devos-sandboxd-build:${build} `).test(c)));
   // Codex PR431-r1 (2): the extraction never pulls.
@@ -396,10 +414,10 @@ function ignored(rel, patterns) {
   return out;
 }
 
-test("c2-b-ii-a (pre-review 2, high): every COPY source of the three images is in the build context the installer passes", () => {
+test("c2-b-ii-a (pre-review 2, high): every COPY source of the images (four since c4) is in the build context the installer passes", () => {
   const script = readFileSync(SCRIPT, "utf8");
   const builds = [...script.matchAll(/build -q -f "\$REPO\/([^"]+)" .* -t \S+ "\$REPO(\/[^"]*)?"/g)];
-  assert.equal(builds.length, 3);
+  assert.equal(builds.length, 4); // launcher, proxy, role placeholder and (M3.1 c4) the probe
   for (const [, dockerfile, ctxRel] of builds) {
     const ctx = path.join(REPO, ctxRel ?? "");
     const own = path.join(ctx, ".dockerignore");
@@ -429,11 +447,11 @@ test("c2-b-ii-a-1b-i-s (pre-review 3, medium): a staging run never moves the nam
     const label = JSON.stringify(env);
     // Every build is tagged under this run's own tag, never the bare names; only this run's own tags are removed.
     const builds = s.calls.filter((c) => c.startsWith("docker build"));
-    assert.ok(builds.every((c) => !/ -t ghcr\.io\/devos\/sandbox-(agent|egress) /.test(c)), label);
+    assert.ok(builds.every((c) => !/ -t ghcr\.io\/devos\/sandbox-(agent|egress|probe) /.test(c)), label);
     const rmi = s.calls.filter((c) => c.startsWith("docker rmi"));
     assert.equal(rmi.length, 1, label);
     assert.ok(!rmi[0].includes(OLD), label);
-    assert.match(rmi[0], /^docker rmi devos-sandboxd-build:i-[0-9]{14}-[0-9a-f]{8} ghcr\.io\/devos\/sandbox-agent:i-[0-9]{14}-[0-9a-f]{8} ghcr\.io\/devos\/sandbox-egress:i-[0-9]{14}-[0-9a-f]{8}$/, label);
+    assert.match(rmi[0], /^docker rmi devos-sandboxd-build:i-[0-9]{14}-[0-9a-f]{8} ghcr\.io\/devos\/sandbox-agent:i-[0-9]{14}-[0-9a-f]{8} ghcr\.io\/devos\/sandbox-egress:i-[0-9]{14}-[0-9a-f]{8} ghcr\.io\/devos\/sandbox-probe:i-[0-9]{14}-[0-9a-f]{8}$/, label);
     // The installed files and the build record are untouched.
     assert.equal(readFileSync(path.join(s.root, "node"), "utf8"), "old-node", label);
     assert.equal(readFileSync(path.join(s.root, "catalogue.json"), "utf8"), "old-catalogue", label);
@@ -483,7 +501,7 @@ test("c2-b-ii-a-1b-i-s (pre-review, medium 1): the catalogue the built package c
   const s = setup({ STUB_APP: "record" });
   assert.equal(s.r.status, 0, s.r.stderr);
   const seen = JSON.parse(readFileSync(path.join(s.root, "../../../../catalogue-seen.json"), "utf8"));
-  assert.deepEqual(seen.images, { builder: AGENT, tester: AGENT, architect: AGENT });
+  assert.deepEqual(seen.images, { builder: AGENT, tester: AGENT, architect: AGENT, probe: PROBE });
   assert.equal(seen.proxyImage, EGRESS);
   nothingInstalled(s, "record");
 });
@@ -723,12 +741,12 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
   }
   // `pick`'s answer is `digest`'s output, and `digest` is only ever called inside a command substitution.
   const calls = src.split("\n").filter((l) => !/^\s*#/.test(l) && /\bdigest ghcr/.test(l));
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 3); // agent, egress and (M3.1 c4) probe
   // Every removal of the build directory runs in a group whose fd 2 is /dev/null (the shell's job-status line included).
   const rms = src.split("\n").filter((l) => !/^\s*#/.test(l) && /rm -rf "\$STAGE"/.test(l));
   assert.equal(rms.length, 2);
   for (const l of rms) assert.match(l, /\{ rm -rf "\$STAGE"; \} 2>\/dev\/null/, l);
-  for (const l of calls) assert.match(l, /^[A-Z]+="\$\(digest ghcr\.io\/devos\/sandbox-(agent|egress)\)" \|\| fail no-local-digest$/);
+  for (const l of calls) assert.match(l, /^[A-Z]+="\$\(digest ghcr\.io\/devos\/sandbox-(agent|egress|probe)\)" \|\| fail no-local-digest$/);
 });
 
 test("AT16v (Codex PR444-r3, design note \"The shell never writes to stderr\"): a child killed by a real signal, with a full stderr, never holds the run", { timeout: 60_000 }, () => {
@@ -844,7 +862,7 @@ test("AT16v (Codex PR442-r1): a signal during the first steps (the repository pa
   // under POSIX mode (special builtins before any function), so xtrace is off before any read; the imported-function
   // refusal is the second line (PR459-r1: the environment's read judged by its own status) and refuses a run still traced;
   // POSIX mode ends on the third.
-  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${CUR_MADE@a}${WANTS_MADE@a}${WDIR_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}${BX_RAW@a}${bp@a}${br@a}${BXQ@a}${BXK@a}${BXP@a}${BXD@a}${bw@a}${PREV@a}${OLD@a}${CUR_TMP@a}${b@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
+  assert.equal(all[1], '{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${EGRESS_SHAPE@a}${eg@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${PROBE@a}${PROBE_CFG@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${CUR_MADE@a}${WANTS_MADE@a}${WDIR_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}${BX_RAW@a}${bp@a}${br@a}${BXQ@a}${BXK@a}${BXP@a}${BXD@a}${bw@a}${PREV@a}${OLD@a}${CUR_TMP@a}${b@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"');
   assert.equal(all[2], '{ unset -v POSIXLY_CORRECT; export -n _sbd_bo; set +o posix; case ":$_sbd_bo:" in *:inherit_errexit:*) ;; *) shopt -u inherit_errexit ;; esac; } 2>/dev/null >/dev/null');
   const code = [all[0], ...all.slice(3)];
   assert.match(code[0], /^\{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap '.*sandboxd-install-failed interrupted.*exit 1' INT TERM HUP; exec \{_sbd_err\}>&\"\$_sbd_err\"; LC_ALL=C; set \+euxv; \} \{_sbd_err\}>&2 2>\/dev\/null >\/dev\/null \|\| \{ _sbd_bo=\$BASHOPTS POSIXLY_CORRECT=y trap 'trap "" PIPE; exit 1' INT TERM HUP; LC_ALL=C; set \+euxv; \} 2>\/dev\/null >\/dev\/null$/);
@@ -2972,7 +2990,7 @@ for (const [label, env, reported] of [
   assert.deepEqual(readdir(path.join(s.root, "builds")), [], "the build directory is removed");
   assert.deepEqual(sdCalls(s).filter((c) => /^systemctl (start|stop|enable|daemon-reload)/.test(c)), [], "nothing was started or stopped");
   const gone = existsSync(path.join(s.dir, "rmi.gone")) ? readFileSync(path.join(s.dir, "rmi.gone"), "utf8").trim().split("\n").map((t) => t.split(":")[0]).sort() : [];
-  const all = ["devos-sandboxd-build", "ghcr.io/devos/sandbox-agent", "ghcr.io/devos/sandbox-egress"];
+  const all = ["devos-sandboxd-build", "ghcr.io/devos/sandbox-agent", "ghcr.io/devos/sandbox-egress", "ghcr.io/devos/sandbox-probe"];
   assert.deepEqual(gone, all.filter((t) => !(t.startsWith("devos") ? env.FAIL_RMI_BUILD : env.FAIL_RMI_TAGS)));
 });
 
@@ -3239,4 +3257,22 @@ test("w3-b2b-2 (AT16s-i, unchanged): the staging run still refuses a good instal
   assert.equal(s.r.stderr, "sandboxd-install-failed installed\n");
   assert.deepEqual(sdCalls(s), []);
   untouched(s, "staging");
+});
+
+test("AT11 (Codex PR584-r1 (1)): the shared egress bridge is made when missing, and a bridge of another shape fails the install", { timeout: 120_000 }, () => {
+  const made = setup({ EGRESS_NET: "missing" });
+  assert.equal(made.r.status, 0, made.r.stderr);
+  const create = made.calls.findIndex((c) => c.startsWith("docker network create "));
+  assert.equal(made.calls[create], "docker network create --driver bridge --label io.devos.sandbox.egress=1 -o com.docker.network.bridge.enable_icc=false devos-sb-egress");
+  assert.ok(create < made.calls.findIndex((c) => c.startsWith("docker build")), "made before anything is built");
+  const kept = setup();
+  assert.equal(kept.r.status, 0, kept.r.stderr);
+  assert.ok(!kept.calls.some((c) => c.startsWith("docker network create ")), "a bridge of the right shape is used as it is");
+  for (const env of [{ EGRESS_NET: "bad" }, { EGRESS_NET: "nocreate" }]) {
+    const s = setup(env);
+    assert.equal(s.r.status, 1, env.EGRESS_NET);
+    assert.equal(s.r.stderr, "sandboxd-install-failed egress-network\n", env.EGRESS_NET);
+    assert.ok(!s.calls.some((c) => c.startsWith("docker build")), env.EGRESS_NET);
+    nothingInstalled(s, env.EGRESS_NET);
+  }
 });

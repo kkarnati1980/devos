@@ -10,7 +10,9 @@
 # M3.1 c2-b-ii-a (docs/modules/M3.1.md, decisions A–D): the staging half of the sandbox launcher's installer on the DevOS
 # host, from the checked-out, D1-passed SHA (c2-b-ii-a-1b-i-s; the stop, the unit, the swap, the start and the halt are
 # c2-b-ii-a-1b-i-w's, split after the review-round limits on #430 and #434). Run as root, or by hand the same way:
-#   1. one install at a time (flock), the devos-sandbox group, the Docker `rm -f` checks (decision D);
+#   1. one install at a time (flock), the devos-sandbox group, the Docker `rm -f` checks (decision D), and the shared egress
+#      bridge `devos-sb-egress`, made when missing (M3.1 c4 (7)); it is the one thing every run, the staging one included,
+#      leaves on the host, and it is never removed;
 #   2. builds the launcher image from a base pinned by digest and extracts /node and /app into a staging directory (A);
 #   3. builds the proxy image and the interim role image (role.Dockerfile, pinned base) and tags them in their catalogue
 #      repositories under this install's own tag `:i-<build>` (C);
@@ -120,7 +122,7 @@
 # `_sbd_L_PID`, `_sbd_R_PID` and `_sbd_r_PID` are assigned by `coproc` inside `release`; this check only reads their
 # attributes (Codex PR499-r3 low, ShellCheck SC2154).
 # shellcheck disable=SC2154
-{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${CUR_MADE@a}${WANTS_MADE@a}${WDIR_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}${BX_RAW@a}${bp@a}${br@a}${BXQ@a}${BXK@a}${BXP@a}${BXD@a}${bw@a}${PREV@a}${OLD@a}${CUR_TMP@a}${b@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
+{ case $- in *x*) : "${2147483647:?}" ;; esac; case "${CUR@a}${MODE@a}${s@a}${AGENT@a}${AGENT_CFG@a}${B@a}${BUILD@a}${DOCKER@a}${DOCKER_CONFIG@a}${DOCKER_HOST@a}${DROPIN@a}${EGRESS@a}${EGRESS_CFG@a}${EGRESS_SHAPE@a}${eg@a}${ENVS@a}${EXTRACT@a}${FUNCNEST@a}${GETFACL@a}${IFS@a}${LC_ALL@a}${LOCK@a}${NODE_ALPINE@a}${NODE_SLIM@a}${OUT@a}${P@a}${POSIXLY_CORRECT@a}${PROBE@a}${PROBE_CFG@a}${RELFAIL@a}${REPO@a}${ROOT@a}${RUNDIR@a}${SELF_DIR@a}${SOCKET@a}${SRC@a}${STAGE@a}${UNIT@a}${WANTS@a}${_sbd_L@a}${_sbd_L_PID@a}${_sbd_R@a}${_sbd_R_PID@a}${_sbd_b@a}${_sbd_bo@a}${_sbd_c@a}${_sbd_env@a}${_sbd_err@a}${_sbd_f@a}${_sbd_g@a}${_sbd_k@a}${_sbd_l@a}${_sbd_o@a}${_sbd_q@a}${_sbd_r@a}${_sbd_r_PID@a}${_sbd_t@a}${_sbd_x@a}${acl@a}${c@a}${line@a}${n@a}${out@a}${pick@a}${probe@a}${r@a}${t@a}${v@a}${DDIR_MADE@a}${LOCKF@a}${LOCKF_MADE@a}${CUR_MADE@a}${WANTS_MADE@a}${WDIR_MADE@a}${DROPIN_TMP@a}${FIRST@a}${HALT@a}${HALTED@a}${INSTALLED@a}${NEWB@a}${OWNED@a}${PROC@a}${SOCK@a}${UNIT_INO@a}${UNIT_TMP@a}${WANT_EXEC@a}${a@a}${dp@a}${execs@a}${f@a}${inv@a}${k@a}${nd@a}${nf@a}${nm@a}${nn@a}${pid@a}${until_s@a}${BUILD_GONE@a}${BX_OUT@a}${BX_RC@a}${_sbd_X@a}${_sbd_X_PID@a}${be@a}${bk@a}${bn@a}${bo@a}${bq@a}${bt@a}${BX_RAW@a}${bp@a}${br@a}${BXQ@a}${BXK@a}${BXP@a}${BXD@a}${bw@a}${PREV@a}${OLD@a}${CUR_TMP@a}${b@a}" in *r*) : "${2147483647:?}" ;; esac; case "$(</proc/self/cmdline)" in "") : "${2147483647:?}" ;; esac; _sbd_env=$(</proc/self/environ) || : "${2147483647:?}"; case "$_sbd_env" in *BASH_FUNC_*) : "${2147483647:?}" ;; esac; _sbd_env=; unset -v _sbd_env; } 2>/dev/null >/dev/null || : "${2147483647:?}"
 # POSIX mode ends here (see the first line): after the refusal no function exists, so the order no longer matters.
 # Pre-review of the PR459-r2 fix (medium): turning POSIX mode on also turns `inherit_errexit` on, and turning it off does
 # not; and turning it off resets `expand_aliases` and may rewrite `$BASHOPTS`. So the first line saves `$BASHOPTS` as
@@ -936,9 +938,9 @@ cleanup() {
   # Pre-review of c2-b-ii-a-1b-i-s (low 2): the launcher's build image is this run's own tag too, released with the others.
   if [ -n "$BUILD" ] && [ "$BUILD_GONE" = 2 ]; then
     # Design note "The release is judged from the transaction's first step on" (b), (c): a signal cut the build tag's `rmi`,
-    # so whether that tag is gone is unknown. The other two go by one `rmi`, judged by its status; the build tag by its own,
+    # so whether that tag is gone is unknown. The other image tags go by one `rmi`, judged by its status; the build tag by its own,
     # which also fails for a name already gone, so a read that lists the tag judges it: only exit 0 with no output is gone.
-    bx 70 "$DOCKER" rmi "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" || HALTED=2
+    bx 70 "$DOCKER" rmi "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" "ghcr.io/devos/sandbox-probe:$BUILD" || HALTED=2
     bx 70 "$DOCKER" rmi "devos-sandboxd-build:$BUILD" || true
     { bx 30 "$DOCKER" image ls -q --filter "reference=devos-sandboxd-build:$BUILD" && [ -z "$BX_RAW" ]; } || HALTED=2
     [ "$HALTED" != 2 ] || say "sandboxd-install-release-failed"
@@ -947,8 +949,8 @@ cleanup() {
     # the fixed line `sandboxd-install-release-failed`, so a halt never looks complete while this run's tags remain.
     # Pre-review of the PR481-r1 fix (medium): the installing run already released the build tag, and `docker rmi` exits 1
     # for a name it no longer has, so that tag is never named twice (a proved release would read as a failed one).
-    if [ "$BUILD_GONE" = 1 ]; then set -- "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD"
-    else set -- "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD"; fi
+    if [ "$BUILD_GONE" = 1 ]; then set -- "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" "ghcr.io/devos/sandbox-probe:$BUILD"
+    else set -- "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" "ghcr.io/devos/sandbox-probe:$BUILD"; fi
     # Codex PR501-r2 (2), same class: in the installing run the release's `rmi` runs through `bx` too, so a Docker client
     # stuck after its KILL never keeps the install lock (fd 9) past this run.
     if [ "$MODE" = install ]; then bx 70 "$DOCKER" rmi "$@"; else d 60 rmi "$@" >/dev/null 2>&1; fi
@@ -1041,7 +1043,21 @@ probe="devos-check-$(ix od -An -N8 -tx1 /dev/urandom | ix tr -d ' \n')" || fail 
 [[ "$probe" =~ ^devos-check-[0-9a-f]{16}$ ]] || fail setup
 d 60 rm -f "$probe" >/dev/null 2>&1 || fail rm-missing
 d 60 network rm -f "$probe" >/dev/null 2>&1 || fail network-rm-missing
-# M3.1 decision 2's shared egress bridge is c2-b-ii-a-2's (Codex PR424-r3 split); the interim role image serves no run.
+# M3.1 decision 2's shared egress bridge (Codex PR584-r1 (1): c4's probe is the first run, so the bridge c2-b-ii-a-2 was to
+# make is made here, under its recorded design, PR424-r1 (2), r2 (4), r3 (1)(a)). It is created when missing, as a plain
+# bridge with inter-container traffic off and only the installer's own label, never the run label the sweep removes by.
+# An existing one is used only when it reads exactly that shape; anything else (another driver, internal, a run label or
+# any other label, another option) fails `egress-network` before anything is built or stopped. It is never removed.
+EGRESS_SHAPE='bridge|false|{"io.devos.sandbox.egress":"1"}|{"com.docker.network.bridge.enable_icc":"false"}'
+egress_read() { d 60 network inspect --format '{{.Driver}}|{{.Internal}}|{{json .Labels}}|{{json .Options}}' devos-sb-egress 2>/dev/null; }
+# Whether it exists is read from a listing (exact name), never from a failed inspect, so a call that fails or is killed
+# fails closed (`egress-network`) instead of being taken for a missing bridge.
+eg="$(d 60 network ls -q --no-trunc --filter 'name=^devos-sb-egress$' 2>/dev/null)" || fail egress-network
+if [ -z "$eg" ]; then
+  d 60 network create --driver bridge --label io.devos.sandbox.egress=1 -o com.docker.network.bridge.enable_icc=false devos-sb-egress >/dev/null 2>&1 || fail egress-network
+fi
+eg="$(egress_read)" || fail egress-network
+[ "$eg" = "$EGRESS_SHAPE" ] || fail egress-network
 # Decision B (pre-review 1, medium): the socket directory is made fresh on /run, so a default ACL on /run would be inherited
 # by it and hand the new socket to whoever it names. Codex PR426-r1 (2), "Nothing is acted on until it is proved": the
 # absence of a default ACL must be read, so a host without getfacl is refused (`getfacl-missing`, install the `acl` package).
@@ -1070,6 +1086,9 @@ timeout --kill-after=10 30 "$STAGE/node" --version >/dev/null 2>&1 || fail node-
 # or pulled; pre-review 3, "The live catalogue's names never move").
 d 1800 build -q -f "$REPO/packages/sandbox/proxy.Dockerfile" --build-arg "NODE_IMAGE=$NODE_ALPINE" -t "ghcr.io/devos/sandbox-egress:$BUILD" "$REPO" >/dev/null 2>&1 || fail build-proxy
 d 1800 build -q -f "$REPO/scripts/server/sandboxd/role.Dockerfile" --build-arg "NODE_IMAGE=$NODE_SLIM" -t "ghcr.io/devos/sandbox-agent:$BUILD" "$REPO/scripts/server/sandboxd" >/dev/null 2>&1 || fail build-role
+# M3.1 c4 ("c4 design" (1) and (1a), AT11): the `probe` role's image, the same steps, checks and per-install tag as the
+# role placeholder, on the same pinned base.
+d 1800 build -q -f "$REPO/scripts/server/sandboxd/probe.Dockerfile" --build-arg "NODE_IMAGE=$NODE_SLIM" -t "ghcr.io/devos/sandbox-probe:$BUILD" "$REPO/scripts/server/sandboxd" >/dev/null 2>&1 || fail build-probe
 # The digest of this install's own tag, in the catalogue's form `name@sha256:<digest>`.
 # Codex PR430-r3 (1), design note "A digest is chosen by its repository, never by its position": an image tagged in more
 # than one repository (an alias another repository holds) has one RepoDigests entry per repository, in no promised order,
@@ -1089,25 +1108,32 @@ digest() {
 # signal that reaches only the subshell is still one fixed line and exit 1, never a `set -e` exit.
 AGENT="$(digest ghcr.io/devos/sandbox-agent)" || fail no-local-digest
 EGRESS="$(digest ghcr.io/devos/sandbox-egress)" || fail no-local-digest
+PROBE="$(digest ghcr.io/devos/sandbox-probe)" || fail no-local-digest
 # Pre-review 1 (high): each pinned image's own config is checked with the launcher's `checkImageConfig` (the rule every run's
 # preflight applies), so an image every run would refuse is never installed. The config is read by its digest name and
 # never printed.
 config() { d 60 image inspect --format '{{json .Config}}' "$1" 2>/dev/null; }
 AGENT_CFG="$(config "$AGENT")" || fail image-config
 EGRESS_CFG="$(config "$EGRESS")" || fail image-config
-AGENT_CFG="$AGENT_CFG" EGRESS_CFG="$EGRESS_CFG" timeout --kill-after=10 30 "$STAGE/node" --input-type=module -e '
+PROBE_CFG="$(config "$PROBE")" || fail image-config
+AGENT_CFG="$AGENT_CFG" EGRESS_CFG="$EGRESS_CFG" PROBE_CFG="$PROBE_CFG" timeout --kill-after=10 30 "$STAGE/node" --input-type=module -e '
     const { checkImageConfig } = await import(process.argv[1]);
     checkImageConfig(process.env.AGENT_CFG, "sandbox");
     checkImageConfig(process.env.EGRESS_CFG, "proxy");
+    checkImageConfig(process.env.PROBE_CFG, "sandbox");
   ' "$STAGE/app/dist/index.js" >/dev/null 2>&1 || fail image-config
 
 # The catalogue, checked by the package it will be read by and written to staging (c2-b-ii-a-1b-i-w installs it).
-AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.json" OUT="$STAGE/catalogue.json" \
+AGENT="$AGENT" EGRESS="$EGRESS" PROBE="$PROBE" SRC="$REPO/scripts/server/sandboxd/catalogue.json" OUT="$STAGE/catalogue.json" \
   timeout --kill-after=10 30 "$STAGE/node" --input-type=module -e '
     import { readFileSync, writeFileSync } from "node:fs";
     const { readCatalogue } = await import(process.argv[1]);
     const c = JSON.parse(readFileSync(process.env.SRC, "utf8"));
-    for (const r of Object.keys(c.images)) { if (c.images[r] !== "ghcr.io/devos/sandbox-agent") process.exit(2); c.images[r] = process.env.AGENT; }
+    for (const r of Object.keys(c.images)) {
+      const [name, pin] = r === "probe" ? ["ghcr.io/devos/sandbox-probe", process.env.PROBE] : ["ghcr.io/devos/sandbox-agent", process.env.AGENT];
+      if (c.images[r] !== name) process.exit(2);
+      c.images[r] = pin;
+    }
     if (c.proxyImage !== "ghcr.io/devos/sandbox-egress") process.exit(2);
     c.proxyImage = process.env.EGRESS;
     readCatalogue(c);
@@ -1115,13 +1141,13 @@ AGENT="$AGENT" EGRESS="$EGRESS" SRC="$REPO/scripts/server/sandboxd/catalogue.jso
   ' "$STAGE/app/dist/index.js" >/dev/null 2>&1 || fail catalogue
 
 # c2-b-ii-a-1b-i-s ends here (see the header): nothing is installed. Codex PR431-r1 (1): success is reported only once what
-# this run staged is proved gone: this run's three tags removed by one `rmi` that exits 0 (while the empty client
+# this run staged is proved gone: this run's four tags (three before c4) removed by one `rmi` that exits 0 (while the empty client
 # configuration in the staging directory still exists), then the staging directory removed; otherwise the run fails
 # `cleanup` (and the EXIT trap tries again, best effort). The EXIT trap then has nothing left.
 # M3.1 w3-b2b-1 (AT16w-1): the installing run's transaction on a host with no installation. Codex PR501-r2 (2): its first
 # step, the build tag's `rmi`, runs through `bx` like every other step, so a Docker client stuck after its KILL holds
 # neither the install lock (fd 9) nor anything else of the run's. The build tag goes first
-# (nothing runs from it); the agent and egress tags stay with the install, since its catalogue pins their digests.
+# (nothing runs from it); the agent, egress and probe tags stay with the install, since its catalogue pins their digests.
 # Design note "The release is judged from the transaction's first step on" (pre-review of the PR506-r1 fixes, M3.1):
 # BUILD_GONE is 2 while that `rmi` runs and 1 once it is proved, so a signal in between finds a transaction that has begun
 # and the EXIT trap reports a release it cannot finish. A plain failure is not that: it puts 0 back and prints only `cleanup`.
@@ -1243,7 +1269,7 @@ if [ "$MODE" = install ]; then
   points "$CUR" "builds/$BUILD" || fail current
   { same && own; } || fail start-exited
   # The install stands: from here nothing halts or releases it. Until this line a signal is `interrupted` and halts. The build
-  # directory and the agent and egress tags stay (the catalogue pins their digests), so this run never reaches the tail.
+  # directory and the agent, egress and probe tags stay (the catalogue pins their digests), so this run never reaches the tail.
   trap '' INT TERM HUP
   HALT=0 BUILD="" STAGE=""
   # Codex PR444-r1, as in the tail: the lock first, then the success line under a limit.
@@ -1252,7 +1278,7 @@ if [ "$MODE" = install ]; then
   exit 0
 fi
 
-d 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" >/dev/null 2>&1 || fail cleanup
+d 60 rmi "devos-sandboxd-build:$BUILD" "ghcr.io/devos/sandbox-agent:$BUILD" "ghcr.io/devos/sandbox-egress:$BUILD" "ghcr.io/devos/sandbox-probe:$BUILD" >/dev/null 2>&1 || fail cleanup
 BUILD=""
 # Same design note (Codex PR442-r3): the last removal, like the EXIT trap's, runs with INT, TERM and HUP ignored (and so
 # ignored in `rm` too), so no signal can leave half a build directory; from here the run only reports and exits 0.
