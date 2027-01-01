@@ -170,7 +170,7 @@ export class PrismaSelectionRows implements SelectionRows {
 type Spec = typeof SELECTION_STEP;
 export interface SelectionRepo {
   mainHead(): Promise<string | null>;
-  treeOf(commit: string): Promise<Map<string, { sha: string; size?: number }>>;
+  treeOf(commit: string): Promise<Map<string, { mode?: string; sha: string; size?: number }>>;
   blobContent(id: string): Promise<Buffer>;
 }
 export interface SelectionStore {
@@ -306,7 +306,11 @@ export function selectionFiles(mod: Pick<SelectionProvisionModule, "CoreRepo">, 
     const blob = await entryAt(r, commit);
     if (!blob) return null;
     if (blob.size === undefined || blob.size > MAX_SELECTION_BYTES) return OVERSIZED;
-    return (await r.blobContent(blob.sha)).toString("utf8");
+    // Codex PR579-r1: bytes that are not valid UTF-8 are not a selection; they never decode to U+FFFD and pass the parser.
+    try { return new TextDecoder("utf-8", { fatal: true }).decode(await r.blobContent(blob.sha)); } catch (e) {
+      if (e instanceof TypeError) return OVERSIZED;
+      throw e;
+    }
   };
   /** The git id of the file at `commit`, read from the tree alone: what the commit's change check compares. */
   const idAt = async (r: SelectionRepo, commit: string | null): Promise<string | null> => (await entryAt(r, commit))?.sha ?? null;
@@ -314,7 +318,8 @@ export function selectionFiles(mod: Pick<SelectionProvisionModule, "CoreRepo">, 
   const holdsAll = async (r: SelectionRepo, commit: string, texts: Readonly<Record<string, string>>): Promise<boolean> => {
     const tree = await r.treeOf(commit).catch(() => null);
     if (tree === null) return false;
-    return Object.entries(texts).every(([path, text]) => tree.get(path)?.sha === selectionDigest(text));
+    // Codex PR579-r1: a regular file, as `commitProjectFiles` writes it; a symlink or executable with the same bytes is not it.
+    return Object.entries(texts).every(([path, text]) => { const e = tree.get(path); return e?.mode === "100644" && e.sha === selectionDigest(text); });
   };
   /**
    * The selection in force: the one on `main`, which a build's pull request may have added a module to; when someone broke
