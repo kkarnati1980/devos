@@ -44,7 +44,8 @@ export interface ReadinessInput {
 
 const SHA = /^[0-9a-f]{40}$/;
 const VERSION = /^\d{1,4}\.\d{1,4}\.\d{1,4}$/;
-const EVIDENCE = /^[!-~]{1,500}$/;
+// Codex PR589-r1: the same set as M3.3's artifact reference (`packages/tester/src/evidence.ts` REF_RE), space included.
+const EVIDENCE = /^[\x20-\x7e]{1,500}$/;
 
 /** Who proves a check before preview: only `test` belongs in the Tester's plan (decision 4). */
 export function provenBy(c: Pick<StandardCheck, "id" | "how">): "live" | "review" | "scan" | "test" {

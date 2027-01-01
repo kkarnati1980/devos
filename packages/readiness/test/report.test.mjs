@@ -89,7 +89,9 @@ test("AT4: a failure wins over a pass in either order, and a result nobody asked
   const refused = (o) => assert.throws(() => readinessReport({ ...i, ...o }), (e) => e instanceof ReadinessError && e.code === "bad_input");
   refused({ results: [{ check: "SM-17-L1", sha: SHA, ok: true, evidence: "x" }] });
   refused({ results: [{ check: "F1-1", sha: SHA, ok: "true", evidence: "x" }] });
-  for (const evidence of ["", "a b", "x".repeat(501), "é", undefined, 5]) refused({ results: [{ check: "F1-1", sha: SHA, ok: true, evidence }] });
+  for (const evidence of ["", "a\tb", "a\nb", "x".repeat(501), "é", undefined, 5]) refused({ results: [{ check: "F1-1", sha: SHA, ok: true, evidence }] });
+  // Codex PR589-r1: every reference M3.3 stores is accepted, a space included, up to its 500 characters.
+  for (const evidence of ["a b", " ", "~".repeat(500)]) assert.equal(readinessReport({ ...i, results: [{ check: "F1-1", sha: SHA, ok: true, evidence }] }).checks.find((c) => c.id === "F1-1").evidence, evidence);
   refused({ sha: "main" });
   refused({ standard: "latest" });
   refused({ checks: [] });
