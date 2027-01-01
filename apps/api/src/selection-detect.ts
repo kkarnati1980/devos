@@ -6,7 +6,7 @@ import { SELECTION_FILE, autoAddedNotice, droppedSignalNotice } from "./selectio
 import { NOTICE_RETRY_MS, RETRY_MAX_MS } from "./selection-job.js";
 import type { SelectionProject } from "./selection-job.js";
 import { selectionDigest, type SelectionProvisionModule, type SelectionRows, type SelectionStore, type selectionFiles } from "./selection-runtime.js";
-import type { DetectorModule, PrChange, SignalHit } from "./selector-port.js";
+import type { DetectorModule, PrChange, SelectedRow, SignalHit } from "./selector-port.js";
 
 export interface DetectorDeps {
   files: ReturnType<typeof selectionFiles>;
@@ -77,6 +77,10 @@ export class SelectionDetector {
         if (main !== null) await moved(main);
         return { hits, added, news: this.told.has(head) ? [] : landed };
       }
+      // Codex PR580-r1 (F1): the requirement ids come from the file on `main`, repo content, and the hook commits them again
+      // under DevOS's name. An id that rule 23's redaction changes (an `AKIA…` key has the id's shape) stops the commit,
+      // with a fixed error that names no id; the redaction already read every free-text field (`trustedPrevious`).
+      if ((selection.selected as SelectedRow[]).some((row) => row.requirements.some((id) => redact(id).lines.length > 0))) throw new Error("selection-requirement-withheld");
       const decision = await notArchived(rows, p.id, policyAuthorizer(this.d.policy, p.id))("provision.github.project_files", `project:${p.id}`);
       if (decision !== "allow") throw new Error("selection-commit-refused");
       const file = selector.renderSelection(selection);

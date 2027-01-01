@@ -138,12 +138,15 @@ test("AT-c27 (Codex PR576-r1): a journal record that failed is made at the head'
   assert.deepEqual([s.moved, s.notices.length], [[], 1]);
   await s.d.checked(P, UPLOAD);
   assert.deepEqual([s.moved, s.notices.length], [[[P.id, s.main()]], 1]);
-  const other = { sha: "b".repeat(40), files: [{ path: "app/flags.ts", added: ['import { fetch } from "undici";'] }] };
-  const n = s.notices.length;
-  if ((await s.d.checked(P, other)).length > 0) {
-    assert.equal(s.notices.length, n + 1);
-    assert.notEqual(s.notices[n].body, s.notices[0].body);
-  }
+  // Codex PR580-r1 (low): the same groups added at two different heads, so only the commit can tell the bodies apart.
+  const t = await setup();
+  const u = await setup();
+  await t.d.checked(P, UPLOAD);
+  await u.d.checked(P, { ...UPLOAD, sha: "d".repeat(40) });
+  t.notices.push(...u.notices);
+  assert.equal(t.notices.length, 2);
+  assert.deepEqual(t.notices[1].reasons.map((r) => r.split(" ")[0]), t.notices[0].reasons.map((r) => r.split(" ")[0]));
+  assert.notEqual(t.notices[1].body, t.notices[0].body);
 });
 
 test("AT-c27 (Codex PR576-r1): a project paused or archived while the file uploads gets no commit", async () => {
@@ -254,4 +257,27 @@ test("AT-c27 (pre-review): a hook that lost its lock after the ref moved records
   s.d.d.mod = provision;
   await s.d.checked(P, UPLOAD);
   assert.deepEqual(s.moved, [[P.id, s.main()]]);
+});
+
+test("AT-c27 (F1, Codex PR580-r1): a requirement id on main that the redaction changes stops the commit; no notice names it", async () => {
+  const s = await setup();
+  const id = ["AKIA", "ABCDEFGHIJKLMNOP"].join("");
+  assert.ok(provision.redactRequirements(id).lines.length > 0, "the redaction flags the id");
+  const edited = selector.checkSelection({ ...none(), selected: [{ module: "SM-10", level: "lite", by: "spec", requirements: [id], reason: "Needed." }], unselected: none().unselected.filter((r) => r.module !== "SM-10") });
+  await s.put(selector.renderSelection(edited));
+  const main = s.main();
+  await assert.rejects(s.d.checked(P, UPLOAD), (e) => e.message === "selection-requirement-withheld");
+  assert.deepEqual([s.main(), s.notices, s.moved], [main, [], []]);
+  assert.ok(!JSON.stringify(s.logs).includes(id));
+});
+
+test("AT-c27 (F3, Codex PR580-r1): an oversized change is refused before any path is redacted", async () => {
+  const s = await setup();
+  let redacted = 0;
+  s.d.d.mod = { ...provision, redactRequirements: (t) => { redacted++; return provision.redactRequirements(t); } };
+  const files = Array.from({ length: selector.BOUNDS?.files ? selector.BOUNDS.files + 1 : 20_001 }, (_, i) => ({ path: `app/f${i}.ts`, added: [] }));
+  const before = redacted;
+  await assert.rejects(s.d.checked(P, { sha: SHA, files }));
+  // The project name is read once at the start; no file path is.
+  assert.ok(redacted - before <= 1, `redacted ${redacted - before} texts`);
 });
