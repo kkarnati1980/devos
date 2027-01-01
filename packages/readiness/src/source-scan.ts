@@ -344,7 +344,8 @@ const intoClientCode = (from: string, name: string): boolean => {
  */
 function packageReaches(path: string, text: string): boolean {
   let json: unknown;
-  try { json = JSON.parse(text); } catch { return false; } // not JSON: Node cannot read it as a package either
+  // Pre-review: Node reads a package.json that `JSON.parse` refuses (a leading BOM, a second document), so one it cannot read fails closed.
+  try { json = JSON.parse(text); } catch { return true; }
   if (!json || typeof json !== "object" || Array.isArray(json)) return false;
   const pkg = json as Record<string, unknown>;
   const targets = (v: unknown): unknown[] => (v && typeof v === "object" ? Object.values(v).flatMap(targets) : [v]);
@@ -414,6 +415,23 @@ function reachesClientCode(path: string, text: string): boolean {
   return specifiers(text).some((name) => intoClientCode(path, name));
 }
 
+/**
+ * Pre-review of b-1 design (3): two JavaScript forms that neither this reader nor `floorCheck` knows, judged as for the
+ * line ends above. An HTML-like comment (`<!--`, `-->`) hides the text after it in a CommonJS file, so any in server code
+ * is a finding. A `\u` escape can spell an identifier (`r\u0065quire`, `f\u0065tch`); the template writes such escapes
+ * in strings and comments, so a file is a finding only when spelling its escapes out adds a word the readers look for.
+ */
+const WATCHED = /\b(?:import|require|from|fetch|eval|Function|WebAssembly|process|globalThis|global|self|window|WebSocket|EventSource|XMLHttpRequest|getBuiltinModule|_linkedBinding|module)\b/g;
+function unreadableForms(code: string): boolean {
+  if (code.includes("<!--") || code.includes("-->")) return true;
+  if (!code.includes("\\u")) return false;
+  const spelled = code.replace(/\\u(?:\{([0-9a-fA-F]{1,6})\}|([0-9a-fA-F]{4}))/g, (m, a: string | undefined, b: string | undefined) => {
+    const c = Number.parseInt(a ?? b!, 16);
+    return c <= 0x10ffff && /[\p{ID_Continue}$]/u.test(String.fromCodePoint(c)) ? String.fromCodePoint(c) : m;
+  });
+  return (spelled.match(WATCHED)?.length ?? 0) !== (code.match(WATCHED)?.length ?? 0);
+}
+
 /** A file that has no extension, outside the folders where fetch is allowed, and the suffix under which `floorCheck` reads it. */
 const UNNAMED = (path: string): boolean => !CLIENT_DIR.test(path) && posix.extname(posix.basename(path).replace(/^\.+/, "")) === "";
 const AS_CODE = ".s6-no-extension.mjs";
@@ -465,6 +483,7 @@ export async function rawClientScan(src: SourceInput, floorCheck: string, templa
         if (!CLIENT_DIR.test(shown(f.path)) && /\.(?:[cm]?[jt]sx?)$/i.test(f.path) && /\r(?!\n)|[\u2028\u2029]/.test(code)) reaching.push(at("unreadable_line_end", f));
         // b-1 design (2): a file with no extension outside public/ and test/ can be run by `node` as a program, so
         // `floorCheck`, which reads code by its extension, reads it under a name that has one.
+        if (!CLIENT_DIR.test(shown(f.path)) && /\.(?:[cm]?[jt]sx?)$/i.test(f.path) && unreadableForms(code)) reaching.push(at("unreadable_code", f));
         const to = join(work, shown(f.path) + (UNNAMED(shown(f.path)) ? AS_CODE : ""));
         mkdirSync(dirname(to), { recursive: true });
         writeFileSync(to, bytes, { flag: "wx" });
