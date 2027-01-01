@@ -17,6 +17,14 @@ export const PROBE_PROJECT = "devos-probe-m31";
 /** The smallest limits (at the schema's floor), so the probe never takes more than any other run could. */
 export const PROBE_LIMITS = Object.freeze({ wallMinutes: 2, memoryMb: 256, cpus: 1, pids: 64 });
 const REPORT_MAX = 8 * 1024 * 1024;
+const STATUS_POLL_MS = 2_000;
+const STATUS_BACKOFF_CAP_MS = 16_000;
+
+/** The wait after `failures` (≥ 1) consecutive failed status reads: exponential, capped, with "equal" jitter in [b/2, b). */
+export function statusBackoff(failures: number, r: number): number {
+  const b = Math.min(STATUS_BACKOFF_CAP_MS, STATUS_POLL_MS * 2 ** (failures - 1));
+  return b / 2 + Math.min(Math.max(r, 0), 0.999999) * (b / 2);
+}
 const SANDBOX_UID = 1000;
 
 export interface ProbeDeps {
@@ -27,6 +35,8 @@ export interface ProbeDeps {
   docker(argv: string[]): Promise<string | null>;
   now(): number;
   sleep(ms: number): Promise<void>;
+  /** A number in [0, 1) for the jitter of the status retry backoff (ADR-0011 §9); Math.random when absent. */
+  random?(): number;
   /** Makes `dir` new (never over an entry) and owned by the sandbox user. */
   makeWorktree(dir: string): Promise<void>;
   /** Reads `file` without following a link, only when it is a regular file of at most `max` bytes; else null. */
@@ -108,11 +118,16 @@ export async function probeOnce(d: ProbeDeps, totalMs = PROBE_TOTAL_MS): Promise
       if (!started.ok) { await stop(); return fail(["start-refused"]); }
       const waitUntil = deadline - RESERVE_MS;
       let end: StatusAnswer | null = null;
+      // A status read is a safe operation (ADR-0011 §9): a successful poll waits the fixed 2 s cadence; consecutive failed
+      // reads back off exponentially (2 s, 4 s, 8 s, capped at 16 s) with jitter, and a success resets the count.
+      const random = d.random ?? Math.random;
+      let failures = 0;
       while (d.now() < waitUntil) {
         let s: StatusAnswer | null;
-        try { s = await d.launcher.status(runId); } catch { s = null; }
+        try { s = await d.launcher.status(runId); failures = 0; } catch { s = null; failures += 1; }
         if (s !== null && s.state === "ended") { end = s; break; }
-        await d.sleep(Math.max(0, Math.min(2_000, waitUntil - d.now())));
+        const pause = failures === 0 ? STATUS_POLL_MS : statusBackoff(failures, random());
+        await d.sleep(Math.max(0, Math.min(pause, waitUntil - d.now())));
       }
       if (end === null) {
         // The run did not end in time: it is cancelled (its wall clock of 2 min stops it in any case).

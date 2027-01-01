@@ -4,7 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { judgeProbe, PROBE_FAILS } from "../dist/probe-judge.js";
-import { probeOnce, PROBE_LIMITS, PROBE_PROJECT } from "../dist/sandbox-probe-cli.js";
+import { probeOnce, PROBE_LIMITS, PROBE_PROJECT, statusBackoff } from "../dist/sandbox-probe-cli.js";
 
 const sha = (s) => createHash("sha256").update(s).digest("hex");
 // A made-up key of the allowed shape, built at run time so no key-shaped literal is in the repo (secret-scan).
@@ -72,12 +72,13 @@ function fakes(over = {}) {
     socketPresent: async () => { if (over.socketHangs) return new Promise(() => {}); await Promise.resolve(); t += over.socketTakes ?? 0; return over.socket ?? true; },
     launcher: {
       start: async (req) => { calls.start.push(req); if (over.startThrows) throw new Error("launcher-no-answer"); return over.start ?? { ok: true }; },
-      status: async () => { const a = statuses.length > 1 ? statuses.shift() : statuses[0]; if (a.state === "ended" && over.endAt !== undefined) t = over.endAt; return a; },
+      status: async () => { calls.statusAt = [...(calls.statusAt ?? []), t]; if (over.statusThrows && over.statusThrows.length > 0 && over.statusThrows.shift()) throw new Error("launcher-unreachable"); const a = statuses.length > 1 ? statuses.shift() : statuses[0]; if (a.state === "ended" && over.endAt !== undefined) t = over.endAt; return a; },
       cancel: async (id) => { calls.cancel.push(id); if (over.cancelFail) throw new Error("launcher-not-stopped"); },
     },
     docker: async (argv) => { calls.docker.push(argv); return ""; },
     now: () => t,
-    sleep: async (ms) => { t += ms; },
+    sleep: async (ms) => { calls.slept = [...(calls.slept ?? []), ms]; t += ms; },
+    random: over.random,
     makeWorktree: async (dir) => { calls.made.push(dir); if (over.mkFail) throw new Error("exists"); await Promise.resolve(); t += over.mkTakes ?? 0; },
     readReport: async () => (over.reportHangs ? new Promise(() => {}) : over.report ?? JSON.stringify(GOOD)),
     readKey: async () => Buffer.from(`${KEY}\n`),
@@ -112,6 +113,19 @@ test("AT11 CLI: no launcher socket is skipped, and nothing is made", async () =>
   const { d, calls } = fakes({ socket: false });
   assert.deepEqual(await probeOnce(d), { code: 3, result: "skipped", reason: "no-launcher" });
   assert.equal(calls.made.length + calls.start.length, 0);
+});
+
+test("AT11 CLI: failed status reads back off with jitter; a success resets to the 2 s cadence (ADR-0011 §9)", async () => {
+  const { d, calls } = fakes({
+    random: () => 0.5,
+    statusThrows: [true, true, true, false, true, false],
+    statuses: [{ state: "running", reason: null }, { state: "running", reason: null }, { state: "ended", reason: "exited", exitCode: 0 }],
+  });
+  assert.deepEqual(await probeOnce(d), { code: 0, result: "pass" });
+  // 3 failures: 1.5 s, 3 s, 6 s (jitter 0.5 of [b/2, b)); a success: 2 s; a failure: 1.5 s again; then the end.
+  assert.deepEqual(calls.slept.slice(0, 5), [1_500, 3_000, 6_000, 2_000, 1_500]);
+  assert.equal(statusBackoff(10, 0.999999) < 16_000, true, "the backoff is capped at 16 s");
+  assert.equal(statusBackoff(1, 0), 1_000);
 });
 
 test("AT11 CLI: a run that does not end in time is cancelled and fails", async () => {
