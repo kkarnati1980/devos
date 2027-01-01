@@ -86,10 +86,33 @@ test("sandbox-probe: the CLI's exit maps to the check's, and its JSON line is pr
       // Codex PR584-r2 (2): an exit is believed only with the CLI's own matching line.
       ["0", "", 1], ["0", "{}", 1], ["0", '{"result":"pass"}', 1], ["0", F, 1], ["3", "", 1], ["3", P, 1]];
     for (const [rc, line, want] of cases) {
-      const r = run({ SANDBOX_PROBE_ROOT: root, SANDBOX_PROBE_SOCKET: sock, FAKE_RC: rc, FAKE_LINE: line });
+      const r = run({ SANDBOX_PROBE_ROOT: root, SANDBOX_PROBE_SOCKET: sock, FAKE_RC: rc, FAKE_LINE: line, SANDBOX_PROBE_SYSTEMCTL: fakeSystemctl(root), FAKE_SD_STATE: "inactive", FAKE_SD_SINCE: "" });
       assert.equal(r.status, want, `cli ${rc}`);
       assert.match(r.stdout, new RegExp(`^sandbox-probe: ${line === "" ? "no output" : line.replace(/[[\]{}]/g, "\\$&")}$`, "m"));
       assert.ok(!r.stdout.includes("noise"), "only the JSON line is printed");
+    }
+  });
+});
+
+test("sandbox-probe (Codex PR586-r1): the CLI's own no-launcher skip is judged again by the unit's state", async () => {
+  const root = fakeRoot();
+  const S = '{"check":"sandbox-probe","code":3,"result":"skipped","reason":"no-launcher"}';
+  await withSocket((sock) => {
+    const cases = [
+      // the socket vanished between the two checks while systemd restarts the launcher: never a skip
+      [{ FAKE_SD_STATE: "activating", FAKE_SD_SINCE: "" }, 1, /fail restart-loop/],
+      [{ FAKE_SD_STATE: "active", FAKE_SD_SINCE: sdTime(60_000), FAKE_SD_RESTARTS: "2" }, 1, /fail restart-loop/],
+      [{ FAKE_SD_STATE: "", FAKE_SD_SINCE: "" }, 1, /state-unreadable/],
+      [{ FAKE_SD_FAIL: "1" }, 1, /state-unreadable/],
+      [{ FAKE_SD_STATE: "active", FAKE_SD_SINCE: sdTime(31 * 60_000) }, 1, /fail stuck-start/],
+      // only a named stopped state, or a fresh start, still skips
+      [{ FAKE_SD_STATE: "failed", FAKE_SD_SINCE: "" }, 3, /not running \(failed\)/],
+      [{ FAKE_SD_STATE: "active", FAKE_SD_SINCE: sdTime(60_000) }, 3, /starting/],
+    ];
+    for (const [env, want, text] of cases) {
+      const r = run({ SANDBOX_PROBE_ROOT: root, SANDBOX_PROBE_SOCKET: sock, FAKE_RC: "3", FAKE_LINE: S, SANDBOX_PROBE_SYSTEMCTL: fakeSystemctl(root), ...env });
+      assert.equal(r.status, want, JSON.stringify(env));
+      assert.match(r.stdout, text);
     }
   });
 });

@@ -16,7 +16,10 @@ SOCK="${SANDBOX_PROBE_SOCKET:-/run/devos-sandbox/sandbox.sock}"
 SYSTEMCTL="${SANDBOX_PROBE_SYSTEMCTL:-systemctl}"
 STUCK_S=1800
 [ -x "$ROOT/node" ] && [ -f "$ROOT/app/dist/sandbox-probe-cli.js" ] || { echo "skipped: the sandbox launcher is not installed"; exit 3; }
-if [ ! -S "$SOCK" ]; then
+# With no socket the verdict comes from the unit's state only (design notes (8), (9)). It is also the only way a CLI
+# skip is accepted: the CLI's own `no-launcher` skip is judged here again, so a socket that vanished between the two
+# checks cannot skip a restart loop (design note (10), Codex PR586-r1).
+no_socket() {
   show="$(timeout --kill-after=5 20 "$SYSTEMCTL" show -p ActiveState -p ActiveEnterTimestamp -p NRestarts devos-sandboxd.service 2>/dev/null)" \
     || { echo "sandbox-probe: fail state-unreadable (no socket, and the launcher's state cannot be read)"; exit 1; }
   state="$(printf '%s\n' "$show" | sed -n 's/^ActiveState=//p' | head -n1)"
@@ -39,14 +42,15 @@ if [ ! -S "$SOCK" ]; then
   now="$(date +%s)"
   if [ $((now - t0)) -gt "$STUCK_S" ]; then echo "sandbox-probe: fail stuck-start (active with no socket for more than 30 minutes)"; exit 1; fi
   echo "skipped: the sandbox launcher is starting (active without a socket for under 30 minutes)"; exit 3
-fi
+}
+[ -S "$SOCK" ] || no_socket
 out="$(timeout --kill-after=5 110 env -u NODE_OPTIONS "$ROOT/node" "$ROOT/app/dist/sandbox-probe-cli.js" 2>/dev/null)"; rc=$?
 line="$(printf '%s\n' "$out" | grep -m1 '^{' | head -c 2000 || true)"
 echo "sandbox-probe: ${line:-no output}"
 ours=0; case "$line" in '{"check":"sandbox-probe",'*) ours=1 ;; esac
 case "$rc" in
   0) [ "$ours" = 1 ] && case "$line" in *'"result":"pass"'*) exit 0 ;; esac; echo "probe exit 0 without its pass line"; exit 1 ;;
-  3) [ "$ours" = 1 ] && case "$line" in *'"result":"skipped"'*) exit 3 ;; esac; echo "probe exit 3 without its skipped line"; exit 1 ;;
+  3) [ "$ours" = 1 ] && case "$line" in *'"result":"skipped"'*) no_socket ;; esac; echo "probe exit 3 without its skipped line"; exit 1 ;;
   124|137) echo "probe timed out"; exit 1 ;;
   *) exit 1 ;;
 esac
