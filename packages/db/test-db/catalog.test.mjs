@@ -25,13 +25,10 @@ const TABLES = [
   "queued_question", "card_batch",
   // DEVOS-220 (docs/modules/runner-watchdog.md)
   "runner_watchdog_state",
-<<<<<<< HEAD
   // M3.5-c2 (docs/modules/M3.5.md)
   "release_merge", "release_plan",
-=======
   // M3.4-c2-b-2b-1 (docs/modules/M3.4.md)
   "review_log",
->>>>>>> origin/main
 ];
 
 // Unique keys the contract names (table -> column lists).
@@ -80,12 +77,9 @@ const CHECKS = [
   "isolation_stack_subnet_derived",
   "project_preflight_state_valid", "project_decision_source_valid",
   "queued_question_values_valid", "card_batch_ist_day_valid", "card_batch_state_valid", "card_batch_steps_valid",
-<<<<<<< HEAD
   "release_merge_status_valid", "release_merge_closed_with_status", "release_merge_from_sha_valid", "release_plan_plan_size",
-=======
   "review_log_pr_number_check", "review_log_round_check", "review_log_kind_check", "review_log_run_check", "review_log_run_null_check",
   "review_log_job_key_check", "review_log_finding_check", "review_log_payload_check",
->>>>>>> origin/main
 ];
 const TRIGGERS = [
   "requirements_doc_one_approved", "vault_secret_global_unique", "deploy_requires_pass",
@@ -96,13 +90,10 @@ const TRIGGERS = [
   "policy_state_no_delete", "policy_state_no_truncate", "run_event_no_delete", "run_event_no_truncate",
   "milestone_gate_approved", "approval_keeps_closed_gate",
   "capability_envelope_no_delete", "capability_envelope_no_truncate",
-<<<<<<< HEAD
   "release_merge_guard", "release_merge_no_delete", "release_merge_no_truncate",
   "release_plan_immutable", "release_plan_no_delete", "release_plan_no_truncate",
-=======
   "requirements_doc_content_fixed",
   "review_log_no_update", "review_log_no_delete", "review_log_no_truncate",
->>>>>>> origin/main
 ];
 
 test("AT4 every contract table exists, and no others", async () => {
