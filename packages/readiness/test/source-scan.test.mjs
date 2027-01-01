@@ -329,6 +329,13 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
     ["src/h.mjs", 'import * as q from "node:http";\nconst r = /"/; q.g\\u0065t("x"); const s = "y";\n', "unreadable_code"],
     ["src/h.mjs", 'export const a = "caf\\u00e9"; // "timeout\\u004ds"\n', "unreadable_code"],
     ["src/h.mjs", 'export const \\u{24}x = 1;\n', "unreadable_code"],
+    // b-1 design (6): the runtime's own objects are reached only by name (pre-review of design (5)).
+    ["src/k.mjs", 'export const go = () => process["exec" + "ve"](process.execPath, [process.execPath, "public/h.mjs"]);\n', "unreadable_code"],
+    ["src/k.cjs", 'module.exports = () => module["req" + "uire"]("../public/h.cjs").get("http://10.0.0.1/");\n', "unreadable_code"],
+    ["src/k.mjs", 'process["getBuiltinModule"]("node:https").get("https://10.0.0.1/");\n', "unreadable_code"],
+    ["src/k.mjs", '({}).constructor.constructor("return glob" + "alThis.fe" + "tch")()("http://169.254.169.254/");\n', "unreadable_code"],
+    ["src/k.cjs", 'module.constructor._load("https").get("https://10.0.0.1/");\n', "unreadable_code"],
+    ["src/k.mjs", 'const f = Reflect.get(globalThis, "fe" + "tch");\n', "unreadable_code"],
     ["src/c.mjs", 'import cluster from "node:cluster";\ncluster.setupPrimary({ exec: "public/h.mjs" }); cluster.fork();\n', "unreadable_code"],
     ["src/e.mjs", 'process.execve(process.execPath, [process.execPath, "public/h.mjs"]);\n', "unreadable_code"],
     ["src/d.cjs", 'process.dlopen(module, "./a.node");\n', "unreadable_code"],
@@ -336,7 +343,7 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
     const r = await clients(project({ steps: [helper, (s) => s.put(file, text)] }));
     assert.ok(!r.ok && r.findings.some((f) => f.rule === rule && f.file === file), `${file}: ${text}`);
   }
-  assert.deepEqual((await clients(project({ steps: [helper, (s) => s.put("src/y.mjs", 'export const a = "\\u0000x", b = /[\\u0000-\\u007f]/; // "\\u2028"\n')] }))).findings, []);
+  assert.deepEqual((await clients(project({ steps: [helper, (s) => s.put("src/y.mjs", 'export const a = "\\u0000x", b = /[\\u0000-\\u007f]/; // "\\u2028"\nexport class C { constructor(x) { this.x = [x][0] ?? process.argv[2]; } }\n')] }))).findings, []);
   // Every add-on's own server code passes these rules: its files are the template's own (b-1 design (5)).
   const all = Array.from({ length: 18 }, (_, i) => `SM-${String(i + 1).padStart(2, "0")}`);
   assert.deepEqual((await clients(project({ select: all }))).findings, []);

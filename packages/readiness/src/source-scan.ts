@@ -446,9 +446,16 @@ function spellsIdentifier(code: string): boolean {
   }
   return false;
 }
+/**
+ * b-1 design (6), pre-review of design (5): a key built from strings (`process["exec" + "ve"]`, `module["req" + "uire"]`,
+ * `({}).constructor.constructor("…")`) is a name no reader sees, so the runtime's own objects are reached only by name.
+ * Read over the raw text (no blanking), so no string or regex bound can hide it; the template's own files are exempt.
+ */
+const RUNTIME_KEY = /(?<![\w$.])(?:process|module|require|exports|globalThis|global|self)\s*(?:\?\.)?\s*\[(?!\s*\d+\s*\])/;
+const RUNTIME_REACH = /\.\s*constructor(?![\w$])|\[\s*["'`]constructor|(?<![\w$])(?:_load|Reflect|getOwnPropertyDescriptors?)(?![\w$])|Object\s*\.\s*(?:entries|values|keys|assign)\s*\(\s*(?:process|module|require|exports|globalThis|global|self)(?![\w$])/;
 function unreadableForms(code: string, own: boolean): boolean {
   if (code.includes("<!--") || code.includes("-->") || STARTS.test(code)) return true;
-  return !own && spellsIdentifier(code);
+  return !own && (spellsIdentifier(code) || RUNTIME_KEY.test(code) || RUNTIME_REACH.test(code));
 }
 
 const CODE_FILE = /\.(?:[cm]?[jt]sx?)$/i;
