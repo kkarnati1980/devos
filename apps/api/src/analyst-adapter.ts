@@ -338,7 +338,7 @@ export function messagesQuery(o: MessagesQueryOptions): (args: QueryArgs) => Asy
 /** The part of `@devos/run-engine` this module builds on (imported at run time, like @devos/db). */
 export interface RunEngineModule {
   RunEngine: new (o: { store: unknown; policy: unknown; adapterFor: (provider: string) => unknown }) => {
-    execute(input: { runId: string; provider: "anthropic"; prompt: string; cwd: string; tag?: string }): Promise<{ status: string }>;
+    execute(input: { runId: string; provider: "anthropic" | "openai"; prompt: string; cwd: string; tag?: string; reserveUsd?: number }): Promise<{ status: string; costUsd?: number }>;
   };
   PrismaRunStore: new (db: unknown) => unknown;
   ClaudeAgentSdkAdapter: new (o: { query: unknown; toolGate?: (tool: string, input: Record<string, unknown>) => Promise<boolean> }) => unknown;
@@ -347,15 +347,18 @@ export interface RunEngineModule {
 /**
  * M1.5's RunEngine over this database and the M1.7 policy engine, with the analyst adapter for `anthropic`. Every
  * tool call is refused through the tool gate as well (the SDK's allowedTools only pre-approves). Any other
- * provider is refused: the analyst only runs Anthropic.
+ * provider is refused: the analyst only runs Anthropic. S5-c2-b: the selection's engine also gives an adapter for `openai`.
  */
-export function buildAnalystEngine(m: RunEngineModule, db: unknown, policy: unknown, q: MessagesQueryOptions) {
+/** The query `ClaudeAgentSdkAdapter` runs: `messagesQuery`'s, or a caller's wrapper of it (S5-c2-b). */
+export type MessagesQuery = ReturnType<typeof messagesQuery>;
+export function buildAnalystEngine(m: RunEngineModule, db: unknown, policy: unknown, q: MessagesQueryOptions, openai?: () => unknown, wrap: (query: MessagesQuery) => MessagesQuery = (query) => query, guard: (adapter: unknown) => unknown = (adapter) => adapter) {
   return new m.RunEngine({
     store: new m.PrismaRunStore(db),
     policy,
     adapterFor: (provider) => {
+      if (provider === "openai" && openai) return openai();
       if (provider !== "anthropic") throw new AnalystApiError("analyst-provider-refused");
-      return new m.ClaudeAgentSdkAdapter({ query: messagesQuery(q), toolGate: async () => false });
+      return guard(new m.ClaudeAgentSdkAdapter({ query: wrap(messagesQuery(q)), toolGate: async () => false }));
     },
   });
 }

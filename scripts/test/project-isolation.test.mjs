@@ -116,12 +116,15 @@ const base = () => ({
   },
 });
 
+// installed.rules as isolation-apply.sh records it: the build-bridge drops (S4 decision 24), the golden file's own lines.
+const BRIDGE_RULES = fs.readFileSync(path.join(ROOT, "scripts/test/fixtures/isolation-golden.rules"), "utf8");
+
 function run(name, scenario, { rules = "", noDocker = false, noTailscale = false, env = {}, breakTools = [] } = {}) {
   const dir = path.join(tmp, name);
   const bin = path.join(dir, "bin");
   fs.mkdirSync(path.join(dir, "devos/isolation"), { recursive: true });
   fs.mkdirSync(bin, { recursive: true });
-  fs.writeFileSync(path.join(dir, "devos/isolation/installed.rules"), rules);
+  fs.writeFileSync(path.join(dir, "devos/isolation/installed.rules"), (scenario.block ?? BRIDGE_RULES) + rules);
   if (scenario.image) fs.writeFileSync(path.join(dir, "devos/isolation/probe-image"), scenario.image + "\n");
   fs.writeFileSync(path.join(dir, "scenario.json"), JSON.stringify(scenario));
   fs.writeFileSync(path.join(dir, "log"), "");
@@ -307,13 +310,35 @@ test("AT12b fail: a target that connects or is refused, a public GET that is not
   assert.ok(!r.out.includes("100.101.102.103:443 unreachable"), "unreachable counts as blocked");
 });
 
-test("AT12b fail: docker0 other than 172.17.0.1/16, or unreadable, fails before any build (S4 decision 6)", () => {
-  for (const [name, d0, shown] of [["b-bip", "192.168.100.1/24", "192.168.100.1/24"], ["b-nobip", "", "unreadable"]]) {
+test("AT12b fail: docker0 public or unreadable, fails before any build (S4 decision 24)", () => {
+  for (const [name, d0, shown] of [["b-public", "203.0.113.1/24", "203.0.113.1/24"], ["b-nobip", "", "unreadable"]]) {
     const sc = base();
     sc.docker0 = d0;
     const r = run(name, sc);
     assert.equal(r.code, 1, r.out);
-    assert.ok(r.out.includes(`AT12b: docker0 is ${shown}, not 172.17.0.1/16`), r.out);
+    assert.ok(r.out.includes(`AT12b: docker0 is ${shown}, not one private IPv4 address`), r.out);
+    assert.equal(builds(r).length, 0);
+  }
+});
+
+test("AT12b: another private docker0 subnet is probed at its own address", () => {
+  const sc = base();
+  sc.docker0 = "172.16.0.1/24";
+  const r = run("b-other-subnet", sc);
+  assert.equal(r.code, 0, r.out);
+  const targets = r.calls.find((c) => c.probe).probe.targets;
+  assert.ok(targets.includes("172.16.0.1:8000") && targets.includes("172.16.0.1:22"), targets.join(" "));
+  assert.ok(!targets.some((t) => t.startsWith("172.17.")));
+});
+
+test("AT12b fail: an applied block that does not hold every docker0 drop fails before any build (S4 decision 24)", () => {
+  for (const [name, block] of [["b-noblock", ""], ["b-oldblock", BRIDGE_RULES.replaceAll("-i docker0", "-s 172.17.0.0/16")],
+    ["b-onedrop", BRIDGE_RULES.replace("-A DEVOS-ISO-FWD -i docker0 -d 100.64.0.0/10 -j DROP\n", "")]]) {
+    const sc = base();
+    sc.block = block;
+    const r = run(name, sc);
+    assert.equal(r.code, 1, r.out);
+    assert.ok(r.out.includes("AT12b: the applied block does not cover docker0"), r.out);
     assert.equal(builds(r).length, 0);
   }
 });
@@ -324,7 +349,7 @@ test("AT12b fail: docker0 lookup that exits non-zero after printing, or prints a
     sc[key] = true;
     const r = run(name, sc);
     assert.equal(r.code, 1, r.out);
-    assert.ok(r.out.includes("AT12b: docker0 is unreadable, not 172.17.0.1/16"), r.out);
+    assert.ok(r.out.includes("AT12b: docker0 is unreadable, not one private IPv4 address"), r.out);
     assert.equal(builds(r).length, 0);
   }
 });

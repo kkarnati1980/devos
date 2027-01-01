@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # DevOS — host firewall block for project network isolation, F3-1 (S4-b, DEVOS-65)
-# Version: 1.6.0
-# v1.6.0 (DEVOS-130, S4-b2e): the build bridge. `docker build` RUN steps run on docker0 (172.17.0.0/16), outside the
+# Version: 1.7.0
+# v1.7.0 (DEVOS-299, S4 decision 24): the build bridge is matched by interface (`-i docker0`), not by 172.17.0.0/16:
+# the server's docker0 is 172.16.0.1/24, so the subnet rules matched no build step. DNS is accepted to the host's
+# own address on docker0 (`addrtype --dst-type LOCAL --limit-iface-in`). Only the connection cut needs addresses:
+# it reads docker0's subnets when it is queued, and keeps the word "docker0" pending while they cannot be read.
+# v1.6.0 (DEVOS-130, S4-b2e): the build bridge. `docker build` RUN steps run on docker0, outside the
 # pool, so the block now also drops their traffic to private, tailnet, link-local and host-local targets and to every
 # host port except DNS on the gateway (rules first in both chains; DNS on port 53 stays open to private resolvers).
 # v1.5.1 (DEVOS-128): the "conntrack" reason code is split in three, so server-check tells which fix is needed:
@@ -77,8 +81,7 @@ POOL="10.208.0.0/14"
 FWD=DEVOS-ISO-FWD
 IN=DEVOS-ISO-IN
 ISO6=DEVOS-ISO6
-BUILD_NET="172.17.0.0/16"   # S4-b2e (DEVOS-130): Docker's default bridge, where `docker build` RUN steps run
-BUILD_GW="172.17.0.1"
+BUILD_IF="docker0"   # S4-b2e (DEVOS-130): Docker's default bridge, where `docker build` RUN steps run
 conf() { sed -n "s/^$1=\\([A-Za-z0-9._:\\/ -]\\{1,300\\}\\)\$/\\1/p" "$CONF" 2>/dev/null | head -n1; }
 UFW_AFTER="$(conf ISOLATION_UFW_AFTER_RULES)"; UFW_AFTER="${UFW_AFTER:-/etc/ufw/after.rules}"
 UFW_AFTER6="$(conf ISOLATION_UFW_AFTER6_RULES)"; UFW_AFTER6="${UFW_AFTER6:-/etc/ufw/after6.rules}"
@@ -241,24 +244,59 @@ shrunk() {  # $1 = previous block, $2 = new block -> the /24 sources (or the poo
   local re=' -s 10\.[0-9]+\.[0-9]+\.0/24 '
   [[ "$(grep -vE -- "$re" <<<"$1")" == "$(grep -vE -- "$re" <<<"$2")" ]] || { echo "$POOL"; return; }
   # One pass (pre-review: per-rule greps were O(n^2)): previous rules with a /24 source that the new block lacks.
-  comm -23 <(grep -E -- "$re" <<<"$1" | LC_ALL=C sort -u) <(LC_ALL=C sort -u <<<"$2") \
-    | grep -oE -- '-s 10\.[0-9]+\.[0-9]+\.0/24' | cut -d' ' -f2 | LC_ALL=C sort -u
+  # A step that fails is never "nothing shrank": it cuts the whole pool (grep's exit 1 is just "no match").
+  local had now gone
+  had="$(grep -E -- "$re" <<<"$1")"; (( $? <= 1 )) || { echo "$POOL"; return; }
+  had="$(LC_ALL=C sort -u <<<"$had")" && now="$(LC_ALL=C sort -u <<<"$2")" \
+    && gone="$(LC_ALL=C comm -23 <(printf '%s\n' "$had") <(printf '%s\n' "$now"))" || { echo "$POOL"; return; }
+  [[ -n "$gone" ]] || return 0
+  grep -oE -- '-s 10\.[0-9]+\.[0-9]+\.0/24' <<<"$gone" | cut -d' ' -f2 | LC_ALL=C sort -u || echo "$POOL"
+}
+private_net() {  # $1 = a.b.c.d/p -> its network address/p, only if it lies wholly inside 10/8, 172.16/12 or 192.168/16
+  local re='^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])/(3[0-2]|[12][0-9]|[89])$'
+  [[ "$1" =~ $re ]] || return 1
+  local a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]} c=${BASH_REMATCH[3]} d=${BASH_REMATCH[4]} p=${BASH_REMATCH[5]} n
+  (( a == 10 || (a == 172 && b >= 16 && b <= 31 && p >= 12) || (a == 192 && b == 168 && p >= 16) )) || return 1
+  n=$(( ((a << 24) | (b << 16) | (c << 8) | d) & ((0xffffffff << (32 - p)) & 0xffffffff) ))
+  echo "$(( n >> 24 )).$(( (n >> 16) & 255 )).$(( (n >> 8) & 255 )).$(( n & 255 ))/$p"
+}
+build_nets() {  # the private IPv4 subnets on the build bridge, one per line; status 1 (and nothing) if any cannot be read
+  local raw line net out="" re=' inet ([0-9./]+) '
+  raw="$(timeout 5 ip -4 -o addr show dev "$BUILD_IF" 2>/dev/null)" || return 1
+  while IFS= read -r line; do
+    [[ "$line" =~ $re ]] || continue
+    net="$(private_net "${BASH_REMATCH[1]}")" || return 1
+    out+="$net"$'\n'
+  done <<<"$raw"
+  [[ -n "$out" ]] || return 1
+  printf '%s' "$out"
 }
 ct_flush() {  # the sources in $ISO/conntrack.pending -> deleted from conntrack; 0 when nothing is left pending,
   # 1 when the conntrack tool is missing, 2 when a cut failed or was not reached (DEVOS-128 v1.5.1)
-  local f="$ISO/conntrack.pending" src out rc left=""
+  local f="$ISO/conntrack.pending" src out rc left="" nets kept list
   [[ -s "$f" ]] || return 0
   if ! command -v conntrack >/dev/null 2>&1; then
     echo "conntrack not installed: connections opened before the change are kept until they close ($(paste -sd' ' "$f"))"; return 1
   fi
+  # S4 decision 24: a queued "docker0" (its addresses could not be read then) is resolved now, or stays pending.
+  if grep -qx -- "$BUILD_IF" "$f"; then
+    if nets="$(build_nets)"; then
+      # Codex PR522-r1: grep exits 1 when nothing else is queued; above 1 is a failed read, which keeps the list.
+      kept="$(grep -vx -- "$BUILD_IF" "$f")"
+      (( $? <= 1 )) && printf '%s\n' ${kept:+"$kept"} "$nets" | sort -u > "$f.tmp" && mv -f "$f.tmp" "$f"
+    fi
+  fi
+  # A list that cannot be read is never "nothing pending": the loop below would otherwise delete the file.
+  list="$(cat "$f")" || { echo "conntrack clean-up incomplete: could not read $f"; return 2; }
   while IFS= read -r src; do
-    [[ "$src" =~ ^10\.(20[89]|21[01])\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.0/(24|14)$ || "$src" == "$BUILD_NET" ]] || continue
+    if [[ "$src" == "$BUILD_IF" ]]; then left+="$src"$'\n'; continue; fi
+    [[ "$src" =~ ^10\.(20[89]|21[01])\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.0/(24|14)$ || "$(private_net "$src")" == "$src" ]] || continue
     # Pre-review: no call may run past the agent's 60 s, so the last one starts by 49 s and gets what is left.
     if (( SECONDS - T0 >= 49 )); then left+="$src"$'\n'; continue; fi
     # conntrack exits 1 when no entry matched ("0 flow entries have been deleted"); that is a success here.
     out="$(timeout 10 conntrack -D -s "$src" 2>&1)"; rc=$?
     (( rc == 0 )) || { (( rc == 1 )) && [[ "$out" == *": 0 flow entries have been deleted"* ]]; } || left+="$src"$'\n'
-  done < "$f"
+  done <<<"$list"
   if [[ -n "$left" ]]; then
     # A failed rewrite keeps the whole previous list, so nothing is lost; it is still an incomplete cut.
     printf '%s' "$left" > "$f.tmp" && mv -f "$f.tmp" "$f"
@@ -267,7 +305,7 @@ ct_flush() {  # the sources in $ISO/conntrack.pending -> deleted from conntrack;
   rm -f "$f"; return 0
 }
 ct_queue() {  # $1 = previous block, $2 = new block, $3 = 1 when the live chains drifted -> pending list
-  local new
+  local new old=""
   new="$(shrunk "$1" "$2")"
   # Pre-review: a drift repair (a flushed chain or a lost jump, judged from the live state, whatever the new
   # block is) cuts the whole pool: flows opened while the block was missing would survive it through the
@@ -276,11 +314,13 @@ ct_queue() {  # $1 = previous block, $2 = new block, $3 = 1 when the live chains
   # Codex PR505-r1 (S4-b2e): the build bridge's RELATED,ESTABLISHED return lets a connection a build opened
   # before this block (or while it was missing) outlive it, so the first block that holds the bridge, and a
   # drift repair, also cut the bridge's own sources (reply direction is not cut: only -s entries match).
-  if [[ "$2" == *"-s $BUILD_NET "* ]] && { [[ "$1" != *"-s $BUILD_NET "* ]] || [[ "${3:-0}" == 1 ]]; }; then
-    new+="${new:+$'\n'}$BUILD_NET"
+  if [[ "$2" == *"-i $BUILD_IF "* ]] && { [[ "$1" != *"-i $BUILD_IF "* ]] || [[ "${3:-0}" == 1 ]]; }; then
+    local nets; nets="$(build_nets)" || nets="$BUILD_IF"
+    new+="${new:+$'\n'}$nets"
   fi
   [[ -n "$new" ]] || return 0
-  { [[ -s "$ISO/conntrack.pending" ]] && cat "$ISO/conntrack.pending"; echo "$new"; } | sort -u > "$ISO/conntrack.pending.tmp" \
+  if [[ -s "$ISO/conntrack.pending" ]]; then old="$(cat "$ISO/conntrack.pending")" || return 1; fi
+  printf '%s\n' ${old:+"$old"} "$new" | sort -u > "$ISO/conntrack.pending.tmp" \
     && mv -f "$ISO/conntrack.pending.tmp" "$ISO/conntrack.pending"
 }
 
@@ -405,15 +445,15 @@ generate() {
   echo ":$FWD - [0:0]"
   echo ":$IN - [0:0]"
   # S4-b2e (DEVOS-130): build bridge first, because the pool test below returns for every other source.
-  echo "-A $FWD -s $BUILD_NET -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN"
-  echo "-A $FWD -s $BUILD_NET -d $BUILD_NET -j RETURN"
+  echo "-A $FWD -i $BUILD_IF -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN"
+  echo "-A $FWD -i $BUILD_IF -o $BUILD_IF -j RETURN"
   for c in 100.64.0.0/10 169.254.0.0/16 127.0.0.0/8 0.0.0.0/8 224.0.0.0/4 240.0.0.0/4; do
-    echo "-A $FWD -s $BUILD_NET -d $c -j DROP"
+    echo "-A $FWD -i $BUILD_IF -d $c -j DROP"
   done
-  echo "-A $FWD -s $BUILD_NET -p udp --dport 53 -j RETURN"
-  echo "-A $FWD -s $BUILD_NET -p tcp --dport 53 -j RETURN"
+  echo "-A $FWD -i $BUILD_IF -p udp --dport 53 -j RETURN"
+  echo "-A $FWD -i $BUILD_IF -p tcp --dport 53 -j RETURN"
   for c in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do
-    echo "-A $FWD -s $BUILD_NET -d $c -j DROP"
+    echo "-A $FWD -i $BUILD_IF -d $c -j DROP"
   done
   echo "-A $FWD ! -s $POOL -j RETURN"
   echo "-A $FWD -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN"
@@ -430,10 +470,10 @@ generate() {
     [[ "$egress" == true ]] && echo "-A $FWD -s $(subnet "$idx") -m comment --comment \"$slug/$env egress\" -j RETURN"
   done
   echo "-A $FWD -j DROP"
-  echo "-A $IN -s $BUILD_NET -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN"
-  echo "-A $IN -s $BUILD_NET -d $BUILD_GW -p udp --dport 53 -j ACCEPT"
-  echo "-A $IN -s $BUILD_NET -d $BUILD_GW -p tcp --dport 53 -j ACCEPT"
-  echo "-A $IN -s $BUILD_NET -j DROP"
+  echo "-A $IN -i $BUILD_IF -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN"
+  echo "-A $IN -i $BUILD_IF -p udp -m addrtype --dst-type LOCAL --limit-iface-in -m udp --dport 53 -j ACCEPT"
+  echo "-A $IN -i $BUILD_IF -p tcp -m addrtype --dst-type LOCAL --limit-iface-in -m tcp --dport 53 -j ACCEPT"
+  echo "-A $IN -i $BUILD_IF -j DROP"
   echo "-A $IN ! -s $POOL -j RETURN"
   echo "-A $IN -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN"
   for line in "${sorted[@]}"; do
@@ -526,7 +566,7 @@ if [[ "$BLOCK" == "$PREV" ]] && [[ -z "$(jump_ops)" ]] && live_matches "$BLOCK";
   echo "unchanged: ${#STACKS[@]} stacks, block already in place"; done_ok "unchanged"
 fi
 
-# Probe before the change: the S4 chains match only pool sources, so they cannot break a host probe. If the
+# Probe before the change: the S4 chains match only pool sources and packets from docker0, so a probe from the host itself is not affected. If the
 # host already fails before the change, the cause is elsewhere; the block is applied and kept (isolation is
 # the floor) and the failure is reported. Roll back only when the probe passed before and fails after.
 pre_ok=1; pre_msg="$(selftest)" || pre_ok=0
@@ -538,7 +578,10 @@ pre_ok=1; pre_msg="$(selftest)" || pre_ok=0
 # Pre-review r2: a cut resets NATed connections (the mapping goes with the entry), so it must not happen for a
 # change that is rolled back: the list is snapshotted here and restored after a successful rollback.
 drift=0; [[ -n "$PREV" ]] && { [[ -n "$(jump_ops)" ]] || ! live_matches "$PREV"; } && drift=1
-CT_SNAP=""; [[ -s "$ISO/conntrack.pending" ]] && CT_SNAP="$(cat "$ISO/conntrack.pending")"
+CT_SNAP=""
+if [[ -s "$ISO/conntrack.pending" ]]; then  # an unreadable list could not be restored after a rollback
+  CT_SNAP="$(cat "$ISO/conntrack.pending")" || { echo "could not read $ISO/conntrack.pending: nothing changed"; fail conntrack-queue; }
+fi
 ct_restore() {  # the pending list as it was before this run's ct_queue
   if [[ -n "$CT_SNAP" ]]; then printf '%s\n' "$CT_SNAP" > "$ISO/conntrack.pending.tmp" && mv -f "$ISO/conntrack.pending.tmp" "$ISO/conntrack.pending"
   else rm -f "$ISO/conntrack.pending"; fi

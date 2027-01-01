@@ -55,7 +55,7 @@ export interface AnalystRunRows {
 
 /** The part of M1.5's RunEngine this module uses. */
 export interface RunExecutor {
-  execute(input: { runId: string; provider: "anthropic"; prompt: string; cwd: string; tag?: string }): Promise<{ status: string }>;
+  execute(input: { runId: string; provider: "anthropic" | "openai"; prompt: string; cwd: string; tag?: string; reserveUsd?: number }): Promise<{ status: string; costUsd?: number }>;
 }
 
 export class AnalystRunError extends Error {
@@ -71,54 +71,66 @@ export class AnalystRunError extends Error {
  */
 export const liveAnalystRuns = new Set<string>();
 
+/** One model call that answers in text. `reserveUsd` defaults to the whole `maxCostUsd`, as M1.5 does. */
+export interface ModelRunSpec {
+  projectId: string; prompt: string; tag: string; title: string; provider: "anthropic" | "openai"; model: string; maxSeconds: number; maxCostUsd: number; reserveUsd?: number;
+}
+
 export function runEngineModelRunner(rows: AnalystRunRows, engine: RunExecutor, now: () => number = Date.now): ModelRunner {
   return async ({ prompt, tag, projectId }) => {
     if (!projectId) throw new AnalystRunError("analyst-run-no-project");
-    const runId = await rows.createRun({
-      projectId,
-      title: "Analyst assist",
-      model: ANALYST_MODEL,
-      maxTurns: ANALYST_MAX_TURNS,
-      maxSeconds: ANALYST_MAX_SECONDS,
-      maxCostUsd: ANALYST_MAX_COST_USD,
-      envelope: analystEnvelope(now()),
-    });
-    liveAnalystRuns.add(runId);
-    let ok = false;
-    let ended: string = "abandoned";
-    let cwd: string | null = null;
-    try {
-      // A private, empty working directory per run, removed afterwards; never the shared temp dir. Created inside
-      // the try, so a failure here still closes the task and run (pre-review round 2, finding 3).
-      cwd = await mkdtemp(join(tmpdir(), "devos-analyst-"));
-      // The engine's own deadlines (max_seconds, idle and result timeouts) bound this call; no retry here:
-      // a paid model call is not a safe operation (ADR-0011 §9).
-      const outcome = await engine.execute({ runId, provider: "anthropic", prompt, cwd, tag });
-      // A paused project makes the engine return without starting or finishing the run (M1.5); record that.
-      if (outcome.status === "paused") ended = "paused";
-      if (outcome.status !== "succeeded") throw new AnalystRunError(`analyst-run-${outcome.status}`);
-      const parts = await rows.textEvents(runId);
-      let bytes = 0;
-      for (const p of parts) {
-        bytes += Buffer.byteLength(p, "utf8");
-        if (bytes > ANALYST_MAX_OUTPUT_BYTES) throw new AnalystRunError("analyst-output-too-long");
-      }
-      ok = true;
-      return { output: parts.join("") };
-    } finally {
-      // Best effort: a task left open does not change the analysis, and its run row already holds the outcome.
-      await rows.finishTask(runId, ok, ended).catch(() => undefined);
-      liveAnalystRuns.delete(runId);
-      if (cwd) await rm(cwd, { recursive: true, force: true }).catch(() => undefined);
-    }
+    const { output } = await modelRun(rows, engine, { projectId, prompt, tag, title: "Analyst assist", provider: "anthropic", model: ANALYST_MODEL, maxSeconds: ANALYST_MAX_SECONDS, maxCostUsd: ANALYST_MAX_COST_USD }, now);
+    return { output };
   };
+}
+
+/** Runs one call as one M1.5 run, and gives its text and what it cost (S5-c2-b asks its models the same way). */
+export async function modelRun(rows: AnalystRunRows, engine: RunExecutor, spec: ModelRunSpec, now: () => number = Date.now): Promise<{ output: string; costUsd: number | undefined }> {
+  const { projectId, prompt, tag, provider, reserveUsd } = spec;
+  const runId = await rows.createRun({
+    projectId,
+    title: spec.title,
+    model: spec.model,
+    maxTurns: ANALYST_MAX_TURNS,
+    maxSeconds: spec.maxSeconds,
+    maxCostUsd: spec.maxCostUsd,
+    envelope: analystEnvelope(now()),
+  });
+  liveAnalystRuns.add(runId);
+  let ok = false;
+  let ended: string = "abandoned";
+  let cwd: string | null = null;
+  try {
+    // A private, empty working directory per run, removed afterwards; never the shared temp dir. Created inside
+    // the try, so a failure here still closes the task and run (pre-review round 2, finding 3).
+    cwd = await mkdtemp(join(tmpdir(), "devos-analyst-"));
+    // The engine's own deadlines (max_seconds, idle and result timeouts) bound this call; no retry here:
+    // a paid model call is not a safe operation (ADR-0011 §9).
+    const outcome = await engine.execute({ runId, provider, prompt, cwd, tag, ...(reserveUsd === undefined ? {} : { reserveUsd }) });
+    // A paused project makes the engine return without starting or finishing the run (M1.5); record that.
+    if (outcome.status === "paused") ended = "paused";
+    if (outcome.status !== "succeeded") throw new AnalystRunError(`analyst-run-${outcome.status}`);
+    const parts = await rows.textEvents(runId);
+    let bytes = 0;
+    for (const p of parts) {
+      bytes += Buffer.byteLength(p, "utf8");
+      if (bytes > ANALYST_MAX_OUTPUT_BYTES) throw new AnalystRunError("analyst-output-too-long");
+    }
+    ok = true;
+    return { output: parts.join(""), costUsd: outcome.costUsd };
+  } finally {
+    // Best effort: a task left open does not change the analysis, and its run row already holds the outcome.
+    await rows.finishTask(runId, ok, ended).catch(() => undefined);
+    liveAnalystRuns.delete(runId);
+    if (cwd) await rm(cwd, { recursive: true, force: true }).catch(() => undefined);
+  }
 }
 
 type Tx = {
   $queryRaw(strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown>;
   $executeRaw(strings: TemplateStringsArray, ...values: unknown[]): Promise<number>;
   task: { create(args: unknown): Promise<{ id: string }>; update(args: unknown): Promise<unknown> };
-  run: { create(args: unknown): Promise<{ id: string }>; findUnique(args: unknown): Promise<{ taskId: string } | null>; updateMany(args: unknown): Promise<unknown> };
+  run: { create(args: unknown): Promise<{ id: string }>; findUnique(args: unknown): Promise<{ taskId: string; status: string } | null>; updateMany(args: unknown): Promise<unknown> };
   capabilityEnvelope: { create(args: unknown): Promise<unknown> };
   costEntry: { create(args: unknown): Promise<unknown> };
   runEvent: { findMany(args: unknown): Promise<{ payload: unknown }[]> };
@@ -186,7 +198,11 @@ export class PrismaAnalystRunRows implements AnalystRunRows {
       // `reserved`. The spend is unknown, so it is settled fail-closed as M1.5 settles an orphaned attempt: the cost
       // ledger is charged the whole reservation first (less any cost the engine recorded but did not settle), then
       // the reservation is reconciled at its full amount. Only this run's still-open rows change.
-      if ((closed.count ?? 0) > 0) await settleOpenReservations(tx, runId);
+      // M1.5 AT16: a run that Archive cancelled is not open any more, yet the engine may have thrown before it settled.
+      // The row is read after the update, so a cancel that came first is always seen.
+      const cancelled = (closed.count ?? 0) === 0
+        && (await tx.run.findUnique({ where: { id: runId }, select: { taskId: true, status: true } }))?.status === "cancelled";
+      if ((closed.count ?? 0) > 0 || cancelled) await settleOpenReservations(tx, runId);
     });
   }
 }
@@ -213,17 +229,43 @@ export class PrismaAnalystRunSweeper {
     }, { timeout: this.timeoutMs, maxWait: this.timeoutMs });
   }
 
-  /** Ids of open (queued/running) analyst runs past `max_seconds` + grace, oldest first. */
+  /**
+   * Ids of analyst runs the sweep must close, oldest first, at most `limit`. Two bounded listings, merged:
+   * (1) open (queued/running) runs past `max_seconds` + grace, exactly the predicate of `run_open_analyst_started_idx`
+   * (DEVOS-187), unchanged; (2) a cancelled run (M1.5 AT16: Archive ends the row first) that still holds an open
+   * reservation or whose task still runs (PR521-r1: the API process may have died before the run reserved anything).
+   * Listing (2) starts from the open reservations and the running tasks (partial indexes `budget_reservation_open_run_idx`
+   * and `task_running_idx`) and reaches `run` through its keys, not by scanning the run history (PR547-r1).
+   */
   staleRunIds(limit: number = ANALYST_SWEEP_BATCH, now: number = Date.now()): Promise<string[]> {
     const graceSecs = this.graceMs / 1000;
+    const n = Math.max(1, Math.floor(limit));
     return this.tx(async (tx) => {
-      const rows = (await tx.$queryRaw`
-        SELECT id::text AS id FROM run
+      const open = (await tx.$queryRaw`
+        SELECT id::text AS id, COALESCE(started_at, created_at) AS at FROM run
         WHERE role = 'analyst'::role AND status IN ('queued'::run_status, 'running'::run_status)
           AND COALESCE(started_at, created_at) + make_interval(secs => max_seconds + ${graceSecs}::float8) < ${new Date(now)}::timestamptz
         ORDER BY COALESCE(started_at, created_at), id
-        LIMIT ${Math.max(1, Math.floor(limit))}::int`) as { id: string }[];
-      return rows.map((r) => r.id);
+        LIMIT ${n}::int`) as { id: string; at: Date }[];
+      // One IN over a UNION, not two OR-ed IN lists: Postgres then drives the lookup into `run` by primary key and
+      // `run_task_id_idx` from the two small sets, instead of scanning `run` with hashed filters (PR547-r2, EXPLAIN-checked).
+      const cancelled = (await tx.$queryRaw`
+        SELECT r.id::text AS id, COALESCE(r.started_at, r.created_at) AS at FROM run r
+        WHERE r.id IN (
+            SELECT b.run_id FROM budget_reservation b WHERE b.status = 'reserved'::budget_status
+            UNION
+            SELECT r2.id FROM task t JOIN run r2 ON r2.task_id = t.id WHERE t.status = 'running'::task_status)
+          AND r.role = 'analyst'::role AND r.status = 'cancelled'::run_status
+          AND COALESCE(r.started_at, r.created_at) + make_interval(secs => r.max_seconds + ${graceSecs}::float8) < ${new Date(now)}::timestamptz
+        ORDER BY COALESCE(r.started_at, r.created_at), r.id
+        LIMIT ${n}::int`) as { id: string; at: Date }[];
+      // A run cancelled between the two statements can be in both lists: keep it once (PR547-r2, low).
+      const seen = new Set<string>();
+      return [...open, ...cancelled]
+        .filter((r) => !seen.has(r.id) && !!seen.add(r.id))
+        .sort((a, b) => new Date(a.at).getTime() - new Date(b.at).getTime() || (a.id < b.id ? -1 : 1))
+        .slice(0, n)
+        .map((r) => r.id);
     });
   }
 
@@ -231,7 +273,7 @@ export class PrismaAnalystRunSweeper {
    * Closes one stale run as `failed` (`analyst-run-stale`), fails its task and settles its open reservations
    * fail-closed (DEVOS-161's settlement), all in one transaction under M1.7's lock. The run is re-checked inside
    * that transaction, so a run that closed or is no longer stale in the meantime is left alone. Returns whether it
-   * closed the run.
+   * closed the run. A cancelled run keeps its status, error and end time; only its task and reservations are closed.
    */
   closeStale(runId: string, now: number = Date.now()): Promise<boolean> {
     const graceSecs = this.graceMs / 1000;
@@ -239,8 +281,13 @@ export class PrismaAnalystRunSweeper {
       // M1.7's global lock first, as every policy transaction takes it (DEVOS-161, PR13-r3).
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${POLICY_LOCK_KEY}))) AS l`;
       const closed = (await tx.$queryRaw`
-        UPDATE run SET status = 'failed'::run_status, error = 'analyst-run-stale', ended_at = now(), updated_at = now()
-        WHERE id = ${runId}::uuid AND role = 'analyst'::role AND status IN ('queued'::run_status, 'running'::run_status)
+        UPDATE run SET
+          status = CASE WHEN status = 'cancelled'::run_status THEN status ELSE 'failed'::run_status END,
+          error = CASE WHEN status = 'cancelled'::run_status THEN error ELSE 'analyst-run-stale' END,
+          ended_at = CASE WHEN status = 'cancelled'::run_status THEN ended_at ELSE now() END, updated_at = now()
+        WHERE id = ${runId}::uuid AND role = 'analyst'::role AND (status IN ('queued'::run_status, 'running'::run_status)
+            OR (status = 'cancelled'::run_status AND (EXISTS (SELECT 1 FROM budget_reservation b WHERE b.run_id = run.id AND b.status = 'reserved'::budget_status)
+              OR EXISTS (SELECT 1 FROM task t WHERE t.id = run.task_id AND t.status = 'running'::task_status))))
           AND COALESCE(started_at, created_at) + make_interval(secs => max_seconds + ${graceSecs}::float8) < ${new Date(now)}::timestamptz
         RETURNING task_id::text AS task_id`) as { task_id: string }[];
       if (!closed.length) return false;

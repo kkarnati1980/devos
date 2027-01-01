@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { createDb } from "@devos/db";
 import { PipelineError, RequirementsPipeline } from "@devos/analyst";
-import { MAX_REQUIREMENTS, PrismaRequirementsStore } from "../dist/requirements-store.js";
+import { MAX_REQUIREMENTS, MAX_REQUIREMENTS_TEXT, PrismaRequirementsStore } from "../dist/requirements-store.js";
 import { Approvals, PrismaApprovalStore } from "../dist/approvals.js";
 
 const url = process.env.DATABASE_URL;
@@ -67,6 +67,7 @@ test("AT-D1 a submission writes spec, doc, requirement and milestone rows in one
   assert.deepEqual(ms.map((m) => m.gateName), ["G1", "G2"]);
   const doc = await db.requirementsDoc.findFirst({ where: { projectId: p.id } });
   assert.deepEqual([doc.status, doc.approvalId, doc.repoPath], ["draft", r.approvalId, "docs/requirements.md"]);
+  assert.equal(doc.content, r.markdown, "S5-c2-c2: the version keeps its exact text");
   assert.equal(await db.auditEvent.count({ where: { projectId: p.id, action: "requirements.analysed" } }), 1);
   // The row view behind GET /projects/:id/requirements.
   assert.deepEqual(await store.rows(p.id), [
@@ -78,6 +79,13 @@ test("AT-D1 a submission writes spec, doc, requirement and milestone rows in one
   const many = Array.from({ length: MAX_REQUIREMENTS + 1 }, (_, i) => ({ key: `FR-${i + 100}`, title: "x", priority: "must", acceptance: "", milestoneOrdinal: null }));
   await rejectsCode(store.saveAnalysis({ projectId: p.id, expectedStage: "intake", spec: { sourceFormat: "paste", originalName: null, fileSha256: "a".repeat(64), text: "x" }, requirements: many, milestones: [], repoPath: "docs/requirements.md" }), "too-many-requirements");
   assert.equal(await db.spec.count({ where: { projectId: p.id } }), 1);
+  // S5 rule 23: a text the standard selection could not read is refused before KK sees it; the draft in force stays.
+  const long = (n) => store.saveAnalysis({ projectId: p.id, expectedStage: "intake", spec: { sourceFormat: "paste", originalName: null, fileSha256: "a".repeat(64), text: "x" }, requirements: [], milestones: [], repoPath: "docs/requirements.md", content: () => "x".repeat(n) });
+  await rejectsCode(long(MAX_REQUIREMENTS_TEXT + 1), "requirements-too-long");
+  assert.equal(await db.spec.count({ where: { projectId: p.id } }), 1);
+  assert.equal((await db.requirementsDoc.findFirst({ where: { projectId: p.id, status: "draft" } })).content, r.markdown);
+  await long(MAX_REQUIREMENTS_TEXT);
+  assert.equal((await db.requirementsDoc.findFirst({ where: { projectId: p.id, status: "draft" } })).content.length, MAX_REQUIREMENTS_TEXT);
 });
 
 test("AT-D2 a second version supersedes the draft, upserts rows and keeps dropped ones", async () => {

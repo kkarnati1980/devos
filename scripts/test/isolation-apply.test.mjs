@@ -63,6 +63,8 @@ if [[ -n "\${FAKE_KILL_PID:-}" ]]; then kill -9 "$FAKE_KILL_PID" 2>/dev/null; sl
   // curl: logs argv (to prove the token is not on it) and prints FAKE_STATE; FAKE_CURL_RC fails the fetch.
   w("curl", `echo "$*" >> "$FAKE_LOG/curl.args"; [[ -z "\${FAKE_CURL_SLEEP:-}" ]] || sleep "$FAKE_CURL_SLEEP"; [[ "\${FAKE_CURL_RC:-0}" == 0 ]] || exit "$FAKE_CURL_RC"; [[ -z "\${FAKE_CURL_TOUCH:-}" ]] || : > "$FAKE_CURL_TOUCH"; cat "$FAKE_STATE"`);
   w("tailscale", `exit 1`);
+  // ip (S4 decision 24): docker0's address for the connection cut; FAKE_D0="" fails the lookup.
+  w("ip", `d="\${FAKE_D0-172.17.0.1/16}"; [[ -n "$d" ]] || exit 1; for a in $d; do echo "3: docker0    inet $a brd 0.0.0.0 scope global docker0"; done`);
   // ip6tables / ip6tables-restore (S4-b2c): the same fakes over $FAKE_NF/v6 and $FAKE_LOG/v6, so the IPv4
   // restore count and logs are not mixed with IPv6. FAKE_V6_RC fails every ip6tables call; FAKE_V6_RESTORE_RC the restore.
   w("ip6tables", `[[ "\${FAKE_V6_RC:-0}" == 0 ]] || exit "$FAKE_V6_RC"; FAKE_NF="$FAKE_NF/v6" FAKE_LOG="$FAKE_LOG/v6" FAKE_IPT_S_SLEEP="\${FAKE_V6_S_SLEEP:-}" FAKE_IPT_D_RC= exec "\${0%/*}/iptables" "$@"`);
@@ -1083,7 +1085,9 @@ test("S4-b2c (Codex PR165-r1): an IPv4 removal failure still removes the IPv6 dr
 
 // --- S4-b2e (DEVOS-130): the build bridge (docker0, 172.17.0.0/16) is held to the same floor as the pool ----------
 // A tiny first-match evaluator over the generated block, for the rule shapes the block uses (-s/-d CIDR, `! -s`,
-// -p/--dport, conntrack ctstate, -j RETURN|DROP|ACCEPT). A packet that falls off the chain RETURNs to the caller.
+// -i/-o, -p/--dport, addrtype dst-type LOCAL on the input interface, conntrack ctstate, -j RETURN|DROP|ACCEPT). A packet
+// comes from docker0 unless it says otherwise (pkt.iif), and `local` says its destination is the host's own address on
+// that interface. A packet that falls off the chain RETURNs to the caller.
 const cidr = (c) => { const [x, y, z, w, pre] = c.split(/[./]/).map(Number); return { n: ((x << 24) | (y << 16) | (z << 8) | w) >>> 0, pre: pre ?? 32 }; };
 const inNet = (ip, c) => { const { n, pre } = cidr(c); const i = cidr(ip).n; const m = pre === 0 ? 0 : (0xffffffff << (32 - pre)) >>> 0; return ((i & m) >>> 0) === ((n & m) >>> 0); };
 function verdict(block, chain, pkt) {
@@ -1092,6 +1096,10 @@ function verdict(block, chain, pkt) {
     if (neg && inNet(pkt.src, neg[1])) continue;
     if (s && !inNet(pkt.src, s[1])) continue;
     if (d && !inNet(pkt.dst, d[1])) continue;
+    const iif = / -i (\S+)/.exec(l), oif = / -o (\S+)/.exec(l);
+    if (iif && iif[1] !== (pkt.iif ?? (pkt.src.startsWith("172.") ? "docker0" : "devos-p0"))) continue;
+    if (oif && oif[1] !== pkt.oif) continue;
+    if (/--dst-type LOCAL --limit-iface-in/.test(l) && !pkt.local) continue;
     const pr = / -p (\S+)/.exec(l), dp = /--dport (\d+)/.exec(l);
     if (pr && pr[1] !== pkt.proto) continue;
     if (dp && Number(dp[1]) !== pkt.port) continue;
@@ -1108,7 +1116,7 @@ test("S4-b2e: a build step on docker0 cannot reach private, tailnet, link-local 
     assert.equal(p(dst), "DROP", `build -> ${dst}`);
   }
   assert.equal(p("93.184.216.34"), "RETURN", "the public internet stays reachable (image pulls, package installs)");
-  assert.equal(p("172.17.0.9"), "RETURN", "inside the bridge itself");
+  assert.equal(p("172.17.0.9", { oif: "docker0" }), "RETURN", "inside the bridge itself");
   assert.equal(p("10.0.0.5", { est: true }), "RETURN", "replies of an existing connection");
 });
 test("S4-b2e: build DNS to a private resolver passes on port 53 only; tailnet and link-local DNS stay dropped", () => {
@@ -1125,7 +1133,7 @@ test("S4-b2e: build DNS to a private resolver passes on port 53 only; tailnet an
 test("S4-b2e: a build step cannot reach host services (Coolify, SSH); only DNS to the bridge gateway is open", () => {
   const h = host(STATE);
   const block = run(h, ["--dry-run"]).out.split("\n# dry run")[0];
-  const p = (dst, port, proto = "tcp", src = "172.17.0.2", extra = {}) => verdict(block, "DEVOS-ISO-IN", { src, dst, proto, port, est: false, ...extra });
+  const p = (dst, port, proto = "tcp", src = "172.17.0.2", extra = {}) => verdict(block, "DEVOS-ISO-IN", { src, dst, proto, port, est: false, local: dst === "172.17.0.1", ...extra });
   assert.equal(p("172.17.0.1", 8000), "DROP", "Coolify on the bridge address");
   assert.equal(p("172.17.0.1", 22), "DROP");
   assert.equal(p("203.0.113.9", 22), "DROP", "the host's public address");
@@ -1157,4 +1165,103 @@ test("Codex PR505-r1 (S4-b2e): the first block that holds the build bridge cuts 
   setState(h, { stacks: [...STATE.stacks, { slug: "gamma", env: "live", idx: 9, egress: false, tailnet: [] }] });
   assert.equal(run(h).code, 0);
   assert.ok(!ctLog(h).slice(n0).includes("-D -s 172.17.0.0/16"), "a grant does not cut the bridge");
+});
+
+// --- DEVOS-299 (S4 decision 24): the bridge is matched by interface, whatever address docker0 has --------------------
+test("DEVOS-299: a build step is held to the floor on any docker0 subnet, and with a made-up source address", () => {
+  const h = host(STATE);
+  const block = run(h, ["--dry-run"]).out.split("\n# dry run")[0];
+  assert.doesNotMatch(block, /172\.17\./, "no fixed bridge subnet");
+  const fwd = (src, dst) => verdict(block, "DEVOS-ISO-FWD", { src, dst, iif: "docker0", proto: "tcp", port: 443, est: false });
+  const input = (src, dst, port, local) => verdict(block, "DEVOS-ISO-IN", { src, dst, iif: "docker0", proto: "udp", port, local, est: false });
+  for (const src of ["172.16.0.2", "192.168.100.2", "10.208.0.5", "10.209.1.5", "198.51.100.4"]) {
+    for (const dst of ["10.0.0.5", "100.100.100.100", "169.254.169.254", "172.18.0.2", "192.168.1.1"]) assert.equal(fwd(src, dst), "DROP", `${src} -> ${dst}`);
+    assert.equal(input(src, "172.16.0.1", 8000, true), "DROP", `${src} -> the host`);
+  }
+  assert.equal(input("172.16.0.2", "172.16.0.1", 53, true), "ACCEPT", "DNS to the bridge's own address");
+  assert.equal(input("172.16.0.2", "203.0.113.9", 53, false), "DROP", "DNS to another host address");
+});
+
+test("DEVOS-299: the first apply over a subnet-matched block cuts docker0's real subnet", () => {
+  const h = host(STATE);
+  assert.equal(run(h, [], { FAKE_D0: "172.16.0.1/24" }).code, 0);
+  assert.deepEqual(ctLog(h), ["-D -s 10.208.0.0/14", "-D -s 172.16.0.0/24"]);
+  // The block v1.6.0 installed (subnet rules, no -i docker0): the upgrade cuts the bridge.
+  fs.writeFileSync(installed(h), fs.readFileSync(installed(h), "utf8").replaceAll("-i docker0", "-s 172.17.0.0/16"));
+  const n0 = ctLog(h).length;
+  assert.equal(run(h, [], { FAKE_D0: "172.16.0.1/24" }).code, 0);
+  assert.ok(ctLog(h).slice(n0).includes("-D -s 172.16.0.0/24"), ctLog(h).join(" | "));
+});
+
+test("DEVOS-299: an unreadable or non-private docker0 keeps the cut pending; the rules are still applied", () => {
+  for (const d0 of ["", "203.0.113.1/24", "172.16.0.1/8"]) {
+    const h = host(STATE);
+    const r = run(h, [], { FAKE_D0: d0 });
+    assert.equal(r.code, 1, r.out);
+    assert.equal(reason(r), "conntrack-incomplete");
+    assert.match(nf(h, "DEVOS-ISO-IN"), /-i docker0 -j DROP/);
+    assert.equal(fs.readFileSync(pending(h), "utf8").trim(), "docker0");
+    assert.deepEqual(ctLog(h), ["-D -s 10.208.0.0/14"], "nothing outside the private ranges is ever cut");
+    // Once the address is readable, the next tick resolves it and cuts.
+    assert.equal(run(h, [], { FAKE_D0: "172.16.0.1/24" }).code, 0);
+    assert.deepEqual(ctLog(h).slice(1), ["-D -s 172.16.0.0/24"]);
+    assert.equal(fs.existsSync(pending(h)), false);
+  }
+});
+
+test("DEVOS-299 (Codex PR522-r1): a failed read of the pending list keeps every queued cut", () => {
+  const h = host(STATE);
+  assert.equal(run(h, [], { FAKE_D0: "" }).code, 1);
+  const queued = "10.208.3.0/24\ndocker0\n";
+  fs.writeFileSync(pending(h), queued);
+  // A grep, then a cat, that fails on the pending list only.
+  const broken = (tool, when, name = tool) => {
+    const dir = path.join(h, `broken-${name}`);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, tool), `#!/usr/bin/env bash\n[[ ${when} ]] && exit 2\nexec /usr/bin/${tool} "$@"\n`, { mode: 0o755 });
+    return { PATH: `${dir}:${bin}:/usr/bin:/bin`, FAKE_D0: "172.16.0.1/24" };
+  };
+  const g = run(h, [], broken("grep", '"$1" == -vx && "$*" == *conntrack.pending'));
+  assert.equal(g.code, 1, g.out);
+  assert.equal(reason(g), "conntrack-incomplete");
+  assert.match(fs.readFileSync(pending(h), "utf8"), /^docker0$/m, "the unresolved bridge stays queued");
+  fs.writeFileSync(pending(h), queued);
+  const n0 = ctLog(h).length;
+  const c = run(h, [], broken("cat", '"$*" == *conntrack.pending'));
+  assert.equal(c.code, 1, c.out);
+  assert.equal(ctLog(h).length, n0, "nothing was cut from a list that could not be read");
+  assert.equal(fs.existsSync(pending(h)), true);
+  assert.equal(reason(c), "conntrack-incomplete");
+  // With a change to make, an unreadable list stops the run before anything is installed.
+  setState(h, { stacks: [...STATE.stacks, { slug: "gamma", env: "live", idx: 9, egress: false, tailnet: [] }] });
+  const list = fs.readFileSync(pending(h), "utf8");
+  const before = restores(h);
+  const q = run(h, [], broken("cat", '"$*" == *conntrack.pending', "queue"));
+  assert.equal(reason(q), "conntrack-queue", q.out);
+  assert.equal(restores(h), before, "no block was installed");
+  assert.equal(fs.readFileSync(pending(h), "utf8"), list);
+  // Readable again: everything that stayed queued is cut.
+  assert.equal(run(h, [], { FAKE_D0: "172.16.0.1/24" }).code, 0);
+  for (const src of ["10.208.3.0/24", "172.16.0.0/24"]) assert.ok(ctLog(h).slice(n0).includes(`-D -s ${src}`), src);
+});
+
+test("DEVOS-299 (pre-review): comparing the old and new blocks works in any locale; a broken compare cuts the whole pool", () => {
+  const h = host(STATE);
+  assert.equal(run(h).code, 0);
+  const comm = (name, body) => {
+    const dir = path.join(h, name);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, "comm"), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+    return { PATH: `${dir}:${bin}:/usr/bin:/bin` };
+  };
+  // Like comm in a non-C locale on C-sorted input: it refuses unless it is run in the C locale.
+  const locale = comm("locale-comm", '[[ "${LC_ALL:-}" == C ]] || exit 1\nexec /usr/bin/comm "$@"');
+  const n0 = ctLog(h).length;
+  const gamma = { slug: "gamma", env: "live", idx: 9, egress: false, tailnet: [] };
+  setState(h, { stacks: [...STATE.stacks, gamma] });
+  assert.equal(run(h, [], locale).code, 0);
+  assert.deepEqual(ctLog(h).slice(n0), [], "a grant cuts nothing");
+  setState(h, STATE);
+  assert.equal(run(h, [], comm("broken-comm", "exit 2")).code, 0);
+  assert.deepEqual(ctLog(h).slice(n0), ["-D -s 10.208.0.0/14"]);
 });
