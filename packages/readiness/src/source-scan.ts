@@ -492,7 +492,9 @@ function unreadableForms(path: string, code: string, own: boolean): boolean {
   if (spellsIdentifier(code) || runtimeValueUse(code) || RUNTIME_REACH.test(code)) return true;
   // Pre-review of v2: `inspector` and `repl` evaluate a string the app builds, as `eval` does.
   if (specifiers(code).some((n) => /^(?:node:)?(?:process|inspector(?:\/promises)?|repl)$/.test(n))) return true;
-  return !/\.m[jt]s$/i.test(path) && SLOPPY_THIS.test(code);
+  // Pre-review: in CommonJS the module wrapper's `arguments` holds `require` and `module` by position, so any use of it
+  // outside an ES module is a finding (the wrapper's own bindings are reached only by their names).
+  return !/\.m[jt]s$/i.test(path) && (SLOPPY_THIS.test(code) || /(?<![\w$.#])arguments(?![\w$])/.test(code));
 }
 
 const CODE_FILE = /\.(?:[cm]?[jt]sx?)$/i;
