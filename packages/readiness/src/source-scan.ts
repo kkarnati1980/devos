@@ -480,13 +480,14 @@ function runtimeValueUse(code: string): boolean {
   return false;
 }
 /** Design (6) v2: importing the `process` module only gives the global a second name, and a sloppy-mode `this` is `globalThis`. */
+const STRICT_START = /^(?:#![^\n]*\n)?[ \t\n]*(["'])use strict\1[ \t]*;/;
 const SLOPPY_THIS = /(?<![\w$.#])this[\s)]*(?:\?\.\s*)?\[/;
 // Pre-review of v2: a runtime object named through another (`globalThis.process`, `process.mainModule`, `module.require`)
 // is a second name; and a code-building member (`globalThis.eval`, `.Function`, `.WebAssembly`), which `floorCheck`'s bare
 // word rule does not see after a dot, builds a client from strings; so does `.require` on any object (`module.children[0].require`), and `.caller`,
 // `.callee` and `.arguments` reach a sloppy function's caller, the CommonJS module wrapper, whose arguments hold `require`.
 // All are findings as they stand.
-const RUNTIME_REACH = /(?<![\w$])(?:process|module|require|exports|globalThis|global|self)\s*\??\.\s*(?:process|module|require|globalThis|global|self|mainModule|children|parent)(?![\w$])|\.\s*(?:eval|Function|WebAssembly|require|caller|callee|arguments)(?![\w$])|\[\s*["'`](?:caller|callee|arguments)|\[\s*["'`](?:eval|Function|WebAssembly)|\.\s*constructor(?![\w$])|\[\s*["'`]constructor|(?<![\w$])(?:_load|Reflect|getOwnPropertyDescriptors?|getBuiltinModule)(?![\w$])|Object\s*\.\s*(?:entries|values|keys|assign)\s*\(\s*(?:process|module|require|exports|globalThis|global|self)(?![\w$])/;
+const RUNTIME_REACH = /(?<![\w$])(?:process|module|require|exports|globalThis|global|self)\s*\??\.\s*(?:process|module|require|globalThis|global|self|mainModule|children|parent)(?![\w$])|\.\s*(?:eval|Function|WebAssembly|require|caller|callee|arguments|prepareStackTrace|getFunction|getThis)(?![\w$])|\[\s*["'`](?:caller|callee|arguments)|\[\s*["'`](?:eval|Function|WebAssembly)|\.\s*constructor(?![\w$])|\[\s*["'`]constructor|(?<![\w$])(?:_load|Reflect|getOwnPropertyDescriptors?|getBuiltinModule)(?![\w$])|Object\s*\.\s*(?:entries|values|keys|assign)\s*\(\s*(?:process|module|require|exports|globalThis|global|self)(?![\w$])/;
 function unreadableForms(path: string, code: string, own: boolean): boolean {
   if (code.includes("<!--") || code.includes("-->") || STARTS.test(code)) return true;
   if (own) return false;
@@ -495,7 +496,11 @@ function unreadableForms(path: string, code: string, own: boolean): boolean {
   if (specifiers(code).some((n) => /^(?:node:)?(?:process|inspector(?:\/promises)?|repl)$/.test(n))) return true;
   // Pre-review: in CommonJS the module wrapper's `arguments` holds `require` and `module` by position, so any use of it
   // outside an ES module is a finding (the wrapper's own bindings are reached only by their names).
-  return !/\.m[jt]s$/i.test(path) && (SLOPPY_THIS.test(code) || /(?<![\w$.#])arguments(?![\w$])/.test(code));
+  if (/\.m[jt]s$/i.test(path)) return false;
+  // Pre-review: a sloppy function reaches the CommonJS module wrapper, whose arguments hold `require`, through keys no
+  // reader can judge (`g["cal" + "ler"]`, a stack trace's `getFunction()`). A file that is not an ES module must start
+  // with a `"use strict";` directive (after an optional `#!` line), which makes the wrapper and every function in it strict.
+  return !STRICT_START.test(code) || SLOPPY_THIS.test(code) || /(?<![\w$.#])arguments(?![\w$])/.test(code);
 }
 
 const CODE_FILE = /\.(?:[cm]?[jt]sx?)$/i;
