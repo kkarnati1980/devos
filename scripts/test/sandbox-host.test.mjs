@@ -557,9 +557,9 @@ test("c2-b-ii: the real start-up with a good catalogue publishes the socket at m
   const dir = mkdtempSync(path.join(os.tmpdir(), "sbd-start-"));
   const D = "a".repeat(64);
   const s = realStart(dir, (paths, f) => { leftovers(f); writeFileSync(f.src, JSON.stringify({
-    images: { builder: `ghcr.io/devos/sandbox-builder@sha256:${D}`, tester: `ghcr.io/devos/sandbox-tester@sha256:${D}`, architect: `ghcr.io/devos/sandbox-architect@sha256:${D}` },
+    images: { builder: `ghcr.io/devos/sandbox-builder@sha256:${D}`, tester: `ghcr.io/devos/sandbox-tester@sha256:${D}`, architect: `ghcr.io/devos/sandbox-architect@sha256:${D}`, probe: `ghcr.io/devos/sandbox-probe@sha256:${D}` },
     proxyImage: `ghcr.io/devos/sandbox-egress@sha256:${D}`,
-    hosts: { builder: ["registry.npmjs.org"], tester: ["registry.npmjs.org"], architect: [] },
+    hosts: { builder: ["registry.npmjs.org"], tester: ["registry.npmjs.org"], architect: [], probe: ["registry.npmjs.org"] },
     caps: { wallMinutes: 45, memoryMb: 2048, cpus: 2, pids: 512, concurrent: 2 },
     worktreeRoot: "/srv/devos/worktrees",
     modelKeyFile: path.join(dir, "model-key"),
@@ -611,9 +611,9 @@ test("c2-b-ii-a-1 (Codex PR426-r1 (3)): a symlinked key root is never swept or f
 const goodCatalogue = (dir) => {
   const D = "a".repeat(64);
   return JSON.stringify({
-    images: { builder: `ghcr.io/devos/sandbox-builder@sha256:${D}`, tester: `ghcr.io/devos/sandbox-tester@sha256:${D}`, architect: `ghcr.io/devos/sandbox-architect@sha256:${D}` },
+    images: { builder: `ghcr.io/devos/sandbox-builder@sha256:${D}`, tester: `ghcr.io/devos/sandbox-tester@sha256:${D}`, architect: `ghcr.io/devos/sandbox-architect@sha256:${D}`, probe: `ghcr.io/devos/sandbox-probe@sha256:${D}` },
     proxyImage: `ghcr.io/devos/sandbox-egress@sha256:${D}`,
-    hosts: { builder: ["registry.npmjs.org"], tester: ["registry.npmjs.org"], architect: [] },
+    hosts: { builder: ["registry.npmjs.org"], tester: ["registry.npmjs.org"], architect: [], probe: ["registry.npmjs.org"] },
     caps: { wallMinutes: 45, memoryMb: 2048, cpus: 2, pids: 512, concurrent: 2 },
     worktreeRoot: "/srv/devos/worktrees",
     modelKeyFile: path.join(dir, "model-key"),

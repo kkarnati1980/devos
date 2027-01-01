@@ -7,8 +7,9 @@ import { SandboxError } from "./errors.js";
  * Design note "No exported value is validation state" (Codex PR342-r4): every check below reads a private value; what
  * is exported is a frozen copy for callers, so changing an export (or its `test` method) changes no decision.
  */
-const ROLES_LIST = Object.freeze(["builder", "tester", "architect"] as const);
-export const ROLES: readonly ["builder", "tester", "architect"] = Object.freeze([...ROLES_LIST]) as readonly ["builder", "tester", "architect"];
+// M3.1 c4 design (1): `probe` is the role of the `sandbox-probe` server check (AT11) only; no other caller asks for it.
+const ROLES_LIST = Object.freeze(["builder", "tester", "architect", "probe"] as const);
+export const ROLES: readonly ["builder", "tester", "architect", "probe"] = Object.freeze([...ROLES_LIST]) as readonly ["builder", "tester", "architect", "probe"];
 export type SandboxRole = (typeof ROLES_LIST)[number];
 export interface Limits { wallMinutes: number; memoryMb: number; cpus: number; pids: number }
 export interface StartRequest { op: "start"; runId: string; projectSlug: string; worktree: string; role: SandboxRole; limits?: Partial<Limits> }
@@ -95,7 +96,7 @@ export function parseRequest(v: unknown): SandboxRequest {
   if (typeof v.runId !== "string" || !UUID_RE.test(v.runId)) bad("runId must be a lower-case uuid");
   if (typeof v.projectSlug !== "string" || !SLUG_RE.test(v.projectSlug)) bad("projectSlug does not match the project slug pattern");
   if (typeof v.worktree !== "string" || !WORKTREE_RE.test(v.worktree)) bad("worktree must be one plain path segment");
-  if (typeof v.role !== "string" || !(ROLES_LIST as readonly string[]).includes(v.role)) bad("role must be builder, tester or architect");
+  if (typeof v.role !== "string" || !(ROLES_LIST as readonly string[]).includes(v.role)) bad("role must be builder, tester, architect or probe");
   const out: StartRequest = { op, runId: v.runId as string, projectSlug: v.projectSlug as string, worktree: v.worktree as string, role: v.role as SandboxRole };
   if (v.limits !== undefined) {
     if (!isObj(v.limits)) bad("limits must be an object");

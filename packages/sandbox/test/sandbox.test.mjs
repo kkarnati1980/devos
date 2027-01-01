@@ -5,9 +5,9 @@ import { parseRequest, readCatalogue, effectiveLimits, egressDecision, canonical
 
 const D = "a".repeat(64);
 const CAT = {
-  images: { builder: `ghcr.io/devos/sandbox-builder@sha256:${D}`, tester: `ghcr.io/devos/sandbox-tester:1@sha256:${D}`, architect: `ghcr.io/devos/sandbox-architect@sha256:${D}` },
+  images: { builder: `ghcr.io/devos/sandbox-builder@sha256:${D}`, tester: `ghcr.io/devos/sandbox-tester:1@sha256:${D}`, architect: `ghcr.io/devos/sandbox-architect@sha256:${D}`, probe: `ghcr.io/devos/sandbox-probe@sha256:${D}` },
   proxyImage: `ghcr.io/devos/sandbox-egress@sha256:${D}`,
-  hosts: { builder: ["registry.npmjs.org"], tester: ["registry.npmjs.org"], architect: [] },
+  hosts: { builder: ["registry.npmjs.org"], tester: ["registry.npmjs.org"], architect: [], probe: ["registry.npmjs.org"] },
   caps: { wallMinutes: 45, memoryMb: 2048, cpus: 2, pids: 512, concurrent: 2 },
   worktreeRoot: "/srv/devos/worktrees",
   modelKeyFile: "/root/.devos/sandbox/model-key",

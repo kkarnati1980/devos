@@ -32,6 +32,7 @@ const SCRIPT = path.join(REPO, "scripts/server/install-sandboxd.sh");
 const PKG = path.join(REPO, "packages/sandbox");
 const AGENT = "ghcr.io/devos/sandbox-agent@sha256:" + "a".repeat(64);
 const EGRESS = "ghcr.io/devos/sandbox-egress@sha256:" + "b".repeat(64);
+const PROBE = "ghcr.io/devos/sandbox-probe@sha256:" + "c".repeat(64);
 const REAL_MKDIR = spawnSync("sh", ["-c", "command -v mkdir"], { encoding: "utf8" }).stdout.trim();
 const REAL_RM = spawnSync("sh", ["-c", "command -v rm"], { encoding: "utf8" }).stdout.trim();
 const REAL_SLEEP = spawnSync("sh", ["-c", "command -v sleep"], { encoding: "utf8" }).stdout.trim();
@@ -109,6 +110,7 @@ case "$1" in
     if [ "$4" = "{{json .Config}}" ]; then
       case "$5" in
         ghcr.io/devos/sandbox-agent@*) [ "$BAD_CONFIG" = agent ] && echo '{"Env":["PATH=/usr/bin","NODE_ENV=production"]}' || echo '{"Env":["PATH=/usr/local/bin:/usr/bin","NODE_VERSION=22.11.0","YARN_VERSION=1.22.22"],"Volumes":null}' ;;
+        ghcr.io/devos/sandbox-probe@*) [ "$BAD_CONFIG" = probe ] && echo '{"Env":["PATH=/usr/bin","SECRET=x"]}' || echo '{"Env":["PATH=/usr/local/bin:/usr/bin","NODE_VERSION=22.11.0","YARN_VERSION=1.22.22"],"Volumes":null}' ;;
         ghcr.io/devos/sandbox-egress@*) [ "$BAD_CONFIG" = egress ] && echo '{"Env":["PATH=/usr/bin"],"Volumes":{"/data":{}}}' || echo '{"Env":["PATH=/usr/local/bin:/usr/bin","NODE_VERSION=22.11.0"],"Volumes":null}' ;;
         *) exit 1 ;;
       esac
@@ -120,6 +122,7 @@ case "$1" in
     case "$5" in
       ghcr.io/devos/sandbox-agent:i-*) own="${AGENT}"; repo=ghcr.io/devos/sandbox-agent ;;
       ghcr.io/devos/sandbox-egress:i-*) own="${EGRESS}"; repo=ghcr.io/devos/sandbox-egress ;;
+      ghcr.io/devos/sandbox-probe:i-*) own="${PROBE}"; repo=ghcr.io/devos/sandbox-probe ;;
       *) exit 1 ;;
     esac
     case "$DIGESTS" in
@@ -283,7 +286,7 @@ test("c2-b-ii-a-1b-i-s: a good staging run builds from the pinned bases, pins th
   // run's own tags are removed on exit.
   nothingInstalled(s, "good");
   const build = /:(i-[0-9]{14}-[0-9a-f]{8}) /.exec(calls.find((c) => c.includes("role.Dockerfile")))[1];
-  assert.equal(calls.at(-1), `docker rmi devos-sandboxd-build:${build} ghcr.io/devos/sandbox-agent:${build} ghcr.io/devos/sandbox-egress:${build}`);
+  assert.equal(calls.at(-1), `docker rmi devos-sandboxd-build:${build} ghcr.io/devos/sandbox-agent:${build} ghcr.io/devos/sandbox-egress:${build} ghcr.io/devos/sandbox-probe:${build}`);
   // The launcher's build is tagged under this run's own tag too, and extracted from it (pre-review low 2).
   assert.ok(calls.some((c) => new RegExp(`^docker build .*sandboxd\\.Dockerfile .* -t devos-sandboxd-build:${build} `).test(c)));
   // Codex PR431-r1 (2): the extraction never pulls.
@@ -396,10 +399,10 @@ function ignored(rel, patterns) {
   return out;
 }
 
-test("c2-b-ii-a (pre-review 2, high): every COPY source of the three images is in the build context the installer passes", () => {
+test("c2-b-ii-a (pre-review 2, high): every COPY source of the images (four since c4) is in the build context the installer passes", () => {
   const script = readFileSync(SCRIPT, "utf8");
   const builds = [...script.matchAll(/build -q -f "\$REPO\/([^"]+)" .* -t \S+ "\$REPO(\/[^"]*)?"/g)];
-  assert.equal(builds.length, 3);
+  assert.equal(builds.length, 4); // launcher, proxy, role placeholder and (M3.1 c4) the probe
   for (const [, dockerfile, ctxRel] of builds) {
     const ctx = path.join(REPO, ctxRel ?? "");
     const own = path.join(ctx, ".dockerignore");
@@ -429,11 +432,11 @@ test("c2-b-ii-a-1b-i-s (pre-review 3, medium): a staging run never moves the nam
     const label = JSON.stringify(env);
     // Every build is tagged under this run's own tag, never the bare names; only this run's own tags are removed.
     const builds = s.calls.filter((c) => c.startsWith("docker build"));
-    assert.ok(builds.every((c) => !/ -t ghcr\.io\/devos\/sandbox-(agent|egress) /.test(c)), label);
+    assert.ok(builds.every((c) => !/ -t ghcr\.io\/devos\/sandbox-(agent|egress|probe) /.test(c)), label);
     const rmi = s.calls.filter((c) => c.startsWith("docker rmi"));
     assert.equal(rmi.length, 1, label);
     assert.ok(!rmi[0].includes(OLD), label);
-    assert.match(rmi[0], /^docker rmi devos-sandboxd-build:i-[0-9]{14}-[0-9a-f]{8} ghcr\.io\/devos\/sandbox-agent:i-[0-9]{14}-[0-9a-f]{8} ghcr\.io\/devos\/sandbox-egress:i-[0-9]{14}-[0-9a-f]{8}$/, label);
+    assert.match(rmi[0], /^docker rmi devos-sandboxd-build:i-[0-9]{14}-[0-9a-f]{8} ghcr\.io\/devos\/sandbox-agent:i-[0-9]{14}-[0-9a-f]{8} ghcr\.io\/devos\/sandbox-egress:i-[0-9]{14}-[0-9a-f]{8} ghcr\.io\/devos\/sandbox-probe:i-[0-9]{14}-[0-9a-f]{8}$/, label);
     // The installed files and the build record are untouched.
     assert.equal(readFileSync(path.join(s.root, "node"), "utf8"), "old-node", label);
     assert.equal(readFileSync(path.join(s.root, "catalogue.json"), "utf8"), "old-catalogue", label);
@@ -483,7 +486,7 @@ test("c2-b-ii-a-1b-i-s (pre-review, medium 1): the catalogue the built package c
   const s = setup({ STUB_APP: "record" });
   assert.equal(s.r.status, 0, s.r.stderr);
   const seen = JSON.parse(readFileSync(path.join(s.root, "../../../../catalogue-seen.json"), "utf8"));
-  assert.deepEqual(seen.images, { builder: AGENT, tester: AGENT, architect: AGENT });
+  assert.deepEqual(seen.images, { builder: AGENT, tester: AGENT, architect: AGENT, probe: PROBE });
   assert.equal(seen.proxyImage, EGRESS);
   nothingInstalled(s, "record");
 });
@@ -723,12 +726,12 @@ test("AT16v (Codex PR444-r2): the startup trap's line is time-limited too, so a 
   }
   // `pick`'s answer is `digest`'s output, and `digest` is only ever called inside a command substitution.
   const calls = src.split("\n").filter((l) => !/^\s*#/.test(l) && /\bdigest ghcr/.test(l));
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 3); // agent, egress and (M3.1 c4) probe
   // Every removal of the build directory runs in a group whose fd 2 is /dev/null (the shell's job-status line included).
   const rms = src.split("\n").filter((l) => !/^\s*#/.test(l) && /rm -rf "\$STAGE"/.test(l));
   assert.equal(rms.length, 2);
   for (const l of rms) assert.match(l, /\{ rm -rf "\$STAGE"; \} 2>\/dev\/null/, l);
-  for (const l of calls) assert.match(l, /^[A-Z]+="\$\(digest ghcr\.io\/devos\/sandbox-(agent|egress)\)" \|\| fail no-local-digest$/);
+  for (const l of calls) assert.match(l, /^[A-Z]+="\$\(digest ghcr\.io\/devos\/sandbox-(agent|egress|probe)\)" \|\| fail no-local-digest$/);
 });
 
 test("AT16v (Codex PR444-r3, design note \"The shell never writes to stderr\"): a child killed by a real signal, with a full stderr, never holds the run", { timeout: 60_000 }, () => {
@@ -2972,7 +2975,7 @@ for (const [label, env, reported] of [
   assert.deepEqual(readdir(path.join(s.root, "builds")), [], "the build directory is removed");
   assert.deepEqual(sdCalls(s).filter((c) => /^systemctl (start|stop|enable|daemon-reload)/.test(c)), [], "nothing was started or stopped");
   const gone = existsSync(path.join(s.dir, "rmi.gone")) ? readFileSync(path.join(s.dir, "rmi.gone"), "utf8").trim().split("\n").map((t) => t.split(":")[0]).sort() : [];
-  const all = ["devos-sandboxd-build", "ghcr.io/devos/sandbox-agent", "ghcr.io/devos/sandbox-egress"];
+  const all = ["devos-sandboxd-build", "ghcr.io/devos/sandbox-agent", "ghcr.io/devos/sandbox-egress", "ghcr.io/devos/sandbox-probe"];
   assert.deepEqual(gone, all.filter((t) => !(t.startsWith("devos") ? env.FAIL_RMI_BUILD : env.FAIL_RMI_TAGS)));
 });
 

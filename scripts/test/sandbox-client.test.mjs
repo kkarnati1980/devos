@@ -11,8 +11,8 @@ import { END_REASONS, Launcher, LauncherClient, LauncherError, PREFLIGHT_REASONS
 const D = "a".repeat(64);
 const img = (n) => `ghcr.io/devos/${n}@sha256:${D}`;
 const CAT = {
-  images: { builder: img("b"), tester: img("t"), architect: img("a") }, proxyImage: img("p"),
-  hosts: { builder: [], tester: [], architect: [] }, caps: { wallMinutes: 45, memoryMb: 2048, cpus: 2, pids: 512, concurrent: 2 },
+  images: { builder: img("b"), tester: img("t"), architect: img("a"), probe: img("q") }, proxyImage: img("p"),
+  hosts: { builder: [], tester: [], architect: [], probe: [] }, caps: { wallMinutes: 45, memoryMb: 2048, cpus: 2, pids: 512, concurrent: 2 },
   worktreeRoot: "/srv/devos/worktrees", modelKeyFile: "/root/.devos/sandbox/model-key",
 };
 const id = (n) => `0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f${n}`;
