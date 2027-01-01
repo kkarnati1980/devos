@@ -18,7 +18,7 @@ import { apply } from "../../../scripts/template/apply.mjs";
 import { ANALYST_MODEL } from "../dist/analyst-runner.js";
 import { parseNotice } from "../dist/notify.js";
 import { buildRuntime } from "../dist/runtime.js";
-import { CHALLENGE_ESTIMATE_USD, CODEX_MODEL, CODEX_PRICES, SELECTION_STEP, WITHHELD_FILE, WITHHELD_REASON, WITHHELD_SIGNAL, buildSelectionJob, requirementIds, selectionDigest, selectionFiles, trustedPrevious } from "../dist/selection-runtime.js";
+import { CHALLENGE_ESTIMATE_USD, CODEX_MODEL, CODEX_PRICES, OVERSIZED, SELECTION_STEP, WITHHELD_FILE, WITHHELD_REASON, WITHHELD_SIGNAL, buildSelectionJob, requirementIds, selectionDigest, selectionFiles, trustedPrevious } from "../dist/selection-runtime.js";
 import { readStandardFiles } from "../dist/standard-files.js";
 
 const ROOT = new URL("../../../", import.meta.url);
@@ -747,4 +747,46 @@ test("AT-c23: a lost reply is recovered only when main holds EVERY file of the c
   try { assert.equal(await s.job.tick(), 1, s.logs.join()); } finally { Date.now = now; }
   assert.equal(s.text(MODULE), readFileSync(new URL(MODULE, ROOT), "utf8"));
   assert.deepEqual([(await s.step()).status, (await s.step()).externalId], ["done", s.git().main], s.logs.join());
+});
+
+test("AT-c23: a selection on main that is not valid UTF-8 is not read as one; DevOS's last one stands (Codex PR579-r1)", async () => {
+  const s = await setup();
+  await s.job.tick();
+  const journalled = s.text(FILE);
+  const id = selectionDigest(journalled);
+  // A file on main that adds SM-17, with one byte that is not UTF-8: a lenient decode turns it into U+FFFD and parses it.
+  const { selection } = selector.autoAdd(selector.parseSelection(journalled), [{ module: "SM-17", signal: "upload", file: "app/upload.ts", sha: "b".repeat(40), dropped: false }]);
+  const text = selector.renderSelection(selection);
+  assert.ok(text.includes("a pasted link"));
+  assert.ok(selector.parseSelection(text.replace("a pasted link", "a p\uFFFDsted link")).selected.some((r) => r.module === "SM-17"), "the lenient decode would parse");
+  const bad = Buffer.from(text.replace("a pasted link", "a pXsted link"), "utf8");
+  bad[bad.indexOf("pXsted") + 1] = 0xff;
+  const BAD = "d".repeat(40);
+  class CoreRepo {
+    async mainHead() { return "m"; }
+    async treeOf(c) { return new Map([[FILE, c === "m" ? { mode: "100644", sha: BAD, size: bad.length } : { mode: "100644", sha: id, size: Buffer.byteLength(journalled) }]]); }
+    async blobContent(sha) { return sha === BAD ? bad : Buffer.from(journalled, "utf8"); }
+  }
+  const files = selectionFiles({ CoreRepo }, selector, {}, "kkarnati1980", provision.redactRequirements);
+  assert.equal(await files.fileAt(new CoreRepo(), "m"), OVERSIZED);
+  const out = await files.previous("acme", "j");
+  assert.equal(out.digest, BAD);
+  assert.deepEqual(out.selection.selected.map((r) => r.module).sort(), selector.parseSelection(journalled).selected.map((r) => r.module).sort());
+  assert.ok(!out.selection.selected.some((r) => r.module === "SM-17"));
+});
+
+test("AT-c23: a lost reply is recovered only from regular files: a symlink or executable entry with DevOS's blob id is not (Codex PR579-r1)", async () => {
+  const text = "# a file\n";
+  const other = "# another\n";
+  const treeWith = (mode) => new Map([[FILE, { mode, sha: selectionDigest(text) }], ["docs/standards/index.md", { mode: "100644", sha: selectionDigest(other) }]]);
+  let tree = treeWith("100644");
+  class CoreRepo { async mainHead() { return "m"; } async treeOf() { return tree; } async blobContent() { throw new Error("no blob is read"); } }
+  const { holdsAll } = selectionFiles({ CoreRepo }, selector, {}, "kkarnati1980", provision.redactRequirements);
+  const r = new CoreRepo();
+  const set = { [FILE]: text, "docs/standards/index.md": other };
+  assert.equal(await holdsAll(r, "m", set), true);
+  for (const mode of ["120000", "100755", undefined]) {
+    tree = treeWith(mode);
+    assert.equal(await holdsAll(r, "m", set), false, String(mode));
+  }
 });
