@@ -13,7 +13,7 @@ const SHA_RE = /^[0-9a-f]{40}$/;
 /** The DevOS-generated deploy Compose files (M2.4-c2c2, `deploy/compose.<env>.devos.yaml`). */
 export const DEPLOY_COMPOSE_RE = /^deploy\/compose\.(preview|production)\.devos\.yaml$/;
 
-interface TreeEntry { path: string; mode: string; type: string; sha: string }
+interface TreeEntry { path: string; mode: string; type: string; sha: string; size?: number }
 
 const badResponse = (what: string, status?: number): ProviderError =>
   new ProviderError("github", "bad-response", `github ${what} returned an unexpected response`, status);
@@ -65,18 +65,20 @@ export class CoreRepo {
   }
 
   /** Every blob of a commit's tree, by path. A truncated listing is inconclusive, never "different". */
-  async treeOf(commit: string): Promise<Map<string, { mode: string; sha: string }>> {
+  async treeOf(commit: string): Promise<Map<string, { mode: string; sha: string; size?: number }>> {
     const tree = await this.treeId(commit);
     const t = await this.http.get<{ tree?: unknown; truncated?: unknown }>(`${this.base}/git/trees/${tree}?recursive=1`);
     if (t.status !== 200 || !t.body || !Array.isArray(t.body.tree) || t.body.truncated !== false) throw badResponse("GET git/trees", t.status);
-    const out = new Map<string, { mode: string; sha: string }>();
+    const out = new Map<string, { mode: string; sha: string; size?: number }>();
     for (const x of t.body.tree as unknown[]) {
       const e = x as Partial<TreeEntry> | null;
       if (!e || typeof e !== "object" || typeof e.path !== "string" || typeof e.type !== "string" || typeof e.mode !== "string") {
         throw badResponse("GET git/trees", t.status);
       }
       if (e.type === "tree") continue;
-      out.set(e.path, { mode: e.mode, sha: sha(e.sha, "GET git/trees", t.status) });
+      // A blob's size, when GitHub gives it, lets a reader refuse a file too large to read before reading it (S5, F3).
+      const size = typeof e.size === "number" && Number.isSafeInteger(e.size) && e.size >= 0 ? e.size : undefined;
+      out.set(e.path, { mode: e.mode, sha: sha(e.sha, "GET git/trees", t.status), ...(size === undefined ? {} : { size }) });
     }
     return out;
   }

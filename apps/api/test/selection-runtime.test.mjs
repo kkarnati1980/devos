@@ -18,7 +18,7 @@ import { apply } from "../../../scripts/template/apply.mjs";
 import { ANALYST_MODEL } from "../dist/analyst-runner.js";
 import { parseNotice } from "../dist/notify.js";
 import { buildRuntime } from "../dist/runtime.js";
-import { CHALLENGE_ESTIMATE_USD, CODEX_MODEL, CODEX_PRICES, SELECTION_STEP, WITHHELD_REASON, buildSelectionJob, requirementIds } from "../dist/selection-runtime.js";
+import { CHALLENGE_ESTIMATE_USD, CODEX_MODEL, CODEX_PRICES, OVERSIZED, SELECTION_STEP, WITHHELD_FILE, WITHHELD_REASON, WITHHELD_SIGNAL, buildSelectionJob, requirementIds, selectionDigest, selectionFiles, trustedPrevious } from "../dist/selection-runtime.js";
 import { readStandardFiles } from "../dist/standard-files.js";
 
 const ROOT = new URL("../../../", import.meta.url);
@@ -36,11 +36,15 @@ after(() => { for (const s of servers) s.close(); rmSync(top, { recursive: true,
 const core = provision.coreTemplateFiles(apply, { devosSha: "0".repeat(40) });
 let n = 0;
 
+const commitFile = async (s, text) => {
+  const gh = new s.w.mod.GitHubClient({ token: async () => s.keys.github_token });
+  await provision.commitProjectFiles(new provision.CoreRepo(gh.http, "kkarnati1980", "devos-acme"), { [FILE]: text }, "a change", async () => {});
+};
 async function setup(over = {}) {
   const s = { asked: [], notices: [], logs: [], archived: false, live: true, spentMicro: 0, decided: [], outcome: "allow", journal: new provision.MemoryStore(), fake: fakeProviders(), runs: new runEngineModule.MemoryRunStore() };
   const socket = join(top, `${n++}.sock`);
   const never = async () => { throw new Error("not asked"); };
-  const server = createReviewServer({ runners: { review: never, tieBreak: never, challenge: async (req) => { s.asked.push("codex"); s.head = req.head; s.onCodex?.(); return { usage: CODEX, text: JSON.stringify({ sha: req.head, items: [] }) }; } } });
+  const server = createReviewServer({ runners: { review: never, tieBreak: never, challenge: async (req) => { s.asked.push("codex"); await s.onCodexAsync?.(); s.head = req.head; s.onCodex?.(); return { usage: CODEX, text: JSON.stringify({ sha: req.head, items: [] }) }; } } });
   servers.push(server);
   if (!over.down) await new Promise((r) => server.listen(socket, r));
   s.git = () => s.fake.gitOf(REPO);
@@ -64,10 +68,11 @@ async function setup(over = {}) {
     notify: async (x) => { const v = parseNotice(x); assert.equal(typeof v, "object", String(v)); s.notices.push(v); }, told: async () => false, log: (e) => s.logs.push(e.msg),
     env: { DEVOS_REVIEW_SOCKET: socket, DEVOS_GITHUB_OWNER: "kkarnati1980" },
     rows: {
-      due: async () => ((await s.journal.getStep(P.id, SELECTION_STEP.key)) ? [] : [P]),
-      source: async () => (s.live ? { requirements: s.requirements ?? REQUIREMENTS, head: HEAD, spentMicro: s.spentMicro } : null),
+      due: async () => { const r = await s.journal.getStep(P.id, SELECTION_STEP.key); return r && r.status !== "pending" ? [] : [{ ...P, again: Boolean(r?.externalId) }]; },
+      source: async () => (s.live ? { requirements: s.requirements ?? REQUIREMENTS, head: HEAD, spentMicro: s.spentMicro, last: (await s.journal.getStep(P.id, SELECTION_STEP.key))?.externalId ?? null, kk: s.kk ?? [], capMicro: s.capMicro ?? null, request: s.request ?? null } : null),
       isArchived: async () => s.archived,
       runCancelled: async (id) => s.runs.runs.get(id)?.status === "cancelled",
+      newestRequest: async () => s.request ?? null,
     },
     runRows: {
       async createRun(i) {
@@ -221,6 +226,94 @@ test("AT-c20: a refused commit leaves no journal row and is made later without a
   Date.now = () => at;
   try { assert.equal(await s.job.tick(), 1, s.logs.join()); } finally { Date.now = now; }
   assert.deepEqual([s.asked.length, (await s.step()).status, s.notices.length], [2, "done", 1]);
+});
+
+/** What the route does to the journal. */
+const ask = async (s, kk, capMicro) => { Object.assign(await raw(s), { status: "pending", lastError: null }); s.kk = kk; s.capMicro = capMicro; };
+const raw = async (s) => s.journal.steps.get(`${P.id}/${SELECTION_STEP.key}`) ?? assert.fail("no journal row");
+const DROP = { module: "SM-15", do: "drop", reason: "KK: we only show the link." };
+const ADD = { module: "SM-10", do: "add", level: "full", reason: "KK wants flags." };
+
+test("AT-c23 (AT6): KK's add and drop run the selection again from the file on main, and both stand in the committed file", async () => {
+  const s = await setup();
+  await s.job.tick();
+  const first = s.git().main;
+  // A build's pull request added a module meanwhile.
+  const { selection } = selector.autoAdd(selector.parseSelection(s.text(FILE)), [{ module: "SM-17", signal: "upload", file: "app/upload.ts", sha: "b".repeat(40), dropped: false }]);
+  await commitFile(s, selector.renderSelection(selection));
+  await ask(s, [DROP, ADD], null);
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  const file = selector.parseSelection(s.text(FILE));
+  assert.deepEqual(file.selected.map((r) => [r.module, r.by]).sort(), [["SM-10", "kk"], ["SM-17", "auto"]]);
+  assert.equal(file.unselected.find((r) => r.module === "SM-15").by, "kk");
+  const row = await s.step();
+  assert.deepEqual([row.status, row.externalId], ["done", s.git().main]);
+  assert.notEqual(row.externalId, first);
+  assert.match(s.notices[1].reasons.join(), /your choice/);
+});
+
+test("AT-c23: a file that nobody can read any more is replaced from the last one DevOS made; one that changed during the run is read again", async () => {
+  const s = await setup();
+  await s.job.tick();
+  await commitFile(s, "broken\n");
+  await ask(s, [ADD], null);
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  assert.deepEqual(selector.parseSelection(s.text(FILE)).selected.map((r) => r.module).sort(), ["SM-10", "SM-15"]);
+  const t = await setup();
+  await t.job.tick();
+  await ask(t, [ADD], null);
+  const { selection } = selector.autoAdd(selector.parseSelection(t.text(FILE)), [{ module: "SM-17", signal: "upload", file: "app/upload.ts", sha: "b".repeat(40), dropped: false }]);
+  let once = true;
+  t.onCodexAsync = async () => { if (once) { once = false; await commitFile(t, selector.renderSelection(selection)); } };
+  assert.equal(await t.job.tick(), 0);
+  assert.equal((await t.step()).status, "pending");
+  assert.equal(await t.job.tick(), 1, t.logs.join());
+  assert.deepEqual(selector.parseSelection(t.text(FILE)).selected.map((r) => r.module).sort(), ["SM-10", "SM-15", "SM-17"]);
+});
+
+test("AT-c23: a commit that landed before the journal failed is found again: no model is asked and it is no change by another", async () => {
+  const s = await setup();
+  await s.job.tick();
+  await ask(s, [ADD], null);
+  const markDone = s.journal.markDone.bind(s.journal);
+  s.journal.markDone = async () => { s.journal.markDone = markDone; throw new Error("provision_db_timeout"); };
+  assert.equal(await s.job.tick(), 0);
+  const [asked, main] = [s.asked.length, s.git().main];
+  const now = Date.now;
+  const at = now() + 6 * 60_000;
+  Date.now = () => at;
+  try { assert.equal(await s.job.tick(), 1, s.logs.join()); } finally { Date.now = now; }
+  const row = await s.step();
+  assert.deepEqual([s.asked.length, s.git().main, row.status, row.externalId], [asked, main, "done", main]);
+});
+
+test("AT-c23: a module added while the commit is being written is not lost", async () => {
+  const s = await setup();
+  await s.job.tick();
+  await ask(s, [ADD], null);
+  const { selection } = selector.autoAdd(selector.parseSelection(s.text(FILE)), [{ module: "SM-17", signal: "upload", file: "app/upload.ts", sha: "b".repeat(40), dropped: false }]);
+  const held = s.journal.assertLockHeld.bind(s.journal);
+  // The last question before `main` moves: the other change lands right after it.
+  s.journal.assertLockHeld = async (id) => { await held(id); s.journal.assertLockHeld = held; await commitFile(s, selector.renderSelection(selection)); };
+  await s.job.tick();
+  assert.equal((await s.step()).status, "pending");
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  assert.deepEqual(selector.parseSelection(s.text(FILE)).selected.map((r) => r.module).sort(), ["SM-10", "SM-15", "SM-17"]);
+});
+
+test("AT-c23: the cap holds for the new run too; a higher one that KK set makes it possible; the earlier choice stays until then", async () => {
+  const s = await setup();
+  await s.job.tick();
+  const before = s.text(FILE);
+  s.spentMicro = selector.DEFAULT_CAP;
+  await ask(s, [ADD], null);
+  assert.equal(await s.job.tick(), 1);
+  const row = await s.step();
+  assert.deepEqual([row.status, row.lastError, s.text(FILE) === before, s.asked.length], ["failed", "selection_budget", true, 2]);
+  assert.match(s.notices[1].body, /earlier choice for Acme stays in force/);
+  await ask(s, [ADD], 1_000_000);
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  assert.equal((await s.step()).status, "done");
 });
 
 test("AT-c21: the ids are those of the approved text, also as M2.2 writes it", () => {
@@ -384,4 +477,316 @@ test("AT-c19: a run that Archive cancels before the stage is written is a skip, 
   // Not archived after all (or restored): due at once, with no wait.
   assert.equal(await s.job.tick(), 1, s.logs.join());
   assert.equal((await s.step()).status, "done");
+});
+
+// KK's request as the route makes it: his words, a new audit row, and the journal row back to `pending`.
+const kkAsks = (s, kk) => { Object.assign(s.journal.steps.get(`${P.id}/${SELECTION_STEP.key}`), { status: "pending", lastError: null }); s.kk = kk; s.request = `audit-${randomBytes(4).toString("hex")}`; };
+
+test("AT-c23: an override run that keeps failing tells KK of the delay once, and says the earlier choice stays (rule 27)", async () => {
+  const s = await setup();
+  assert.equal(await s.job.tick(), 1);
+  kkAsks(s, [ADD]);
+  s.keys.anthropic_api_key = null;
+  const now = Date.now; let at = now();
+  try {
+    for (let i = 0; i < 6; i++) { Date.now = () => at; await s.job.tick(); at += 2 * 60 * 60_000; }
+  } finally { Date.now = now; }
+  const delayed = s.notices.filter((n) => /delayed/.test(n.title));
+  assert.equal(delayed.length, 1, JSON.stringify(s.notices.map((n) => n.title)));
+  assert.match(delayed[0].body, /earlier choice stays in force/);
+  assert.equal((await s.step()).status, "pending");
+});
+
+test("AT-c23: a kept answer made before KK's request is not committed for it; his request runs anew and his add stands (rule 27)", async () => {
+  const s = await setup();
+  const markDone = s.journal.markDone.bind(s.journal);
+  const getStep = s.journal.getStep.bind(s.journal);
+  // The done row lands, its reply and the read-back are both lost: the answer is kept.
+  s.journal.markDone = async (...a) => { s.journal.markDone = markDone; await markDone(...a); s.journal.getStep = async () => { s.journal.getStep = getStep; throw new Error("db"); }; throw new Error("provision_db_timeout"); };
+  assert.equal(await s.job.tick(), 0);
+  const asked = s.asked.length;
+  kkAsks(s, [ADD]);
+  const now = Date.now; let at = now() + 6 * 60_000;
+  try {
+    for (let i = 0; i < 3 && (await s.step()).status !== "done"; i++) { Date.now = () => at; await s.job.tick(); at += 60 * 60_000; }
+  } finally { Date.now = now; }
+  assert.ok(s.asked.length > asked, "the models are asked again");
+  const file = selector.parseSelection(s.text(FILE));
+  assert.ok(file.selected.some((r) => r.module === "SM-10" && r.by === "kk"), JSON.stringify(file.selected.map((r) => r.module)));
+  assert.equal((await s.step()).status, "done");
+  // Codex PR576-r3: the earlier run's outcome landed with its reply lost, so KK is still told of it, before his request's.
+  assert.ok(s.logs.includes("selection-superseded"), s.logs.join());
+  assert.equal(s.notices.filter((n) => /^Build rules chosen/.test(n.title)).length, 2, JSON.stringify(s.notices.map((n) => n.title)));
+});
+
+// Design note "The selection in force is untrusted input" (Codex PR577-r1).
+const LEAK = "password=hunter2-TESTONLY-value";
+const selectionOf = (s) => selector.parseSelection(s.text(FILE));
+
+test("AT-c23: a KK row forged on main is not KK's, and one removed on main still stands: KK's rows come from DevOS's commit (rule 16)", async () => {
+  const s = await setup();
+  assert.equal(await s.job.tick(), 1);
+  kkAsks(s, [ADD]);
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  const ours = selectionOf(s);
+  assert.ok(ours.selected.some((r) => r.module === "SM-10" && r.by === "kk"));
+  // A repo edit: KK's add is made a spec row, and a drop of SM-03 is written in his name.
+  const edited = structuredClone(ours);
+  edited.selected = edited.selected.map((r) => (r.module === "SM-10" ? { ...r, by: "spec", requirements: ["FR-1"], reason: "Not KK's." } : r));
+  edited.unselected = edited.unselected.map((r) => (r.module === "SM-03" ? { ...r, by: "kk", reason: "Forged in KK's name." } : r));
+  await commitFile(s, selector.renderSelection(edited));
+  kkAsks(s, [DROP]);
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  const file = selectionOf(s);
+  const row = (m) => [...file.selected, ...file.unselected].find((r) => r.module === m);
+  assert.deepEqual([row("SM-10").by, row("SM-10").reason], ["kk", ADD.reason], "his add stands");
+  assert.notEqual(row("SM-03").by, "kk", "the forged drop is not his");
+  assert.deepEqual([row("SM-15").by, file.unselected.some((r) => r.module === "SM-15")], ["kk", true]);
+  assert.ok(!(s.prompts ?? []).join("").includes("Forged in KK"), "the forged reason is not a KK instruction in any prompt");
+});
+
+test("AT-c23: an inherited reason, auto-added signal or file holding a secret-like value reaches no model and no commit (F1, rule 26)", async () => {
+  const s = await setup();
+  assert.equal(await s.job.tick(), 1);
+  const edited = structuredClone(selectionOf(s));
+  edited.selected = edited.selected.map((r) => (r.module === "SM-15" ? { ...r, reason: `Kept for ${SECRET}` } : r));
+  edited.unselected = edited.unselected.filter((r) => r.module !== "SM-07");
+  edited.selected.push({ module: "SM-07", level: "lite", by: "auto", requirements: [], reason: "Auto-added by the detector." });
+  edited.autoAdded.push({ module: "SM-07", signal: `A signal with ${SECRET}`, file: `src/${SECRET}.ts`, sha: "b".repeat(40) });
+  await commitFile(s, selector.renderSelection(edited));
+  kkAsks(s, [ADD]);
+  assert.equal(await s.job.tick(), 1, s.logs.join());
+  const sent = (s.prompts ?? []).join("");
+  assert.ok(!sent.includes(SECRET), "no model sees it");
+  const text = s.text(FILE);
+  assert.ok(!text.includes(SECRET), "no commit holds it");
+  const auto = selector.parseSelection(text).autoAdded.find((r) => r.module === "SM-07");
+  assert.deepEqual([auto?.signal, auto?.file], [WITHHELD_SIGNAL, WITHHELD_FILE], "kept, withheld (rule 17)");
+});
+
+test("AT-c23: trustedPrevious takes every module either file marks kk from the journalled file, and the rest from main", () => {
+  const redact = provision.redactRequirements;
+  const base = { catalogue: "1.0.0", requirements: "0".repeat(64), autoAdded: [] };
+  const journalled = { ...base, selected: [{ module: "SM-10", level: "full", by: "kk", requirements: [], reason: "KK wants flags." }], unselected: [{ module: "SM-03", by: "spec", reason: "Not needed." }, { module: "SM-15", by: "spec", reason: "Not needed." }] };
+  const onMain = { ...base, selected: [{ module: "SM-15", level: "lite", by: "spec", requirements: ["FR-1"], reason: "A build needs it." }], unselected: [{ module: "SM-10", by: "spec", reason: "Gone." }, { module: "SM-03", by: "kk", reason: `Forged ${LEAK}` }] };
+  const out = trustedPrevious(onMain, journalled, redact);
+  const by = (m) => [...out.selected, ...out.unselected].find((r) => r.module === m);
+  assert.deepEqual([by("SM-10").by, by("SM-03").by, by("SM-03").reason, by("SM-15").by], ["kk", "spec", "Not needed.", "spec"]);
+  assert.ok(out.selected.some((r) => r.module === "SM-15"), "main's own added module stays");
+  assert.equal(out.selected.length + out.unselected.length, 3);
+  const leaked = trustedPrevious(null, { ...journalled, unselected: [{ module: "SM-03", by: "spec", reason: `Held ${LEAK}` }, journalled.unselected[1]] }, redact);
+  assert.equal(leaked.unselected.find((r) => r.module === "SM-03").reason, WITHHELD_REASON);
+});
+
+test("AT-c23: a kept answer whose row landed, overtaken by KK's newer request, is still told when the project is archived (Codex PR577-r1)", async () => {
+  const s = await setup();
+  assert.equal(await s.job.tick(), 1);
+  kkAsks(s, [ADD]);
+  const markDone = s.journal.markDone.bind(s.journal);
+  const getStep = s.journal.getStep.bind(s.journal);
+  // The done row lands, its reply and the read-back are both lost: the answer is kept.
+  s.journal.markDone = async (...a) => { s.journal.markDone = markDone; await markDone(...a); s.journal.getStep = async () => { s.journal.getStep = getStep; throw new Error("db"); }; throw new Error("provision_db_timeout"); };
+  assert.equal(await s.job.tick(), 0);
+  assert.equal((await s.step()).status, "done");
+  const told = s.notices.length;
+  // KK asks again, and the project is archived before the next tick.
+  kkAsks(s, [DROP]);
+  s.archived = true;
+  s.live = false;
+  s.w.rows.due = async () => [];
+  await s.job.tick();
+  assert.equal(s.notices.length, told + 1, JSON.stringify(s.notices.map((n) => n.title)));
+  assert.match(s.notices.at(-1).title, /^Build rules chosen/);
+  await s.job.tick();
+  assert.equal(s.notices.length, told + 1, "told once");
+});
+
+test("AT-c23: a kept answer overtaken by KK's newer request and skipped as archived in the same tick is still told (pre-review)", async () => {
+  const s = await setup();
+  assert.equal(await s.job.tick(), 1);
+  kkAsks(s, [ADD]);
+  const markDone = s.journal.markDone.bind(s.journal);
+  const getStep = s.journal.getStep.bind(s.journal);
+  s.journal.markDone = async (...a) => { s.journal.markDone = markDone; await markDone(...a); s.journal.getStep = async () => { s.journal.getStep = getStep; throw new Error("db"); }; throw new Error("provision_db_timeout"); };
+  assert.equal(await s.job.tick(), 0);
+  const told = s.notices.length;
+  // KK asks again, so the project is due; Archive lands before the commit's gate.
+  kkAsks(s, [DROP]);
+  s.archived = true;
+  const now = Date.now;
+  try { Date.now = () => now() + 2 * 60 * 60_000; await s.job.tick(); } finally { Date.now = now; }
+  assert.ok(s.logs.includes("selection-skipped"), s.logs.join());
+  assert.equal(s.notices.length, told + 1, JSON.stringify(s.notices.map((n) => n.title)));
+  assert.match(s.notices.at(-1).title, /^Build rules chosen/);
+});
+
+test("AT-c23: trustedPrevious keeps every auto row the journalled file holds, while main may add one (rule 17, pre-review)", () => {
+  const redact = provision.redactRequirements;
+  const base = { catalogue: "1.0.0", requirements: "0".repeat(64) };
+  const rec = (module) => ({ module, signal: "It sends mail.", file: "src/mail.ts", sha: "b".repeat(40) });
+  const auto = (module) => ({ module, level: "lite", by: "auto", requirements: [], reason: "Auto-added." });
+  const journalled = { ...base, selected: [auto("SM-07")], unselected: [{ module: "SM-03", by: "spec", reason: "Not needed." }], autoAdded: [rec("SM-07")] };
+  const onMain = { ...base, selected: [auto("SM-03")], unselected: [{ module: "SM-07", by: "spec", reason: "Removed by a PR." }], autoAdded: [rec("SM-03")] };
+  const out = trustedPrevious(onMain, journalled, redact);
+  assert.deepEqual(out.autoAdded.map((r) => r.module).sort(), ["SM-03", "SM-07"]);
+  assert.deepEqual(out.selected.map((r) => [r.module, r.by]).sort(), [["SM-03", "auto"], ["SM-07", "auto"]]);
+  assert.equal(out.unselected.length, 0);
+});
+
+test("AT-c23: that skip with the row unreadable holds the answer apart, and the next tick tells it (Codex PR577-r2)", async () => {
+  const s = await setup();
+  assert.equal(await s.job.tick(), 1);
+  kkAsks(s, [ADD]);
+  const markDone = s.journal.markDone.bind(s.journal);
+  const getStep = s.journal.getStep.bind(s.journal);
+  s.journal.markDone = async (...a) => { s.journal.markDone = markDone; await markDone(...a); s.journal.getStep = async () => { s.journal.getStep = getStep; throw new Error("db"); }; throw new Error("provision_db_timeout"); };
+  assert.equal(await s.job.tick(), 0);
+  const told = s.notices.length;
+  kkAsks(s, [DROP]);
+  s.archived = true;
+  // The skip's read of the row fails once.
+  s.w.rows.isArchived = async () => { s.w.rows.isArchived = async () => s.archived; s.journal.getStep = async () => { s.journal.getStep = getStep; throw new Error("db"); }; return true; };
+  const now = Date.now;
+  try { Date.now = () => now() + 2 * 60 * 60_000; await s.job.tick(); assert.equal(s.notices.length, told, "not told yet"); await s.job.tick(); } finally { Date.now = now; }
+  assert.equal(s.notices.length, told + 1, JSON.stringify(s.notices.map((n) => n.title)));
+  assert.match(s.notices.at(-1).title, /^Build rules chosen/);
+});
+
+test("AT-c23: the selection in force is known by its git id; a blob too large to be a selection is never read, and DevOS's last one stands (Codex PR577-r3, PR578-r1)", async () => {
+  const s = await setup();
+  await s.job.tick();
+  const journalled = s.text(FILE);
+  const id = selectionDigest(journalled);
+  class CoreRepo {
+    async mainHead() { return "m"; }
+    async treeOf(c) { return new Map([[FILE, c === "m" ? { sha: "f".repeat(40), size: 50_000_000 } : { sha: id, size: Buffer.byteLength(journalled) }]]); }
+    async blobContent(sha) { if (sha !== id) throw new Error("an oversized blob was read"); return Buffer.from(journalled, "utf8"); }
+  }
+  const out = await selectionFiles({ CoreRepo }, selector, {}, "kkarnati1980", provision.redactRequirements).previous("acme", "j");
+  assert.deepEqual(Object.keys(out).sort(), ["digest", "selection"]);
+  assert.equal(out.digest, "f".repeat(40));
+  assert.deepEqual(out.selection.selected.map((r) => r.module).sort(), selector.parseSelection(journalled).selected.map((r) => r.module).sort());
+  // The id DevOS computes for its own file is git's blob id, as the tree gives it.
+  assert.ok(s.git().blobs.has(id), "selectionDigest is git's blob id of the committed file");
+  assert.equal(selectionDigest(null), null);
+  // A blob with no size is not read either.
+  class NoSize extends CoreRepo { async treeOf(c) { return new Map([[FILE, c === "m" ? { sha: "e".repeat(40) } : { sha: id, size: 1 }]]); } }
+  assert.equal((await selectionFiles({ CoreRepo: NoSize }, selector, {}, "kkarnati1980", provision.redactRequirements).previous("acme", "j")).digest, "e".repeat(40));
+});
+
+test("AT-c23: an override whose commit moved main before the project was archived is journalled: a restore does not run from the earlier commit (Codex PR578-r1)", async () => {
+  const s = await setup();
+  await s.job.tick();
+  const first = (await s.step()).externalId;
+  await ask(s, [ADD], null);
+  s.onFetch = (u, i) => { if (/\/git\/refs\/heads\/main$/.test(u) && i?.method === "PATCH") { s.onFetch = null; s.archived = true; } };
+  await s.job.tick();
+  const landed = s.git().main;
+  assert.notEqual(landed, first);
+  assert.deepEqual([(await s.step()).status, (await s.step()).externalId], ["done", landed], s.logs.join());
+  assert.ok(selector.parseSelection(s.text(FILE)).selected.some((r) => r.module === "SM-10"));
+});
+
+test("AT-c23: an override whose ref moved is journalled when the project was paused after the ref moved (so a later archive finds its row), or when the ref's reply and read-back were lost (pre-review of PR578-r2)", async () => {
+  // Paused after the ref moved: the row is written at once, so an archive after it has a row to read.
+  const s = await setup();
+  await s.job.tick();
+  await ask(s, [ADD], null);
+  s.onFetch = (u, i) => { if (/\/git\/refs\/heads\/main$/.test(u) && i?.method === "PATCH") { s.onFetch = null; s.live = false; } };
+  await s.job.tick();
+  const landed = s.git().main;
+  assert.deepEqual([(await s.step()).status, (await s.step()).externalId], ["done", landed], s.logs.join());
+  // The ref's reply is lost and the read-back after it fails: the commit is found on main by DevOS's bytes and journalled.
+  const t = await setup();
+  await t.job.tick();
+  await ask(t, [ADD], null);
+  const real = t.fake.fetchImpl;
+  let state = 0;
+  t.fake.fetchImpl = async (u, i) => {
+    const isRef = /\/git\/(refs\/heads\/main|ref\/heads\/main)$/.test(String(u));
+    if (isRef && i?.method === "PATCH" && state === 0) { await real(u, i); state = 1; throw new Error("socket hang up"); }
+    if (isRef && (i?.method ?? "GET") === "GET" && state === 1) { state = 2; throw new Error("socket hang up"); }
+    return real(u, i);
+  };
+  t.archived = false;
+  await t.job.tick();
+  const moved = t.git().main;
+  assert.equal(state, 2, "the reply and the read-back were both lost");
+  assert.deepEqual([(await t.step()).status, (await t.step()).externalId], ["done", moved], t.logs.join());
+  assert.ok(selector.parseSelection(t.text(FILE)).selected.some((r) => r.module === "SM-10"));
+});
+
+test("AT-c23: a lost reply is recovered only when main holds EVERY file of the commit set; a cap-only rerun whose standard file failed to upload is not journalled as done (Codex PR578-r2)", async () => {
+  const s = await setup();
+  await s.job.tick();
+  const MODULE = "docs/standards/modules/SM-15.md";
+  const gh = new s.w.mod.GitHubClient({ token: async () => s.keys.github_token });
+  // Someone changed a standard file on main: the selection there is still DevOS's own.
+  await provision.commitProjectFiles(new provision.CoreRepo(gh.http, "kkarnati1980", "devos-acme"), { [MODULE]: "# changed\n" }, "a change", async () => {});
+  const selection = s.text(FILE);
+  const changed = s.git().main;
+  // KK changes only the cap: the same selection is made, so only the standard's files differ from main.
+  await ask(s, [], 5_000_000);
+  const real = s.fake.fetchImpl;
+  let failed = 0;
+  s.fake.fetchImpl = async (u, i) => {
+    if (/\/git\/blobs$/.test(String(u)) && i?.method === "POST" && failed === 0) { failed = 1; throw new Error("socket hang up"); }
+    return real(u, i);
+  };
+  await s.job.tick();
+  assert.equal(failed, 1, "the blob upload failed");
+  assert.equal(s.text(FILE), selection, "the rerun made the same selection, so it alone matches main");
+  assert.equal(s.git().main, changed, "nothing was written");
+  assert.notEqual((await s.step()).status, "done", s.logs.join());
+  assert.equal(s.text(MODULE), "# changed\n");
+  // The next run (after the retry wait) commits the standard's files, and only then is the row done.
+  s.fake.fetchImpl = real;
+  const now = Date.now;
+  const at = now() + 6 * 60_000;
+  Date.now = () => at;
+  try { assert.equal(await s.job.tick(), 1, s.logs.join()); } finally { Date.now = now; }
+  assert.equal(s.text(MODULE), readFileSync(new URL(MODULE, ROOT), "utf8"));
+  assert.deepEqual([(await s.step()).status, (await s.step()).externalId], ["done", s.git().main], s.logs.join());
+});
+
+test("AT-c23: a selection on main that is not valid UTF-8 is not read as one; DevOS's last one stands (Codex PR579-r1)", async () => {
+  const s = await setup();
+  await s.job.tick();
+  const journalled = s.text(FILE);
+  const id = selectionDigest(journalled);
+  // A file on main that adds SM-17, with one byte that is not UTF-8: a lenient decode turns it into U+FFFD and parses it.
+  const { selection } = selector.autoAdd(selector.parseSelection(journalled), [{ module: "SM-17", signal: "upload", file: "app/upload.ts", sha: "b".repeat(40), dropped: false }]);
+  const text = selector.renderSelection(selection);
+  assert.ok(text.includes("a pasted link"));
+  assert.ok(selector.parseSelection(text.replace("a pasted link", "a p\uFFFDsted link")).selected.some((r) => r.module === "SM-17"), "the lenient decode would parse");
+  const bad = Buffer.from(text.replace("a pasted link", "a pXsted link"), "utf8");
+  bad[bad.indexOf("pXsted") + 1] = 0xff;
+  const BAD = "d".repeat(40);
+  class CoreRepo {
+    async mainHead() { return "m"; }
+    async treeOf(c) { return new Map([[FILE, c === "m" ? { mode: "100644", sha: BAD, size: bad.length } : { mode: "100644", sha: id, size: Buffer.byteLength(journalled) }]]); }
+    async blobContent(sha) { return sha === BAD ? bad : Buffer.from(journalled, "utf8"); }
+  }
+  const files = selectionFiles({ CoreRepo }, selector, {}, "kkarnati1980", provision.redactRequirements);
+  assert.equal(await files.fileAt(new CoreRepo(), "m"), OVERSIZED);
+  const out = await files.previous("acme", "j");
+  assert.equal(out.digest, BAD);
+  assert.deepEqual(out.selection.selected.map((r) => r.module).sort(), selector.parseSelection(journalled).selected.map((r) => r.module).sort());
+  assert.ok(!out.selection.selected.some((r) => r.module === "SM-17"));
+});
+
+test("AT-c23: a lost reply is recovered only from regular files: a symlink or executable entry with DevOS's blob id is not (Codex PR579-r1)", async () => {
+  const text = "# a file\n";
+  const other = "# another\n";
+  const treeWith = (mode) => new Map([[FILE, { mode, sha: selectionDigest(text) }], ["docs/standards/index.md", { mode: "100644", sha: selectionDigest(other) }]]);
+  let tree = treeWith("100644");
+  class CoreRepo { async mainHead() { return "m"; } async treeOf() { return tree; } async blobContent() { throw new Error("no blob is read"); } }
+  const { holdsAll } = selectionFiles({ CoreRepo }, selector, {}, "kkarnati1980", provision.redactRequirements);
+  const r = new CoreRepo();
+  const set = { [FILE]: text, "docs/standards/index.md": other };
+  assert.equal(await holdsAll(r, "m", set), true);
+  for (const mode of ["120000", "100755", undefined]) {
+    tree = treeWith(mode);
+    assert.equal(await holdsAll(r, "m", set), false, String(mode));
+  }
 });

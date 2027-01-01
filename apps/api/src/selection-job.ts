@@ -5,7 +5,8 @@ import { ProvisionSkip } from "./provision-sweep.js";
 import { noSelectionNotice, selectedNotice, waitingNotice } from "./selection-notice.js";
 import type { SelectionOutcome } from "./selector-port.js";
 
-export interface SelectionProject { id: string; slug: string; name: string }
+/** `again`: it has a selection already, and KK asked for a new one (rule 27); `request`: the id of that request, named in its notices. */
+export interface SelectionProject { id: string; slug: string; name: string; again?: boolean; request?: string | null }
 
 export interface SelectionJobDeps<P extends SelectionProject = SelectionProject> {
   /** Rule 24's due projects, oldest first. One with a journal row, or with a selection run still open, is not due. */
@@ -16,7 +17,10 @@ export interface SelectionJobDeps<P extends SelectionProject = SelectionProject>
   commit(p: P, file: string): Promise<void>;
   /** Journals that the run ended without a selection, so it is not started again by itself. */
   fail(p: P, reason: "budget" | "refused"): Promise<void>;
-  /** The journal row's status, or null when there is none. Rejects when it cannot be read. */
+  /**
+   * The journal row's status, or null when there is none. Rejects when it cannot be read. `SUPERSEDED_ROW` when the row is
+   * pending for a request of KK's newer than the one `p`'s run was made under: that run's own terminal row has landed.
+   */
   ended(p: P): Promise<string | null>;
   /**
    * Design note "An archive is never a failure" (Codex PR573-r3): whether the project is archived now. Read after any
@@ -32,6 +36,21 @@ export interface SelectionJobDeps<P extends SelectionProject = SelectionProject>
   /** Tests only: the jitter's source, in [0, 1). */
   random?: () => number;
 }
+
+/**
+ * Design note "Every recovery and every ending is judged from what was read" (Codex PR576-r3): a kept answer whose run was
+ * overtaken by KK's newer request. That request could only be made once this run's terminal row had landed, so its
+ * reply was lost and its outcome is still owed: the job tells it, then forgets it, and the new request's run starts.
+ * This holds because the override route refuses a request while there is no row or the row is `pending` (rule 27).
+ */
+export class SelectionSuperseded extends Error {
+  constructor() { super("selection-superseded"); this.name = "SelectionSuperseded"; }
+}
+
+/** `ended`'s answer for a run overtaken by KK's newer request (Codex PR577-r1): its terminal row landed, whatever it was. */
+export const SUPERSEDED_ROW = "superseded";
+/** Whether `row` says the kept answer `r`'s own terminal row has landed. */
+const landed = (row: string | null, r: SelectionOutcome): boolean => row === SUPERSEDED_ROW || row === (r.status === "selected" ? "done" : "failed");
 
 export const SELECTION_TICK_MS = 60_000;
 export const RETRY_FIRST_MS = 5 * 60_000;
@@ -87,14 +106,29 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
    * Design note "An archive is never a failure": a kept answer whose row is written is told now and forgotten; with no row
    * it is forgotten (a restore selects again); when the row cannot be read it is kept, with no wait, for `settle`.
    */
-  private async afterArchive(p: P): Promise<boolean> {
-    const kept = this.results.get(p.id)?.r;
+  private async afterSkip(p: P): Promise<boolean> {
+    const kept = this.results.get(p.id);
     if (!kept) { this.forget(p.id); return false; }
     let row: string | null;
-    try { row = await this.d.ended(p); } catch { this.waits.delete(p.id); this.archivedKept.add(p.id); return false; }
-    if (row !== (kept.status === "selected" ? "done" : "failed")) { this.forget(p.id); return false; }
+    // Unreadable (Codex PR577-r2): held apart, never reused, for `settle` to tell or forget, as `afterArchive` does.
+    try { row = await this.d.ended(kept.p); } catch { this.waits.delete(p.id); this.archivedKept.add(p.id); return false; }
+    let n: NoticeInput | null = null;
+    try { if (landed(row, kept.r)) n = this.ending(kept.p, kept.r); } catch { n = null; }
+    this.forget(p.id);
+    if (n) await this.send(n);
+    return n !== null;
+  }
+
+  private async afterArchive(p: P): Promise<boolean> {
+    const held = this.results.get(p.id);
+    const kept = held?.r;
+    if (!kept) { this.forget(p.id); return false; }
+    let row: string | null;
+    try { row = await this.d.ended(held!.p); } catch { this.waits.delete(p.id); this.archivedKept.add(p.id); return false; }
+    if (!landed(row, kept)) { this.forget(p.id); return false; }
     let n: NoticeInput;
-    try { n = this.ending(p, kept); } catch { this.waits.delete(p.id); this.archivedKept.add(p.id); return false; }
+    // The project as it was when the answer was made: its notice names the request it was for (pre-review).
+    try { n = this.ending(held!.p, kept); } catch { this.waits.delete(p.id); this.archivedKept.add(p.id); return false; }
     this.forget(p.id);
     await this.send(n);
     return true;
@@ -120,16 +154,29 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
     if (this.archivedKept.has(p.id)) return false;
     let notice: NoticeInput;
     try {
-      const r = this.results.get(p.id)?.r ?? (await this.d.select(p));
-      this.results.set(p.id, { p, r });
+      const kept = this.results.get(p.id);
+      const r = kept?.r ?? (await this.d.select(p));
+      // The project as it was when the answer was made: its notice names the request it was for.
+      this.results.set(p.id, { p: kept?.p ?? p, r });
       if (r.status === "selected") await this.d.commit(p, r.file);
       else await this.d.fail(p, r.reason);
       notice = this.ending(p, r);
     } catch (e) {
-      if (e instanceof ProvisionSkip) {
+      if (e instanceof SelectionSuperseded) {
+        const kept = this.results.get(p.id);
+        let n: NoticeInput | null = null;
+        try { n = kept ? this.ending(kept.p, kept.r) : null; } catch { n = null; }
         this.forget(p.id);
+        this.d.log({ level: "info", msg: "selection-superseded", projectId: p.id });
+        if (n) await this.send(n);
+        return n !== null;
+      }
+      if (e instanceof ProvisionSkip) {
         this.d.log({ level: "info", msg: "selection-skipped", projectId: p.id });
-        return false;
+        // Design note "The selection in force is untrusted input", part (3) (pre-review): a kept answer may be skipped after
+        // KK's newer request made the project due again, its own terminal row landed with the reply lost. Its row is read
+        // first: landed, it is told; otherwise (or unreadable) it is forgotten, as every skip is.
+        return this.afterSkip(p);
       }
       // Whatever else failed, an archived project is a skip: no backoff and no delay notice. But the error may follow a
       // terminal row that landed with its reply lost ("A written row owes its notice"), so the row is read first.
@@ -176,7 +223,7 @@ export class SelectionJob<P extends SelectionProject = SelectionProject> {
       const archived = this.archivedKept.has(id);
       let row: string | null;
       try { row = await this.d.ended(p); } catch { continue; }
-      if (row !== (r.status === "selected" ? "done" : "failed")) {
+      if (!landed(row, r)) {
         // Archived with no row: forgotten, so a restore selects again (Codex PR574-r1). Otherwise kept (paused, or a run open).
         if (archived) this.forget(id);
         continue;

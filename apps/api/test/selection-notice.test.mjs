@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { SELECTABLE, OPT_IN } from "@devos/selector";
 import { parseNotice } from "../dist/notify.js";
-import { moduleNames, noSelectionNotice, selectedNotice } from "../dist/selection-notice.js";
+import { moduleNames, noSelectionNotice, waitingNotice, selectedNotice } from "../dist/selection-notice.js";
 
 const names = moduleNames(readFileSync(new URL("../../../docs/standards/index.md", import.meta.url), "utf8"));
 const P = { id: "11111111-2222-4333-8444-555555555555", name: "Shop" };
@@ -60,4 +60,36 @@ test("rule 15: no selection is told with its reason, and that the app is not bui
   const r = valid(noSelectionNotice(P, "refused"));
   assert.notDeepEqual(b.reasons, r.reasons);
   assert.match(b.body, /will not start building/);
+});
+
+test("AT-c23: when KK asked for a new choice, the notice says that the earlier one stays in force", () => {
+  const again = { ...P, again: true };
+  for (const n of [noSelectionNotice(again, "budget"), noSelectionNotice(again, "refused"), waitingNotice(again)]) {
+    assert.match(valid(n).body, /stays in force/);
+    assert.doesNotMatch(n.body, /not start/);
+  }
+});
+
+test("AT4, AT-c23 (Codex PR576-r2): two runs for KK's requests never share a notice body, so M1.6's feed check tells them apart", () => {
+  const r1 = { ...P, again: true, request: "aaaaaaaa-1111-4111-8111-111111111111" };
+  const r2 = { ...P, again: true, request: "bbbbbbbb-2222-4222-8222-222222222222" };
+  const end = { selected: [on("SM-12")], unselected: [off("SM-05")] };
+  for (const make of [(p) => selectedNotice(p, end, names), (p) => noSelectionNotice(p, "refused"), (p) => noSelectionNotice(p, "budget"), (p) => waitingNotice(p)]) {
+    const a = valid(make(r1));
+    const b = valid(make(r2));
+    assert.equal(a.title, b.title);
+    assert.notEqual(a.body, b.body);
+    assert.ok(a.body.includes("Your request aaaaaaaa"), a.body);
+  }
+  // A long list of left-out groups never cuts the request away: it is on the first line.
+  const many = valid(selectedNotice(r1, split(1, "x"), names));
+  assert.ok(many.body.split("\n")[0].includes("Your request aaaaaaaa"), many.body);
+  // KK's request after a first selection that failed is named too, so its outcome is not taken for the first run's.
+  for (const make of [(p) => noSelectionNotice(p, "budget"), (p) => waitingNotice(p)]) {
+    const first = valid(make(P));
+    const asked = valid(make({ ...P, again: false, request: r1.request }));
+    assert.notEqual(asked.body, first.body);
+  }
+  // A first selection has no request to name.
+  assert.ok(!valid(selectedNotice({ ...P, request: null }, end, names)).body.includes("Your request"));
 });
