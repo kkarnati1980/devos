@@ -438,9 +438,15 @@ export class RunEngine {
     const endWatch = this.watchStop(run.id, slot);
     // A limit's cancel: the stop is owed from then on; bounded, and never the run's own failure (M1.5 AT18). The event loop
     // leaves after it, whether it worked or not; the end of the run sends it again if it did not.
-    const stopForLimit = (): Promise<boolean> => {
-      slot.reason ??= "limit";
+    // Design note "An ending is decided once, and everything it owes follows from it" (Codex PR582-r1/r2): every place that
+    // finds a limit or a stop for this running attempt goes through `owe`, so the reason and the owed cancel are never set
+    // apart; `drainStop` then sends what is owed. A reason already fixed (a limit before a cancel, or the reverse) is kept.
+    const owe = (reason: "limit" | "cancelled"): void => {
+      slot.reason ??= reason;
       slot.owed = true;
+    };
+    const stopForLimit = (): Promise<boolean> => {
+      owe("limit");
       return slot.tries < FINAL_CANCEL_TRIES ? this.attempt(run.id, slot) : Promise.resolve(false);
     };
     let startCalled = false;
@@ -522,9 +528,7 @@ export class RunEngine {
           open = false; // the adapter ended its stream: nothing to close
           if (this.now() > deadline && !limit) {
             limit = "timeout";
-            // Codex PR582-r2: a limit is a stop the runtime is owed, wherever it is found (drainStop sends it at the end).
-            slot.reason ??= "limit";
-            slot.owed = true;
+            owe("limit"); // Codex PR582-r2: a limit found at the stream's end is owed its cancel too (drainStop sends it)
           }
           break;
         }
@@ -565,15 +569,14 @@ export class RunEngine {
       );
       if (this.now() > deadline && !limit) {
         limit = "timeout";
-        slot.reason ??= "limit";
-        slot.owed = true; // Codex PR582-r2, as above
+        owe("limit"); // Codex PR582-r2: a limit found after the result, as above
       }
     } catch (thrown) {
       const e = thrown instanceof AdapterError ? thrown.original : thrown;
       streamError = e instanceof RunFailure ? { type: e.type, message: e.message } : e instanceof Timeout ? { type: "timeout", message: `adapter-${e.message}-timeout` } : { type: "internal", message: "engine-error" };
       if (e instanceof Timeout && (e.deadlineCap || this.now() >= deadline) && !limit) {
         limit = "timeout"; // the run's max_seconds, not just an adapter call, ran out
-        slot.reason ??= "limit";
+        owe("limit"); // a Timeout is never a sandbox_error, so the cancel below is owed in any case once the start was called
       }
       // Only a runtime this attempt started can need stopping. A cancel for one never started (the last read before the
       // start failed) would make the launcher refuse the queue's retry of the run (PR537-r1).
@@ -592,8 +595,7 @@ export class RunEngine {
       // Codex PR542-r3: the adapter failed, not the store, so the row is read before the error goes on. A stop committed
       // since the last tick is that run's ending (AT16), not an engine error the queue would deliver again.
       if (thrown instanceof AdapterError && startCalled && slot.reason === null && (await this.readStopped(run.id).catch(() => false))) {
-        slot.reason = "cancelled";
-        slot.owed = true;
+        owe("cancelled");
       }
       // Codex PR582-r1: `known` is read after the last await, so a cancel() that came during the read above is this run's
       // ending too (behaviour 15, AT16a), not an adapter error the queue would run again.
@@ -631,9 +633,8 @@ export class RunEngine {
         throw e;
       }
       if (stopped) {
-        slot.reason = "cancelled";
         // Codex PR542-r1: a stop first seen by this last read still reaches a runtime this attempt started.
-        slot.owed = true;
+        owe("cancelled");
         await drainStop();
       }
     }
