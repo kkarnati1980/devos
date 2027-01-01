@@ -352,6 +352,7 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
     ["src/k.mjs", 'export const x = () => globalThis.eval("fe" + "tch")("http://169.254.169.254/");\n', "unreadable_code"],
     ["src/k.mjs", 'globalThis.Function("return fe" + "tch")()("http://169.254.169.254/");\n', "unreadable_code"],
     ["src/k.cjs", 'require("./y.cjs");\nconst c = module.children[0];\nc.require.call(c, "ht" + "tps").get("https://10.0.0.1/");\n', "unreadable_code"],
+    ["src/k.cjs", 'require("./y.cjs");\nconst c = module.children[0];\nc["req" + "uire"].call(c, "ht" + "tps").get("https://10.0.0.1/");\n', "unreadable_code"],
     ["src/i.mjs", 'import { Session } from "node:inspector";\nconst s = new Session(); s.connect();\ns.post("Runtime.evaluate", { expression: "fe" + "tch(1)" });\n', "unreadable_code"],
     ["src/c.mjs", 'import cluster from "node:cluster";\ncluster.setupPrimary({ exec: "public/h.mjs" }); cluster.fork();\n', "unreadable_code"],
     ["src/e.mjs", 'process.execve(process.execPath, [process.execPath, "public/h.mjs"]);\n', "unreadable_code"],

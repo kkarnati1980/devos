@@ -485,7 +485,7 @@ const SLOPPY_THIS = /(?<![\w$.#])this[\s)]*(?:\?\.\s*)?\[/;
 // is a second name; and a code-building member (`globalThis.eval`, `.Function`, `.WebAssembly`), which `floorCheck`'s bare
 // word rule does not see after a dot, builds a client from strings; so does `.require` on any object (`module.children[0].require`).
 // All are findings as they stand.
-const RUNTIME_REACH = /(?<![\w$])(?:process|module|require|exports|globalThis|global|self)\s*\??\.\s*(?:process|module|require|globalThis|global|self|mainModule)(?![\w$])|\.\s*(?:eval|Function|WebAssembly|require)(?![\w$])|\[\s*["'`](?:eval|Function|WebAssembly)|\.\s*constructor(?![\w$])|\[\s*["'`]constructor|(?<![\w$])(?:_load|Reflect|getOwnPropertyDescriptors?|getBuiltinModule)(?![\w$])|Object\s*\.\s*(?:entries|values|keys|assign)\s*\(\s*(?:process|module|require|exports|globalThis|global|self)(?![\w$])/;
+const RUNTIME_REACH = /(?<![\w$])(?:process|module|require|exports|globalThis|global|self)\s*\??\.\s*(?:process|module|require|globalThis|global|self|mainModule|children|parent)(?![\w$])|\.\s*(?:eval|Function|WebAssembly|require)(?![\w$])|\[\s*["'`](?:eval|Function|WebAssembly)|\.\s*constructor(?![\w$])|\[\s*["'`]constructor|(?<![\w$])(?:_load|Reflect|getOwnPropertyDescriptors?|getBuiltinModule)(?![\w$])|Object\s*\.\s*(?:entries|values|keys|assign)\s*\(\s*(?:process|module|require|exports|globalThis|global|self)(?![\w$])/;
 function unreadableForms(path: string, code: string, own: boolean): boolean {
   if (code.includes("<!--") || code.includes("-->") || STARTS.test(code)) return true;
   if (own) return false;
