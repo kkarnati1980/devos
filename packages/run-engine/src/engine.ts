@@ -467,6 +467,10 @@ export class RunEngine {
       provider: input.provider, prompt: input.prompt, cwd: input.cwd, tag: input.tag, resume: cp ? state : null,
     };
     let result;
+    // Codex PR582-r1: a stream the engine leaves before its end is closed (`return()`), so an adapter that settles its result
+    // in its generator's cleanup (ProbeAdapter) still reports its real cost (rule 7). Closing reads no further turn. Bounded
+    // and at most once; a close that fails or does not answer changes nothing else.
+    let closeStream: () => Promise<void> = async () => {};
     try {
       if (!(await store.markRunning(run.id))) {
         slot.reason = "cancelled"; // stopped since the check above: the row stays cancelled
@@ -493,7 +497,16 @@ export class RunEngine {
       // goes at its next tick, or at the end of the run if the stream fails first (PR540-r2).
       if (slot.asked && !(await this.deliver(run.id, slot))) throw new RunFailure("cancelled", "cancelled-during-start", false);
 
-      const it = await ofAdapter(async () => { const i = adapter.events()[Symbol.asyncIterator](); return { next: () => i.next() }; });
+      const it = await ofAdapter(async () => {
+        const i = adapter.events()[Symbol.asyncIterator]();
+        return { next: () => i.next(), close: () => (typeof i.return === "function" ? i.return() : undefined) };
+      });
+      let open = true;
+      closeStream = async () => {
+        if (!open) return;
+        open = false;
+        await within(Promise.resolve().then(() => it.close()), this.opts.resultTimeoutMs ?? 15_000, "close").catch(() => undefined);
+      };
       for (;;) {
         const wait = Math.min(this.opts.idleTimeoutMs ?? 600_000, Math.max(1, deadline - this.now()));
         let step: IteratorResult<AdapterEvent>;
@@ -506,6 +519,7 @@ export class RunEngine {
           break;
         }
         if (step.done) {
+          open = false; // the adapter ended its stream: nothing to close
           if (this.now() > deadline && !limit) {
             limit = "timeout";
             slot.reason ??= "limit";
@@ -538,6 +552,7 @@ export class RunEngine {
         }
       }
       slot.ending = true; // the stream is left: from here only the failure path and the end send, within FINAL_CANCEL_TRIES (PR542-r1)
+      await closeStream();
       result = await (limit ? within(ofAdapter(() => adapter.result()), this.opts.resultTimeoutMs ?? 15_000, "result") : withinDeadline(ofAdapter(() => adapter.result()), this.opts.resultTimeoutMs ?? 15_000, left(), "result")).catch(
         async (e) => {
           if (!(e instanceof Timeout) || limit || !(e.deadlineCap || this.now() >= deadline)) throw e;
@@ -566,18 +581,20 @@ export class RunEngine {
         slot.owed = true; // the run is ending, so its runtime must stop
         if (!slot.stopped && slot.tries < FINAL_CANCEL_TRIES) await this.attempt(run.id, slot);
       }
+      await closeStream(); // a stream left by a failure is closed too, before its result is waited for
       // An adapter that was never started has no result to wait for.
       result = startCalled ? await within((async () => adapter.result())(), this.opts.resultTimeoutMs ?? 15_000, "result").catch(() => null) : null;
       // Rule 15: a run already ending on a limit or a cancel keeps that ending when its runtime cannot be reached. It was
       // cancelled once more just above. Thrown on, the queue would run and pay for the whole run again.
-      let known = thrown instanceof AdapterError && slot.reason !== null;
       // Codex PR542-r3: the adapter failed, not the store, so the row is read before the error goes on. A stop committed
       // since the last tick is that run's ending (AT16), not an engine error the queue would deliver again.
-      if (!known && thrown instanceof AdapterError && startCalled && slot.reason === null && (await this.readStopped(run.id).catch(() => false))) {
+      if (thrown instanceof AdapterError && startCalled && slot.reason === null && (await this.readStopped(run.id).catch(() => false))) {
         slot.reason = "cancelled";
         slot.owed = true;
-        known = true;
       }
+      // Codex PR582-r1: `known` is read after the last await, so a cancel() that came during the read above is this run's
+      // ending too (behaviour 15, AT16a), not an adapter error the queue would run again.
+      const known = thrown instanceof AdapterError && slot.reason !== null;
       if (streamError.type === "internal" && !(e instanceof RunFailure) && !known) {
         // The store failed mid-run (the worker is as good as dead): settle the money, then rethrow so
         // the queue retries and the next execute resumes from the last checkpoint.

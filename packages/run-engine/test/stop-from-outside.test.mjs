@@ -776,3 +776,22 @@ test("AT16 max_seconds that runs out during the last stop read starts no runtime
   assert.deepEqual(p.released, ["res-1"], "the reservation is freed");
 });
 
+
+test("AT16a a caller's cancel while the row is read after an adapter error ends the run cancelled, not a retried error (Codex PR582-r1)", async () => {
+  const s = storeWith(row()); let cancels = 0; let failed = false; let engine;
+  const a = {
+    name: "claude-agent-sdk",
+    async start() {},
+    async *events() {},
+    async cancel() { cancels += 1; },
+    async result() { failed = true; throw new Error("launcher-down"); },
+  };
+  const read = s.isRunStopped.bind(s);
+  // The cancel lands while the engine waits for the row, which still reads "not stopped".
+  s.isRunStopped = async (id) => { if (failed) { failed = false; engine.cancel("r1").catch(() => {}); await new Promise((r) => setTimeout(r, 5)); return false; } return read(id); };
+  engine = new RunEngine({ store: s, policy: policy(), adapterFor: () => a, stopPollMs: 60_000, resultTimeoutMs: 40 });
+  const out = await engine.execute({ runId: "r1", provider: "anthropic", prompt: "x", cwd: "." });
+  assert.equal(out.status, "cancelled");
+  assert.deepEqual(ends(s), [["error", "cancelled"]]);
+  assert.ok(cancels >= 1, "the cancel reaches the runtime");
+});
