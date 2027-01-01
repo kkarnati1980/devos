@@ -847,3 +847,11 @@ test("AT16a a caller's cancel while a store error's run stops its runtime is ref
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(answer, false, "the store error goes to the queue: cancel() says the run is no longer stoppable");
 });
+
+test("AT16 a run stopped before the start ends cancelled even when its adapter cannot be made (Codex PR582-r3)", async () => {
+  const s = storeWith(row());
+  await s.cancelProjectRuns("p1", "x");
+  const engine = new RunEngine({ store: s, policy: policy(), adapterFor: () => { throw new Error("provider-refused"); }, stopPollMs: 60_000, resultTimeoutMs: 40 });
+  const o = await engine.execute({ runId: "r1", provider: "anthropic", prompt: "x", cwd: "." });
+  assert.equal(o.status, "cancelled");
+});

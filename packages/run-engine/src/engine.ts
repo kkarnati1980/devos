@@ -365,8 +365,11 @@ export class RunEngine {
     // recorded cost after the last checkpoint).
     state.costUsd = Math.max(state.costUsd, await store.runCostUsd(run.id));
 
-    const adapter = this.opts.adapterFor(input.provider);
-    const slot: StopSlot = { adapter, reason: null, owed: false, starting: false, ending: false, asked: false, up: false, stopped: false, tries: 0, inflight: null, early: false };
+    // Codex PR582-r3: the adapter is made only when a cancel or the run needs it, as on main, so a factory that refuses
+    // (an unavailable provider) cannot turn a stopped, paused or denied run's ending before the start into a thrown error.
+    let made: RunAdapter | null = null;
+    const adapterFor = this.opts.adapterFor;
+    const slot: StopSlot = { get adapter() { return (made ??= adapterFor(input.provider)); }, reason: null, owed: false, starting: false, ending: false, asked: false, up: false, stopped: false, tries: 0, inflight: null, early: false };
     // Every ending recorded before this attempt starts a runtime is built here, a stop included (design note "One way to end before the start").
     const beforeStart = (o: Pick<Ending, "status" | "errorType" | "message"> & Partial<Ending>, keepRuntime = false, sent = false): Ending => ({
       step: "record", retryable: false, countsAsAttempt: false, reservationId: null, usd: 0, tokens: 0, usage: ZERO_USAGE, costEstimated: false,
@@ -436,6 +439,7 @@ export class RunEngine {
     }
 
     // ---- run ----
+    const adapter = slot.adapter; // made here, where main made it: after every ending before the start
     this.active.set(run.id, slot);
     const endWatch = this.watchStop(run.id, slot);
     // A limit's cancel: the stop is owed from then on; bounded, and never the run's own failure (M1.5 AT18). The event loop
