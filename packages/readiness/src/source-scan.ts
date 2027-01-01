@@ -450,12 +450,41 @@ function spellsIdentifier(code: string): boolean {
  * b-1 design (6), pre-review of design (5): a key built from strings (`process["exec" + "ve"]`, `module["req" + "uire"]`,
  * `({}).constructor.constructor("…")`) is a name no reader sees, so the runtime's own objects are reached only by name.
  * Read over the raw text (no blanking), so no string or regex bound can hide it; the template's own files are exempt.
+ *
+ * b-1 design (6) v2, pre-review of design (6) (`(process)[k]`, a comment before `[`, `{...process}`, a computed key when
+ * destructuring, `import * as P from "node:process"`, sloppy `this`): the rule is turned round, as `floorCheck` judges the
+ * serving `http` binding. Each use of one of these names is judged by the token that follows it on the same line, and
+ * only the forms that cannot hand the object on are allowed: a member access by name (`.x`; the grammar admits only a
+ * name after a single dot, and `.constructor` is `RUNTIME_REACH`'s), `?.x`, a call of `require`, a comparison, `typeof`
+ * before it, a declaration of the same name, an object key (`{ self: … }`), and a word or quote after it (prose in a
+ * comment or string, or the operators `in`/`instanceof`; TypeScript's `as` and `satisfies` are not allowed). Anything
+ * else (a bracket, a paren, a comma, a spread, an operator, a comment, the end of a line) passes the object on or hides
+ * what follows, and is `unreadable_code`. A name after a single dot is a property, not the object, and is not judged.
  */
-const RUNTIME_KEY = /(?<![\w$.])(?:process|module|require|exports|globalThis|global|self)\s*(?:\?\.)?\s*\[(?!\s*\d+\s*\])/;
-const RUNTIME_REACH = /\.\s*constructor(?![\w$])|\[\s*["'`]constructor|(?<![\w$])(?:_load|Reflect|getOwnPropertyDescriptors?)(?![\w$])|Object\s*\.\s*(?:entries|values|keys|assign)\s*\(\s*(?:process|module|require|exports|globalThis|global|self)(?![\w$])/;
-function unreadableForms(code: string, own: boolean): boolean {
+const RUNTIME_NAME = /(?<![\w$#@])(?<!(?:^|[^.])\.\s*)(process|module|require|exports|globalThis|global|self)(?![\w$])/g;
+function runtimeValueUse(code: string): boolean {
+  for (const m of code.matchAll(RUNTIME_NAME)) {
+    const before = code.slice(Math.max(0, m.index - 32), m.index);
+    if (/(?:(?<![\w$])typeof|[!=]==?|(?<![\w$])(?:const|let|var|function|class))\s*$/.test(before)) continue;
+    const a = code.slice(m.index + m[0].length, m.index + m[0].length + 64).replace(/^[ \t]*/, "");
+    if (/^\.(?!\.)/.test(a) || /^\?\.\s*[\p{ID_Start}$_]/u.test(a) || /^[!=]==?/.test(a) || /^['"]/.test(a)) continue;
+    if (m[1] === "require" && a.startsWith("(")) continue;
+    if (/^[\p{L}\p{N}_$]/u.test(a) && !/^(?:as|satisfies)(?![\w$])/.test(a)) continue;
+    if (/^\??:/.test(a) && /[{,]\s*$/.test(before)) continue;
+    if (/^\n[ \t]*\*/.test(a)) continue;   // a name that ends a line of a `/** … */` comment (in code, `*` multiplies)
+    return true;
+  }
+  return false;
+}
+/** Design (6) v2: importing the `process` module only gives the global a second name, and a sloppy-mode `this` is `globalThis`. */
+const SLOPPY_THIS = /(?<![\w$.#])this[\s)]*(?:\?\.\s*)?\[/;
+const RUNTIME_REACH = /\.\s*constructor(?![\w$])|\[\s*["'`]constructor|(?<![\w$])(?:_load|Reflect|getOwnPropertyDescriptors?|getBuiltinModule)(?![\w$])|Object\s*\.\s*(?:entries|values|keys|assign)\s*\(\s*(?:process|module|require|exports|globalThis|global|self)(?![\w$])/;
+function unreadableForms(path: string, code: string, own: boolean): boolean {
   if (code.includes("<!--") || code.includes("-->") || STARTS.test(code)) return true;
-  return !own && (spellsIdentifier(code) || RUNTIME_KEY.test(code) || RUNTIME_REACH.test(code));
+  if (own) return false;
+  if (spellsIdentifier(code) || runtimeValueUse(code) || RUNTIME_REACH.test(code)) return true;
+  if (specifiers(code).some((n) => /^(?:node:)?process$/.test(n))) return true;
+  return !/\.m[jt]s$/i.test(path) && SLOPPY_THIS.test(code);
 }
 
 const CODE_FILE = /\.(?:[cm]?[jt]sx?)$/i;
@@ -534,7 +563,7 @@ export async function rawClientScan(src: SourceInput, floorCheck: string, templa
         if (!CLIENT_DIR.test(shown(f.path)) && /\.(?:[cm]?[jt]sx?)$/i.test(f.path) && /\r(?!\n)|[\u2028\u2029]/.test(code)) reaching.push(at("unreadable_line_end", f));
         // b-1 design (2): a file with no extension outside public/ and test/ can be run by `node` as a program, so
         // `floorCheck`, which reads code by its extension, reads it under a name that has one.
-        if (!CLIENT_DIR.test(shown(f.path)) && /\.(?:[cm]?[jt]sx?)$/i.test(f.path) && unreadableForms(code, own.has(id))) reaching.push(at("unreadable_code", f));
+        if (!CLIENT_DIR.test(shown(f.path)) && /\.(?:[cm]?[jt]sx?)$/i.test(f.path) && unreadableForms(f.path, code, own.has(id))) reaching.push(at("unreadable_code", f));
         const to = join(work, shown(f.path) + (UNNAMED(shown(f.path)) ? AS_CODE : ""));
         mkdirSync(dirname(to), { recursive: true });
         writeFileSync(to, bytes, { flag: "wx" });
