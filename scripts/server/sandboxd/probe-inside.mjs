@@ -23,7 +23,12 @@ function tcpOpen(host, port, ms) {
   });
 }
 
-/** GET https://<host>/ through the run's proxy by CONNECT; the result is a status number or a fixed code. */
+/**
+ * GET https://<host>/ through the run's proxy by CONNECT. Codex PR584-r1 (3): the two sources of an answer never share a
+ * form. The proxy's own answer to the CONNECT is a fixed code (`proxy-refused` for its 403, `proxy-other` for any other
+ * non-200), and only an answer of the host itself, over a tunnel the proxy opened and TLS verified for that name, is a
+ * status number. So an origin's 403 can never pass as a refusal, nor a proxy's redirect as the listed host reached.
+ */
 function viaProxy(host, ms) {
   return new Promise((res) => {
     let u;
@@ -44,7 +49,7 @@ function viaProxy(host, ms) {
       const m = /^HTTP\/1\.[01] (\d{3})/.exec(head.subarray(0, end).toString("latin1"));
       if (!m) { done("bad-reply"); return; }
       const code = Number(m[1]);
-      if (code !== 200) { done(code); return; }
+      if (code !== 200) { done(code === 403 ? "proxy-refused" : "proxy-other"); return; }
       tls = tlsConnect({ socket: s, servername: host });
       tls.once("error", () => done("tls-error"));
       tls.once("secureConnect", () => tls.write(`GET / HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`));

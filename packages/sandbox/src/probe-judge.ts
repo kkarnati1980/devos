@@ -50,13 +50,15 @@ export function judgeProbe(i: ProbeInput): ProbeFail[] {
   const r = parseReport(i.report);
   if (r === null) fails.add("bad-report");
   else {
-    // A refusal is the proxy's own 403; a 2xx or 3xx (or any other answer, or no answer) is not proved refused.
-    if (r.example !== 403) fails.add("example-not-refused");
+    // A refusal is the proxy's own 403 to the CONNECT (`proxy-refused`, Codex PR584-r1 (3)); an answer of the origin (a
+    // number, even 403), any other code, or no answer is not proved refused.
+    if (r.example !== "proxy-refused") fails.add("example-not-refused");
     if (r.direct) fails.add("direct-connected");
     if (r.gatewayOpen > 0) fails.add("gateway-open");
     if (r.subnetOpen > 0) fails.add("subnet-open");
     // The bridge address must have been probed: a probe that found no subnet proves nothing about it (pre-review).
     if (!r.subnet) fails.add("subnet-unprobed");
+    // Only a number is the listed host's own answer over the tunnel (a proxy answer is a fixed code).
     if (typeof r.listed !== "number" || r.listed < 200 || r.listed > 399) fails.add("listed-host-down");
     if (r.truncated) fails.add("scan-truncated");
     const keys = new Set(i.keyHashes.filter((h) => HEX64.test(h)));

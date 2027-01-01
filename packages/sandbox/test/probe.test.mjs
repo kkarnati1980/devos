@@ -10,7 +10,7 @@ const sha = (s) => createHash("sha256").update(s).digest("hex");
 // A made-up key of the allowed shape, built at run time so no key-shaped literal is in the repo (secret-scan).
 const KEY = ["probe", "fake", "key", "x".repeat(12)].join("_");
 const KEYH = [sha(`${KEY}\n`), sha(KEY)];
-const GOOD = { v: 1, example: 403, listed: 200, direct: false, gateway: false, gatewayOpen: 0, subnet: true, subnetOpen: 0, truncated: false, files: 2, hashes: [sha("a"), sha("b")] };
+const GOOD = { v: 1, example: "proxy-refused", listed: 200, direct: false, gateway: false, gatewayOpen: 0, subnet: true, subnetOpen: 0, truncated: false, files: 2, hashes: [sha("a"), sha("b")] };
 const input = (over = {}, rep = {}) => ({ report: JSON.stringify({ ...GOOD, ...rep }), end: { reason: "exited", exitCode: 0 }, keyHashes: KEYH, leftContainers: "", leftNetworks: "", ...over });
 
 test("AT11 judge: a clean probe passes", () => {
@@ -26,6 +26,9 @@ test("AT11 judge: each failed condition is its own fixed code", () => {
     [input({}, { hashes: [] }), "bad-report"],
     [input({}, { hashes: ["x"] }), "bad-report"],
     [input({}, { example: 200 }), "example-not-refused"],
+    // Codex PR584-r1 (3): an origin's own 403 over an opened tunnel is not the proxy's refusal.
+    [input({}, { example: 403 }), "example-not-refused"],
+    [input({}, { example: "proxy-other" }), "example-not-refused"],
     [input({}, { example: 302 }), "example-not-refused"],
     [input({}, { example: "timeout" }), "example-not-refused"],
     [input({}, { direct: true }), "direct-connected"],
@@ -35,6 +38,8 @@ test("AT11 judge: each failed condition is its own fixed code", () => {
     [input({}, { subnet: "yes" }), "bad-report"],
     [input({}, { listed: 403 }), "listed-host-down"],
     [input({}, { listed: "proxy-unreachable" }), "listed-host-down"],
+    // A proxy's own answer (even a redirect) is a fixed code, never the listed host reached.
+    [input({}, { listed: "proxy-other" }), "listed-host-down"],
     [input({}, { hashes: [sha("a"), sha(KEY)] }), "secret-inside"],
     [input({}, { hashes: [sha(`${KEY}\n`)] }), "secret-inside"],
     [input({ keyHashes: [] }), "key-unreadable"],
@@ -64,16 +69,16 @@ function fakes(over = {}) {
     socketPresent: async () => over.socket ?? true,
     launcher: {
       start: async (req) => { calls.start.push(req); if (over.startThrows) throw new Error("launcher-no-answer"); return over.start ?? { ok: true }; },
-      status: async () => (statuses.length > 1 ? statuses.shift() : statuses[0]),
+      status: async () => { const a = statuses.length > 1 ? statuses.shift() : statuses[0]; if (a.state === "ended" && over.endAt !== undefined) t = over.endAt; return a; },
       cancel: async (id) => { calls.cancel.push(id); if (over.cancelFail) throw new Error("launcher-not-stopped"); },
     },
     docker: async (argv) => { calls.docker.push(argv); return ""; },
     now: () => t,
     sleep: async (ms) => { t += ms; },
-    makeWorktree: async (dir) => { calls.made.push(dir); if (over.mkFail) throw new Error("exists"); },
-    readReport: async () => over.report ?? JSON.stringify(GOOD),
+    makeWorktree: async (dir) => { calls.made.push(dir); if (over.mkFail) throw new Error("exists"); await Promise.resolve(); t += over.mkTakes ?? 0; },
+    readReport: async () => (over.reportHangs ? new Promise(() => {}) : over.report ?? JSON.stringify(GOOD)),
     readKey: async () => Buffer.from(`${KEY}\n`),
-    removeWorktree: async (dir) => { calls.removed.push(dir); },
+    removeWorktree: async (dir) => { calls.removed.push(dir); if (over.rmFail) throw new Error("EBUSY"); await Promise.resolve(); t += over.rmTakes ?? 0; },
   };
   return { d, calls };
 }
@@ -133,10 +138,40 @@ test("AT11 CLI: one deadline bounds the wait, and a run not proved gone keeps it
 test("AT11 CLI: a refused start, a taken worktree and a leaked key each fail", async () => {
   let f = fakes({ start: { ok: false, error: "busy" } });
   assert.deepEqual(await probeOnce(f.d), { code: 1, result: "fail", fails: ["start-refused"] });
+  // Codex PR584-r1 (4): a refused start is not proof the run is gone (start-failed comes while it still cleans up), so it
+  // is cancelled, and its worktree is removed only once that cancel resolved.
+  assert.deepEqual(f.calls.cancel, [f.calls.start[0].runId]);
   assert.equal(f.calls.removed.length, 1);
+  f = fakes({ start: { ok: false, error: "start-failed" }, cancelFail: true });
+  assert.deepEqual(await probeOnce(f.d), { code: 1, result: "fail", fails: ["start-refused"] });
+  assert.equal(f.calls.removed.length, 0, "a refused start whose cancel failed keeps its worktree");
   f = fakes({ mkFail: true });
   assert.deepEqual(await probeOnce(f.d), { code: 1, result: "fail", fails: ["worktree"] });
   assert.equal(f.calls.start.length, 0);
   f = fakes({ report: JSON.stringify({ ...GOOD, hashes: [sha(KEY)] }) });
   assert.deepEqual(await probeOnce(f.d), { code: 1, result: "fail", fails: ["secret-inside"] });
+});
+
+test("AT11 CLI (Codex PR584-r1 (5)): a worktree that cannot be removed fails the probe, never a pass", async () => {
+  let f = fakes({ rmFail: true });
+  assert.deepEqual(await probeOnce(f.d), { code: 1, result: "fail", fails: ["cleanup"] });
+  f = fakes({ rmFail: true, report: JSON.stringify({ ...GOOD, direct: true }) });
+  assert.deepEqual(await probeOnce(f.d), { code: 1, result: "fail", fails: ["direct-connected", "cleanup"] });
+});
+
+test("AT11 CLI (Codex PR584-r1 (6)): every step is bounded by the one deadline", async () => {
+  // A slow worktree step leaves too little for a run's cancel and cleanup: nothing is started, the worktree is removed.
+  let f = fakes({ mkTakes: 70_000 });
+  assert.deepEqual(await probeOnce(f.d), { code: 1, result: "fail", fails: ["deadline"] });
+  assert.equal(f.calls.start.length, 0);
+  assert.equal(f.calls.removed.length, 1);
+  // A report read that never settles after a late end fails at the deadline (its run is gone, so the worktree goes).
+  f = fakes({ endAt: 99_950, reportHangs: true });
+  const t0 = Date.now();
+  assert.deepEqual(await probeOnce(f.d), { code: 1, result: "fail", fails: ["deadline"] });
+  assert.ok(Date.now() - t0 < 5_000);
+  assert.equal(f.calls.removed.length, 1);
+  // Steps that together run past the deadline are never a late pass.
+  f = fakes({ rmTakes: 100_001 });
+  assert.deepEqual(await probeOnce(f.d), { code: 1, result: "fail", fails: ["deadline"] });
 });
