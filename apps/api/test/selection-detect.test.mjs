@@ -36,7 +36,7 @@ async function setup(selection = none()) {
   s.read = async () => selector.parseSelection(await s.files.fileAt(s.files.repo("acme"), s.main()));
   s.d = new SelectionDetector({
     files: s.files, mod: provision, selector, signals, store: s.store, names, log: (e) => s.logs.push(e.msg),
-    rows: { source: async () => (s.live ? { last: commit } : null), isArchived: async () => false, moved: async (id, c) => { s.moved.push([id, c]); return true; } },
+    rows: { source: async () => (s.live ? { last: commit, kk: [] } : null), isArchived: async () => false, moved: async (id, c) => { s.moved.push([id, c]); return true; } },
     policy: { decide: async () => ({ enforcedOutcome: s.outcome }) },
     // M1.6 stores before it delivers: `storeThenFail` is a notice that was stored although its call failed.
     notify: async (n) => { if (s.storeThenFail) { s.storeThenFail = false; s.stored.push(n); throw new Error("lost"); } if (s.fail-- > 0) throw new Error("down"); const v = parseNotice(n); assert.equal(typeof v, "object", String(v)); s.notices.push(v); s.stored.push(n); },
@@ -280,4 +280,15 @@ test("AT-c27 (F3, Codex PR580-r1): an oversized change is refused before any pat
   await assert.rejects(s.d.checked(P, { sha: SHA, files }), /more than 20000 files/);
   // The project name is read once at the start; no file path is.
   assert.ok(redacted - before <= 1, `redacted ${redacted - before} texts`);
+});
+
+test("AT-c27 (Codex PR580-r2): while KK's override is open, the hook commits nothing, so his commit on main is not undone", async () => {
+  const s = await setup();
+  const source = s.d.d.rows.source;
+  s.d.d.rows.source = async (...a) => ({ ...(await source(...a)), kk: [{ module: "SM-10", verdict: "add", reason: "KK wants it." }] });
+  const main = s.main();
+  await assert.rejects(s.d.checked(P, UPLOAD), (e) => e.message === "selection-override-open");
+  assert.deepEqual([s.main(), s.notices, s.moved], [main, [], []]);
+  s.d.d.rows.source = source;
+  assert.ok((await s.d.checked(P, UPLOAD)).includes("SM-17"));
 });

@@ -52,6 +52,10 @@ export class SelectionDetector {
     const { hits, added, news } = await store.withProjectLock(p.id, async () => {
       const s = await rows.source(p.id);
       if (!s || s.last === null) throw new Error("selection-not-in-force");
+      // Design note "While KK's request is open, the file is his run's" (Codex PR580-r2, rule 29): an override whose commit is
+      // on `main` but whose `done` row is not written yet leaves the journal at the earlier commit, whose KK rows `previous`
+      // would restore. So no commit while any request is open: the check fails and is asked again (rule 8) once it is done.
+      if (s.kk.length > 0) throw new Error("selection-override-open");
       const before = await files.previous(p.slug, s.last);
       // Design note "What leaves DevOS is redacted from the raw text" (Codex PR576-r1, PR576-r2): a file name comes from the
       // pull request and is committed in `autoAdded`. The redaction reads each raw path, never the detector's cell (`?` for
