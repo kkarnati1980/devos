@@ -93,6 +93,10 @@ test("AT5: a main that failed preview twice goes back to its module, and nobody 
   assert.deepEqual(at({ status: "deadlocked" }), { step: "wait", for: "module", sha: A });
   assert.deepEqual(at({ head: A2 }), { step: "test", module: "a", sha: A2 });
   assert.deepEqual(at({ head: A2 }, { results: { [A]: GREEN, [A2]: GREEN } }), { step: "merge", module: "a", sha: A2 });
+  // Codex PR587-r1: a dependency reopened while a is being fixed holds a, and b does not take the turn either.
+  const dep = mod("d", { status: "building" });
+  const withDep = (a, o = {}) => releaseStep(project({ main, modules: [dep, b, mod("a", { mergedSha: A, dependsOn: ["d"], ...a })], preview: failed, results: { [A]: GREEN, [A2]: GREEN }, ...o }));
+  assert.deepEqual(withDep({ head: A2 }), { step: "wait", for: "module", sha: A });
   // The fix is on main: it is deployed, and only then does b get its turn.
   const fixed = { main: A2, results: { [A2]: GREEN } };
   assert.deepEqual(at({ status: "merged", head: A2, mergedSha: A2 }, fixed), { step: "deploy", sha: A2 });

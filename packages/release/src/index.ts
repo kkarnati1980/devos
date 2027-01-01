@@ -107,6 +107,9 @@ export function releaseStep(p: ReleaseProject): Step {
   }
 
   const ready = (m: ReleaseModule): boolean => m.status === "handed_off" && m.dependsOn.every((d) => byId.get(d)?.status === "merged");
+  // The broken module keeps its turn, but like any other it moves only once its dependencies are merged: a reopened
+  // dependency holds it, and nobody else goes first (AT2, D9; Codex PR587-r1).
+  if (broke !== null && !ready(broke)) return { step: "wait", for: "module", sha };
   const turn = broke ?? p.modules.find(ready);
   if (!turn) return { step: "idle" };
   const module = turn.id;

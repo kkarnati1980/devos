@@ -113,8 +113,9 @@ export async function deployPreview(d: PreviewDeploy): Promise<DeployOutcome> {
     await d.record.submitting();
     try { id = await d.app.submit(); } catch (e) {
       const { status, code } = (e ?? {}) as { status?: unknown; code?: unknown };
-      // `no-token`: the vault had no token, so nothing was sent. 408 and 429 say nothing certain about what was done.
-      if (code === "no-token" || (typeof status === "number" && status >= 400 && status < 500 && status !== 408 && status !== 429)) return { ok: false, failed: ["refused"], results: [] };
+      // `no-token`: the vault had no token, so nothing was sent. Any 4xx answer, 408 and 429 included, is Coolify's own
+      // refusal: it is `refused` and its attempt is given back (c1; Codex PR587-r1). Only no answer, or a 5xx, is lost.
+      if (code === "no-token" || (typeof status === "number" && status >= 400 && status < 500)) return { ok: false, failed: ["refused"], results: [] };
       id = null;
     }
     if (id !== null) await d.record.submitted(id);
