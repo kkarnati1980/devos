@@ -61,7 +61,9 @@ export class SelectionDetector {
       const { selection, added } = selector.autoAdd(before.selection, hits);
       // A failed record is tried again at the head's next check (Codex PR576-r1): the head is not taken as journalled.
       // Codex PR576-r2: only a row that took the commit journals the head; none (an open request, or a race) is tried again.
-      const moved = (commit: string): Promise<void> => rows.moved(p.id, commit).then(
+      // The lock is read again before the record, as the override's `markDone` is (pre-review): a hook that lost it after the
+      // ref moved must not set the journal back past a newer override's commit.
+      const moved = (commit: string): Promise<void> => store.assertLockHeld(p.id).then(() => rows.moved(p.id, commit)).then(
         (took) => { if (took) this.journalled.add(head); else this.d.log({ level: "info", msg: "selection-journal-deferred", projectId: p.id }); },
         () => this.d.log({ level: "warn", msg: "selection-journal-failed", projectId: p.id }));
       const r = files.repo(p.slug);

@@ -242,3 +242,16 @@ test("AT-c27 (Codex PR576-r3): a lost reply is journalled only at the commit who
   assert.ok(!s.moved.some(([, c]) => c === s.main()), "the broken commit is never the journal's last");
   assert.deepEqual(s.moved, []);
 });
+
+test("AT-c27 (pre-review): a hook that lost its lock after the ref moved records nothing; the record follows at the next check", async () => {
+  const s = await setup();
+  const real = s.d.d.mod.commitProjectFiles;
+  const held = s.store.assertLockHeld.bind(s.store);
+  s.d.d.mod = { redactRequirements: provision.redactRequirements, commitProjectFiles: async (...a) => { const out = await real(...a); s.store.assertLockHeld = async () => { s.store.assertLockHeld = held; throw new Error("provision_lock_lost"); }; return out; } };
+  await s.d.checked(P, UPLOAD);
+  assert.deepEqual(s.moved, []);
+  assert.ok(s.logs.includes("selection-journal-failed"), s.logs.join());
+  s.d.d.mod = provision;
+  await s.d.checked(P, UPLOAD);
+  assert.deepEqual(s.moved, [[P.id, s.main()]]);
+});
