@@ -108,8 +108,9 @@ export class SelectionDetector {
   private withheld(selection: unknown, change: PrChange): SignalHit[] {
     const { selector, signals } = this.d;
     const redact = this.d.mod.redactRequirements;
-    const clean = change.files.filter((f) => redact(f.path).lines.length === 0);
+    // Codex PR580-r1: the bounded detector runs first, so an oversized change is refused before any path is redacted (F3).
     const all = selector.detect(signals, selection, change);
+    const clean = change.files.filter((f) => redact(f.path).lines.length === 0);
     if (clean.length === change.files.length) return all;
     const fromClean = new Map(selector.detect(signals, selection, { sha: change.sha, files: clean }).map((h) => [h.module, h] as const));
     return all.map((h) => fromClean.get(h.module) ?? { ...h, file: "(file-name-withheld)" });
