@@ -58,6 +58,9 @@ test("sandbox-probe (Codex PR584-r2 (1)): no socket is read against the unit; ac
     [{ FAKE_SD_STATE: "active", FAKE_SD_SINCE: "" }, 1, /state-unreadable/],
     [{ FAKE_SD_STATE: "active", FAKE_SD_SINCE: "not a time" }, 1, /state-unreadable/],
     [{ FAKE_SD_FAIL: "1" }, 1, /state-unreadable/],
+    // Codex PR584-r3: an empty or unknown state with no restarts fails, never a skip.
+    [{ FAKE_SD_STATE: "", FAKE_SD_SINCE: "" }, 1, /state-unreadable/],
+    [{ FAKE_SD_STATE: "reloading-odd", FAKE_SD_SINCE: "" }, 1, /state-unreadable/],
     // A launcher systemd keeps restarting resets its start time each time, so it fails at once.
     [{ FAKE_SD_STATE: "activating", FAKE_SD_SINCE: "" }, 1, /fail restart-loop/],
     [{ FAKE_SD_STATE: "active", FAKE_SD_SINCE: sdTime(60_000), FAKE_SD_RESTARTS: "3" }, 1, /fail restart-loop/],

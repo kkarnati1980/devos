@@ -28,7 +28,12 @@ if [ ! -S "$SOCK" ]; then
   if [ "$state" = "activating" ] || { [ "$restarts" -gt 0 ] && { [ "$state" = "active" ] || [ "$state" = "activating" ]; }; }; then
     echo "sandbox-probe: fail restart-loop (restarted by systemd and has no socket)"; exit 1
   fi
-  if [ "$state" != "active" ]; then echo "skipped: the sandbox launcher is not running (${state:-unknown}) and has no socket"; exit 3; fi
+  # Design note (9): only a named state skips; anything else (empty, missing, unknown) fails (Codex PR584-r3).
+  case "$state" in
+    active) ;;
+    inactive|failed|deactivating) echo "skipped: the sandbox launcher is not running ($state) and has no socket"; exit 3 ;;
+    *) echo "sandbox-probe: fail state-unreadable (no socket, launcher state unreadable)"; exit 1 ;;
+  esac
   t0="$(date -d "$since" +%s 2>/dev/null)" && [ -n "$since" ] \
     || { echo "sandbox-probe: fail state-unreadable (active with no socket, start time unreadable)"; exit 1; }
   now="$(date +%s)"
