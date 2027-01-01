@@ -830,3 +830,20 @@ test("AT16a a caller's cancel while a failed run settles its money is refused, n
   await assert.rejects(engine.execute({ runId: "r1", provider: "anthropic", prompt: "x", cwd: "." }), /launcher-down/);
   assert.equal(answer, false, "the run is no longer stoppable: cancel() says so");
 });
+
+test("AT16a a caller's cancel while a store error's run stops its runtime is refused, not accepted and then retried (pre-review PR582 r3)", async () => {
+  const s = storeWith(row()); let engine; let answer;
+  const a = {
+    name: "claude-agent-sdk",
+    async start() {},
+    async *events() { yield { type: "text", payload: { text: "hi" } }; await new Promise(() => {}); },
+    async cancel() { if (answer === undefined) { answer = "pending"; answer = await engine.cancel("r1"); } },
+    async result() { return { status: "cancelled", costUsd: 0, costEstimated: false, usage: ZERO }; },
+  };
+  const append = s.appendEvent.bind(s);
+  s.appendEvent = async (e) => { if (e.type === "text") throw new Error("db-down"); return append(e); };
+  engine = new RunEngine({ store: s, policy: policy(), adapterFor: () => a, stopPollMs: 60_000, resultTimeoutMs: 40 });
+  await assert.rejects(engine.execute({ runId: "r1", provider: "anthropic", prompt: "x", cwd: "." }), /db-down/);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(answer, false, "the store error goes to the queue: cancel() says the run is no longer stoppable");
+});

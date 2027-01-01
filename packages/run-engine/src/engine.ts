@@ -268,7 +268,9 @@ export class RunEngine {
     let timer: NodeJS.Timeout;
     const tick = async (): Promise<void> => {
       try {
-        if (!slot.owed && (await this.opts.store.isRunStopped(runId))) {
+        const seen = !slot.owed && (await this.opts.store.isRunStopped(runId));
+        if (over) return; // a read still on its way when the watch ended decides nothing: the end's own last read does
+        if (seen) {
           slot.reason ??= "cancelled";
           slot.owed = true;
         }
@@ -574,6 +576,10 @@ export class RunEngine {
     } catch (thrown) {
       const e = thrown instanceof AdapterError ? thrown.original : thrown;
       streamError = e instanceof RunFailure ? { type: e.type, message: e.message } : e instanceof Timeout ? { type: "timeout", message: `adapter-${e.message}-timeout` } : { type: "internal", message: "engine-error" };
+      // Design note "An ending is decided once", rule (3): the store's own error (not the adapter's) always goes to the
+      // queue, so its ending is fixed here, before the first await: a caller's cancel() from now on answers false instead of
+      // being accepted and then thrown over (pre-review of PR582 r3, the same class as Codex PR582-r2-b).
+      if (!(thrown instanceof AdapterError) && !(e instanceof RunFailure) && streamError.type === "internal") this.active.delete(run.id);
       if (e instanceof Timeout && (e.deadlineCap || this.now() >= deadline) && !limit) {
         limit = "timeout"; // the run's max_seconds, not just an adapter call, ran out
         owe("limit"); // a Timeout is never a sandbox_error, so the cancel below is owed in any case once the start was called
