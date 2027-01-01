@@ -35,7 +35,7 @@ const cost = (p, runId, usd) => db.costEntry.create({ data: { projectId: p.id, r
 test("AT-c20: due is a live project that is building, with the commit of its approved text, and no journal row", async () => {
   const p = await project();
   assert.equal(await isDue(p), true);
-  assert.deepEqual(await rows.source(p.id), { requirements: TEXT, head: HEAD, spentMicro: 0, last: null, kk: [], capMicro: null, request: null });
+  assert.deepEqual(await rows.source(p.id), { requirements: TEXT, head: HEAD, spentMicro: 0, last: null, open: false, kk: [], capMicro: null, request: null });
   const not = [await project({ stage: "provisioning" }), await project({ pausedAt: new Date() }), await project({ archivedAt: new Date() }), await project({}, { commitSha: null }), await project({}, { content: null }), await project({}, { status: "superseded" })];
   for (const [i, q] of not.entries()) assert.deepEqual([await isDue(q), await rows.source(q.id)], [false, null], `case ${i}`);
   assert.deepEqual([await rows.isArchived(p.id), await rows.isArchived(not[1].id), await rows.isArchived(not[2].id)], [false, false, true]);
@@ -130,7 +130,7 @@ test("AT-c25: KK's request makes a finished project due again, with his words; a
   const found = (await rows.due()).find((x) => x.id === p.id);
   const s = await rows.source(p.id);
   assert.deepEqual(found, { id: p.id, slug: p.slug, name: p.name, again: true, request: s.request });
-  assert.deepEqual([s.last, s.kk, s.capMicro], ["d".repeat(40), [ADD], 1_500_000]);
+  assert.deepEqual([s.last, s.open, s.kk, s.capMicro], ["d".repeat(40), true, [ADD], 1_500_000]);
   // The id of his newest request (rule 27, "A paid answer is for its request").
   const newest = async () => (await db.auditEvent.findFirst({ where: { projectId: p.id, action: OVERRIDE_ACTION }, orderBy: [{ occurredAt: "desc" }, { id: "desc" }] })).id;
   assert.equal(s.request, await newest());
@@ -203,4 +203,22 @@ test("AT-c26: the panel's state: nothing before the first run has ended, then it
   await step(p, { status: "failed", lastError: "selection_refused" });
   await db.project.update({ where: { id: p.id }, data: { pausedAt: new Date() } });
   assert.deepEqual(await overrides.state(p.slug), { projectId: p.id, paused: true, status: "failed", code: "selection_refused", inForce: true, kept: ["SM-13"], capUsd: 1.25, spentUsd: 0.47 });
+});
+
+test("AT-c27: the PR hook's commit becomes the last one of a finished selection, and never ends a request that is open", async () => {
+  const p = await project();
+  await step(p, { status: "done", externalId: HEAD });
+  assert.equal(await rows.moved(p.id, "d".repeat(40)), true);
+  assert.equal((await rows.source(p.id)).last, "d".repeat(40));
+  await overrides.request(p.id, { instructions: [ADD], capUsd: null });
+  assert.equal(await rows.moved(p.id, "e".repeat(40)), false, "an open request takes no commit, so the hook asks again");
+  assert.deepEqual([await isDue(p), (await rows.source(p.id)).last], [true, "d".repeat(40)]);
+  // The run for his request names it in its notices ("Every notice names what it is about").
+  const due = (await rows.due()).find((x) => x.id === p.id);
+  assert.deepEqual([due.again, due.request], [true, (await rows.source(p.id)).request]);
+  assert.match(due.request, /^[0-9a-f]{8}-/);
+  // Codex PR576-r2: a failed override keeps the earlier selection in force, so the hook's commit becomes its last one.
+  await step(p, { status: "failed", lastError: "selection_refused" });
+  assert.equal(await rows.moved(p.id, "f".repeat(40)), true);
+  assert.equal((await rows.source(p.id)).last, "f".repeat(40));
 });

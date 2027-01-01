@@ -1,7 +1,7 @@
 // S5-c2-c3-a (docs/modules/S5.md, rules 19 and 24): what KK is told when a selection run ends. Plain words, a reason for
 // every module chosen, nothing to approve. Pure: the sender is M1.6's notifier, whose limits every notice here keeps.
 import { BODY_MAX, REASONS_MAX, REASON_MAX, TITLE_MAX, looksSecret, type NoticeInput } from "./notify.js";
-import type { SelectedRow, UnselectedRow } from "./selector-port.js";
+import type { SelectedRow, SignalHit, UnselectedRow } from "./selector-port.js";
 
 export const SELECTION_FILE = "docs/standards/selection.md";
 const ELSEWHERE = `the reason is in ${SELECTION_FILE}`;
@@ -91,3 +91,34 @@ export function waitingNotice(p: NoticeProject): NoticeInput {
     ["The last five tries failed before the choice was in the repo."]);
 }
 
+/** One line for each group found in a pull request, as many as M1.6 takes; the rest are counted. */
+function found(hits: readonly SignalHit[], names: ReadonlyMap<string, string>, elsewhere: string, more: string): string[] {
+  const told = hits.length > REASONS_MAX ? hits.slice(0, REASONS_MAX - 1) : hits;
+  const lines = told.map((h) => {
+    const t = line(`${names.get(h.module) ?? h.module}: found in ${h.file} (${h.signal})`, REASON_MAX);
+    return looksSecret(t) ? line(`${names.get(h.module) ?? h.module}: ${elsewhere}`, REASON_MAX) : t;
+  });
+  return told.length < hits.length ? [...lines, `${hits.length - told.length} more${more}`] : lines;
+}
+
+/**
+ * The groups and commits a signal notice is about, in its body (Codex PR576-r1): M1.6's feed check (`heldNotice`) compares
+ * kind, project, title and body, so two notices about different pull requests or groups must differ there.
+ */
+function which(hits: readonly SignalHit[]): string {
+  const ids = [...new Set(hits.map((h) => h.module))].sort();
+  const shas = [...new Set(hits.map((h) => h.sha.slice(0, 7)))].sort();
+  return ` (${ids.join(", ")}; commit ${shas.join(", ")}.)`;
+}
+
+/** AT5: a pull request brought in something the spec did not foresee, so its rules are added. */
+export function autoAddedNotice(p: NoticeProject, hits: readonly SignalHit[], names: ReadonlyMap<string, string>): NoticeInput {
+  return notice(p, `Build rules added for ${projectName(p)}`,
+    `The code of ${projectName(p)} now does something the requirements did not mention, so DevOS added the basic build rules for it. This is for your information. There is nothing to approve.${which(hits)}`, found(hits, names, ELSEWHERE, `: see ${SELECTION_FILE}`));
+}
+
+/** Rule 10: KK dropped the group, so it stays out, and he is told that the code now shows it. */
+export function droppedSignalNotice(p: NoticeProject, hits: readonly SignalHit[], names: ReadonlyMap<string, string>): NoticeInput {
+  return notice(p, `Build rules you left out for ${projectName(p)}`,
+    `You left out build rules that the code of ${projectName(p)} now seems to need. Your choice stands, and nothing was changed. To add them, open the project's page, go to Build rules and choose Add.${which(hits)}`, found(hits, names, "found in the app's code", ""));
+}

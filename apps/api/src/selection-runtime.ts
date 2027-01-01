@@ -50,6 +50,8 @@ export interface SelectionSource {
   last: string | null;
   /** What KK asked for, while no run has finished it (rule 27). */
   kk: readonly KkInstruction[];
+  /** Whether a request of KK's is open (the row is `pending`), a cap-only one too, whose `kk` is empty (Codex PR580-r2). */
+  open: boolean;
   /** The cap KK set, in micro-dollars. */
   capMicro: number | null;
   /** The id of KK's newest request (its audit row); null before his first. A paid answer is for the request it was made under (rule 27). */
@@ -66,6 +68,8 @@ export interface SelectionRows {
   runCancelled(runId: string): Promise<boolean>;
   /** The id of KK's newest request (its audit row), in any stage, archived too; null before his first. */
   newestRequest(projectId: string): Promise<string | null>;
+  /** The commit of the last finished selection is now this one (the PR hook's); a row that waits for a new choice stays as it is. */
+  moved(projectId: string, commit: string): Promise<boolean>;
 }
 
 type Tx = { $queryRaw(s: TemplateStringsArray, ...v: unknown[]): Promise<unknown>; project: any; requirementsDoc: any; costEntry: any; budgetReservation: any; run: any; provisionStep: any; auditEvent: any };
@@ -139,6 +143,7 @@ export class PrismaSelectionRows implements SelectionRows {
       return {
         request: newest?.id ?? null,
         requirements: doc.content, head: doc.commitSha, spentMicro: await spentMicro(tx, projectId), last: row?.externalId ?? null,
+        open: String(row?.status) === "pending",
         kk: asked && String(row?.status) === "pending" ? asked.instructions : [], capMicro: asked?.capUsd == null ? null : Math.round(asked.capUsd * 1e6),
       };
     });
@@ -165,6 +170,14 @@ export class PrismaSelectionRows implements SelectionRows {
     });
   }
 
+  /**
+   * Codex PR576-r2: the hook's commit becomes the last one of the selection in force, `done` or a `failed` override that
+   * keeps an earlier one; never of a request that is open (`pending`). True when a row took it.
+   */
+  async moved(projectId: string, commit: string): Promise<boolean> {
+    const r: { count: number } = await this.tx(async (tx) => tx.provisionStep.updateMany({ where: { projectId, key: SELECTION_STEP.key, status: { in: ["done", "failed"] }, externalId: { not: null } }, data: { externalId: commit } }));
+    return r.count > 0;
+  }
 }
 
 type Spec = typeof SELECTION_STEP;
