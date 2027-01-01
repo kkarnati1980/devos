@@ -795,3 +795,38 @@ test("AT16a a caller's cancel while the row is read after an adapter error ends 
   assert.deepEqual(ends(s), [["error", "cancelled"]]);
   assert.ok(cancels >= 1, "the cancel reaches the runtime");
 });
+
+test("AT18 behaviour 6: a stream that ends past max_seconds with a normal result still sends the runtime its cancel (Codex PR582-r2)", async () => {
+  for (const when of ["at the stream's end", "after the result"]) {
+    const s = storeWith(row({ maxSeconds: 0.05 })); let t = 0; let cancels = 0;
+    const a = {
+      name: "claude-agent-sdk",
+      async start() {},
+      async *events() { if (when === "at the stream's end") t = 60; },
+      async cancel() { cancels += 1; },
+      async result() { if (when === "after the result") t = 60; return { status: "succeeded", costUsd: 0, costEstimated: false, usage: ZERO }; },
+    };
+    const out = await run(s, a, policy(), { now: () => t, stopPollMs: 60_000 });
+    assert.equal(out.status, "limit_hit", when);
+    assert.equal(cancels, 1, `${when}: one cancel for the runtime`);
+  }
+});
+
+test("AT16a a caller's cancel while a failed run settles its money is refused, not accepted and then retried (Codex PR582-r2)", async () => {
+  const s = storeWith(row()); let engine; let answer;
+  const a = {
+    name: "claude-agent-sdk",
+    async start() {},
+    async *events() {},
+    async cancel() {},
+    async result() { throw new Error("launcher-down"); },
+  };
+  const p = policy();
+  const release = p.release.bind(p); const reconcile = p.reconcile.bind(p);
+  const during = async () => { if (answer === undefined) answer = await engine.cancel("r1"); };
+  p.release = async (id) => { await during(); return release(id); };
+  p.reconcile = async (...args) => { await during(); return reconcile(...args); };
+  engine = new RunEngine({ store: s, policy: p, adapterFor: () => a, stopPollMs: 60_000, resultTimeoutMs: 40 });
+  await assert.rejects(engine.execute({ runId: "r1", provider: "anthropic", prompt: "x", cwd: "." }), /launcher-down/);
+  assert.equal(answer, false, "the run is no longer stoppable: cancel() says so");
+});

@@ -522,7 +522,9 @@ export class RunEngine {
           open = false; // the adapter ended its stream: nothing to close
           if (this.now() > deadline && !limit) {
             limit = "timeout";
+            // Codex PR582-r2: a limit is a stop the runtime is owed, wherever it is found (drainStop sends it at the end).
             slot.reason ??= "limit";
+            slot.owed = true;
           }
           break;
         }
@@ -564,6 +566,7 @@ export class RunEngine {
       if (this.now() > deadline && !limit) {
         limit = "timeout";
         slot.reason ??= "limit";
+        slot.owed = true; // Codex PR582-r2, as above
       }
     } catch (thrown) {
       const e = thrown instanceof AdapterError ? thrown.original : thrown;
@@ -600,8 +603,11 @@ export class RunEngine {
         // the queue retries and the next execute resumes from the last checkpoint.
         const crashTokens = Math.max(runTokens, usageTokens(result?.usage));
         const crashUsd = failClosedUsd(result, crashTokens, reserveUsd);
-        await this.bestEffortSettle(run, state, reservationId, crashUsd, crashTokens, result?.usage ?? ZERO_USAGE, input.provider, checkpoint);
+        // Codex PR582-r2, design note "A cancel is taken only while it can still change the ending": from here the ending
+        // is decided (the error goes to the queue), so the run leaves `active` before the next await and a caller's
+        // cancel() answers false instead of being accepted and then ignored.
         this.active.delete(run.id);
+        await this.bestEffortSettle(run, state, reservationId, crashUsd, crashTokens, result?.usage ?? ZERO_USAGE, input.provider, checkpoint);
         throw e;
       }
     } finally {
