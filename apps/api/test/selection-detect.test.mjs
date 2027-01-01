@@ -295,3 +295,13 @@ test("AT-c27 (Codex PR580-r2): while KK's override is open, the hook commits not
   s.d.d.rows.source = source;
   assert.ok((await s.d.checked(P, UPLOAD)).includes("SM-17"));
 });
+
+test("AT-c27 (Codex PR580-r3): a request KK opens while the file uploads stops the commit", async () => {
+  const s = await setup();
+  const source = s.d.d.rows.source;
+  let calls = 0;
+  s.d.d.rows.source = async (...a) => ({ ...(await source(...a)), open: ++calls > 1 });
+  const main = s.main();
+  await assert.rejects(s.d.checked(P, UPLOAD), (e) => e.message === "selection-override-open");
+  assert.deepEqual([s.main(), s.notices, s.moved], [main, [], []]);
+});

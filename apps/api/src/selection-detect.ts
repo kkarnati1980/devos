@@ -97,6 +97,8 @@ export class SelectionDetector {
         await store.assertLockHeld(p.id);
         // Eligibility is read where the write lands (rule 26, Codex PR576-r1): Pause and Archive take no provisioning lock.
         if ((await rows.isArchived(p.id)) || !(await rows.source(p.id))) throw new Error("selection-project-not-live");
+        // Codex PR580-r3: a request KK opens while the file uploads takes no lock either, so `open` is read here too.
+        if ((await rows.source(p.id))?.open) throw new Error("selection-override-open");
       });
       // Only where a broken file is replaced from (rule 27), so a failure here does not undo the commit.
       await moved(commit);
