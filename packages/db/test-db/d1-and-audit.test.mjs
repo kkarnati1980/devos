@@ -22,10 +22,9 @@ test("AT7 live deploy needs a PASS verdict for the same commit", async () => {
     await rejects(c, DEPLOY, [f.project, f.commit, "live", passOther.id], { code: CHECK, message: /different commit/ });
     const ok = await one(c, DEPLOY, [f.project, f.commit, "live", pass.id]);
 
-    // A preview deploy needs no verdict.
-    const prev = await one(c, DEPLOY, [f.project, f.commit, "preview", null]);
-    // Promoting it to live without a verdict, or swapping in a wrong verdict, is also refused.
-    await rejects(c, "UPDATE deploy SET environment = 'live' WHERE id = $1", [prev.id], { code: CHECK, message: /no review verdict/ });
+    // A preview deploy needs the same PASS (M3.5 AT11). Taking its verdict away, or swapping in a wrong one, is also refused.
+    const prev = await one(c, DEPLOY, [f.project, f.commit, "preview", pass.id]);
+    await rejects(c, "UPDATE deploy SET environment = 'live', review_verdict_id = NULL WHERE id = $1", [prev.id], { code: CHECK, message: /no review verdict/ });
     await rejects(c, "UPDATE deploy SET review_verdict_id = $2 WHERE id = $1", [ok.id, passOther.id], { code: CHECK, message: /different commit/ });
   });
 });
