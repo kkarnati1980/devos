@@ -2,7 +2,7 @@
 // projects made by S3's `apply`.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, utimesSync } from "node:fs";
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createHash, generateKeyPairSync } from "node:crypto";
@@ -10,7 +10,7 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { install } from "../../../scripts/security/install-gitleaks.mjs";
 import { apply } from "../../../scripts/template/apply.mjs";
-import { MAX_WRITTEN, rawClientScan, secretScan, templateTests } from "../dist/source-scan.js";
+import { MAX_WRITTEN, rawClientScan, secretScan, specifiers, templateTests } from "../dist/source-scan.js";
 
 const TEMPLATE = fileURLToPath(new URL("../../../templates/golden-path", import.meta.url));
 // Built at run time, so the repo's own secret scan never meets it (decision 0024).
@@ -181,7 +181,10 @@ test("a file that checkout would rewrite fails both scans: the bytes that were r
     assert.deepEqual((await secrets(p)).findings.map((f) => [f.rule, f.file]), [rewritten], rule);
     // This one also made git store other bytes for the template's client, which is a finding of its own.
     const stored = rule === "*.mjs working-tree-encoding=UTF-16LE" ? [["safe_fetch_changed", "src/safe-fetch.mjs"]] : [];
-    assert.deepEqual((await clients(p)).findings.map((f) => [f.rule, f.file]), [rewritten, ...stored], rule);
+    // Stored as UTF-16, some .mjs files also hold a lone CR byte, which is a finding of its own (Codex PR588-r4).
+    const found = (await clients(p)).findings.map((f) => [f.rule, f.file]);
+    assert.deepEqual(found.filter(([r]) => r !== "unreadable_line_end"), [rewritten, ...stored], rule);
+    assert.ok(stored.length > 0 || found.every(([r]) => r !== "unreadable_line_end"), rule);
   }
   const plain = project({ steps: [(s) => s.put(".gitattributes", "# line endings, for identity only\n* text=auto\n")] });
   for (const r of [await secrets(plain), await clients(plain)]) assert.equal(r.ok, true);
@@ -213,6 +216,62 @@ test("AT6: a changed safe-fetch fails F2-1: the static check exempts that file, 
   // Without the file there is no exemption, and nothing to compare.
   const none = await clients(project({ steps: [(s) => s.drop("src/safe-fetch.mjs")] }));
   assert.equal(none.findings.some((f) => f.rule === "safe_fetch_changed"), false);
+});
+
+test("AT6: server code that loads a module from public/ or test/ fails F2-1, as fetch there is allowed (Codex PR588-r1)", async () => {
+  const helper = (s) => s.put("public/h.mjs", 'export const get = (u) => fetch(u);\n');
+  for (const [file, text] of [
+    ["src/x.mjs", 'import { get } from "../public/h.mjs";\nexport const x = () => get("http://169.254.169.254/");\n'],
+    ["src/x.mjs", 'export const x = async () => (await import("../public/h.mjs")).get("http://10.0.0.1/");\n'],
+    ["src/x.cjs", 'const { get } = require("../test/h.mjs");\n'],
+    ["src/x.mjs", 'import "/app/public/h.mjs";\n'],
+    ["src/x.mjs", 'import "../../outside.mjs";\n'],
+    ["tools/x.py", "from public.h import get\n"],
+    ["package.json", JSON.stringify({ name: "a", type: "module", imports: { "#h": { node: "./public/h.mjs" } } })],
+    // Codex PR588-r2 (pre-review): every other way of writing the name is a finding as it stands.
+    ["src/x.mjs", 'export const x = () => import(/*c*/"../public/h.mjs");\n'],
+    ["src/x.mjs", 'import { get } from /* c */ // d\n "../public/h.mjs";\n'],
+    ["src/x.mjs", 'import { get } from "\\u002e./public/h.mjs";\n'],
+    ["src/x.mjs", 'import { get } from "../%70ublic/h.mjs";\n'],
+    ["src/x.mjs", 'import "data:text/javascript;base64,AAAA";\n'],
+    ["src/x.mjs", 'import "file:///app/src/y.mjs";\n'],
+    ["package.json", JSON.stringify({ name: "golden", type: "module", exports: { "./h": "./public/h.mjs" } })],
+    // Codex PR588-r3 (pre-review): the reader does not know the app's strings, so no comment it skips hides a name.
+    ["src/x.mjs", 'const s = "from /*";\nimport { get } from "../public/h.mjs";\nexport const x = () => get("http://10.0.0.1/");\n'],
+    ["src/x.mjs", 'const s = "from /*";\nimport { get } from "../public/h.mjs";\nconst t = "*/";\n'],
+  ]) {
+    const r = await clients(project({ steps: [helper, (s) => s.put(file, text)] }));
+    assert.deepEqual([r.ok, r.findings.map((f) => [f.rule, f.file])], [false, [["imports_client_code", file]]], `${file}: ${text}`);
+  }
+  // Codex PR588-r4 (pre-review): a line end that the readers do not know fails closed, also before a node: import.
+  for (const end of ["\r", "\u2028", "\u2029"]) for (const name of ["../public/h.mjs", "node:https"]) {
+    const r = await clients(project({ steps: [helper, (s) => s.put("src/x.mjs", `import { get } from //c${end}"${name}";\nexport const x = () => get;\n`)] }));
+    assert.deepEqual([r.ok, r.findings.map((f) => f.rule).includes("unreadable_line_end")], [false, true], JSON.stringify([end, name]));
+  }
+  // Browser code and tests may load each other, and server code its own modules.
+  const fine = await clients(project({ steps: [helper, (s) => { s.put("public/a.mjs", 'import { get } from "./h.mjs";\n'); s.put("test/a.test.mjs", 'import "../public/h.mjs";\n'); s.put("src/y.mjs", 'import "./safe-fetch.mjs";\nimport "node:path";\n'); }] }));
+  assert.deepEqual(fine.findings, []);
+  // The names are read in one pass: app text cannot make the reading slow.
+  const many = `${"import /* import ".repeat(200_000)}\n${"from ".repeat(400_000)}\n${"import(".repeat(200_000)}`;
+  const started = performance.now();
+  assert.deepEqual(specifiers(many), ["\0"]); // its comment is never closed
+  assert.ok(performance.now() - started < 2_000);
+  assert.deepEqual(specifiers('import a from /* x */ "./a.mjs"; const b = require( // y\n "b");'), ["./a.mjs", "b"]);
+  assert.ok(specifiers('const s = "from /*"; import a from "./a.mjs"; const t = "*/";').includes("./a.mjs"));
+  assert.deepEqual(specifiers('const s = "from /*"; import a from "./a.mjs";'), ["\0"]);
+  const chain = `${"from /* ".repeat(50_000)}*/${" /**/".repeat(100_000)}`;
+  const chained = performance.now();
+  specifiers(chain);
+  assert.ok(performance.now() - chained < 2_000);
+});
+
+test("a scan's own directory is made and removed inside its error handling: a full disk is scan_failed", async () => {
+  const p = project({ steps: [(s) => s.put("a.txt", "a\n")] });
+  const old = process.env.TMPDIR;
+  process.env.TMPDIR = join(root, "no-such-dir");
+  try {
+    for (const scan of [secrets, clients]) await assert.rejects(scan(p), { name: "ReadinessError", code: "scan_failed" });
+  } finally { if (old === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = old; }
 });
 
 test("the static check's list is read whole, whatever the app makes it print", async () => {
@@ -271,4 +330,20 @@ test("AT8: a template test counts only as the template's own bytes; the three th
   assert.deepEqual(await at([(s) => { s.drop(journey); s.drop("test/sm-06-data.test.mjs"); s.drop("test/sm-16-ai.test.mjs"); }]), [changed("SM-06-L1"), changed("SM-11-L1"), changed("SM-16-L1")]);
   const linked = await at([add(journey), (s) => { cpSync(join(s.dir, "test/sm-01-validate.test.mjs"), join(s.dir, "copy.mjs")); s.drop("test/sm-01-validate.test.mjs"); symlinkSync("../copy.mjs", join(s.dir, "test/sm-01-validate.test.mjs")); }]);
   assert.deepEqual(linked, [changed("SM-01-L1")]);
+});
+
+test("AT8: a missing add-on manifest or template test fails closed, never as the app's own test (Codex PR588-r1)", async () => {
+  const p = project({ select: ["SM-01"] });
+  const broken = join(root, "broken-template");
+  cpSync(TEMPLATE, broken, { recursive: true });
+  rmSync(join(broken, "addons", "SM-01", "addon.json"));
+  await assert.rejects(templateTests(p, broken, [c("SM-01-L1")]), { name: "ReadinessError", code: "scan_failed" });
+  cpSync(TEMPLATE, broken, { recursive: true, force: true });
+  const manifest = JSON.parse(readFileSync(join(broken, "addons", "SM-01", "addon.json"), "utf8"));
+  rmSync(join(broken, "addons", "SM-01", "files", manifest.checks["SM-01-L1"]));
+  await assert.rejects(templateTests(p, broken, [c("SM-01-L1")]), { name: "ReadinessError", code: "scan_failed" });
+  writeFileSync(join(broken, "addons", "SM-01", "addon.json"), "null");
+  await assert.rejects(templateTests(p, broken, [c("SM-01-L1")]), { name: "ReadinessError", code: "scan_failed" });
+  // A Full module has no add-on: its test is the app's own.
+  assert.deepEqual(await templateTests(p, TEMPLATE, [c("SM-C1-1")]), []);
 });

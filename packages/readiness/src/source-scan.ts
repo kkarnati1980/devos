@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { devNull, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, posix } from "node:path";
 import { EDITED_CHECKS, provenBy, ReadinessError, type StandardCheck } from "./index.js";
 
 /** Where a finding is (`object`: the git blob, which may be an earlier version of `file`), and the rule that found it. Never the matched text: it can be the secret itself (decision 10). */
@@ -38,6 +38,23 @@ const PIECE = 9_400;
 const STEP = 2_800;
 
 const failed = (message: string): never => { throw new ReadinessError("scan_failed", message); };
+
+/**
+ * Codex PR588-r1: a scan's own directory is made and removed inside its error handling, so a full disk (an outage,
+ * decision 8) is `scan_failed` like any other, and a failed removal never replaces the error that came first.
+ */
+async function withScratch<T>(prefix: string, what: string, body: (dir: string) => Promise<T>): Promise<T> {
+  let dir: string;
+  try { dir = mkdtempSync(join(tmpdir(), prefix)); } catch { return failed("no directory could be made for the scan"); }
+  let out: T;
+  try { out = await body(dir); } catch (e) {
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* the first error is the one reported */ }
+    if (e instanceof ReadinessError) throw e;
+    return failed(what);
+  }
+  try { rmSync(dir, { recursive: true, force: true }); } catch { return failed("the scan's files could not be removed"); }
+  return out;
+}
 
 interface Ran { code: number; out: Buffer; err: string }
 function run(cmd: string, args: string[], { timeoutMs = TIMEOUT_MS, input, maxBuffer = MAX_OUTPUT }: { timeoutMs?: number; input?: string; maxBuffer?: number } = {}): Promise<Ran> {
@@ -162,8 +179,7 @@ const RULE_ENDING = /(nuget\.config|\.(?:tf|hcl|php|ya?ml|p12|pfx))$/i;
  */
 export async function secretScan(src: SourceInput, gitleaks: string): Promise<ScanResult> {
   const files = await tree(src);
-  const dir = mkdtempSync(join(tmpdir(), "s6-secrets-"));
-  try {
+  return withScratch("s6-secrets-", "the commit's files could not be written or read", async (dir) => {
     const config = join(dir, "rules.toml"), report = join(dir, "report.json"), none = join(dir, "none"), blobs = join(dir, "blobs");
     writeFileSync(config, RULES);
     mkdirSync(none);
@@ -217,10 +233,7 @@ export async function secretScan(src: SourceInput, gitleaks: string): Promise<Sc
       seen.set(`${f.RuleID} ${id} ${line}`, { ...at(f.RuleID, place(id!)), line });
     }
     return result("F1-1", [...await notAsStored(src, files), ...seen.values()]);
-  } catch (e) {
-    if (e instanceof ReadinessError) throw e;
-    return failed("the commit's files could not be written or read");
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
 }
 
 /** What `floorCheck` does not read, because in a checkout it is build output. Committed, it is source. */
@@ -233,6 +246,92 @@ const [dir, out, check] = process.argv.slice(1);
 const { floorCheck } = await import(pathToFileURL(check).href);
 writeFileSync(out, JSON.stringify({ fails: floorCheck(dir) }));`;
 
+/**
+ * Codex PR588-r1/r2 (b-1 design (1), "a module name is judged only in its plain form"): `floorCheck` lets code under
+ * `public/` (browser code) and `test/` use fetch, but the image holds `public/` too, so server code that loads a module
+ * from there would reach the network past `safeFetch` with F2-1 clean. Reading how a name resolves is a second loader to
+ * get right, and the app chooses how it writes the name (escapes, percent-encoding, comments, schemes). So the rule is an
+ * allow-list: a server file's module name counts only when it is written plainly (letters, digits and `_@./+-`, or
+ * `node:` and such a name), and then it must not lead under `public/` or `test/` or out of the checkout. Any other form
+ * (an escape, a `%`, a `data:` or `file:` URL, an interpolation) is a finding as it stands. A package.json whose `imports`
+ * or `exports` map leads there is a finding too, since a bare name can reach it. A name is read past spaces and comments in one
+ * pass over the text; a name made at run time is `floorCheck`'s own finding (a computed import or require).
+ */
+const CLIENT_DIR = /^(?:public|test)(?:\/|$)/;
+/**
+ * The string after each `from`, `import` and `require` (with or without a bracket), as written. Codex PR588-r3
+ * (pre-review): the reader does not know where the app's strings are, so nothing it skips or reads moves it on: every
+ * keyword in the text is read, and each name after one is judged whole. A comment opened after a keyword and never closed is a name that
+ * cannot be read (`\0`), which fails closed. The closes of comments and lines are listed once, so
+ * each keyword costs only its own gap and a search in that list.
+ */
+export function specifiers(text: string): string[] {
+  const out: string[] = [];
+  const closes: number[] = [], eols: number[] = [];
+  for (let k = text.indexOf("*/"); k >= 0; k = text.indexOf("*/", k + 1)) closes.push(k);
+  for (let k = text.indexOf("\n"); k >= 0; k = text.indexOf("\n", k + 1)) eols.push(k);
+  /** The first of `at` (sorted) that is `i` or after, or -1. */
+  const first = (at: number[], i: number): number => {
+    let lo = 0, hi = at.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (at[mid]! < i) lo = mid + 1; else hi = mid; }
+    return lo < at.length ? at[lo]! : -1;
+  };
+  const next = (i: number, of: "*/" | "\n"): number => first(of === "*/" ? closes : eols, i);
+  const ends = new Map<number, number>();
+  /** A `/*` at `p` is closed only by a `*\/` at `p + 2` or later, so one that opens after the last close minus one never is. */
+  const last = closes.length > 0 ? Math.max(0, closes[closes.length - 1]! - 1) : 0;
+  const unclosed = text.indexOf("/*", last);
+  const word = /\b(?:from|import|require)\b/g;
+  for (let m = word.exec(text); m; m = word.exec(text)) {
+    let i = m.index + m[0].length, open = false;
+    const gap = (): void => {
+      const seen: number[] = [];
+      for (;;) {
+        const known = ends.get(i);
+        if (known !== undefined) { i = known; break; }
+        if (/\s/.test(text[i] ?? "")) { i += 1; continue; }
+        seen.push(i);
+        if (text.startsWith("/*", i)) { const j = next(i + 2, "*/"); if (j < 0) { i = text.length; break; } i = j + 2; }
+        else if (text.startsWith("//", i)) { const j = next(i + 2, "\n"); if (j < 0) { i = text.length; break; } i = j + 1; }
+        else break;
+      }
+      for (const at of seen) ends.set(at, i); // a gap that another keyword walks again is not walked twice
+      if (i === text.length && unclosed >= 0 && unclosed < text.length) open = true;
+    };
+    gap();
+    if (text[i] === "(") { i += 1; gap(); }
+    if (open) { out.push("\0"); break; }
+    const q = text[i];
+    if (q !== '"' && q !== "'" && q !== "`") continue;
+    let j = i + 1;
+    while (j < text.length && text[j] !== q && text[j] !== "\n") j += 1;
+    out.push(text.slice(i + 1, j)); // the reader never moves on past what it read: that text may hold a real name too
+  }
+  return out;
+}
+const PLAIN = /^(?:node:)?[A-Za-z0-9_@./+-]*$/;
+const intoClientCode = (from: string, name: string): boolean => {
+  if (!PLAIN.test(name)) return true;
+  if (name.startsWith("node:")) return false;
+  if (name.startsWith("/")) return /(?:^|\/)(?:public|test)(?:\/|$)/.test(name);
+  if (!name.startsWith(".")) return false; // a package: one committed under node_modules is `not_scanned`
+  const at = posix.normalize(posix.join(posix.dirname(from), name));
+  return at === ".." || at.startsWith("../") || CLIENT_DIR.test(at);
+};
+function reachesClientCode(path: string, text: string): boolean {
+  if (CLIENT_DIR.test(path)) return false;
+  if (/\.py$/i.test(path)) return /^\s*(?:from|import)\s+\.*\s*(?:public|test)\b/m.test(text);
+  if (/(?:^|\/)package\.json$/.test(path)) {
+    let json: unknown;
+    try { json = JSON.parse(text); } catch { return false; } // not JSON: no map
+    const targets = (v: unknown): string[] => (typeof v === "string" ? [v] : v && typeof v === "object" ? Object.values(v).flatMap(targets) : []);
+    const maps = json && typeof json === "object" ? [(json as { imports?: unknown }).imports, (json as { exports?: unknown }).exports] : [];
+    return maps.flatMap(targets).some((t) => t.startsWith(".") && intoClientCode(path, t));
+  }
+  if (!/\.(?:[cm]?[jt]sx?)$/i.test(path)) return false;
+  return specifiers(text).some((name) => intoClientCode(path, name));
+}
+
 /** The one file that `floorCheck` does not judge, because it holds the only client allowed. */
 const SAFE_FETCH = "src/safe-fetch.mjs";
 const blobId = (bytes: Buffer): string => createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
@@ -244,8 +343,7 @@ const blobId = (bytes: Buffer): string => createHash("sha1").update(`blob ${byte
  */
 export async function rawClientScan(src: SourceInput, floorCheck: string, template: string): Promise<ScanResult> {
   const files = await tree(src);
-  const dir = mkdtempSync(join(tmpdir(), "s6-source-"));
-  try {
+  return withScratch("s6-source-", "the commit's files could not be written", async (dir) => {
     const work = join(dir, "tree"), report = join(dir, "report.json");
     mkdirSync(work);
     const byId = new Map<string, Entry[]>();
@@ -262,9 +360,15 @@ export async function rawClientScan(src: SourceInput, floorCheck: string, templa
     if (client && client.id !== blobId(readFileSync(join(template, "core", SAFE_FETCH)))) odd.push(at("safe_fetch_changed", client));
     // No link is written, so nothing here leads out of `work`.
     const inTime = deadline(src);
+    const reaching: Finding[] = [];
     await eachBlob(src, [...byId.keys()], (id, bytes) => {
       for (const f of byId.get(id)!) {
         inTime();
+        const code = bytes.toString("utf8");
+        if (reachesClientCode(shown(f.path), code)) reaching.push(at("imports_client_code", f));
+        // Codex PR588-r4 (pre-review): JavaScript also ends a line at a lone CR, U+2028 and U+2029, which neither this
+        // reader nor `floorCheck` does, so text after a `//` comment would go unread. Such a line end fails closed.
+        if (!CLIENT_DIR.test(shown(f.path)) && /\.(?:[cm]?[jt]sx?)$/i.test(f.path) && /\r(?!\n)|[\u2028\u2029]/.test(code)) reaching.push(at("unreadable_line_end", f));
         const to = join(work, shown(f.path));
         mkdirSync(dirname(to), { recursive: true });
         writeFileSync(to, bytes, { flag: "wx" });
@@ -283,11 +387,18 @@ export async function rawClientScan(src: SourceInput, floorCheck: string, templa
       const f = read.get(rest.slice(0, Math.max(end, 0))) ?? failed("floor-check named a file that it was not given");
       hits.set(f.path, at("raw_http_client", f));
     }
-    return result("F2-1", [...await notAsStored(src, files), ...odd, ...hits.values()]);
-  } catch (e) {
-    if (e instanceof ReadinessError) throw e;
-    return failed("the commit's files could not be written");
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+    return result("F2-1", [...await notAsStored(src, files), ...odd, ...reaching, ...hits.values()]);
+  });
+}
+
+/** The modules that have an add-on in `templates/golden-path/addons` (S3). */
+const ADDON_MODULE = /^SM-(?:0[1-9]|1[0-8])$/;
+function addonTest(template: string, module: string, check: string): string | undefined {
+  let manifest: { checks?: Record<string, unknown> };
+  try { manifest = JSON.parse(readFileSync(join(template, "addons", module, "addon.json"), "utf8")) as typeof manifest; } catch { return failed(`the add-on manifest of ${module} could not be read`); }
+  if (manifest === null || typeof manifest !== "object") return failed(`the add-on manifest of ${module} is not understood`);
+  const file = manifest.checks?.[check];
+  return file === undefined ? undefined : typeof file === "string" ? file : failed(`the add-on manifest of ${module} is not understood`);
 }
 
 /** The floor check that a test of the template's core proves. */
@@ -302,11 +413,14 @@ export async function templateTests(src: SourceInput, template: string, checks: 
   const out: { check: string; reason: "test_changed" | "demo_unchanged" }[] = [];
   for (const c of checks) {
     if (provenBy(c) !== "test") continue;
-    const addon = join(template, "addons", c.module, "addon.json");
     const own = CORE_TESTS[c.id];
-    const file = own?.slice("core/".length) ?? (existsSync(addon) ? (JSON.parse(readFileSync(addon, "utf8")) as { checks: Record<string, string> }).checks[c.id] : undefined);
-    if (file === undefined) continue; // the app's own test (a Full check, or a module without an add-on)
-    const bytes = readFileSync(join(template, own ?? join("addons", c.module, "files", file)));
+    // Codex PR588-r1: every SM-01..SM-18 module has an add-on (S3), so a missing manifest is a broken install of DevOS,
+    // never an app's own test, and it fails closed. Only the Full modules (SM-C1..C3) and the floor have none.
+    if (own === undefined && !ADDON_MODULE.test(c.module)) continue; // the app's own test
+    const file = own?.slice("core/".length) ?? addonTest(template, c.module, c.id);
+    if (file === undefined) continue; // the add-on does not test this check: the app's own test
+    let bytes: Buffer;
+    try { bytes = readFileSync(join(template, own ?? join("addons", c.module, "files", file))); } catch { return failed(`the template's test for ${c.id} could not be read`); }
     const same = ids.get(file) === blobId(bytes);
     if (c.id === "SM-11-L1" && same) out.push({ check: c.id, reason: "demo_unchanged" });
     else if (!same && !(EDITED_CHECKS.includes(c.id) && ids.has(file))) out.push({ check: c.id, reason: "test_changed" });
