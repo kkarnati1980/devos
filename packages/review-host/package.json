@@ -1,0 +1,29 @@
+{
+  "name": "@devos/review-host",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "DevOS host review service (M3.4-c3): reads the reviewed commit and runs the reviewers behind @devos/review's socket server.",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "pnpm --filter \"@devos/review-host^...\" run build && tsc -p tsconfig.json --noEmit",
+    "test": "pnpm --filter \"@devos/review-host^...\" run build && tsc -p tsconfig.json && node --test \"test/*.test.mjs\""
+  },
+  "devDependencies": {
+    "@types/node": "^22.7.0",
+    "typescript": "^5.6.3"
+  },
+  "dependencies": {
+    "@devos/review": "workspace:*",
+    "@devos/sandbox": "workspace:*",
+    "@devos/selector": "workspace:*"
+  }
+}

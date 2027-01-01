@@ -112,7 +112,8 @@ export function fakeProviders() {
     }
     if (method === "GET" && (m = sub.match(/^git\/trees\/([0-9a-f]{40})$/))) {
       const t = g.trees.get(m[1]);
-      return t ? json(200, { sha: m[1], tree: t, truncated: false }) : json(404, { message: "Not Found" });
+      // As GitHub does, a blob's entry carries its size.
+      return t ? json(200, { sha: m[1], tree: t.map((e) => (e.type === "blob" && g.blobs.has(e.sha) ? { ...e, size: g.blobs.get(e.sha).length } : e)), truncated: false }) : json(404, { message: "Not Found" });
     }
     if (method === "POST" && state.gitEmpty409 && g.commits.size === 0) return empty();
     if (method === "POST" && sub === "git/blobs") {
@@ -123,8 +124,12 @@ export function fakeProviders() {
     }
     if (method === "POST" && sub === "git/trees") {
       if (!b.tree.every((e) => g.blobs.has(e.sha))) return json(422, { message: "tree entry not found" });
-      const tree = sha1(JSON.stringify(b.tree.map((e) => [e.path, e.mode, e.sha])));
-      g.trees.set(tree, b.tree.map((e) => ({ path: e.path, mode: e.mode, type: "blob", sha: e.sha })));
+      // With `base_tree`, GitHub keeps that tree's other entries; the same content has the same id.
+      if (b.base_tree !== undefined && !g.trees.has(b.base_tree)) return json(422, { message: "base_tree is not a valid tree oid" });
+      const all = new Map((g.trees.get(b.base_tree) ?? []).map((e) => [e.path, e]));
+      for (const e of b.tree) all.set(e.path, { path: e.path, mode: e.mode, type: "blob", sha: e.sha });
+      const tree = sha1(JSON.stringify([...all.values()].map((e) => [e.path, e.mode, e.sha])));
+      g.trees.set(tree, [...all.values()]);
       return json(201, { sha: tree });
     }
     if (method === "POST" && sub === "git/commits") {

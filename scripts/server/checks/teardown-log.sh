@@ -72,13 +72,14 @@ def codes: [
   "provision-coolify-server-not-set","provision-coolify-token-not-set","provision-coolify-url-not-set",
   "provision-devos-sha-unknown","provision-failed","provision-github-owner-not-set","provision-github-token-not-set",
   "provision-load-failed","provision-not-loaded","provision-port-range-invalid","provision-project-archived",
+  "provision-standard-files-missing",
   "provision-tailnet-ip-not-set","provision-tailnet-ip-not-tailnet","provision-vault-not-configured",
   "purge-already-approved","purge-due","purge-running","purge-stopped","purge-waits-for-daily-run","require_approval",
-  "same-source-owed","scan-error","scan_incomplete","skipped","stage-archived","stage-building","stage-intake",
+  "same-source-owed","scan-error","scan_incomplete","selection-load-failed","selection-socket-not-set","skipped","stage-archived","stage-building","stage-intake",
   "stage-live","stage-preview","stage-provisioning","stage-purged","stop-owed","stop-superseded",
   "teardown-approvals-off","teardown-approved-pass-failed","teardown-due-pass-failed","teardown-failed",
   "teardown-keep-pass-failed","teardown-not-loaded","teardown-purge-failed","teardown-purge-timeout",
-  "teardown-restored-pass-failed","teardown-vault-not-configured","unknown-phase","unsupported_resource"];
+  "teardown-restored-pass-failed","teardown-run-cancel-not-loaded","teardown-vault-not-configured","unknown-phase","unsupported_resource"];
 def msgs: [
   "linear-teardown-off","teardown-card-failed","teardown-keep-archived","teardown-keep-archived-failed",
   "teardown-late-done","teardown-late-failed","teardown-purge-ask-refused","teardown-purge-asked",

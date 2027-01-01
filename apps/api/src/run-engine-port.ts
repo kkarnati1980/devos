@@ -19,6 +19,11 @@ export interface RunRow {
   id: string; taskId: string; projectId: string; role: string; model: string; attempt: number; status: RunStatus;
   maxTurns: number; maxSeconds: number; maxCostUsd: number; turns: number;
 }
+/** How one run ended, as M1.5's `settleOutcome` reads it. */
+export interface RunOutcome {
+  runId: string; status: RunStatus | "paused"; errorType?: RunErrorType; retryable: boolean; countsAsAttempt: boolean; costUsd: number;
+  costEstimated: boolean; turns: number; lastSeq: number; cardId?: string;
+}
 export interface TurnUsage {
   turn: number; model: string; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number;
   contextTokens: number; toolName?: string; toolResultBytes?: number; tag?: string;
@@ -27,6 +32,11 @@ export interface CostRow {
   projectId: string; runId: string; provider: "anthropic" | "openai"; model: string; role: string; inputTokens: number;
   outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; usd: number;
 }
+
+/** One delivery of a `KeyedQueue` job, and what it decided; what each field promises is stated in M1.5's `keyed-queue.ts`. */
+export interface KeyedJob<T> { id: string; readonly data: Readonly<T>; delivery: number; save(fields: Partial<T>): Promise<void> }
+export type Delivered = { done: true } | { deferMs: number };
+export interface DeadLetter { jobId: string; runId: string; reason: string; attemptsMade: number; failedAt: number | null }
 
 /** The calls of M1.5's `RunStore` that the review run makes; what each promises is stated there. */
 export interface RunStore {

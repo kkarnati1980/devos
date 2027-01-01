@@ -24,7 +24,7 @@ export interface MemoryRequirement {
 export class MemoryRequirementsStore implements RequirementsStore {
   readonly projects = new Map<string, ProjectRow>();
   readonly specs: MemorySpec[] = [];
-  readonly docs: (DocRow & { repoPath: string; preflight?: unknown })[] = [];
+  readonly docs: (DocRow & { repoPath: string; content: string | null; preflight?: unknown })[] = [];
   /** ADR-0012 CR-a2: `project.preflight_state` per project (absent = never set, i.e. backfilled `approved`). */
   readonly preflightState = new Map<string, "pending" | "approved" | "rejected">();
   /** projectId → key → row */
@@ -60,6 +60,7 @@ export class MemoryRequirementsStore implements RequirementsStore {
       status: "draft" as DocStatus,
       approvalId: null,
       repoPath: input.repoPath,
+      content: input.content?.(specVersion) ?? null,
       ...(input.preflight ? { preflight: structuredClone(input.preflight) } : {}),
     };
     this.docs.push(doc);

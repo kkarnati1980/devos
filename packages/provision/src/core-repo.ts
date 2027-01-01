@@ -5,7 +5,7 @@
 
 import type { GitHubClient } from "./github.js";
 import { ProviderError, type Transport } from "./http.js";
-import { TEMPLATE_MANIFEST, assertRepoPath, blobSha, type RepoFile } from "./repo-content.js";
+import { PROJECT_FILE, TEMPLATE_MANIFEST, assertRepoPath, blobSha, type RepoFile } from "./repo-content.js";
 import { StepError, type Found, type StepSpec } from "./runner.js";
 
 const NAME_RE = /^[A-Za-z0-9._-]{1,100}$/;
@@ -13,7 +13,7 @@ const SHA_RE = /^[0-9a-f]{40}$/;
 /** The DevOS-generated deploy Compose files (M2.4-c2c2, `deploy/compose.<env>.devos.yaml`). */
 export const DEPLOY_COMPOSE_RE = /^deploy\/compose\.(preview|production)\.devos\.yaml$/;
 
-interface TreeEntry { path: string; mode: string; type: string; sha: string }
+interface TreeEntry { path: string; mode: string; type: string; sha: string; size?: number }
 
 const badResponse = (what: string, status?: number): ProviderError =>
   new ProviderError("github", "bad-response", `github ${what} returned an unexpected response`, status);
@@ -57,21 +57,28 @@ export class CoreRepo {
     return buf;
   }
 
-  /** Every blob of a commit's tree, by path. A truncated listing is inconclusive, never "different". */
-  async treeOf(commit: string): Promise<Map<string, { mode: string; sha: string }>> {
+  /** The id of a commit's tree. */
+  async treeId(commit: string): Promise<string> {
     const c = await this.http.get<{ tree?: { sha?: unknown } }>(`${this.base}/git/commits/${sha(commit, "commit id")}`);
     if (c.status !== 200 || !c.body) throw badResponse("GET git/commits", c.status);
-    const tree = sha(c.body.tree?.sha, "GET git/commits", c.status);
+    return sha(c.body.tree?.sha, "GET git/commits", c.status);
+  }
+
+  /** Every blob of a commit's tree, by path. A truncated listing is inconclusive, never "different". */
+  async treeOf(commit: string): Promise<Map<string, { mode: string; sha: string; size?: number }>> {
+    const tree = await this.treeId(commit);
     const t = await this.http.get<{ tree?: unknown; truncated?: unknown }>(`${this.base}/git/trees/${tree}?recursive=1`);
     if (t.status !== 200 || !t.body || !Array.isArray(t.body.tree) || t.body.truncated !== false) throw badResponse("GET git/trees", t.status);
-    const out = new Map<string, { mode: string; sha: string }>();
+    const out = new Map<string, { mode: string; sha: string; size?: number }>();
     for (const x of t.body.tree as unknown[]) {
       const e = x as Partial<TreeEntry> | null;
       if (!e || typeof e !== "object" || typeof e.path !== "string" || typeof e.type !== "string" || typeof e.mode !== "string") {
         throw badResponse("GET git/trees", t.status);
       }
       if (e.type === "tree") continue;
-      out.set(e.path, { mode: e.mode, sha: sha(e.sha, "GET git/trees", t.status) });
+      // A blob's size, when GitHub gives it, lets a reader refuse a file too large to read before reading it (S5, F3).
+      const size = typeof e.size === "number" && Number.isSafeInteger(e.size) && e.size >= 0 ? e.size : undefined;
+      out.set(e.path, { mode: e.mode, sha: sha(e.sha, "GET git/trees", t.status), ...(size === undefined ? {} : { size }) });
     }
     return out;
   }
@@ -95,6 +102,16 @@ export class CoreRepo {
     for (const e of entries) assertRepoPath(e.path);
     const r = await this.http.write<{ sha?: unknown }>("POST", `${this.base}/git/trees`, {
       tree: entries.map((e) => ({ path: e.path, mode: e.mode, type: "blob", sha: sha(e.sha, "tree entry") })),
+    });
+    return sha(r.body?.sha, "POST git/trees", r.status);
+  }
+
+  /** The tree `base` with these files put in it; every other entry stays as it is, whatever its name or kind. */
+  async createTreeOn(base: string, files: readonly RepoFile[]): Promise<string> {
+    for (const f of files) assertRepoPath(f.path);
+    const r = await this.http.write<{ sha?: unknown }>("POST", `${this.base}/git/trees`, {
+      base_tree: sha(base, "base tree"),
+      tree: files.map((f) => ({ path: f.path, mode: f.mode, type: "blob", sha: f.sha })),
     });
     return sha(r.body?.sha, "POST git/trees", r.status);
   }
@@ -154,8 +171,9 @@ export async function mainState(repo: CoreRepo, files: RepoFile[]): Promise<Main
     manifestOk = got.sha === manifest.sha || (manifestKey(await repo.blobContent(got.sha)) ?? "x") === manifestKey(manifest.content);
   }
   const rest = files.filter((f) => f !== manifest);
-  // M2.4-c2c2: the generated deploy Compose files sit on top of the core, so a lost journal still sees the core.
-  const size = [...tree.keys()].filter((k) => !DEPLOY_COMPOSE_RE.test(k) || files.some((f) => f.path === k)).length;
+  // M2.4-c2c2: the generated deploy Compose files sit on top of the core, so a lost journal still sees the core. So do the
+  // files DevOS writes for the project (S5-c2-c2-b).
+  const size = [...tree.keys()].filter((k) => !(DEPLOY_COMPOSE_RE.test(k) || PROJECT_FILE.test(k)) || files.some((f) => f.path === k)).length;
   if (manifestOk && size === files.length && rest.every((f) => tree.get(f.path)?.sha === f.sha && tree.get(f.path)?.mode === f.mode)) {
     return { kind: "core", head };
   }

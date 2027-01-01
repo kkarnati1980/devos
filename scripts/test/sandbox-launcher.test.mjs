@@ -180,6 +180,8 @@ test("AT8: a run's sandbox, proxy and network are removed once after exit, failu
     const { l, keys } = launcher(fd);
     const a = await l.handle(start(4));
     assert.deepEqual([a.ok, a.reason], [false, "bad_image"], JSON.stringify(bad));
+    // Design note "A reason fixes the states it can have" (Codex PR525-r4): the refused run is already `ended`.
+    assert.equal(l.runs.get(run(4)).state, "ended", "a bad_image run ends at once");
     assert.equal(fd.calls.filter((c) => c[0] === "image").length, 2, "both images were inspected");
     assert.ok(fd.calls.every((c) => c[0] === "image"), "nothing created");
     assert.deepEqual(keys.puts, []);
