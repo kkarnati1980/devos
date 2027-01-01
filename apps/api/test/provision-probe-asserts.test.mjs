@@ -366,7 +366,11 @@ test("DEVOS-328: a Compose that differs names where, by key names only, never a 
   assert.ok(long.length <= COMPOSE_DIFF_MAX && long.startsWith(`services.${k}.`), long);
   const code = `app-compose-differs:production:${long}`;
   assert.deepEqual(capCodes([code]), [code]);
-  assert.match(code, /^[A-Za-z0-9_:.,\/-]{1,120}$/);
+  assert.equal(safeDetail(code), code);
+  // A cut path keeps its last part, so a dropped or added key is still told apart.
+  const k2 = "b".repeat(24);
+  const dropped = composeDiffAt(`services:\n  ${k}:\n    ${k}: {}\n`, Buffer.from(`services:\n  ${k}:\n    ${k}:\n      ${k2}: 1\n`), p);
+  assert.ok(dropped.endsWith(".missing") && dropped.length <= COMPOSE_DIFF_MAX, dropped);
   // Stored as the same document still matches, so no detail is asked for.
   assert.equal(composeMatches(base.toString("utf8"), base, p), true);
 });

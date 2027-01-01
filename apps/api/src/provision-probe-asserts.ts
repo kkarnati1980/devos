@@ -85,10 +85,11 @@ export const COMPOSE_DIFF_DEPTH = 4;
 /** With `app-compose-differs:production:` (31) the code stays within `ASSERT_DETAIL_MAX`, so `capCodes` keeps it. */
 export const COMPOSE_DIFF_MAX = 60;
 const PLAIN_KEY = /^[A-Za-z0-9_-]{1,24}$/;
-const fit = (parts: string[]): string => {
+const fit = (parts: string[], tail?: "missing" | "added"): string => {
+  const room = COMPOSE_DIFF_MAX - (tail ? tail.length + 1 : 0);
   const out: string[] = [];
-  for (const p of parts) { if ([...out, p].join(".").length > COMPOSE_DIFF_MAX) break; out.push(p); }
-  return out.join(".");
+  for (const p of parts) { if ([...out, p].join(".").length > room) break; out.push(p); }
+  return tail ? [...out, tail].join(".") : out.join(".");
 };
 export function composeDiffAt(stored: unknown, committed: Buffer, parse: (b: Buffer) => unknown): string {
   if (typeof stored !== "string" || stored === "") return "absent";
@@ -103,8 +104,8 @@ export function composeDiffAt(stored: unknown, committed: Buffer, parse: (b: Buf
     const k = keys.find((x) => !Object.prototype.hasOwnProperty.call(ao, x) || !Object.prototype.hasOwnProperty.call(bo, x) || canonical(ao[x]) !== canonical(bo[x]));
     if (k === undefined) break;
     const name = Array.isArray(a) ? k : PLAIN_KEY.test(k) ? k : "_";
-    if (!Object.prototype.hasOwnProperty.call(ao, k)) return fit([...path, name, "missing"]);
-    if (!Object.prototype.hasOwnProperty.call(bo, k)) return fit([...path, name, "added"]);
+    if (!Object.prototype.hasOwnProperty.call(ao, k)) return fit([...path, name], "missing");
+    if (!Object.prototype.hasOwnProperty.call(bo, k)) return fit([...path, name], "added");
     path.push(name);
     a = ao[k]; b = bo[k];
   }
