@@ -1,5 +1,5 @@
 // DEVOS-139 G3: every CI job declares `timeout-minutes`, no higher than the documented ceiling, and no step may
-// outlast its job. Runs in the CI "Test" step (`pnpm test`), so a new job without a timeout fails CI.
+// outlast its job. Runs in CI (a `script-tests-*` shard, DEVOS-325; locally in `pnpm test`), so a new job without a timeout fails CI.
 // Ceiling and per-job values: docs/decisions/0016-ci-throughput.md.
 import { test } from "node:test";
 import assert from "node:assert/strict";
