@@ -358,7 +358,7 @@ function packageReaches(path: string, text: string, regular: ReadonlySet<string>
  * Now a dependency or override spec is read once, against an allow-list of the forms npm documents, with every prefix
  * read case-insensitively: a registry range or dist-tag (letters, digits and `.^~<>=|*+-` and spaces, no `/` or `:`),
  * `workspace:` and such a range, an override's `$name` reference, an `npm:` alias (`npm:name` or `npm:name@range`), an
- * explicit local folder or tarball (`file:`, `link:`, `portal:`, anything starting with `.`, `/`, `\\` or `~`, or a
+ * explicit local folder or tarball (`file:`, `link:`, `portal:`, anything starting with `.`, `/`, `\\` or `~/`, or a
  * name ending in a tarball extension), and an explicit remote (`github:`, `gitlab:`, `bitbucket:`, `gist:`, `git:`,
  * `git+…:`, `ssh:`, `http(s):`, an scp `user@host:` form on a host npm knows, or a GitHub `owner/repo` shorthand with exactly one `/` before any `#`). A spec
  * of any other form (a second `/`, a drive letter, an unknown scheme) is `unknown` and fails closed. Only string tests
@@ -373,11 +373,16 @@ type SpecForm =
 const RANGE = /^[A-Za-z0-9.^~<>=|*+ -]*$/;
 const TARBALL = /\.(?:tgz|tar\.gz|tar)$/i;
 const PKG_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/i;
+/**
+ * Pre-review of design (14): hosted-git-info refuses a path with a `.` or `..` part (or an escape) even on a host it
+ * knows, and npm then reads the spec as a local folder (`git@github.com:x/../public`), so such a remote spec fails closed.
+ */
+const remote = (bare: string): SpecForm => (/[%\\]/.test(bare) || bare.split(/[/:]/).some((p) => p === "." || p === "..") ? { kind: "unknown" } : { kind: "remote" });
 function specForm(v: string): SpecForm {
   const lower = v.toLowerCase();
   const bare = v.split("#")[0]!.split("?")[0]!;
   if (/^(?:file|link|portal):/.test(lower)) { const p = v.slice(v.indexOf(":") + 1); return { kind: "local", path: p, tarball: TARBALL.test(p) }; }
-  if (/^(?:https?|github|gitlab|bitbucket|gist|git|ssh|git\+[a-z0-9+.-]+):/.test(lower)) return { kind: "remote" };
+  if (/^(?:https?|github|gitlab|bitbucket|gist|git|ssh|git\+[a-z0-9+.-]+):/.test(lower)) return remote(bare);
   if (lower.startsWith("npm:")) {
     const rest = v.slice(4);
     const at = rest.indexOf("@", rest.startsWith("@") ? 1 : 0);
@@ -386,17 +391,17 @@ function specForm(v: string): SpecForm {
     return PKG_NAME.test(name) && RANGE.test(range) ? { kind: "alias", name } : { kind: "unknown" };
   }
   if (lower.startsWith("workspace:")) return RANGE.test(v.slice(10)) ? { kind: "registry" } : { kind: "unknown" };
-  // Pre-review of design (14): npm reads any spec that starts with `.`, `/`, `\\` or `~` as a file (`".. "` is `..`), so
+  // Pre-review of design (14): npm reads any spec that starts with `.`, `/`, `\\` or `~/` as a file (`~1.2.3` stays a range) (`".. "` is `..`), so
   // each is a local path, judged by `badDep` as it stands (a space or other unplain character fails closed there).
-  if (/^[./\\~]/.test(v)) return { kind: "local", path: v, tarball: TARBALL.test(bare) };
+  if (/^(?:[./\\]|~\/)/.test(v)) return { kind: "local", path: v, tarball: TARBALL.test(bare) };
   if (TARBALL.test(bare) && !bare.includes(":")) return { kind: "local", path: v, tarball: true };
   if (/^\$/.test(v)) return PKG_NAME.test(v.slice(1)) ? { kind: "registry" } : { kind: "unknown" }; // an override's reference
   if (RANGE.test(v)) return { kind: "registry" };
   // An scp form `git@host:owner/repo` is git only on a host npm knows (hosted-git-info); on any other host npm reads it
   // as a local folder (pre-review of design (14): `a@b:x/../public`), so it is `unknown` and fails closed.
-  if (/^[^\s/@:]+@(?:github\.com|gitlab\.com|bitbucket\.org|gist\.github\.com):[^\s]/i.test(v)) return { kind: "remote" };
+  if (/^[^\s/@:]+@(?:github\.com|gitlab\.com|bitbucket\.org|gist\.github\.com):[^\s]/i.test(v)) return remote(bare);
   const slash = bare.indexOf("/");
-  if (slash > 0 && bare.indexOf("/", slash + 1) < 0 && /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]+$/.test(bare)) return { kind: "remote" };
+  if (slash > 0 && bare.indexOf("/", slash + 1) < 0 && /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]+$/.test(bare)) return remote(bare);
   return { kind: "unknown" };
 }
 /**
