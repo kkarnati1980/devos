@@ -29,19 +29,33 @@ const SAFE_BUILTINS = new Set(["assert", "assert/strict", "buffer", "crypto", "e
 const BUILTINS = new Set(builtinModules.map((m) => m.replace(/^node:/, "")));
 const isBuiltin = (name: string): boolean => name.startsWith("node:") || BUILTINS.has(name) || BUILTINS.has(name.split("/")[0]!);
 /**
- * Codex PR598-r2 (b-1 design (10)(b)): S3's one serving exception, judged on the module name as the parser decoded it. Only
- * `src/server.mjs` may load `node:http`, once, to serve; `https` serves nowhere, so any load of it (however its name is
- * escaped) and any load of `http` in another file is `raw_http_client`. A serving binding is then judged by each use.
+ * Codex PR598-r2/r3, b-1b design (15): S3's one serving exception, an allow-list of node shapes on the decoded module name.
+ * Only `src/server.mjs` may load `node:http` (or `http`), exactly once, and only as `import <ident> from "node:http"` or
+ * `import { createServer } from "node:http"` (one binding, optionally `as <ident>`). Every other shape, and any `https`, is
+ * `raw_http_client`. The default binding is then judged by each use.
  */
 const SERVING = /^(?:node:)?http$/;
 const SERVER_FILE = "src/server.mjs";
 const SERVE = new Set(["createServer", "STATUS_CODES", "METHODS", "Server", "IncomingMessage", "ServerResponse", "validateHeaderName", "validateHeaderValue"]);
-/** What a named import of the serving module may take: S3's `{ createServer }` only (`floorCheck`'s `SERVER_HTTP_OK`). */
-const SERVE_IMPORT = new Set(["createServer"]);
-/** Names that run code no reader judges, or start a program or native code, on any object (b-1 design (6)). */
-// Pre-review 2 of design (10): `caller` and `callee` are not listed. All server code is strict (ES modules; CommonJS must
-// start with "use strict"), where both throw, so listing them only refused `ctx.caller` (SM-02) as a false positive.
-const RUNS_CODE = new Set(["setupPrimary", "setupMaster", "eval", "Function", "WebAssembly", "Reflect", "constructor", "arguments", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors", "__lookupGetter__", "__lookupSetter__", "_load", "_compile", "getBuiltinModule", "binding", "_linkedBinding", "dlopen", "mainModule", "prepareStackTrace", "execve"]);
+function servingShape(at: ts.Node): boolean {
+  if (!ts.isImportDeclaration(at) || at.attributes !== undefined) return false;
+  const c = at.importClause;
+  if (c === undefined || c.isTypeOnly) return false;
+  if (c.name) return c.namedBindings === undefined;
+  const b = c.namedBindings;
+  if (!(b && ts.isNamedImports(b) && b.elements.length === 1)) return false;
+  const e = b.elements[0]!;
+  return !e.isTypeOnly && ts.isIdentifier(e.propertyName ?? e.name) && (e.propertyName ?? e.name).text === "createServer";
+}
+/**
+ * b-1b design (15), Codex PR598-r3: the one list of member names that run code, load a module or reach the runtime's own
+ * objects (designs (3) and (6) to (14), and the V8 CallSite, Module, loader and `vm` families they imply). A member, key
+ * or name of this list is `unreadable_code` on ANY object. docs/modules/S6.md design (15) holds the same list between
+ * marker lines, and a test pins that the two are equal. `caller` and `callee` are not listed (pre-review 2 of design (10)):
+ * all server code is strict, where both throw.
+ */
+export const RUNTIME_MEMBERS: readonly string[] = ["setupPrimary", "setupMaster", "execve", "dlopen", "constructor", "_load", "_compile", "_extensions", "Reflect", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors", "__lookupGetter__", "__lookupSetter__", "getBuiltinModule", "binding", "_linkedBinding", "eval", "Function", "WebAssembly", "mainModule", "require", "arguments", "prepareStackTrace", "getFunction", "getThis", "getEvalOrigin", "_resolveFilename", "_findPath", "_nodeModulePaths", "_initPaths", "_preloadModules", "_cache", "_pathCache", "createRequire", "runMain", "runInThisContext", "runInNewContext", "runInContext", "compileFunction", "Script", "SourceTextModule", "SyntheticModule", "_getActiveHandles", "_getActiveRequests", "_debugProcess"];
+const RUNS_CODE = new Set(RUNTIME_MEMBERS);
 /** After `module` only its data members (b-1 design (7)); after `require` none. */
 // Pre-review 2 of design (10): `paths` and `filename` are writable and steer `require`'s resolution, so they are not data.
 const MODULE_DATA = new Set(["exports", "id", "loaded", "path"]);
@@ -57,6 +71,15 @@ function isReference(id: ts.Identifier): boolean {
   if ((ts.isLabeledStatement(p) || ts.isBreakOrContinueStatement(p)) && p.label === id) return false;
   if (ts.isQualifiedName(p) || ts.isTypeReferenceNode(p)) return false;
   return true;
+}
+
+/** A name written as a member or key: after `.` or `?.`, a key of an object literal (also a method or accessor), or of a destructuring pattern. */
+function isMemberName(id: ts.Identifier): boolean {
+  const p = id.parent;
+  if (ts.isPropertyAccessExpression(p)) return p.name === id;
+  if (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) return p.name === id;
+  if ((ts.isMethodDeclaration(p) || ts.isGetAccessor(p) || ts.isSetAccessor(p)) && ts.isObjectLiteralExpression(p.parent)) return p.name === id;
+  return ts.isBindingElement(p) && ts.isObjectBindingPattern(p.parent) && (p.propertyName ?? p.name) === id;
 }
 
 /** The name a declaration or import binds (not a use of it). */
@@ -117,24 +140,13 @@ export function readJs(path: string, code: string, esm = /\.m[jt]s$/i.test(path)
     if (spec === undefined || !ts.isStringLiteralLike(spec)) { found.add("unreadable_code"); return; } // a name built at run time
     modules.push(spec.text);
     if (NET.test(spec.text) || /^(?:node:)?https$/.test(spec.text)) found.add("raw_http_client");
-    else if (SERVING.test(spec.text)) { if (!serverFile || ++servingLoads > 1 || !ts.isImportDeclaration(at) || !bindsServing(at)) found.add("raw_http_client"); }
+    else if (SERVING.test(spec.text)) { if (!serverFile || ++servingLoads > 1 || !servingShape(at)) found.add("raw_http_client"); }
     else if (isBuiltin(spec.text) && !SAFE_BUILTINS.has(spec.text.replace(/^node:/, ""))) found.add("unreadable_code");
   };
-  // Only `import x from`, `import * as x from`, `import { createServer } from` and `const x = require(…)` bind it.
-  const bindsServing = (at: ts.Node): boolean => {
-    if (ts.isImportDeclaration(at)) {
-      const c = at.importClause;
-      if (c === undefined) return true; // a bare import binds nothing
-      if (c.name) serving.add(c.name.text);
-      const b = c.namedBindings;
-      if (b && ts.isNamespaceImport(b)) serving.add(b.name.text);
-      return !(b && ts.isNamedImports(b)) || b.elements.every((e) => !e.isTypeOnly && SERVE_IMPORT.has((e.propertyName ?? e.name).text));
-    }
-    const d = at.parent;
-    if (ts.isCallExpression(at) && d && ts.isVariableDeclaration(d) && d.initializer === at && ts.isIdentifier(d.name)) { serving.add(d.name.text); return true; }
-    return false;
-  };
   const visit = (n: ts.Node): void => {
+    // b-1b design (15): a member or key named in RUNTIME_MEMBERS, or a raw client's name as a key, is refused on any object,
+    // by its name alone (dot, `?.`, object literal or destructuring key; a literal element key is the string rule below).
+    if (ts.isIdentifier(n) && isMemberName(n) && (RUNS_CODE.has(n.text) || (RAW.has(n.text) && !ts.isPropertyAccessExpression(n.parent)))) found.add("unreadable_code");
     // b-1b design (12), Codex PR593-r2: a refused name is never written whole as a string, wherever the string is. A list of
     // the places where a string becomes a key (binding patterns, object literals, classes, computed names, each past its
     // parentheses, `as`, `satisfies`, `!`, `<T>` and `x<T>`) missed one each round; only a type (erased) is left alone.
@@ -155,27 +167,24 @@ export function readJs(path: string, code: string, esm = /\.m[jt]s$/i.test(path)
       const key = unwrap(n.argumentExpression);
       if (ts.isStringLiteralLike(key) && (RUNS_CODE.has(key.text) || RAW.has(key.text))) found.add("unreadable_code");
     }
-    else if (ts.isPropertyAccessExpression(n) && RUNS_CODE.has(n.name.text)) found.add("unreadable_code");
     // Codex PR593-r1 (b-1b design (11)): a raw client named as a member is judged by its name, whatever object holds it
     // (`globalThis.valueOf().fetch`, `self.window.fetch`), as a bare `fetch` is: no chain is trusted to end elsewhere.
     else if (ts.isPropertyAccessExpression(n) && RAW.has(n.name.text)) found.add("raw_http_client");
-    // Codex PR593-r1 (design (11)): an identifier key of an object literal is a name written out, like a string key: an
-    // assignment pattern (`({ constructor: C } = f)`) reads that member, so the names the rules refuse by name fail closed.
-    else if (ts.isIdentifier(n) && ts.isPropertyAssignment(n.parent) && n.parent.name === n && (RUNS_CODE.has(n.text) || RAW.has(n.text))) found.add("unreadable_code");
     else if (ts.isIdentifier(n) && isReference(n)) {
       if (RAW.has(n.text)) found.add("raw_http_client");
       else if (serving.has(n.text) && !isBindingName(n) && !(ts.isPropertyAccessExpression(n.parent) && n.parent.expression === n && n.parent.questionDotToken === undefined && SERVE.has(n.parent.name.text))) found.add("raw_http_client");
       else if (n.text === "arguments" && !esm) found.add("unreadable_code");
-      else if (RUNS_CODE.has(n.text) && n.text !== "arguments") found.add("unreadable_code");
+      else if (RUNS_CODE.has(n.text) && n.text !== "arguments" && n.text !== "require") found.add("unreadable_code");
       else if (RUNTIME.has(n.text) && !runtimeUseAllowed(n)) found.add("unreadable_code");
     }
     ts.forEachChild(n, visit);
   };
-  // First the module loads, so every binding of `http`/`https` is known before any use of it is judged.
+  // First the serving import, so its binding is known before any use of it is judged.
   const loadsOnly = (n: ts.Node): void => {
-    if (serverFile && ts.isImportDeclaration(n) && n.moduleSpecifier && ts.isStringLiteralLike(n.moduleSpecifier) && SERVING.test(n.moduleSpecifier.text)) bindsServing(n);
-    // Pre-review 2 of design (10): a `require` binding too, so a use written above the require (in a function) is judged.
-    else if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === "require" && n.arguments.length === 1 && ts.isStringLiteralLike(n.arguments[0]!) && SERVING.test(n.arguments[0].text)) bindsServing(n);
+    if (ts.isImportDeclaration(n) && ts.isStringLiteralLike(n.moduleSpecifier) && SERVING.test(n.moduleSpecifier.text) && servingShape(n)) {
+      const c = n.importClause!;
+      if (c.name) serving.add(c.name.text);
+    }
     ts.forEachChild(n, loadsOnly);
   };
   loadsOnly(sf);

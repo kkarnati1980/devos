@@ -10,7 +10,7 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { install } from "../../../scripts/security/install-gitleaks.mjs";
 import { apply } from "../../../scripts/template/apply.mjs";
-import { CLIENT_PACKAGES, readJs } from "../dist/js-reader.js";
+import { CLIENT_PACKAGES, RUNTIME_MEMBERS, readJs } from "../dist/js-reader.js";
 import { MAX_WRITTEN, rawClientScan, secretScan, templateTests } from "../dist/source-scan.js";
 
 const TEMPLATE = fileURLToPath(new URL("../../../templates/golden-path", import.meta.url));
@@ -605,6 +605,26 @@ test("a scan that could not run is no result: a work tree, a shallow clone, a co
 });
 
 const c = (id, how = "auto") => ({ id, module: id.split("-").slice(0, id.startsWith("F") ? 1 : 2).join("-"), how });
+test("AT8, b-1b design (15): a name of RUNTIME_MEMBERS is refused on any object, and the list is the contract's own (Codex PR598-r3)", () => {
+  // The contract holds the same list between marker lines, so the code and the contract cannot drift apart.
+  const contract = readFileSync(fileURLToPath(new URL("../../../docs/modules/S6.md", import.meta.url)), "utf8");
+  const block = /<!-- S6-RUNTIME-MEMBERS:BEGIN -->([\s\S]*?)<!-- S6-RUNTIME-MEMBERS:END -->/.exec(contract);
+  assert.ok(block, "S6.md has no RUNTIME_MEMBERS block");
+  assert.deepEqual([...block[1].matchAll(/`([^`]+)`/g)].map((m) => m[1]), [...RUNTIME_MEMBERS]);
+  // Codex's three inputs, and each name of the list in every member or key form, on an app's own object.
+  for (const text of ["export const go = (loader) => loader.require(\"node:net\");\n", "export const go = (frame) => frame.getFunction();\n", "export const go = (frame) => frame.getThis();\n"]) {
+    assert.ok(readJs("src/a.mjs", text).findings.includes("unreadable_code"), text);
+  }
+  for (const name of RUNTIME_MEMBERS) {
+    for (const text of [`export const go = (o) => o.${name};\n`, `export const go = (o) => o?.${name};\n`, `export const go = (o) => o["${name}"];\n`,
+      `export const go = (o) => { const { ${name}: x } = o; return x; };\n`, `export const go = (o) => ({ ${name}: o });\n`, `export const go = (o) => ({ ${name}() { return o; } });\n`]) {
+      assert.ok(readJs("src/a.mjs", text).findings.includes("unreadable_code"), text);
+    }
+  }
+  // A name outside the list, in the same forms, passes.
+  assert.deepEqual(readJs("src/a.mjs", "export const go = (o) => { const { load: l } = o; return [o.main, o?.cache, o[\"parent\"], { children: l }]; };\n").findings, []);
+});
+
 test("AT8: a template test counts only as the template's own bytes; the three that apps edit may differ", async () => {
   const select = ["SM-01", "SM-06", "SM-11", "SM-14", "SM-16"];
   const checks = [c("F1-1"), c("F2-2"), c("SM-01-L1"), c("SM-01-F1"), c("SM-06-L1"), c("SM-06-L2"), c("SM-11-L1"), c("SM-14-L1"), c("SM-16-L1")];
@@ -674,6 +694,17 @@ test("AT6 F2-1, Codex PR598-r2: S3's one serving exception is judged on the deco
     ["src/server.mjs", 'import h from "node:http";\nimport g from "http";\n' + serve + "export const t = g.STATUS_CODES;\n"],
     ["src/server.mjs", 'export * from "node:http";\n'],
     ["src/server.mjs", 'export const h = await import("node:http");\n'],
+    // Codex PR598-r3, b-1b design (15): the serving load is an allow-list of node shapes; every other shape is refused.
+    ["src/server.mjs", 'import "node:\\x68ttp";\nexport const ok = 1;\n'],
+    ["src/server.mjs", 'import {} from "node:http";\nexport const ok = 1;\n'],
+    ["src/server.mjs", 'import h, { createServer } from "node:http";\n' + serve],
+    ["src/server.mjs", 'import h, * as g from "node:http";\n' + serve],
+    ["src/server.mjs", 'import * as h from "node:http";\n' + serve],
+    ["src/server.mjs", 'import { createServer, createServer as c } from "node:http";\nexport const s = createServer(() => {});\n'],
+    ["src/server.mjs", 'import { "createServer" as c } from "node:http";\nexport const s = c(() => {});\n'],
+    ["src/server.mjs", 'import { type createServer } from "node:http";\nexport const ok = 1;\n'],
+    ["src/server.mjs", 'const h = require("node:http");\n' + serve],
+    ["src/server.mjs", 'export { createServer } from "node:http";\n'],
   ]) {
     const found = (await clients(project({ steps: [(s) => s.put(file, text)] }))).findings;
     assert.ok(found.some((f) => f.rule === "raw_http_client" && f.file === file), `${file}: ${text}`);
@@ -683,4 +714,6 @@ test("AT6 F2-1, Codex PR598-r2: S3's one serving exception is judged on the deco
     const found = (await clients(project({ steps: [(s) => s.put("src/server.mjs", text)] }))).findings;
     assert.ok(!found.some((f) => f.rule === "raw_http_client"), text);
   }
+  // Design (15) also lets the parser take `{ createServer as <ident> }`; S3's `floorCheck`, the second reader, still refuses it.
+  assert.deepEqual(readJs("src/server.mjs", 'import { createServer as c } from "node:http";\nexport const s = c(() => {});\n').findings, []);
 });
