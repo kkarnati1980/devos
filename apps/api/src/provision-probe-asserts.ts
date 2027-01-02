@@ -216,9 +216,9 @@ export async function probeLiveAsserts(d: AssertDeps): Promise<string[]> {
     const uuid = need(`coolify/application/${env}`, UUID_RE);
     if (!uuid) continue;
     // The stored application: description and Compose.
-    let app: { description?: unknown; docker_compose_raw?: unknown } | null = null;
+    let app: { description?: unknown; docker_compose_raw?: unknown; docker_compose_location?: unknown } | null = null;
     if (!late()) try {
-      const r = await cf.get<{ description?: unknown; docker_compose_raw?: unknown }>(`/api/v1/applications/${uuid}`);
+      const r = await cf.get<{ description?: unknown; docker_compose_raw?: unknown; docker_compose_location?: unknown }>(`/api/v1/applications/${uuid}`);
       app = r.status === 200 && r.body && typeof r.body === "object" ? r.body : null;
     } catch {
       app = null;
@@ -240,7 +240,12 @@ export async function probeLiveAsserts(d: AssertDeps): Promise<string[]> {
           if (!entry) codes.push(`app-compose-differs:${env}:no-file`);
           else {
             const blob = await repo.blobContent(entry.sha);
-            if (!composeMatches(app.docker_compose_raw, blob, d.mod.parseCompose)) codes.push(`app-compose-differs:${env}:${composeDiffAt(app.docker_compose_raw, blob, d.mod.parseCompose)}`);
+            // DEVOS-330 (M2.4 design note 17): a git-based application holds no Compose before its first deploy, and
+            // M2.4 deploys nothing, so an absent one (null or empty) passes only when Coolify will load it from this
+            // environment's committed file, which was just read from the journalled commit. A present one must match.
+            const raw = app.docker_compose_raw;
+            const absentOk = (raw === null || raw === "") && app.docker_compose_location === `/deploy/compose.${env}.devos.yaml`;
+            if (!absentOk && !composeMatches(raw, blob, d.mod.parseCompose)) codes.push(`app-compose-differs:${env}:${composeDiffAt(app.docker_compose_raw, blob, d.mod.parseCompose)}`);
           }
         } catch {
           codes.push(`compose-unreadable:${env}`);

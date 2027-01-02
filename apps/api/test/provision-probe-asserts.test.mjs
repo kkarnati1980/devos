@@ -124,6 +124,28 @@ test("d3c-2b: the stored Compose must equal the committed file at the journalled
   assert.deepEqual(await run(w3), ["compose-unreadable:preview"]);
 });
 
+test("DEVOS-330 (M2.4 note 17): an absent stored Compose passes only when the application loads this environment's committed file", async () => {
+  const body = (raw, loc) => ({ [`cf:/api/v1/applications/${APP.preview}`]: { status: 200, body: { description: `x ${MARKER}`, docker_compose_raw: raw, docker_compose_location: loc } } });
+  const own = "/deploy/compose.preview.devos.yaml";
+  // Before the first deploy (M2.4 deploys nothing), Coolify holds no Compose: that passes with the generated file's location.
+  assert.deepEqual(await run(world(body(null, own))), []);
+  assert.deepEqual(await run(world(body("", own))), []);
+  // Any other location, none, or the other environment's file is still `absent`.
+  for (const loc of ["/compose.yaml", null, undefined, "/deploy/compose.production.devos.yaml", "deploy/compose.preview.devos.yaml"]) {
+    assert.deepEqual(await run(world(body(null, loc))), ["app-compose-differs:preview:absent"], String(loc));
+  }
+  // A present Compose must still match, whatever the location says.
+  assert.deepEqual(await run(world(body(compose("production").toString("utf8"), own))), ["app-compose-differs:preview:services.app.image"]);
+  // The committed file must still be in the journalled commit's tree, and readable.
+  const gone = world({ ...body(null, own), [`gh:/repos/kk/devos-devos-probe-m24/git/trees/${TREE}?recursive=1`]: { status: 200, body: { truncated: false, tree: [] } } });
+  assert.deepEqual(await run(gone), ["app-compose-differs:preview:no-file", "app-compose-differs:production:no-file"]);
+  const bad = blobSha(compose("preview"));
+  const tampered = world({ ...body(null, own), [`gh:/repos/kk/devos-devos-probe-m24/git/blobs/${bad}`]: { status: 200, body: { encoding: "base64", content: Buffer.from("tampered").toString("base64") } } });
+  assert.deepEqual(await run(tampered), ["compose-unreadable:preview"]);
+  // A hidden field is still its own code.
+  assert.deepEqual(await run(world({ [`cf:/api/v1/applications/${APP.preview}`]: { status: 200, body: { description: `x ${MARKER}`, docker_compose_location: own } } })), ["app-compose-hidden:preview"]);
+});
+
 test("d3c-2b: each app secret's env var is listed, readable and runtime-only", async () => {
   const envs = (list) => ({ [`cf:/api/v1/applications/${APP.production}/envs`]: { status: 200, body: list } });
   // Missing: not listed; only a preview entry: preview-only (part 11). A listed entry without a `value` field: hidden by the token.
