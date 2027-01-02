@@ -1,6 +1,7 @@
 // S6-b-1b (docs/modules/S6.md, b-1 design (10)): F2-1 reads a server code file with the TypeScript compiler's parser,
 // never with patterns. Regex, template and string literals, comments, line ends and escapes are the parser's, so no
 // text of the app can make a scan misread where code begins or ends. Nothing is type-checked and nothing is run.
+import { builtinModules } from "node:module";
 import ts from "typescript";
 
 /** What the parser found in one file: each finding's rule, and the module names it loads (string literals only). */
@@ -11,6 +12,13 @@ const RUNTIME = new Set(["process", "module", "require", "exports", "globalThis"
 /** Clients that reach the network past `safeFetch`. */
 const RAW = new Set(["fetch", "XMLHttpRequest", "WebSocket", "EventSource"]);
 const NET = /^(?:node:)?(?:http2|net|tls|dgram)(?:\/|$)|^(?:node:)?https?\/|^(?:undici|node-fetch|axios|got|ws)(?:\/|$)/;
+/**
+ * Pre-review of design (10): a list of forbidden built-ins misses some (`_http_client`, `node:dns`, `node:sqlite`'s
+ * extensions, `node:module`, `wasi`), so server code may load only these built-ins; any other is `unreadable_code`.
+ */
+const SAFE_BUILTINS = new Set(["assert", "assert/strict", "buffer", "crypto", "events", "fs", "fs/promises", "os", "path", "path/posix", "querystring", "stream", "stream/promises", "string_decoder", "test", "timers", "timers/promises", "url", "util", "zlib"]);
+const BUILTINS = new Set(builtinModules.map((m) => m.replace(/^node:/, "")));
+const isBuiltin = (name: string): boolean => name.startsWith("node:") || BUILTINS.has(name) || BUILTINS.has(name.split("/")[0]!);
 /** `http` and `https` also serve: a binding of them is judged by each use, as `floorCheck` judges the serving binding. */
 const SERVING = /^(?:node:)?https?$/;
 const SERVE = new Set(["createServer", "STATUS_CODES", "METHODS", "Server", "IncomingMessage", "ServerResponse", "validateHeaderName", "validateHeaderValue"]);
@@ -36,6 +44,12 @@ function isReference(id: ts.Identifier): boolean {
 const isBindingName = (id: ts.Identifier): boolean => {
   const p = id.parent;
   return ((ts.isVariableDeclaration(p) || ts.isParameter(p) || ts.isFunctionDeclaration(p) || ts.isClassDeclaration(p) || ts.isImportClause(p) || ts.isNamespaceImport(p)) && p.name === id);
+};
+
+/** An expression without its parentheses, `as`, `satisfies`, `!` and type assertions. */
+const unwrap = (e: ts.Expression): ts.Expression => {
+  while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e) || ts.isNonNullExpression(e) || ts.isTypeAssertionExpression(e)) e = e.expression;
+  return e;
 };
 
 /** Whether an expression sits in an optional chain, anywhere from its root up. */
@@ -81,7 +95,8 @@ export function readJs(path: string, code: string, esm = /\.m[jt]s$/i.test(path)
     if (spec === undefined || !ts.isStringLiteralLike(spec)) { found.add("unreadable_code"); return; } // a name built at run time
     modules.push(spec.text);
     if (NET.test(spec.text)) found.add("raw_http_client");
-    else if (SERVING.test(spec.text) && !bindsServing(at)) found.add("raw_http_client");
+    else if (SERVING.test(spec.text)) { if (!bindsServing(at)) found.add("raw_http_client"); }
+    else if (isBuiltin(spec.text) && !SAFE_BUILTINS.has(spec.text.replace(/^node:/, ""))) found.add("unreadable_code");
   };
   // Only `import x from`, `import * as x from`, `import { createServer } from` and `const x = require(…)` bind it.
   const bindsServing = (at: ts.Node): boolean => {
@@ -107,7 +122,9 @@ export function readJs(path: string, code: string, esm = /\.m[jt]s$/i.test(path)
       // A key built from strings reaches any member; on the runtime's objects, and for the names that run code, it fails closed.
       const root = n.expression;
       if ((ts.isIdentifier(root) && RUNTIME.has(root.text)) || root.kind === ts.SyntaxKind.ThisKeyword) found.add("unreadable_code");
-      if (ts.isStringLiteralLike(n.argumentExpression) && (RUNS_CODE.has(n.argumentExpression.text) || RAW.has(n.argumentExpression.text))) found.add("unreadable_code");
+      // Pre-review of design (10): the key is read past parentheses and `as`/`satisfies` (`f[("constructor")]`).
+      const key = unwrap(n.argumentExpression);
+      if (ts.isStringLiteralLike(key) && (RUNS_CODE.has(key.text) || RAW.has(key.text))) found.add("unreadable_code");
     }
     else if (ts.isPropertyAccessExpression(n) && RUNS_CODE.has(n.name.text)) found.add("unreadable_code");
     else if (ts.isIdentifier(n) && isReference(n)) {

@@ -483,7 +483,7 @@ export async function rawClientScan(src: SourceInput, floorCheck: string, templa
       for (const f of byId.get(id)!) {
         inTime();
         const code = bytes.toString("utf8");
-        const server = !CLIENT_DIR.test(shown(f.path)) && CODE_FILE.test(f.path);
+        const server = !CLIENT_DIR.test(shown(f.path)) && CODE_FILE.test(f.path) && f.path !== SAFE_FETCH; // a changed client is its own finding
         // b-1 design (10): each server code file is parsed once; line ends, escapes and comments are the parser's.
         const read = server ? readJs(shown(f.path), code) : undefined;
         if (reachesClientCode(shown(f.path), code, regular, read)) reaching.push(at("imports_client_code", f));
