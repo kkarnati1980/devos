@@ -458,6 +458,11 @@ test("AT6, b-1 design (10): F2-1 reads server code with a parser, so a regular e
     const found = (await clients(project({ steps: [(s) => s.put("src/x.mjs", text)] }))).findings.map((f) => f.rule);
     assert.ok(found.includes(rule), text);
   }
+  // Pre-review of design (11): a TypeScript import alias names a value through a qualified name.
+  for (const text of ["import f = globalThis.fetch;\nexport const go = () => f;\n", "import F = globalThis.Function;\nexport const go = () => F(\"return 1\")();\n", "namespace N { export import f = globalThis.fetch; }\nexport const n = N;\n"]) {
+    const found = (await clients(project({ steps: [(s) => s.put("src/x.mts", text)] }))).findings.filter((f) => f.file === "src/x.mts").map((f) => f.rule);
+    assert.ok(found.includes("unreadable_code"), text);
+  }
 });
 
 test("the static check's list is read whole, whatever the app makes it print", async () => {

@@ -133,6 +133,9 @@ export function readJs(path: string, code: string, esm = /\.m[jt]s$/i.test(path)
     if ((ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) && (RUNS_CODE.has(n.text) || RAW.has(n.text)) && isKey(n)) found.add("unreadable_code");
     if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) { if (n.moduleSpecifier) loads(n.moduleSpecifier, n); }
     else if (ts.isImportEqualsDeclaration(n) && ts.isExternalModuleReference(n.moduleReference)) loads(n.moduleReference.expression, n);
+    // Pre-review of design (11): `import f = globalThis.fetch` (TypeScript's alias, emitted as `var f = globalThis.fetch`)
+    // names a value through a qualified name, which no reference rule reads; server code never needs it, so it fails closed.
+    else if (ts.isImportEqualsDeclaration(n) && !n.isTypeOnly) found.add("unreadable_code");
     else if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword) { if (n.arguments.length !== 1) found.add("unreadable_code"); loads(n.arguments[0], n); }
     else if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === "require") loads(n.arguments.length === 1 ? n.arguments[0] : undefined, n);
     else if (ts.isImportTypeNode(n)) { /* a type only: nothing is loaded */ }
