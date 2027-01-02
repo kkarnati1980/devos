@@ -28,9 +28,16 @@ const NET = { test: (name: string): boolean => NET_BUILTIN.test(name) || namesCl
 const SAFE_BUILTINS = new Set(["assert", "assert/strict", "buffer", "crypto", "events", "fs", "fs/promises", "os", "path", "path/posix", "querystring", "stream", "stream/promises", "string_decoder", "timers", "timers/promises", "url", "util", "zlib"]);
 const BUILTINS = new Set(builtinModules.map((m) => m.replace(/^node:/, "")));
 const isBuiltin = (name: string): boolean => name.startsWith("node:") || BUILTINS.has(name) || BUILTINS.has(name.split("/")[0]!);
-/** `http` and `https` also serve: a binding of them is judged by each use, as `floorCheck` judges the serving binding. */
-const SERVING = /^(?:node:)?https?$/;
+/**
+ * Codex PR598-r2 (b-1 design (10)(b)): S3's one serving exception, judged on the module name as the parser decoded it. Only
+ * `src/server.mjs` may load `node:http`, once, to serve; `https` serves nowhere, so any load of it (however its name is
+ * escaped) and any load of `http` in another file is `raw_http_client`. A serving binding is then judged by each use.
+ */
+const SERVING = /^(?:node:)?http$/;
+const SERVER_FILE = "src/server.mjs";
 const SERVE = new Set(["createServer", "STATUS_CODES", "METHODS", "Server", "IncomingMessage", "ServerResponse", "validateHeaderName", "validateHeaderValue"]);
+/** What a named import of the serving module may take: S3's `{ createServer }` only (`floorCheck`'s `SERVER_HTTP_OK`). */
+const SERVE_IMPORT = new Set(["createServer"]);
 /** Names that run code no reader judges, or start a program or native code, on any object (b-1 design (6)). */
 // Pre-review 2 of design (10): `caller` and `callee` are not listed. All server code is strict (ES modules; CommonJS must
 // start with "use strict"), where both throw, so listing them only refused `ctx.caller` (SM-02) as a false positive.
@@ -104,11 +111,13 @@ export function readJs(path: string, code: string, esm = /\.m[jt]s$/i.test(path)
   if (((sf as unknown as { parseDiagnostics?: unknown[] }).parseDiagnostics ?? [undefined]).length > 0) found.add("unreadable_code");
   /** The local names bound to a whole `http`/`https` module; each use of one is judged by its member. */
   const serving = new Set<string>();
+  const serverFile = path === SERVER_FILE;
+  let servingLoads = 0;
   const loads = (spec: ts.Expression | undefined, at: ts.Node): void => {
     if (spec === undefined || !ts.isStringLiteralLike(spec)) { found.add("unreadable_code"); return; } // a name built at run time
     modules.push(spec.text);
-    if (NET.test(spec.text)) found.add("raw_http_client");
-    else if (SERVING.test(spec.text)) { if (!bindsServing(at)) found.add("raw_http_client"); }
+    if (NET.test(spec.text) || /^(?:node:)?https$/.test(spec.text)) found.add("raw_http_client");
+    else if (SERVING.test(spec.text)) { if (!serverFile || ++servingLoads > 1 || !ts.isImportDeclaration(at) || !bindsServing(at)) found.add("raw_http_client"); }
     else if (isBuiltin(spec.text) && !SAFE_BUILTINS.has(spec.text.replace(/^node:/, ""))) found.add("unreadable_code");
   };
   // Only `import x from`, `import * as x from`, `import { createServer } from` and `const x = require(…)` bind it.
@@ -119,7 +128,7 @@ export function readJs(path: string, code: string, esm = /\.m[jt]s$/i.test(path)
       if (c.name) serving.add(c.name.text);
       const b = c.namedBindings;
       if (b && ts.isNamespaceImport(b)) serving.add(b.name.text);
-      return !(b && ts.isNamedImports(b)) || b.elements.every((e) => SERVE.has((e.propertyName ?? e.name).text));
+      return !(b && ts.isNamedImports(b)) || b.elements.every((e) => !e.isTypeOnly && SERVE_IMPORT.has((e.propertyName ?? e.name).text));
     }
     const d = at.parent;
     if (ts.isCallExpression(at) && d && ts.isVariableDeclaration(d) && d.initializer === at && ts.isIdentifier(d.name)) { serving.add(d.name.text); return true; }
@@ -164,7 +173,7 @@ export function readJs(path: string, code: string, esm = /\.m[jt]s$/i.test(path)
   };
   // First the module loads, so every binding of `http`/`https` is known before any use of it is judged.
   const loadsOnly = (n: ts.Node): void => {
-    if (ts.isImportDeclaration(n) && n.moduleSpecifier && ts.isStringLiteralLike(n.moduleSpecifier) && SERVING.test(n.moduleSpecifier.text)) bindsServing(n);
+    if (serverFile && ts.isImportDeclaration(n) && n.moduleSpecifier && ts.isStringLiteralLike(n.moduleSpecifier) && SERVING.test(n.moduleSpecifier.text)) bindsServing(n);
     // Pre-review 2 of design (10): a `require` binding too, so a use written above the require (in a function) is judged.
     else if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === "require" && n.arguments.length === 1 && ts.isStringLiteralLike(n.arguments[0]!) && SERVING.test(n.arguments[0].text)) bindsServing(n);
     ts.forEachChild(n, loadsOnly);

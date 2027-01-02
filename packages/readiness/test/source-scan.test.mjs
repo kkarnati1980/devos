@@ -661,3 +661,26 @@ test("AT6 F2-1, b-1b narrowed scope (DEADLOCKS after Codex PR598-r1): only a reg
     dependencies: { a: "npm:left-pad@1", b: "^2.0.0", c: "workspace:^1", d: "latest", e: "1.0.0 - 2.0.0", f: "~1.2.3" }, overrides: { "left-pad": "$left-pad" }, resolutions: { x: "1.2.3" } }))] }));
   assert.deepEqual(ok.findings, []);
 });
+
+test("AT6 F2-1, Codex PR598-r2: S3's one serving exception is judged on the decoded module name, in src/server.mjs only", async () => {
+  const serve = 'export const s = h.createServer(() => {});\n';
+  for (const [file, text] of [
+    ["src/helper.mjs", 'import { createServer } from "node:\\x68ttps";\nexport const s = createServer(() => {});\n'],
+    ["src/helper.mjs", 'import h from "node:\\u0068ttp";\n' + serve],
+    ["src/helper.mjs", 'import h from "node:http";\n' + serve],
+    ["src/server.mjs", 'import h from "node:https";\n' + serve],
+    ["src/server.mjs", 'import h from "node:\\x68ttps";\n' + serve],
+    ["src/server.mjs", 'import { request } from "node:http";\nexport const r = request;\n'],
+    ["src/server.mjs", 'import h from "node:http";\nimport g from "http";\n' + serve + "export const t = g.STATUS_CODES;\n"],
+    ["src/server.mjs", 'export * from "node:http";\n'],
+    ["src/server.mjs", 'export const h = await import("node:http");\n'],
+  ]) {
+    const found = (await clients(project({ steps: [(s) => s.put(file, text)] }))).findings;
+    assert.ok(found.some((f) => f.rule === "raw_http_client" && f.file === file), `${file}: ${text}`);
+  }
+  // The serving import itself still passes in src/server.mjs: judged by its uses, as S3 judges it.
+  for (const text of ['import h from "node:http";\n' + serve, 'import { createServer } from "node:http";\nexport const s = createServer(() => {});\n']) {
+    const found = (await clients(project({ steps: [(s) => s.put("src/server.mjs", text)] }))).findings;
+    assert.ok(!found.some((f) => f.rule === "raw_http_client"), text);
+  }
+});
