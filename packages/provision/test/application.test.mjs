@@ -475,7 +475,7 @@ test("DEVOS-330 (note 18): a Compose Coolify loads from the committed file is do
     assert.equal((await s.store.getStep(P.id, `coolify/application_compose/${env}`))?.status, "done");
     assert.equal(appOf(s.fake, env).docker_compose_location, `/deploy/compose.${env}.devos.yaml`);
   }
-  assert.ok(c.sleeps.length >= 2 && c.sleeps.every((ms) => ms === 2_000), `it polled every 2 s (${c.sleeps})`);
+  assert.deepEqual(c.sleeps, Array(6).fill(2_000), "3 sleeps of 2 s per environment before the load");
   assert.equal(appCreates(s.fake).length, 2, "still one create per environment");
   assert.ok(!s.store.resources.some((r) => r.kind === "application_compose"), "journal-only: no inventory row");
 });
@@ -504,16 +504,16 @@ test("DEVOS-330 (note 18): a foreign marker or a hidden field seen while waiting
   s.fake.state.onAppGet = (a) => { if (a.environment_name === "preview" && ++n === 3) a.description = "no longer ours"; };
   const c = fakeClock();
   await assert.rejects(runProvision(P.id, withClock(s, c), { store: s.store, authorize: allowAll }),
-    (e) => e instanceof StepError && e.step === "coolify/application_compose/preview");
-  assert.ok(c.sleeps.length < 30, "the wait stopped before the bound");
+    (e) => e instanceof StepError && e.step === "coolify/application_compose/preview" && e.code === "name_conflict");
+  assert.equal(c.sleeps.length, 2, "the wait stopped at the read that saw the change");
   const t = await setup();
   t.fake.state.composeNeverLoad = "preview";
   let m = 0;
   t.fake.state.onAppGet = (a) => { if (a.environment_name === "preview" && ++m === 3) t.fake.state.composeHidden = true; };
   const d = fakeClock();
   await assert.rejects(runProvision(P.id, withClock(t, d), { store: t.store, authorize: allowAll }),
-    (e) => e instanceof StepError && e.cause?.code === "app-compose-hidden");
-  assert.ok(d.sleeps.length < 30);
+    (e) => e instanceof StepError && e.step === "coolify/application_compose/preview" && e.cause?.code === "app-compose-hidden");
+  assert.equal(d.sleeps.length, 2, "the wait stopped at the read that saw the change");
 });
 
 test("DEVOS-330 (note 17): a re-run or a lost journal writes nothing", async () => {
