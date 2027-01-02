@@ -213,6 +213,31 @@ export function fakeProviders() {
       if (!keys.delete(m[1])) return json(404, { message: "Private Key not found." });
       return json(200, { message: "Private Key deleted." });
     }
+    // DEVOS-330: one application's body. Like the live git-based create, `docker_compose_raw` stays null until something
+    // loads it (`composeLoad: "preview"` stands in for Coolify loading it for preview only, as probe cycle 31 saw). A
+    // PATCH takes `docker_compose_raw` as base64, like Coolify's update, and stores the decoded text.
+    if ((m = path.match(/^\/api\/v1\/applications\/([^/]+)$/)) && (method === "GET" || method === "PATCH")) {
+      const a = apps.get(m[1]);
+      if (!a) return json(404, { message: "Application not found." });
+      if (method === "GET") {
+        state.onAppGet?.(a); // a test hook: a change Coolify (or the lock) sees during this read
+        const loaded = state.composeLoad === "preview" && a.environment_name === "preview" && a.docker_compose_raw == null ? "loaded-by-coolify" : a.docker_compose_raw;
+        // `composeHidden`: a token without `read:sensitive` gets the body without the field at all.
+        if (state.composeHidden) return json(200, { uuid: a.uuid, name: a.name, description: a.description });
+        return json(200, { uuid: a.uuid, name: a.name, description: a.description, docker_compose_raw: loaded ?? null });
+      }
+      const b = JSON.parse(init.body);
+      const extra = Object.keys(b).filter((k) => k !== "docker_compose_raw" && k !== "description");
+      if (extra.length) return json(422, { message: "Validation failed.", errors: Object.fromEntries(extra.map((k) => [k, ["This field is not allowed."]])) });
+      if ("docker_compose_raw" in b) {
+        const raw = b.docker_compose_raw;
+        if (typeof raw !== "string" || raw === "" || Buffer.from(raw, "base64").toString("base64") !== raw) return json(422, { message: "Validation failed.", errors: { docker_compose_raw: ["The docker compose raw should be base64 encoded."] } });
+        if (!state.composeUpdateIgnored) a.docker_compose_raw = Buffer.from(raw, "base64").toString("utf8");
+      }
+      // `composePatchStatus`: the update lands, but its answer is an error (e.g. 503), so the caller cannot tell.
+      if (state.composePatchStatus) return json(state.composePatchStatus, { message: "Service unavailable." });
+      return json(200, { uuid: a.uuid });
+    }
     if (method === "GET" && path === "/api/v1/applications") return json(200, [...apps.values()].map(({ uuid, name, description }) => ({ uuid, name, description })));
     if (method === "POST" && (path === "/api/v1/applications/dockercompose" || path === "/api/v1/applications/private-deploy-key")) {
       const b = JSON.parse(init.body);

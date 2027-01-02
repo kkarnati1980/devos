@@ -232,9 +232,123 @@ export function applicationStep(cf: CoolifyClient, gh: GitHubClient, store: Prov
 }
 
 /**
+ * DEVOS-330 (docs/modules/M2.4.md, part 15): the stored Compose of one environment's application, a journal-only step
+ * that runs after both application steps. A git-based create sends no `docker_compose_raw` (part 7), so what Coolify
+ * holds is whatever its own load from the repo left; probe cycle 31 found it absent on production. Its own step, so the
+ * application is already in the inventory when this write fails (a purge can remove it), the runner's lock and policy
+ * checks come before the write, and a failed write is retried alone on the next run.
+ * - lookup: the application's body holds the field as a non-empty string (present, whether or not it equals the
+ *   committed file: the probe's assert judges that): nothing to write, recorded. A null or empty field: not there yet.
+ *   No such field (a token without `read:sensitive`, the probe's `app-compose-hidden`) or a value of another type fails
+ *   the step unwritten (design note 16: `composeState`).
+ * - create: the committed `deploy/compose.<env>.devos.yaml` from the `github/deploy_compose` commit, re-checked like the
+ *   create (`assertPublished`), is sent as base64 in `PATCH /api/v1/applications/{uuid}` with nothing else, right after
+ *   a lock check; the body is read again, and a body without the ownership marker (`name_conflict`) or without a stored,
+ *   non-empty Compose fails the step.
+ */
+export function applicationComposeStep(cf: CoolifyClient, gh: GitHubClient, store: ProvisionStore, p: { id: string; slug: string }, env: StackEnv, opts: ApplicationOptions): StepSpec {
+  if (!SLUG_RE.test(p.slug)) throw new Error("slug-invalid");
+  if (typeof opts.tailnetIp !== "string" || !isTailnetIpv4(opts.tailnetIp)) throw new Error("tailnet-ip-invalid");
+  const name = applicationName(p.slug, env);
+  const done = async (key: string, err: string, re: RegExp): Promise<string> => {
+    const s = await store.getStep(p.id, key);
+    if (s?.status !== "done" || !s.externalId) throw new Error(err);
+    if (!re.test(s.externalId)) throw new Error(`${err}: journalled value is malformed`);
+    return s.externalId;
+  };
+  const appUuid = () => done(`coolify/application/${env}`, "coolify-application-not-provisioned", UUID_RE);
+  const readApp = async (uuid: string): Promise<Record<string, unknown>> => {
+    const r = await cf.http.get<Record<string, unknown>>(`/api/v1/applications/${uuid}`);
+    if (r.status !== 200 || !r.body || typeof r.body !== "object" || Array.isArray(r.body)) {
+      throw new ProviderError("coolify", "bad-response", `coolify GET /api/v1/applications/{uuid} returned an unexpected response (${r.status})`, r.status);
+    }
+    return r.body;
+  };
+  const ownedBody = (b: Record<string, unknown>): boolean => typeof b.description === "string" && hasOwnershipMarker(b.description, p.id);
+  /**
+   * Design note (16), Codex PR594-r3: one judge of the stored Compose, used by every read of this step (lookup, the
+   * runner's reconciliation after an uncertain PATCH, the read before the write and the read after it).
+   * `stored` (a non-empty string) is the only state that is done; `absent` (present and null or empty) is the only state
+   * that is written; a hidden field (no `read:sensitive`) or a value of another type is `unreadable` and fails the step in
+   * every read, so no read can confirm a write it cannot see.
+   */
+  const composeState = (b: Record<string, unknown>): "stored" | "absent" | "unreadable" => {
+    if (!Object.prototype.hasOwnProperty.call(b, "docker_compose_raw")) return "unreadable";
+    const v = b.docker_compose_raw;
+    if (v === null || v === undefined || v === "") return "absent";
+    return typeof v === "string" ? "stored" : "unreadable";
+  };
+  const unreadable = (uuid: string): ProviderError =>
+    // Codex PR596-r1: the fixed code, and no status, so the probe's detail reads `...:app-compose-hidden` (design note 16).
+    new ProviderError("coolify", "app-compose-hidden", `coolify application ${uuid} does not show its stored Compose (app-compose-hidden: the token needs read:sensitive)`);
+  const conflict = (uuid: string): StepError =>
+    new StepError(`coolify/application_compose/${env}`, "name_conflict", false, true,
+      `coolify application ${uuid} no longer carries this project's ownership marker`);
+  return {
+    key: `coolify/application_compose/${env}`,
+    provider: "coolify",
+    kind: "application_compose",
+    name,
+    action: "provision.coolify.application",
+    inventory: false,
+    // Codex PR594-r1 (medium 1): the journalled uuid is not proof of ownership; the marker is read from the body each
+    // time, so an application whose marker was removed after its step completed is a conflict, never written.
+    lookup: async () => {
+      const uuid = await appUuid();
+      const b = await readApp(uuid);
+      if (!ownedBody(b)) return { externalId: uuid, name, owned: false };
+      const state = composeState(b);
+      if (state === "unreadable") throw unreadable(uuid);
+      return state === "absent" ? null : { externalId: uuid, name, owned: true };
+    },
+    create: async () => {
+      const uuid = await appUuid();
+      const commit = await done("github/deploy_compose", "deploy-compose-not-committed", /^[0-9a-f]{40}$/);
+      const port = await done(`coolify/port/${env}`, "port-not-allocated", PORT_RE);
+      const repo = new CoreRepo(gh.http, opts.owner, `devos-${p.slug}`);
+      const path = `deploy/compose.${env}.devos.yaml`;
+      const entry = (await repo.treeOf(commit)).get(path);
+      if (!entry) throw new Error(`compose-missing: the deploy commit has no ${path}`);
+      const bytes = await repo.blobContent(entry.sha);
+      assertPublished(parseCompose(bytes), Number(port), opts.tailnetIp);
+      // The reads above are awaits after the runner's last lock check (Codex PR50-r1): check again.
+      await store.assertLockHeld(p.id);
+      // Codex PR594-r1 (medium 2): the lookup's read is several awaits old here (policy, journal, GitHub reads), so the
+      // body is read again as the last call before the write: a marker removed meanwhile stops the step, and a Compose
+      // Coolify loaded meanwhile is kept (recorded, no write). Coolify's update has no conditional form, so the window
+      // left is this one read-then-write pair (recorded as a limit in part 15).
+      const now = await readApp(uuid);
+      if (!ownedBody(now)) throw conflict(uuid);
+      const before = composeState(now);
+      if (before === "unreadable") throw unreadable(uuid);
+      if (before === "stored") return { externalId: uuid, name, owned: true };
+      // Codex PR594-r2 (medium 1): that read is an await too, so the lock is checked again right before the write.
+      await store.assertLockHeld(p.id);
+      await cf.http.write("PATCH", `/api/v1/applications/${uuid}`, { docker_compose_raw: bytes.toString("base64") });
+      // Codex PR594-r2 (medium 2): the read after the write is judged like the one before it. A body without our marker is a
+      // conflict, so the step is never journalled done and the app-secret steps never write to that application; and
+      // only a stored, non-empty Compose counts as written (pre-review low: a body without the field is not proof).
+      const after = await readApp(uuid);
+      if (!ownedBody(after)) throw conflict(uuid);
+      const written = composeState(after);
+      if (written === "unreadable") throw unreadable(uuid);
+      if (written !== "stored") {
+        throw new ProviderError("coolify", "bad-response", "coolify did not store the committed Compose after the update", 200);
+      }
+      return { externalId: uuid, name, owned: true };
+    },
+  };
+}
+
+/**
  * The M2.4-c2a/c2c2 steps, in order after the environments, ports and deploy keys: the committed deploy Compose, then
  * one git-based application per environment.
  */
 export function applicationSteps(cf: CoolifyClient, gh: GitHubClient, store: ProvisionStore, p: { id: string; slug: string }, opts: ApplicationOptions): StepSpec[] {
-  return [deployComposeStep(gh, store, p, opts), ...STACK_ENVS.map((e) => applicationStep(cf, gh, store, p, e, opts))];
+  return [
+    deployComposeStep(gh, store, p, opts),
+    ...STACK_ENVS.map((e) => applicationStep(cf, gh, store, p, e, opts)),
+    // DEVOS-330: each stored Compose, once both applications are recorded.
+    ...STACK_ENVS.map((e) => applicationComposeStep(cf, gh, store, p, e, opts)),
+  ];
 }
