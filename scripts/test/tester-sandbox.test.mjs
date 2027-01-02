@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Launcher, LauncherClient, LauncherError, sandboxEnv } from "../../packages/sandbox/dist/index.js";
-import { capped, evidenceFor, installedSandbox, launcherSandbox, parseEvidence, runPlan, testPlan, testsOn } from "../../packages/tester/dist/index.js";
+import { capped, wholeTokens, evidenceFor, installedSandbox, launcherSandbox, parseEvidence, runPlan, testPlan, testsOn } from "../../packages/tester/dist/index.js";
 
 const ENTRY = fileURLToPath(new URL("../../packages/tester/dist/entry-main.js", import.meta.url));
 const img = (n) => `ghcr.io/devos/${n}@sha256:${"a".repeat(64)}`;
@@ -248,6 +248,13 @@ test("decision 8: the stored output is redacted first and capped after, and a cu
   assert.ok(!/k-x/.test(w.saved[2]) && w.saved[2].includes("[output cut: only its first 8388608 bytes were read]"));
 });
 
+test("decision 15: a cut takes the whole token it fell in, however long it is", () => {
+  assert.equal(wholeTokens("ok line\n" + "A".repeat(9_000_000), true), "ok line\n");
+  assert.equal(wholeTokens("a b\n", true), "a b\n");
+  assert.equal(wholeTokens("abc", true), "");
+  assert.equal(wholeTokens("a " + "Z".repeat(5000), false).length, 5002);
+});
+
 test("decision 8: the cap keeps head and tail, at most 1 MiB, and cuts between characters", () => {
   assert.equal(capped("x".repeat(1024 * 1024)).length, 1024 * 1024);
   for (const pad of ["", "a", "ab"]) {
@@ -279,6 +286,7 @@ async function registry(t) {
   const app = (o = {}) => (d) => {
     const want = o.want ?? "1.0.0", version = o.version ?? "1.0.0";
     writeFileSync(path.join(d, "package.json"), JSON.stringify({ name: "app", version: "0.1.0", dependencies: { dep: want }, ...o.manifest }));
+    if (o.npmrc) writeFileSync(path.join(d, ".npmrc"), o.npmrc);
     if (o.lock !== null) writeFileSync(path.join(d, "package-lock.json"), JSON.stringify({ name: "app", version: "0.1.0", lockfileVersion: 3, requires: true, packages: {
       "": { name: "app", version: "0.1.0", dependencies: { dep: "1.0.0" } },
       "node_modules/dep": { version, resolved: `https://registry.npmjs.org/dep/-/dep-${version}.tgz`, integrity: o.integrity ?? integrity, hasInstallScript: true },
@@ -314,6 +322,7 @@ test("decision 16: a commit that cannot be installed fails every test of its pla
   for (const [what, o] of Object.entries({
     "no lockfile": { lock: null }, "an outdated lockfile": { want: "2.0.0" }, "no such version": { version: "1.0.9" }, "other bytes": { integrity: `sha512-${"A".repeat(86)}==` },
     "a failing script": { manifest: { scripts: { postinstall: "exit 3" } } },
+    "a failing script when the checkout's .npmrc says ignore-scripts": { manifest: { scripts: { postinstall: "exit 3" } }, npmrc: "ignore-scripts=true\n" },
   })) {
     const w = await world(t, { registry: r.url, repo: r.app(o) });
     const i = w.installed();

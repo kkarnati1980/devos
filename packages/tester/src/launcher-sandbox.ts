@@ -259,7 +259,13 @@ async function output(dir: string, runId: string, save: LauncherSandboxOptions["
 }
 
 /** A cut can fall inside a secret and leave a part no shape matches, so the token it fell in goes. */
-const wholeTokens = (s: string, cut: boolean): string => (cut ? s.slice(0, s.length - (/\S*$/.exec(s.slice(-4096))?.[0].length ?? 0)) : s);
+export const wholeTokens = (s: string, cut: boolean): string => {
+  if (!cut) return s;
+  // The whole interrupted token goes, whatever its length; a backward scan, so 8 MiB without a blank costs one pass.
+  let i = s.length;
+  while (i > 0 && !/\s/.test(s[i - 1] as string)) i--;
+  return s.slice(0, i);
+};
 
 /** The sandbox's environment holds the run's proxy token in URLs (M3.1 decision 6), which no shape of `redactLog` knows: a test that prints it. */
 const withoutRunToken = (s: string): string => s.replace(/\/\/[^\s/@]{1,512}@/g, "//[redacted]@").replace(/\/anthropic\/[A-Za-z0-9_-]{43}/g, "/anthropic/[redacted]");

@@ -80,9 +80,11 @@ async function runInstall(work: string, out: number, registry: string): Promise<
     }
     const wait = RETRY_MS[i];
     if (wait === undefined) return INSTALL_UNKNOWN;
-    await new Promise((r) => setTimeout(r, wait));
+    // ADR-0011: exponential steps with jitter, so jobs that meet the same outage do not retry together.
+    await new Promise((r) => setTimeout(r, Math.round(wait * (0.5 + Math.random() / 2))));
   }
-  const installed = await npm(repo, [...args, "--offline", "--logs-dir", logs("install")], out, out);
+  // The checkout's `.npmrc` may say `ignore-scripts=true`; the install the tests run on must run the lifecycle scripts (decision 16).
+  const installed = await npm(repo, [...args, "--ignore-scripts=false", "--offline", "--logs-dir", logs("install")], out, out);
   return installed.code === 0 ? 0 : installed.code === null ? INSTALL_UNKNOWN : INSTALL_REFUSED;
 }
 
