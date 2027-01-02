@@ -71,6 +71,47 @@ function redactTokens(text: string): string {
   return parts.join("");
 }
 
+/** Where a URL's authority may start: `//`, also as a JSON text escapes it (`\/\/`, up to 8 backslashes) or a URL encodes it (`%2F`). */
+const AUTHORITY = /(?:\\{0,8}\/|%2[Ff]){2}/;
+/**
+ * The run's proxy token by its shape (M3.1 decision 6: 43 characters of `[A-Za-z0-9_-]`), wherever and however it is
+ * spelled (double-encoded, `\u0040`, an HTML entity, a Basic-auth header, bare). Codex PR605-r1 and its pre-review: a list of
+ * spellings is never complete. Any token holding such a run goes whole; over-redaction is the safe direction.
+ */
+const RUN_TOKEN = /[A-Za-z0-9_-]{43}/;
+
+/**
+ * Decision 17: a run's output as it is stored. Every rule reads the raw text and none reads what another one left, so no
+ * order of rules can hide a secret (Codex PR601-r2: the keyword rule took the `@` the URL rule looked for). The credential ends at the last `@` or its URL encoding `%40` (Codex PR605-r1: an encoded proxy address has no literal `@`). `redactLog`'s
+ * two cuts are found in the raw text. Before the cut, a token goes whole when it holds a secret shape or the run's
+ * token; otherwise what stands between its first `//` and its last `@` or `%40` goes, of any length and with any character in it.
+ * So a token such as `https://host/@scope/x` loses its host too: over-redaction is the safe direction. Linear in the text.
+ */
+export function redactOutput(raw: string): string {
+  const pem = PEM_BEGIN.exec(raw);
+  const value = new RegExp(KEYWORD_VALUE, "i").exec(raw);
+  let end = value === null ? raw.length : value.index + value[0].length;
+  if (pem !== null && pem.index < end) {
+    end = pem.index;
+    while (end > 0 && !/\s/.test(raw[end - 1] as string)) end--;
+  }
+  const shapes = SECRET_SOURCES.map(([src, flags]) => new RegExp(src, flags));
+  const parts = raw.split(/(\s+)/); // odd indices are whitespace, kept exactly
+  const out: string[] = [];
+  for (let i = 0, at = 0; i < parts.length && at < end; at += (parts[i] as string).length, i++) {
+    const token = parts[i] as string; // as printed
+    const kept = token.slice(0, end - at); // what the cut leaves of it
+    const slashes = AUTHORITY.exec(token);
+    const from = slashes === null ? -1 : slashes.index + slashes[0].length;
+    const to = Math.max(token.lastIndexOf("@"), token.lastIndexOf("%40")); // `%40` has no letter: one spelling of an encoded `@`
+    if (i % 2 === 1) out.push(kept);
+    else if (RUN_TOKEN.test(token) || shapes.some((re) => re.test(kept))) out.push(REDACTED);
+    else if (from >= 0 && to >= from) out.push(kept.slice(0, from), REDACTED, kept.slice(to));
+    else out.push(kept);
+  }
+  return out.join("") + (end < raw.length ? REDACTED : "");
+}
+
 /**
  * What the Tester's model reads for one command's log. The receipt only when the flag is on, the log is long enough, it
  * holds no secret shape and `verifyReceipt` accepts the receipt; otherwise the full log with secret shapes redacted.
