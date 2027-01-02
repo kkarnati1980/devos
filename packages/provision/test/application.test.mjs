@@ -476,6 +476,10 @@ test("DEVOS-330 (note 18): a Compose Coolify loads from the committed file is do
     assert.equal(appOf(s.fake, env).docker_compose_location, `/deploy/compose.${env}.devos.yaml`);
   }
   assert.deepEqual(c.sleeps, Array(6).fill(2_000), "3 sleeps of 2 s per environment before the load");
+  for (const env of ["preview", "production"]) {
+    assert.equal(appOf(s.fake, env).reads, 4, `${env}: read until the 4th read saw the load`);
+    assert.equal(appOf(s.fake, env).docker_compose_raw ?? null, null, `${env}: DevOS stored nothing itself`);
+  }
   assert.equal(appCreates(s.fake).length, 2, "still one create per environment");
   assert.ok(!s.store.resources.some((r) => r.kind === "application_compose"), "journal-only: no inventory row");
 });
@@ -490,11 +494,17 @@ test("DEVOS-330 (note 18): a Compose still absent at the bound fails closed (app
   assert.notEqual((await s.store.getStep(P.id, "coolify/application_compose/production"))?.status, "done", "an absent Compose is never done");
   assert.equal((await s.store.getStep(P.id, "coolify/application_compose/preview"))?.status, "done");
   assert.equal(c.sleeps.reduce((a, b) => a + b, 0), 60_000, "it waited the whole 60 s bound");
+  assert.ok(c.sleeps.every((ms) => ms === 2_000), "every 2 s");
+  assert.equal(appOf(s.fake, "production").reads, 31, "31 reads in 60 s: one at once, one after each sleep");
+  assert.equal(appOf(s.fake, "preview").reads, 1, "preview was loaded at its first read");
   assert.equal(composePatches(s.fake).length, 0);
+  assert.equal(appCreates(s.fake).length, 2, "the failed check creates nothing");
   // Once Coolify has loaded it, a re-run is done.
   delete s.fake.state.composeNeverLoad;
-  await runProvision(P.id, withClock(s, fakeClock()), { store: s.store, authorize: allowAll });
+  const out = await runProvision(P.id, withClock(s, fakeClock()), { store: s.store, authorize: allowAll });
+  assert.deepEqual(composeOut(out), [["coolify/application_compose/preview", "recorded"], ["coolify/application_compose/production", "adopted"]]);
   assert.equal((await s.store.getStep(P.id, "coolify/application_compose/production"))?.status, "done");
+  assert.equal(composePatches(s.fake).length, 0, "the re-run writes nothing either");
 });
 
 test("DEVOS-330 (note 18): a foreign marker or a hidden field seen while waiting ends the wait at once", async () => {
@@ -506,6 +516,7 @@ test("DEVOS-330 (note 18): a foreign marker or a hidden field seen while waiting
   await assert.rejects(runProvision(P.id, withClock(s, c), { store: s.store, authorize: allowAll }),
     (e) => e instanceof StepError && e.step === "coolify/application_compose/preview" && e.code === "name_conflict");
   assert.equal(c.sleeps.length, 2, "the wait stopped at the read that saw the change");
+  assert.notEqual((await s.store.getStep(P.id, "coolify/application_compose/preview"))?.status, "done");
   const t = await setup();
   t.fake.state.composeNeverLoad = "preview";
   let m = 0;
@@ -514,6 +525,43 @@ test("DEVOS-330 (note 18): a foreign marker or a hidden field seen while waiting
   await assert.rejects(runProvision(P.id, withClock(t, d), { store: t.store, authorize: allowAll }),
     (e) => e instanceof StepError && e.step === "coolify/application_compose/preview" && e.cause?.code === "app-compose-hidden");
   assert.equal(d.sleeps.length, 2, "the wait stopped at the read that saw the change");
+  assert.notEqual((await t.store.getStep(P.id, "coolify/application_compose/preview"))?.status, "done");
+  assert.equal(composePatches(t.fake).length, 0);
+});
+
+test("DEVOS-330 (note 18): a stored Compose emptied later is re-checked on the next run of its step: absent fails closed, a reload is done", async () => {
+  const s = await setup();
+  await runProvision(P.id, s.steps(), { store: s.store, authorize: allowAll });
+  const writes = s.fake.creates().length;
+  appOf(s.fake, "production").docker_compose_raw = "";
+  s.store.steps.delete(`${P.id}/coolify/application_compose/production`);
+  const c = fakeClock();
+  await assert.rejects(runProvision(P.id, withClock(s, c), { store: s.store, authorize: allowAll }),
+    (e) => e instanceof StepError && e.step === "coolify/application_compose/production" && e.cause?.code === "app-compose-not-loaded");
+  assert.notEqual((await s.store.getStep(P.id, "coolify/application_compose/production"))?.status, "done", "an emptied Compose is never journalled done");
+  assert.equal(appOf(s.fake, "production").reads, 1 + 31, "one read in the first run, 31 in the 60 s wait");
+  assert.equal((await s.store.getStep(P.id, "coolify/application_compose/preview"))?.status, "done", "the other environment keeps its row");
+  assert.equal(c.sleeps.reduce((a, b) => a + b, 0), 60_000);
+  appOf(s.fake, "production").docker_compose_raw = null; // Coolify loads it again
+  const out = await runProvision(P.id, withClock(s, fakeClock()), { store: s.store, authorize: allowAll });
+  assert.equal(out.at(-1).key, "coolify/application_compose/production");
+  assert.equal(out.at(-1).outcome, "adopted");
+  assert.equal((await s.store.getStep(P.id, "coolify/application_compose/production"))?.status, "done", "done once Coolify has loaded it again");
+  assert.equal(s.fake.creates().length, writes, "nothing is written in either run");
+  assert.equal(composePatches(s.fake).length, 0);
+});
+
+test("DEVOS-330 (note 17): a policy deny of an application create stops the run before any Compose check", async () => {
+  const d = await setup();
+  let apps = 0;
+  const authorize = async (action) => (action === "provision.coolify.application" && ++apps > 1 ? "deny" : "allow");
+  await assert.rejects(runProvision(P.id, d.steps(), { store: d.store, authorize }),
+    (e) => e instanceof StepError && e.code === "policy_denied" && e.step === "coolify/application/production");
+  assert.equal(appCreates(d.fake).length, 1, "only preview was created");
+  for (const env of ["preview", "production"]) {
+    assert.equal((await d.store.getStep(P.id, `coolify/application_compose/${env}`))?.status ?? null, null, `${env}: no Compose check ran`);
+  }
+  assert.equal(composePatches(d.fake).length, 0);
 });
 
 test("DEVOS-330 (note 17): a re-run or a lost journal writes nothing", async () => {
