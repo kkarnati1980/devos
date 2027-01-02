@@ -4,7 +4,9 @@
 // Writes are never retried here: the step runner looks the resource up again before any second create.
 // The token is read through a callback at call time and never appears in a log line or an error message.
 
-export type ErrorCode = "network" | "timeout" | "http" | "bad-response" | "no-token";
+// Codex PR596-r1: `app-compose-hidden` is a fixed code of its own (a token without `read:sensitive`), so the probe's
+// diagnostic, which keeps only codes and never a message, can tell it from another malformed response.
+export type ErrorCode = "network" | "timeout" | "http" | "bad-response" | "no-token" | "app-compose-hidden";
 
 export class ProviderError extends Error {
   constructor(
