@@ -3,7 +3,7 @@
 // command's own exit code, which the launcher reads from outside (decision 11). It reads the command before any code of
 // the commit runs. It must stay free of imports outside Node, so the image needs only this file, `entry-main.js` and the package's `package.json`.
 import { spawn } from "node:child_process";
-import { existsSync, openSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, openSync, readFileSync, readdirSync, realpathSync, writeSync } from "node:fs";
 import { constants } from "node:os";
 import path from "node:path";
 
@@ -33,8 +33,15 @@ export async function runEntry(work: string, registry = REGISTRY): Promise<numbe
   // `ax`: a new file, written at its end by both streams. The command writes it itself, so it is there after a kill too.
   const out = openSync(path.join(work, OUTPUT_FILE), "ax", 0o644);
   if (install === true) return runInstall(work, out, registry);
+  // AT4, decision 3: the checkout is the commit's own, so a directory link in it may point outside it. The real path must stay under it.
+  let dir: string;
+  try {
+    const root = realpathSync(path.join(work, REPO_DIR));
+    dir = realpathSync(path.join(root, cwd));
+    if (dir !== root && !dir.startsWith(root + path.sep)) { writeSync(out, "tester: the command's folder is outside the checkout\n"); return 127; }
+  } catch { return 127; }
   return new Promise<number>((resolve) => {
-    const child = spawn(command[0] as string, command.slice(1), { cwd: path.join(work, REPO_DIR, cwd), stdio: ["ignore", out, out], shell: false });
+    const child = spawn(command[0] as string, command.slice(1), { cwd: dir, stdio: ["ignore", out, out], shell: false });
     child.once("error", () => resolve(127));
     child.once("exit", (code, signal) => resolve(code ?? 128 + (signal ? constants.signals[signal] : 0)));
   });
@@ -63,8 +70,8 @@ async function runInstall(work: string, out: number, registry: string): Promise<
   if (!wantsInstall(repo)) return 0;
   // npm 10.9's own retries never end when the bytes do not fit the lockfile, so it gets none and the fetch is tried again here.
   // The cache lies beside the checkout: `/tmp` is small, and only `repo` is copied for the tests. The settings after it keep
-  // the checkout's `.npmrc` from turning off the log lines that `lost` reads.
-  const args = ["ci", "--no-audit", "--no-fund", "--no-update-notifier", "--include=dev", "--include=optional", "--fetch-retries=0", "--cache", path.join(work, "npm-cache"), "--prefer-online=false", "--logs-max=10", `--registry=${registry}`];
+  // the checkout's `.npmrc` from turning off the log lines that `lost` reads, or from making `ci` a dry run, a lockfile-only run or a help page (npm exits 0 for all three).
+  const args = ["ci", "--no-audit", "--no-fund", "--no-update-notifier", "--include=dev", "--include=optional", "--fetch-retries=0", "--cache", path.join(work, "npm-cache"), "--prefer-online=false", "--logs-max=10", "--dry-run=false", "--package-lock-only=false", "--usage=false", `--registry=${registry}`];
   const logs = (n: string): string => path.join(work, "npm-logs", n);
   for (let i = 0; ; i++) {
     const fetched = await npm(repo, [...args, "--ignore-scripts", "--json", "--logs-dir", logs(`fetch-${i}`)], "pipe", out);

@@ -200,17 +200,22 @@ function endOf(s: RunStatus | null, why: Why, late: number): SandboxEnd {
 
 /** Asks until the run has an end, the launcher no longer knows it, its time is over or the job is cancelled. */
 async function watch(l: LauncherPort, runId: string, deadline: number, pollMs: number, signal?: AbortSignal): Promise<{ why: Why; last: RunStatus | null }> {
+  let failures = 0; // reads in a row that failed; a read that answers resets it
   for (;;) {
     if (signal?.aborted) return { why: "cancelled", last: null };
     const over = performance.now() >= deadline;
     try {
       const s = await l.status(runId);
+      failures = 0;
       if (s === null || s.reason !== null) return { why: "seen", last: s };
       if (over) return { why: "overran", last: null };
     } catch { // A launcher that is away for a while: the test's limit still holds.
+      failures++;
       if (over) return { why: "timeout", last: null };
     }
-    await orAborted(new Promise((r) => setTimeout(r, Math.max(1, Math.min(pollMs, deadline - performance.now())))), signal);
+    // ADR-0011: after a failed read the wait doubles (up to 8 times `pollMs`) with jitter, so runs that meet one outage do not poll together.
+    const wait = failures === 0 ? pollMs : pollMs * 2 ** Math.min(failures, 3) * (0.5 + Math.random() / 2);
+    await orAborted(new Promise((r) => setTimeout(r, Math.max(1, Math.min(wait, deadline - performance.now())))), signal);
   }
 }
 

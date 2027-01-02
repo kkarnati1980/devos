@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -194,6 +194,40 @@ test("decision 12: a launcher that is away for a while loses nothing; a removal 
   const half = await world(t, { docker: (a) => (a[0] === "network" && a[1] === "create" ? { code: 1, stdout: "", timeout: false } : null) });
   assert.deepEqual(await half.sandbox(SHA, entry("1")), { kind: "no_result", reason: "start-failed" });
   assert.equal(half.left().length, 1);
+});
+
+test("decision 12: after a failed read the wait before the next one grows, with jitter, and a read that answers starts it over", OPT, async (t) => {
+  let n = 0;
+  const at = [];
+  const flaky = await world(t, { client: (c) => ({ start: (r) => c.start(r), cancel: (i) => c.cancel(i), status: (i) => { at.push(performance.now()); return n++ < 5 ? Promise.reject(new LauncherError("unreachable")) : c.status(i); } }) });
+  assert.equal((await flaky.sandbox(SHA, entry("process.exit(0)"))).exitCode, 0);
+  // pollMs is 10: five failures wait at least 10 + 20 + 40 + 40 + 40 ms (half of 20, 40, 80, 80, 80); a fixed wait would be 50 ms.
+  assert.ok(at[5] - at[0] >= 145, `the waits did not grow: ${at[5] - at[0]} ms`);
+  assert.ok(at[5] - at[4] >= 39, "the fifth wait is a capped exponential step");
+});
+
+test("decision 3: a directory link in the checkout cannot move the command outside it", OPT, async (t) => {
+  const outside = mkdtempSync(path.join(os.tmpdir(), "tsb-outside-"));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  const w = await world(t, { repo: (d) => { symlinkSync(outside, path.join(d, "out")); mkdirSync(path.join(d, "in")); } });
+  const bad = await w.sandbox(SHA, entry("require('node:fs').writeFileSync('marker', '')", { cwd: "out" }));
+  assert.equal(bad.exitCode, 127);
+  assert.match(w.saved[0], /outside the checkout/);
+  assert.deepEqual(readdirSync(outside), [], "nothing ran in the linked folder");
+  const fine = await w.sandbox(SHA, entry("require('node:fs').writeFileSync('marker', '')", { cwd: "in" }));
+  assert.equal(fine.exitCode, 0);
+});
+
+test("decision 16: the checkout's .npmrc cannot make the install a dry run, a lockfile-only run or a help page", OPT, async (t) => {
+  const r = await registry(t);
+  for (const npmrc of ["dry-run=true\n", "package-lock-only=true\n", "usage=true\n"]) {
+    const w = await world(t, { registry: r.url, repo: r.app({ manifest: { scripts: { postinstall: "node -e \"fs.writeFileSync('root','')\"" } }, npmrc }) });
+    const i = w.installed();
+    const store = rowStore();
+    assert.deepEqual(await runPlan(job, { store, sandbox: i.sandbox }), { status: "done" }, npmrc);
+    assert.deepEqual(store.rows.map((x) => [x.testId, x.passed]), [["AT1", true], ["AT2", true]], npmrc);
+    await i.close();
+  }
 });
 
 test("decision 12: an end without a known exit code is a result, and never a pass", OPT, async (t) => {
