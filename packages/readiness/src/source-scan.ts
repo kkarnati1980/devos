@@ -330,11 +330,12 @@ function packageReaches(path: string, text: string, regular: ReadonlySet<string>
   };
   const files = ["main", "bin", "imports", "exports"].some((k) => k in pkg && targets(pkg[k]).some(badFile(k)));
   // Pre-review of b-1 design (2): npm also installs a bare path (`./x`, `../x`, `/x`, `~/x`) or a local tarball as a folder.
+  // b-1b design (14): the spec's form is read once, by `specForm`; only a local folder or tarball is judged here as a path.
   const badDep = (v: unknown): boolean => {
     if (typeof v !== "string") return true;
-    const m = /^(?:file|link|portal):(.*)$/.exec(v);
-    const spec = m ? m[1]! : v;
-    if (!m && !/^[./~]/.test(spec) && !/\.(?:tgz|tar\.gz|tar)$/i.test(spec)) return false; // a registry, git or workspace spec
+    const f = specForm(v);
+    if (f.kind !== "local") return false; // a registry, alias or remote spec; an unknown form fails closed in `packageNamesClient`
+    const spec = f.path;
     if (spec.startsWith("/") || spec.startsWith("~")) return true;
     const dir = spec.startsWith(".") ? spec : `./${spec}`;
     return !PLAIN.test(dir) || leadsOut(path, dir);
@@ -349,6 +350,50 @@ function packageReaches(path: string, text: string, regular: ReadonlySet<string>
     return m !== null && typeof m === "object" && Object.values(m).some(badDep);
   });
   return files || deps;
+}
+/**
+ * b-1b design (14), DEADLOCKS after Codex PR595-r3 (`public/lib/client`, read by npm as a local folder, passed as a
+ * registry spec; `NPM:axios@1` passed because the `npm:` test was case-sensitive). The class: each reader listed the
+ * forms it refused and let every other spec through, so each form npm reads that a list missed was one more way past.
+ * Now a dependency or override spec is read once, against an allow-list of the forms npm documents, with every prefix
+ * read case-insensitively: a registry range or dist-tag (letters, digits and `.^~<>=|*+-` and spaces, no `/` or `:`),
+ * `workspace:` and such a range, an override's `$name` reference, an `npm:` alias (`npm:name` or `npm:name@range`), an
+ * explicit local folder or tarball (`file:`, `link:`, `portal:`, `.`, `./`, `../`, `/`, `~/`, or a name ending in a
+ * tarball extension), and an explicit remote (`github:`, `gitlab:`, `bitbucket:`, `gist:`, `git:`, `git+…:`, `ssh:`,
+ * `http(s):`, an scp `user@host:` form, or a GitHub `owner/repo` shorthand with exactly one `/` before any `#`). A spec
+ * of any other form (a second `/`, a drive letter, an unknown scheme) is `unknown` and fails closed. Only string tests
+ * and cuts are used, so a long value is read in linear time.
+ */
+type SpecForm =
+  | { kind: "registry" }
+  | { kind: "alias"; name: string }
+  | { kind: "local"; path: string; tarball: boolean }
+  | { kind: "remote" }
+  | { kind: "unknown" };
+const RANGE = /^[A-Za-z0-9.^~<>=|*+ -]*$/;
+const TARBALL = /\.(?:tgz|tar\.gz|tar)$/i;
+const PKG_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/i;
+function specForm(v: string): SpecForm {
+  const lower = v.toLowerCase();
+  const bare = v.split("#")[0]!.split("?")[0]!;
+  if (/^(?:file|link|portal):/.test(lower)) { const p = v.slice(v.indexOf(":") + 1); return { kind: "local", path: p, tarball: TARBALL.test(p) }; }
+  if (/^(?:https?|github|gitlab|bitbucket|gist|git|ssh|git\+[a-z0-9+.-]+):/.test(lower)) return { kind: "remote" };
+  if (lower.startsWith("npm:")) {
+    const rest = v.slice(4);
+    const at = rest.indexOf("@", rest.startsWith("@") ? 1 : 0);
+    const name = at < 0 ? rest : rest.slice(0, at);
+    const range = at < 0 ? "" : rest.slice(at + 1);
+    return PKG_NAME.test(name) && RANGE.test(range) ? { kind: "alias", name } : { kind: "unknown" };
+  }
+  if (lower.startsWith("workspace:")) return RANGE.test(v.slice(10)) ? { kind: "registry" } : { kind: "unknown" };
+  if (v === "." || v === ".." || /^(?:\.{1,2}\/|\/|~\/)/.test(v)) return { kind: "local", path: v, tarball: TARBALL.test(bare) };
+  if (TARBALL.test(bare) && !bare.includes(":")) return { kind: "local", path: v, tarball: true };
+  if (/^\$/.test(v)) return PKG_NAME.test(v.slice(1)) ? { kind: "registry" } : { kind: "unknown" }; // an override's reference
+  if (RANGE.test(v)) return { kind: "registry" };
+  if (/^[^\s/@:]+@[^\s/:]+:/.test(v)) return { kind: "remote" }; // scp form `git@host:owner/repo`
+  const slash = bare.indexOf("/");
+  if (slash > 0 && bare.indexOf("/", slash + 1) < 0 && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(bare)) return { kind: "remote" };
+  return { kind: "unknown" };
 }
 /**
  * b-1b design (13)(b), Codex PR593-r3: a package.json names a module for server code in its `imports` map (each target,
@@ -366,18 +411,15 @@ function packageNamesClient(text: string): boolean {
   // `resolutions`, `pnpm.overrides`, any depth) and by a git or GitHub spec, whose repository is judged by its name.
   const installs = (v: unknown): string | undefined => {
     if (typeof v !== "string") return undefined;
-    const a = /^npm:((?:@[^/@]+\/)?[^/@]+)/.exec(v);
-    if (a) return a[1];
-    // Codex PR595-r1: no pattern here (one with overlapping repetitions backtracked on a long value): a git, URL, host
-    // shorthand or local folder spec is cut at `#` and `?`, and its last path part, without `.git`, names what it installs.
-    // Pre-review of the PR595-r1 fix, Codex PR595-r2: a local tarball installs code no scan reads, so it is judged as a
-    // client (fails closed). npm reads any spec ending in a tarball extension as a file (bare `client-1.0.0.tgz` too),
-    // so only a URL or git protocol form is left to the repository-name rule below.
-    if (/\.(?:tgz|tar\.gz|tar)$/i.test(v.split("#")[0]!.split("?")[0]!) && !/^(?:https?:|git\+|git:|ssh:)/.test(v)) return CLIENT_PACKAGES[0];
-    const local = /^(?:file:|link:|portal:|\.{1,2}\/|\/|~\/)/.test(v);
-    const remote = /^(?:github:|gitlab:|bitbucket:|gist:|git\+|git:|ssh:|https?:)/.test(v) || /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]/.test(v) || /^[^\s/@:]+@[^\s/:]+:/.test(v);
-    if (!local && !remote) return undefined;
-    const cut = v.split("#")[0]!.split("?")[0]!;
+    const f = specForm(v);
+    // b-1b design (14): a local tarball installs code no scan reads, and a spec of no known form may be read by npm as
+    // anything (a folder, a package), so both are judged as a client (fail closed).
+    if (f.kind === "unknown" || (f.kind === "local" && f.tarball)) return CLIENT_PACKAGES[0];
+    if (f.kind === "alias") return f.name;
+    if (f.kind === "registry") return undefined;
+    // A git, URL, host-shorthand or local folder spec is cut at `#` and `?`, and its last path part, without `.git`,
+    // names what it installs (Codex PR595-r1: string cuts, no pattern, so a long value is read in linear time).
+    const cut = (f.kind === "local" ? f.path : v).split("#")[0]!.split("?")[0]!;
     const parts = cut.split(/[/:]/).filter((x) => x !== "");
     const last = parts.at(-1);
     return last === undefined ? undefined : last.replace(/\.git$/, "");
