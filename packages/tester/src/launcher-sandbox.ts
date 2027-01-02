@@ -7,7 +7,7 @@ import { open, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { COMMAND_FILE, INSTALL_REFUSED, OUTPUT_FILE } from "./entry.js";
 import { TesterError } from "./errors.js";
-import { redactLog } from "./redact.js";
+import { redactOutput } from "./redact.js";
 import type { SandboxEnd, TestSandbox } from "./run-plan.js";
 
 /** `LauncherClient` (`@devos/sandbox`), as far as this port uses it. */
@@ -260,7 +260,7 @@ async function output(dir: string, runId: string, save: LauncherSandboxOptions["
       }
       raw = raw.subarray(0, n);
     } finally { await f.close(); }
-    const text = withoutRunToken(redactLog(wholeTokens(raw.toString("utf8"), cut))) + (cut ? `\n[output cut: only its first ${MAX_READ} bytes were read]\n` : "");
+    const text = redactOutput(wholeTokens(raw.toString("utf8"), cut)) + (cut ? `\n[output cut: only its first ${MAX_READ} bytes were read]\n` : "");
     return await save(runId, capped(text));
   } catch { return null; }
 }
@@ -273,9 +273,6 @@ export const wholeTokens = (s: string, cut: boolean): string => {
   while (i > 0 && !/\s/.test(s[i - 1] as string)) i--;
   return s.slice(0, i);
 };
-
-/** The sandbox's environment holds the run's proxy token in URLs (M3.1 decision 6), which no shape of `redactLog` knows: a test that prints it. */
-const withoutRunToken = (s: string): string => s.replace(/\/\/[^\s/]+@/g, "//[redacted]@").replace(/\/anthropic\/[A-Za-z0-9_-]{43}/g, "/anthropic/[redacted]");
 
 /** At most `MAX_STORED` bytes: the head and the tail, with a line between them. */
 export function capped(text: string): string {

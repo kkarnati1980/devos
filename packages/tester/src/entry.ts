@@ -28,8 +28,18 @@ const RETRY_MS = [1_000, 4_000];
 const MAX_JSON = 1024 * 1024;
 /** Settings the tests' own npm calls must see, whatever a `.npmrc` of the checkout says (an environment setting outranks a project file). */
 const NPM_FIXED = { npm_config_ignore_scripts: "false", npm_config_script_shell: "/bin/sh", npm_config_dry_run: "false", npm_config_package_lock_only: "false", npm_config_usage: "false" };
-/** The only settings a checkout's root `.npmrc` may hold (each is harmless to what the install checks, or is set again by argument). */
-const NPMRC_ALLOWED = new Set(["save-exact", "engine-strict", "legacy-peer-deps", "strict-peer-deps", "fund", "audit", "update-notifier", "loglevel", "progress", "ignore-scripts", "dry-run", "package-lock-only", "logs-max", "prefer-online", "cache-max"]);
+/**
+ * Decision 17, the one rule for package-manager settings of the checkout: names and one closed grammar, no look at what a
+ * file means. Any file of these names, whatever it is or holds, is refused: they belong to managers the install does not
+ * use (decision 16: npm only), and each can name a shell, a program or code to run in a test's place.
+ */
+const FOREIGN_CONFIG = ["pnpm-workspace.yaml", ".pnpmfile.cjs", ".pnpmfile.mjs", ".yarnrc", ".yarnrc.yml", "bunfig.toml", ".corepack.env"];
+/**
+ * A whole `.npmrc` is blank lines, comments and `name=value` lines of these names with a bare word as value: no quote,
+ * escape, section, list or `${…}`. Each name is harmless to what the install checks, or is set again by argument.
+ */
+const NPMRC_LINE = /^[ \t]*(?:[;#].*|(?:save-exact|engine-strict|legacy-peer-deps|strict-peer-deps|fund|audit|update-notifier|loglevel|progress|ignore-scripts|dry-run|package-lock-only|logs-max|prefer-online|cache-max)[ \t]*=[ \t]*[a-z0-9]+[ \t]*)?$/;
+const REFUSED = "tester: the checkout holds package-manager settings that are not allowed (decision 17): ";
 
 /** Resolves the exit code: the command's own, 128 + n after signal n (as a shell gives it), 127 when it cannot start. */
 export async function runEntry(work: string, registry = REGISTRY): Promise<number> {
@@ -46,9 +56,10 @@ export async function runEntry(work: string, registry = REGISTRY): Promise<numbe
     if (!lstatSync(place).isDirectory() || realpathSync(place) !== place) { writeSync(out, "tester: the checkout is not a plain folder of this run\n"); return 127; }
     dir = realpathSync(path.join(place, cwd));
     if (dir !== place && !dir.startsWith(place + path.sep)) { writeSync(out, "tester: the command's folder is outside the checkout\n"); return 127; }
-    // The `.npmrc` files npm reads for this command (`dir` up to the root) are checked again: an install script may have written one.
+    // The settings read for this command (`dir` up to the root) are checked again: an install script may have written some.
     for (let d = dir; ; d = path.dirname(d)) {
-      if (!npmrcAllowed(path.join(d, ".npmrc")) || [...OTHER_CONFIG].some((n) => existsSync(path.join(d, n)) && !otherConfigAllowed(path.join(d, n)))) { writeSync(out, "tester: a .npmrc of the checkout holds a setting the tests do not allow\n"); return 127; }
+      const bad = badConfig(d);
+      if (bad !== null) { writeSync(out, `${REFUSED}${JSON.stringify(path.relative(place, bad))}\n`); return 127; }
       if (d === place) break;
     }
   } catch { return 127; }
@@ -61,33 +72,27 @@ export async function runEntry(work: string, registry = REGISTRY): Promise<numbe
   });
 }
 
-/** Config files of the other programs a plan may name (plan.ts PROGRAMS). Decision 16 installs with npm only; these are refused when they name a shell for scripts or another program to run instead of the tool (PR601 pre-review r5). */
-const OTHER_CONFIG = new Set(["pnpm-workspace.yaml", ".yarnrc", ".yarnrc.yml", "bunfig.toml"]);
-const OTHER_CONFIG_BAD = /script[-_]?shell|yarn[-_]?path/i;
-function otherConfigAllowed(f: string): boolean {
-  try { return lstatSync(f).isFile() && !OTHER_CONFIG_BAD.test(readFileSync(f, "utf8")); } catch { return false; }
+/** The first settings file directly in `dir` that decision 17 refuses. Null: none. A link is never followed: only `lstat`'s word counts. */
+function badConfig(dir: string): string | null {
+  const foreign = FOREIGN_CONFIG.find((n) => kindOf(path.join(dir, n)) !== "absent");
+  if (foreign !== undefined) return path.join(dir, foreign);
+  const npmrc = path.join(dir, ".npmrc");
+  const kind = kindOf(npmrc);
+  if (kind === "absent") return null;
+  try { return kind === "file" && readFileSync(npmrc, "utf8").split(/\r\n|\r|\n/).every((l) => NPMRC_LINE.test(l)) ? null : npmrc; } catch { return npmrc; }
 }
 
-/** One `.npmrc`: absent (ENOENT) is fine; a link, another kind of file, a read error or any line that is not a comment or an allowed plain `key=value` is not. */
-function npmrcAllowed(f: string): boolean {
-  let text: string;
-  try {
-    if (!lstatSync(f).isFile()) return false;
-    text = readFileSync(f, "utf8");
-  } catch (e) { return (e as NodeJS.ErrnoException).code === "ENOENT"; }
-  return text.split(/\r\n|\r|\n/).every((l) => { const t = l.replace(/^\uFEFF/, "").trim(); return t === "" || /^[;#]/.test(t) || NPMRC_ALLOWED.has(/^([a-z][a-z-]*)\s*=/.exec(t)?.[1] ?? ""); });
-}
-
-/** Every `.npmrc` under `dir` (not in `node_modules` or `.git`) passes `npmrcAllowed`. A folder that cannot be read fails. */
-function npmrcsAllowed(dir: string): boolean {
-  let names;
-  try { names = readdirSync(dir, { withFileTypes: true }); } catch { return false; }
-  for (const e of names) {
-    if (e.name === ".npmrc") { if (!npmrcAllowed(path.join(dir, e.name))) return false; }
-    else if (OTHER_CONFIG.has(e.name)) { if (!otherConfigAllowed(path.join(dir, e.name))) return false; }
-    else if (e.isDirectory() && e.name !== "node_modules" && e.name !== ".git" && !npmrcsAllowed(path.join(dir, e.name))) return false;
+/** The same for `dir` and every folder below it, but `node_modules` and `.git`. A folder that cannot be read is refused. */
+function badConfigUnder(dir: string): string | null {
+  const own = badConfig(dir);
+  if (own !== null) return own;
+  let entries;
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return dir; }
+  for (const e of entries) {
+    const bad = e.isDirectory() && e.name !== "node_modules" && e.name !== ".git" ? badConfigUnder(path.join(dir, e.name)) : null;
+    if (bad !== null) return bad;
   }
-  return true;
+  return null;
 }
 
 /** "absent" only for ENOENT; a link or any other kind of file is "other" (npm reads the link from the checkout, this process from another folder). */
@@ -117,21 +122,10 @@ function wantsInstall(repo: string): boolean | null {
  */
 async function runInstall(work: string, out: number, registry: string): Promise<number> {
   const repo = path.join(work, REPO_DIR);
-  // Pre-review r1 and r2 (2 Jan 2027): a `workspace` or `userconfig` setting in the checkout's `.npmrc` (in any spelling: quoted,
-  // `[]`, a second file named by `globalconfig`) makes `ci` skip workspaces and their scripts, and npm has no flag that clears it.
-  // One rule instead of a list of spellings: every `.npmrc` of the checkout may hold only comments and the settings of NPMRC_ALLOWED, each as
-  // a plain `key=value`. Anything else is refused, so there is no install and no green evidence (decision 16).
-  // Pre-review r3: a link (`.npmrc -> /proc/self/cwd/x`) is read from another folder here than by npm. Only "there is none" (ENOENT)
-  // lets the install go on; a link, any other kind of file or any read error is refused.
-  // PR601-r1 (pre-review r5): npm reads the `.npmrc` of the folder a command runs in, so the rule holds for every `.npmrc` of the
-  // checkout outside `node_modules` (a test in `sub`, or a script that does `cd sub && npm test`), not only the root's.
-  if (!npmrcsAllowed(repo)) {
-    writeSync(out, "tester: a .npmrc of the checkout holds a setting the install does not allow; the install is refused\n");
-    return INSTALL_REFUSED;
-  }
-  // PR601-r1: the check comes before this return, so a checkout with nothing to install is refused too. `script-shell` and
-  // `usage` are not allowed at all: the tests' own npm calls read the same `.npmrc`, and `script-shell=/bin/true` would let
-  // `npm test` exit 0 without running its script.
+  // Decision 17: before the "nothing to install" return, because the tests' own npm calls read the same files; and in every
+  // folder, because npm reads the `.npmrc` of the folder a command runs in.
+  const bad = badConfigUnder(repo);
+  if (bad !== null) { writeSync(out, `${REFUSED}${JSON.stringify(path.relative(repo, bad))}; the install is refused\n`); return INSTALL_REFUSED; }
   const wants = wantsInstall(repo);
   if (wants === null) { writeSync(out, "tester: package.json or a lockfile of the checkout is a link or not a plain file; the install is refused\n"); return INSTALL_REFUSED; }
   if (!wants) return 0;

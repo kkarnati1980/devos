@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { modelContext, redactLog, looksSecret, READER_MIN_LOG_BYTES, TesterError, SECRET_SOURCES, KEYWORD_VALUE_SOURCES } from "../dist/index.js";
+import { modelContext, redactLog, redactOutput, looksSecret, READER_MIN_LOG_BYTES, TesterError, SECRET_SOURCES, KEYWORD_VALUE_SOURCES } from "../dist/index.js";
 
 /**
  * No value shape matches what redaction left (each `[redacted]` read as a blank, so nothing glues across it). The keyword
@@ -204,5 +204,32 @@ test("AT6: quoted-span redaction stays linear (design note, #347 r5)", () => {
     redactLog(d);
     const ms = Number(process.hrtime.bigint() - t0) / 1e6;
     assert.ok(ms < 3000, `${JSON.stringify(d.slice(0, 20))} took ${ms} ms`);
+  }
+});
+
+test("decision 17: every rule of the stored output reads the raw text, so none hides a secret from another", () => {
+  const R = "[redacted]";
+  const kw = ["pass" + "word", "sec" + "ret", "tok" + "en"]; // joined at run time: no secret shape in this file
+  const begin = `-----BEGIN PRIVATE ${"KEY"}-----`;
+  assert.equal(redactOutput("ok 1\n\tplain a@b.c // note\n"), "ok 1\n\tplain a@b.c // note\n");
+  assert.equal(redactOutput("see https://u:p@host/x done"), `see https://${R}@host/x done`);
+  assert.equal(redactOutput(`x https://user:sample-${kw[1]}=@host/path y`), `x https://${R}${R}`);
+  const long = "p".repeat(2000);
+  // The credential stands in every place a rule could cut at, with every character that could end it early.
+  for (const k of kw) for (const cred of [`user:not-real-${k}=`, `${k}=not-real`, `${k}:not-real`, `not-real-${k}%3D`, `not-real/${k}=`, `not-real?a#b@c\\"'${k}=`, `not-real${long}${k}=${long}`, `not-real${begin}`, `${begin}not-real`, `not-real${long}`]) {
+    for (const url of [`https://${cred}@host/x`, `{"u":"https:\\/\\/${cred}@host\\/x"}`, `a=//${cred}@h,https://${cred}@h`]) {
+      const out = redactOutput(`before ${url} after`);
+      assert.ok(out.startsWith("before ") && !/not-real|ppp/.test(out), `${url.slice(0, 80)} => ${out.slice(0, 200)}`);
+    }
+  }
+  // Without a URL it is redactLog, but for one mark where that one may leave two.
+  for (const log of ["a sk-abc1 b", `a\n${kw[0]}: x\ny`, `a ${begin}\nbody`, `${kw[0]}=1 ${begin}`, `x${begin} ${kw[0]}=1`]) assert.equal(redactOutput(log), redactLog(log).replaceAll(R + R, R), log);
+  const run = "Ab0_-".repeat(9).slice(0, 43);
+  assert.equal(redactOutput(`u http://proxy:1/anthropic/${run}/v1 v`), `u ${R} v`);
+  // Linear: 4 MiB that would make a search from every `//`, or for every `@`, quadratic.
+  for (const unit of ["//", "//a", "@", "/@", "\\/"]) {
+    const t0 = performance.now();
+    redactOutput(unit.repeat(Math.floor((4 * 1024 * 1024) / unit.length)));
+    assert.ok(performance.now() - t0 < 5_000, unit);
   }
 });

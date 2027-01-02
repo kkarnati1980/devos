@@ -314,6 +314,39 @@ test("decision 16 (pre-review r4): the command's own npm calls ignore a nested .
   assert.equal((await linked.installed().sandbox(SHA, entry("process.exit(0)"))).error, "install-failed");
 });
 
+test("decision 17: another package manager's settings file is refused by its name, whatever it is or holds", OPT, async (t) => {
+  const pkg = (d) => writeFileSync(path.join(d, "package.json"), JSON.stringify({ name: "a", scripts: { test: "exit 3" } }));
+  const holds = (f, text) => (d) => { pkg(d); mkdirSync(path.dirname(path.join(d, f)), { recursive: true }); writeFileSync(path.join(d, f), text); };
+  const cases = {
+    "PR601-r2, an escaped YAML key": holds("pnpm-workspace.yaml", '"\\u0073criptShell": /bin/true\n'),
+    "harmless text": holds("pnpm-workspace.yaml", "packages: []\n"),
+    "an empty file": holds(".yarnrc.yml", ""),
+    "a link to nowhere": (d) => { pkg(d); symlinkSync("/nonexistent/x", path.join(d, ".yarnrc")); },
+    "a folder": (d) => { pkg(d); mkdirSync(path.join(d, "bunfig.toml")); },
+    "below the root": holds("sub/deep/bunfig.toml", "[run]\nshell = 'x'\n"),
+    "a hook file": holds(".pnpmfile.cjs", "module.exports = {}"),
+    "a hook module": holds(".pnpmfile.mjs", "export default {}"),
+    "corepack's environment": holds(".corepack.env", ""),
+  };
+  for (const [what, repo] of Object.entries(cases)) {
+    const w = await world(t, { repo });
+    assert.equal((await w.installed().sandbox(SHA, entry("process.exit(0)"))).error, "install-failed", what);
+    assert.match(w.saved[0], /settings that are not allowed \(decision 17\)/, what);
+  }
+  // Written only after the install's check, by the code of the commit: the test does not start.
+  const late = await world(t, { repo: holds("pnpm-workspace.yaml", '"\\u0073criptShell": /bin/true\n') });
+  assert.equal((await late.sandbox(SHA, entry("process.exit(0)"))).exitCode, 127);
+});
+
+test("decision 17: a .npmrc is plain name=value lines as a whole, or refused", OPT, async (t) => {
+  const run = async (npmrc) => {
+    const w = await world(t, { repo: (d) => { writeFileSync(path.join(d, "package.json"), JSON.stringify({ name: "a" })); writeFileSync(path.join(d, ".npmrc"), npmrc); } });
+    return w.installed().sandbox(SHA, entry("process.exit(0)"));
+  };
+  for (const ok of ["", "# script-shell=/bin/true\r\n; x\n\nengine-strict = true\n  fund=false", "loglevel=silent\n"]) assert.equal((await run(ok)).exitCode, 0, ok);
+  for (const bad of ["# x\rscript-shell=/bin/true\n", "\"script\\u002dshell\"=/bin/true\n", "[a]\n", "fund[]=true\n", "fund=${HOME}\n", "fund=\"true\"\n", "fund\n", "fund=true script-shell=x\n"]) assert.equal((await run(bad)).error, "install-failed", bad);
+});
+
 test("decision 16: a .npmrc that is a link, or cannot be read as a plain file, is refused", OPT, async (t) => {
   const r = await registry(t);
   // `/proc/self/cwd/x` is another file for the entry point (run folder) than for npm (the checkout).
@@ -371,7 +404,13 @@ test("decision 8: the stored output is redacted first and capped after, and a cu
   await w.sandbox(SHA, entry("console.log('see https://' + 'u'.repeat(2000) + ':' + 'p'.repeat(2000) + '@ss@host/x done')"));
   const long = w.saved.pop();
   assert.ok(!/uuuu|pppp/.test(long) && long.includes("//[redacted]@host/x done"));
-  // The URL rule runs last, so it hides no keyword from the redaction.
+  // PR601-r2: the keyword rule stops at the `@`; the credential before it goes all the same, also one of 2,000 characters.
+  for (const pad of ["sample", "q".repeat(2000)]) {
+    await w.sandbox(SHA, entry(`console.log('at https://user:${pad}-sec' + 'ret=@host/path end')`));
+    const at = w.saved.pop();
+    assert.ok(at.startsWith("at https://[redacted]") && !/user|sample|qqqq|end/.test(at), at.slice(0, 80));
+  }
+  // The URL rule hides no keyword from the redaction either.
   await w.sandbox(SHA, entry("console.log('open //h?pass' + 'word=not@a-real-one next')"));
   assert.ok(!/real|next/.test(w.saved.pop()));
   // The BEGIN line is in the part the cap leaves out; the key's body after it must not be in the tail.
