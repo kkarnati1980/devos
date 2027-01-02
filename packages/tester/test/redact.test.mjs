@@ -214,12 +214,12 @@ test("decision 17: every rule of the stored output reads the raw text, so none h
   assert.equal(redactOutput("ok 1\n\tplain a@b.c // note\n"), "ok 1\n\tplain a@b.c // note\n");
   assert.equal(redactOutput("see https://u:p@host/x done"), `see https://${R}@host/x done`);
   assert.equal(redactOutput(`x https://user:sample-${kw[1]}=@host/path y`), `x https://${R}${R}`);
-  const long = "p".repeat(2000);
+  const long = "p.".repeat(1000); // no 43-character run: the run-token shape must not take these (PR605 pre-review)
   // The credential stands in every place a rule could cut at, with every character that could end it early.
   for (const k of kw) for (const cred of [`user:not-real-${k}=`, `${k}=not-real`, `${k}:not-real`, `not-real-${k}%3D`, `not-real/${k}=`, `not-real?a#b@c\\"'${k}=`, `not-real${long}${k}=${long}`, `not-real${begin}`, `${begin}not-real`, `not-real${long}`]) {
     for (const url of [`https://${cred}@host/x`, `{"u":"https:\\/\\/${cred}@host\\/x"}`, `a=//${cred}@h,https://${cred}@h`]) {
       const out = redactOutput(`before ${url} after`);
-      assert.ok(out.startsWith("before ") && !/not-real|ppp/.test(out), `${url.slice(0, 80)} => ${out.slice(0, 200)}`);
+      assert.ok(out.startsWith("before ") && !/not-real|p\.p\./.test(out), `${url.slice(0, 80)} => ${out.slice(0, 200)}`);
     }
   }
   // Without a URL it is redactLog, but for one mark where that one may leave two.
@@ -230,8 +230,17 @@ test("decision 17: every rule of the stored output reads the raw text, so none h
   for (const form of [`{"url":"http:\\/\\/p:1\\/anthropic\\/${run}\\/v1"}`, `{"path":"\\/anthropic\\/${run}"}`, `u%2Fanthropic%2F${run}`]) {
     assert.ok(!redactOutput(form).includes(run), form);
   }
+  // PR605-r1: a whole URL encoded (`encodeURIComponent`) has no literal `@`; its `%40` ends the credential.
+  for (const enc of [encodeURIComponent(`http://run:${run}@egress:3128`), `http%3A%2F%2Frun%3Anot-real%40egress%3A3128`, `x%2F%2Fu:not-real%40h`]) {
+    const out = redactOutput(`proxy=${enc} end`);
+    assert.ok(!out.includes(run) && !out.includes("not-real"), `${enc} => ${out}`);
+  }
+  // PR605-r1 pre-review: the token by its shape, in spellings no list names.
+  for (const form of [`http%253A%252F%252Frun%253A${run}%2540egress`, `\\u002f\\u002f${run}\\u0040h`, `&#64;${run}&#x40;h`, `run:${run}@egress:3128`, `Basic-${run}`]) {
+    assert.ok(!redactOutput(`x ${form} y`).includes(run), form);
+  }
   // Linear: 4 MiB that would make a search from every `//`, or for every `@`, quadratic.
-  for (const unit of ["//", "//a", "@", "/@", "\\/"]) {
+  for (const unit of ["//", "//a", "@", "/@", "\\/", "%40", "%2F%40", "//%40"]) {
     const t0 = performance.now();
     redactOutput(unit.repeat(Math.floor((4 * 1024 * 1024) / unit.length)));
     assert.ok(performance.now() - t0 < 5_000, unit);

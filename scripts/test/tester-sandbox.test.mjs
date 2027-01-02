@@ -401,14 +401,14 @@ test("decision 8: the stored output is redacted first and capped after, and a cu
   await w.sandbox(SHA, entry(`console.log(${JSON.stringify(urls)})`));
   assert.ok(!w.saved.pop().includes(token.slice(0, 8)));
   // PR601-r1: a credential of any length goes (no cap before the `@`).
-  await w.sandbox(SHA, entry("console.log('see https://' + 'u'.repeat(2000) + ':' + 'p'.repeat(2000) + '@ss@host/x done')"));
+  await w.sandbox(SHA, entry("console.log('see https://' + 'u.'.repeat(1000) + ':' + 'p.'.repeat(1000) + '@ss@host/x done')"));
   const long = w.saved.pop();
-  assert.ok(!/uuuu|pppp/.test(long) && long.includes("//[redacted]@host/x done"));
+  assert.ok(!/u\.u\.|p\.p\./.test(long) && long.includes("//[redacted]@host/x done"));
   // PR601-r2: the keyword rule stops at the `@`; the credential before it goes all the same, also one of 2,000 characters.
-  for (const pad of ["sample", "q".repeat(2000)]) {
+  for (const pad of ["sample", "q.".repeat(1000)]) {
     await w.sandbox(SHA, entry(`console.log('at https://user:${pad}-sec' + 'ret=@host/path end')`));
     const at = w.saved.pop();
-    assert.ok(at.startsWith("at https://[redacted]") && !/user|sample|qqqq|end/.test(at), at.slice(0, 80));
+    assert.ok(at.startsWith("at https://[redacted]") && !/user|sample|q\.q\.|end/.test(at), at.slice(0, 80));
   }
   // The URL rule hides no keyword from the redaction either.
   await w.sandbox(SHA, entry("console.log('open //h?pass' + 'word=not@a-real-one next')"));
