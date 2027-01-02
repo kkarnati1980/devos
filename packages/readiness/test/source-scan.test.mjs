@@ -378,6 +378,7 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
     ["src/e.cjs", '"use strict";\nconst t = typeof module._compile("module.exports = 1", __filename);\n', "unreadable_code"],
     ["src/a.cjs", '"use strict";\nif (0 === module\n  .load(__dirname + "/../public/h.cjs")) {}\n', "unreadable_code"],
     ["src/e.cjs", '"use strict";\nconst t = typeof module\n._compile("module.exports = 1", __filename);\n', "unreadable_code"],
+    ["src/a.cjs", `"use strict";\nif (0 === module${"\n".repeat(70)}.load(__dirname + "/../public/h.cjs")) {}\n`, "unreadable_code"],
   ]) {
     const r = await clients(project({ steps: [helper, (s) => s.put(file, text)] }));
     assert.ok(!r.ok && r.findings.some((f) => f.rule === rule && f.file === file), `${file}: ${text}`);

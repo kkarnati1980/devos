@@ -468,6 +468,7 @@ function spellsIdentifier(code: string): boolean {
  * else (a bracket, a paren, a comma, a spread, an operator, a comment, the end of a line) passes the object on or hides
  * what follows, and is `unreadable_code`. A name after a single dot is a property, not the object, and is not judged.
  */
+const MEMBER_AT = /\s*\.(?!\.)\s*([\p{ID_Start}$_][\p{ID_Continue}$]*)/uy;
 const MEMBER_ONLY: Readonly<Record<string, ReadonlySet<string>>> = {
   module: new Set(["exports", "id", "filename", "loaded", "path", "paths"]),
   require: new Set<string>(), // `require.resolve` is already `floorCheck`'s `REQUIRE_VALUE` finding
@@ -481,7 +482,11 @@ function runtimeValueUse(code: string): boolean {
     // sees, so after `module` and `require` only members from an allow-list that hold data are allowed (any other,
     // including one Node adds later, is `unreadable_code`), whatever comes before the name: a member call binds tighter
     // than `typeof` or a comparison, so it is judged before those exemptions.
-    const member = /^\.(?!\.)\s*([\p{ID_Start}$_][\p{ID_Continue}$]*)/u.exec(rest.replace(/^\s*/, ""))?.[1]; // past line ends too (`typeof module\n._compile(…)`)
+    // Read on the whole text past any whitespace, line ends included (`typeof module\n._compile(…)`), never in a window.
+    MEMBER_AT.lastIndex = m.index + m[0].length;
+    const member = MEMBER_AT.exec(code)?.[1];
+    // Pre-review: a window of only whitespace hides what follows from every check below, so it fails closed.
+    if (rest.length === 64 && /^\s*$/.test(rest)) return true;
     if (member !== undefined && MEMBER_ONLY[m[1]!] && !MEMBER_ONLY[m[1]!]!.has(member)) return true;
     // Pre-review of v2: `typeof`, a comparison or a declaration before the name binds more loosely than a member access
     // or a call, so it exempts the name only when no `[`, `(`, template, comment or `?.[` follows, even on a later line.
