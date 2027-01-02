@@ -395,7 +395,8 @@ const isRange = (v: string): boolean =>
 const TAG = /^[A-Za-z][A-Za-z0-9._~-]*$/;
 const RANGE = { test: (v: string): boolean => isRange(v) || TAG.test(v) };
 /** A pnpm `workspace:` range: `*`, `^`, `~` or a range by the grammar (no dist-tag). */
-const WORKSPACE_RANGE = (v: string): boolean => v === "*" || v === "^" || v === "~" || (v !== "" && isRange(v));
+// Codex PR604-r2: empty is judged after trimming each `||` part, so `workspace:   ` and `workspace:||` are not ranges here.
+const WORKSPACE_RANGE = (v: string): boolean => v === "*" || v === "^" || v === "~" || (v.split("||").every((p) => p.trim() !== "") && isRange(v));
 const TARBALL = /\.(?:tgz|tar\.gz|tar)$/i;
 const PKG_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/i;
 /**
@@ -458,7 +459,11 @@ function packageNamesClient(text: string): boolean {
   const values = (v: unknown): unknown[] => (v && typeof v === "object" ? Object.values(v).flatMap(values) : [v]);
   const pnpmCfg = pkg.pnpm && typeof pkg.pnpm === "object" ? (pkg.pnpm as Record<string, unknown>) : undefined;
   // Pre-review of the narrowed scope: `pnpm.packageExtensions` adds dependency maps to other packages, read at any depth.
+  // Codex PR604-r2 (design (13)(b)): a client package is reported wherever it is named, so each map's keys (the names an
+  // install puts packages under, at any depth) are judged against the one list too, not only its values.
+  const keys = (v: unknown): string[] => (v && typeof v === "object" && !Array.isArray(v) ? Object.entries(v).flatMap(([k, x]) => [k, ...keys(x)]) : []);
   const judge = (maps: unknown[], override: boolean): boolean =>
+    maps.flatMap(keys).some((k) => namesClientPackage(k.replace(/@[^@/]*$/, "").replace(/^(?=.)(@?[^@]+)@.*$/, "$1"))) ||
     maps.flatMap(values).some((v) => { const n = installs(v, override); return n !== undefined && namesClientPackage(n); });
   const alias = judge([pkg.dependencies, pkg.devDependencies, pkg.optionalDependencies, pkg.peerDependencies, pnpmCfg?.packageExtensions], false)
     || judge([pkg.overrides, pkg.resolutions, pnpmCfg?.overrides], true);
