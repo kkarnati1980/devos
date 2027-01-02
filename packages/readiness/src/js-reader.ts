@@ -23,7 +23,9 @@ const isBuiltin = (name: string): boolean => name.startsWith("node:") || BUILTIN
 const SERVING = /^(?:node:)?https?$/;
 const SERVE = new Set(["createServer", "STATUS_CODES", "METHODS", "Server", "IncomingMessage", "ServerResponse", "validateHeaderName", "validateHeaderValue"]);
 /** Names that run code no reader judges, or start a program or native code, on any object (b-1 design (6)). */
-const RUNS_CODE = new Set(["setupPrimary", "setupMaster", "eval", "Function", "WebAssembly", "Reflect", "constructor", "caller", "callee", "arguments", "_load", "_compile", "getBuiltinModule", "binding", "_linkedBinding", "dlopen", "mainModule", "prepareStackTrace", "execve"]);
+// Pre-review 2 of design (10): `caller` and `callee` are not listed. All server code is strict (ES modules; CommonJS must
+// start with "use strict"), where both throw, so listing them only refused `ctx.caller` (SM-02) as a false positive.
+const RUNS_CODE = new Set(["setupPrimary", "setupMaster", "eval", "Function", "WebAssembly", "Reflect", "constructor", "arguments", "_load", "_compile", "getBuiltinModule", "binding", "_linkedBinding", "dlopen", "mainModule", "prepareStackTrace", "execve"]);
 /** After `module` only its data members (b-1 design (7)); after `require` none. */
 const MODULE_DATA = new Set(["exports", "id", "filename", "loaded", "path", "paths"]);
 const COMPARE = new Set([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken]);
@@ -139,6 +141,8 @@ export function readJs(path: string, code: string, esm = /\.m[jt]s$/i.test(path)
   // First the module loads, so every binding of `http`/`https` is known before any use of it is judged.
   const loadsOnly = (n: ts.Node): void => {
     if (ts.isImportDeclaration(n) && n.moduleSpecifier && ts.isStringLiteralLike(n.moduleSpecifier) && SERVING.test(n.moduleSpecifier.text)) bindsServing(n);
+    // Pre-review 2 of design (10): a `require` binding too, so a use written above the require (in a function) is judged.
+    else if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === "require" && n.arguments.length === 1 && ts.isStringLiteralLike(n.arguments[0]!) && SERVING.test(n.arguments[0].text)) bindsServing(n);
     ts.forEachChild(n, loadsOnly);
   };
   loadsOnly(sf);
