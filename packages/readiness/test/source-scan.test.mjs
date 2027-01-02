@@ -379,6 +379,14 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
     ["src/a.cjs", '"use strict";\nif (0 === module\n  .load(__dirname + "/../public/h.cjs")) {}\n', "unreadable_code"],
     ["src/e.cjs", '"use strict";\nconst t = typeof module\n._compile("module.exports = 1", __filename);\n', "unreadable_code"],
     ["src/a.cjs", `"use strict";\nif (0 === module${"\n".repeat(70)}.load(__dirname + "/../public/h.cjs")) {}\n`, "unreadable_code"],
+    // Codex PR591-r2, b-1 design (8): a `?.` anywhere in the chain after a runtime name, or a `.` whose member is hidden.
+    ["src/o.mjs", 'export const r = typeof globalThis?.fetch?.("http://10.0.0.1/");\n', "unreadable_code"],
+    ["src/o.mjs", 'export const r = typeof globalThis.fetch?.("http://10.0.0.1/");\n', "unreadable_code"],
+    ["src/o.mjs", 'export const r = globalThis.fetch?.("http://10.0.0.1/");\n', "unreadable_code"],
+    ["src/o.mjs", 'const p = process.env?.X;\n', "unreadable_code"],
+    ["src/a.cjs", '"use strict";\nmodule./* c */load(__dirname + "/../public/h.cjs");\n', "unreadable_code"],
+    ["src/a.cjs", '"use strict";\nmodule.// c\nload(__dirname + "/../public/h.cjs");\n', "unreadable_code"],
+    ["src/a.cjs", '"use strict";\nif (0 === module . /**/ _compile("module.exports = 1", __filename)) {}\n', "unreadable_code"],
   ]) {
     const r = await clients(project({ steps: [helper, (s) => s.put(file, text)] }));
     assert.ok(!r.ok && r.findings.some((f) => f.rule === rule && f.file === file), `${file}: ${text}`);

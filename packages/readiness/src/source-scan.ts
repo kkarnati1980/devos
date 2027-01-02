@@ -468,7 +468,30 @@ function spellsIdentifier(code: string): boolean {
  * else (a bracket, a paren, a comma, a spread, an operator, a comment, the end of a line) passes the object on or hides
  * what follows, and is `unreadable_code`. A name after a single dot is a property, not the object, and is not judged.
  */
-const MEMBER_AT = /\s*\.(?!\.)\s*([\p{ID_Start}$_][\p{ID_Continue}$]*)/uy;
+/**
+ * b-1 design (8), Codex PR591-r2 (`typeof globalThis?.fetch?.(url)`, `module./* c *\/load(path)`): the member chain after
+ * a runtime name is walked on the whole text before any exemption. A `?.` anywhere in it hands a member on in a form
+ * `floorCheck` does not read, and a `.` that is not followed by whitespace and then a name (a comment, a number, a
+ * bracket) hides the member from the allow-list, so either is `unreadable_code` whatever comes before the name. This
+ * removes the class: no later rule ever sees a chain that holds `?.` or a hidden member. Returns the first member, or
+ * `false` when the chain is not readable.
+ */
+const CHAIN_STEP = /\s*(\?\.|\.(?!\.))/y;
+const CHAIN_NAME = /[ \t\r\n]*([\p{ID_Start}$_][\p{ID_Continue}$]*)/uy;
+function memberChain(code: string, at: number): string | undefined | false {
+  let first: string | undefined;
+  for (let i = at; ;) {
+    CHAIN_STEP.lastIndex = i;
+    const step = CHAIN_STEP.exec(code);
+    if (!step) return first;
+    if (step[1] === "?.") return false;
+    CHAIN_NAME.lastIndex = CHAIN_STEP.lastIndex;
+    const name = CHAIN_NAME.exec(code);
+    if (!name) return false;
+    first ??= name[1];
+    i = CHAIN_NAME.lastIndex;
+  }
+}
 const MEMBER_ONLY: Readonly<Record<string, ReadonlySet<string>>> = {
   module: new Set(["exports", "id", "filename", "loaded", "path", "paths"]),
   require: new Set<string>(), // `require.resolve` is already `floorCheck`'s `REQUIRE_VALUE` finding
@@ -483,8 +506,8 @@ function runtimeValueUse(code: string): boolean {
     // including one Node adds later, is `unreadable_code`), whatever comes before the name: a member call binds tighter
     // than `typeof` or a comparison, so it is judged before those exemptions.
     // Read on the whole text past any whitespace, line ends included (`typeof module\n._compile(…)`), never in a window.
-    MEMBER_AT.lastIndex = m.index + m[0].length;
-    const member = MEMBER_AT.exec(code)?.[1];
+    const member = memberChain(code, m.index + m[0].length);
+    if (member === false) return true;
     // Pre-review: a window of only whitespace hides what follows from every check below, so it fails closed.
     if (rest.length === 64 && /^\s*$/.test(rest)) return true;
     if (member !== undefined && MEMBER_ONLY[m[1]!] && !MEMBER_ONLY[m[1]!]!.has(member)) return true;
