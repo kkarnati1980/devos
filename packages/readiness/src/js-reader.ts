@@ -1,0 +1,129 @@
+// S6-b-1b (docs/modules/S6.md, b-1 design (10)): F2-1 reads a server code file with the TypeScript compiler's parser,
+// never with patterns. Regex, template and string literals, comments, line ends and escapes are the parser's, so no
+// text of the app can make a scan misread where code begins or ends. Nothing is type-checked and nothing is run.
+import ts from "typescript";
+
+/** What the parser found in one file: each finding's rule, and the module names it loads (string literals only). */
+export interface JsRead { findings: string[]; modules: string[] }
+
+/** The runtime's own objects (b-1 design (6) v2). */
+const RUNTIME = new Set(["process", "module", "require", "exports", "globalThis", "global", "self"]);
+/** Clients that reach the network past `safeFetch`. */
+const RAW = new Set(["fetch", "XMLHttpRequest", "WebSocket", "EventSource"]);
+const NET = /^(?:node:)?(?:http2|net|tls|dgram)(?:\/|$)|^(?:node:)?https?\/|^(?:undici|node-fetch|axios|got|ws)(?:\/|$)/;
+/** `http` and `https` also serve: a binding of them is judged by each use, as `floorCheck` judges the serving binding. */
+const SERVING = /^(?:node:)?https?$/;
+const SERVE = new Set(["createServer", "STATUS_CODES", "METHODS", "Server", "IncomingMessage", "ServerResponse", "validateHeaderName", "validateHeaderValue"]);
+/** Names that run code no reader judges, or start a program or native code, on any object (b-1 design (6)). */
+const RUNS_CODE = new Set(["setupPrimary", "setupMaster", "eval", "Function", "WebAssembly", "Reflect", "constructor", "caller", "callee", "arguments", "_load", "_compile", "getBuiltinModule", "binding", "_linkedBinding", "dlopen", "mainModule", "prepareStackTrace", "execve"]);
+/** After `module` only its data members (b-1 design (7)); after `require` none. */
+const MODULE_DATA = new Set(["exports", "id", "filename", "loaded", "path", "paths"]);
+const COMPARE = new Set([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken]);
+
+const kindOf = (path: string): ts.ScriptKind => /\.tsx$/i.test(path) ? ts.ScriptKind.TSX : /\.[cm]?ts$/i.test(path) ? ts.ScriptKind.TS : /\.jsx$/i.test(path) ? ts.ScriptKind.JSX : ts.ScriptKind.JS;
+
+/** A name written as a name: not a member after a dot, not an object key, not a label. */
+function isReference(id: ts.Identifier): boolean {
+  const p = id.parent;
+  if (ts.isPropertyAccessExpression(p) && p.name === id) return false;
+  if ((ts.isPropertyAssignment(p) || ts.isMethodDeclaration(p) || ts.isPropertyDeclaration(p) || ts.isPropertySignature(p) || ts.isGetAccessor(p) || ts.isSetAccessor(p)) && p.name === id) return false;
+  if ((ts.isLabeledStatement(p) || ts.isBreakOrContinueStatement(p)) && p.label === id) return false;
+  if (ts.isQualifiedName(p) || ts.isTypeReferenceNode(p)) return false;
+  return true;
+}
+
+/** The name a declaration or import binds (not a use of it). */
+const isBindingName = (id: ts.Identifier): boolean => {
+  const p = id.parent;
+  return ((ts.isVariableDeclaration(p) || ts.isImportClause(p) || ts.isNamespaceImport(p) || ts.isImportSpecifier(p)) && p.name === id);
+};
+
+/** Whether an expression sits in an optional chain, anywhere from its root up. */
+const optional = (n: ts.Node): boolean => (n.flags & ts.NodeFlags.OptionalChain) !== 0;
+
+/** The one use of a runtime name that is allowed, judged by the node around it. */
+function runtimeUseAllowed(id: ts.Identifier): boolean {
+  const p = id.parent;
+  if (ts.isTypeOfExpression(p)) return true;
+  if (ts.isBinaryExpression(p) && COMPARE.has(p.operatorToken.kind)) return true;
+  if (ts.isPropertyAccessExpression(p) && p.expression === id) {
+    if (optional(p) || p.questionDotToken !== undefined) return false;
+    const name = p.name.text;
+    if (id.text === "module") return MODULE_DATA.has(name);
+    if (id.text === "require") return false;
+    return !(RUNTIME.has(name) || RAW.has(name) || RUNS_CODE.has(name));
+  }
+  if (id.text === "require" && ts.isCallExpression(p) && p.expression === id) {
+    return p.questionDotToken === undefined && p.arguments.length === 1 && ts.isStringLiteralLike(p.arguments[0]!);
+  }
+  return false;
+}
+
+/**
+ * Reads one server code file. A syntax error is `unreadable_code` as it stands (fail closed): what the parser cannot read,
+ * Node may still run differently.
+ */
+export function readJs(path: string, code: string, esm = /\.m[jt]s$/i.test(path)): JsRead {
+  const sf = ts.createSourceFile(path, code, ts.ScriptTarget.Latest, true, kindOf(path));
+  const found = new Set<string>();
+  const modules: string[] = [];
+  if (((sf as unknown as { parseDiagnostics?: unknown[] }).parseDiagnostics ?? [undefined]).length > 0) found.add("unreadable_code");
+  /** The local names bound to a whole `http`/`https` module; each use of one is judged by its member. */
+  const serving = new Set<string>();
+  const loads = (spec: ts.Expression | undefined, at: ts.Node): void => {
+    if (spec === undefined || !ts.isStringLiteralLike(spec)) { found.add("unreadable_code"); return; } // a name built at run time
+    modules.push(spec.text);
+    if (NET.test(spec.text)) found.add("raw_http_client");
+    else if (SERVING.test(spec.text) && !bindsServing(at)) found.add("raw_http_client");
+  };
+  // Only `import x from`, `import * as x from`, `import { createServer } from` and `const x = require(…)` bind it.
+  const bindsServing = (at: ts.Node): boolean => {
+    if (ts.isImportDeclaration(at)) {
+      const c = at.importClause;
+      if (c === undefined) return true; // a bare import binds nothing
+      if (c.name) serving.add(c.name.text);
+      const b = c.namedBindings;
+      if (b && ts.isNamespaceImport(b)) serving.add(b.name.text);
+      return !(b && ts.isNamedImports(b)) || b.elements.every((e) => SERVE.has((e.propertyName ?? e.name).text));
+    }
+    const d = at.parent;
+    if (ts.isCallExpression(at) && d && ts.isVariableDeclaration(d) && d.initializer === at && ts.isIdentifier(d.name)) { serving.add(d.name.text); return true; }
+    return false;
+  };
+  const visit = (n: ts.Node): void => {
+    if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) { if (n.moduleSpecifier) loads(n.moduleSpecifier, n); }
+    else if (ts.isImportEqualsDeclaration(n) && ts.isExternalModuleReference(n.moduleReference)) loads(n.moduleReference.expression, n);
+    else if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword) { if (n.arguments.length !== 1) found.add("unreadable_code"); loads(n.arguments[0], n); }
+    else if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === "require") loads(n.arguments.length === 1 ? n.arguments[0] : undefined, n);
+    else if (ts.isImportTypeNode(n)) { /* a type only: nothing is loaded */ }
+    else if (ts.isElementAccessExpression(n) && !(ts.isNumericLiteral(n.argumentExpression))) {
+      // A key built from strings reaches any member; on the runtime's objects, and for the names that run code, it fails closed.
+      const root = n.expression;
+      if ((ts.isIdentifier(root) && RUNTIME.has(root.text)) || root.kind === ts.SyntaxKind.ThisKeyword) found.add("unreadable_code");
+      if (ts.isStringLiteralLike(n.argumentExpression) && (RUNS_CODE.has(n.argumentExpression.text) || RAW.has(n.argumentExpression.text))) found.add("unreadable_code");
+    }
+    else if (ts.isPropertyAccessExpression(n) && RUNS_CODE.has(n.name.text)) found.add("unreadable_code");
+    else if (ts.isIdentifier(n) && isReference(n)) {
+      if (RAW.has(n.text)) found.add("raw_http_client");
+      else if (serving.has(n.text) && !isBindingName(n) && !(ts.isPropertyAccessExpression(n.parent) && n.parent.expression === n && n.parent.questionDotToken === undefined && SERVE.has(n.parent.name.text))) found.add("raw_http_client");
+      else if (n.text === "arguments" && !esm) found.add("unreadable_code");
+      else if (RUNS_CODE.has(n.text) && n.text !== "arguments") found.add("unreadable_code");
+      else if (RUNTIME.has(n.text) && !runtimeUseAllowed(n)) found.add("unreadable_code");
+    }
+    ts.forEachChild(n, visit);
+  };
+  // First the module loads, so every binding of `http`/`https` is known before any use of it is judged.
+  const loadsOnly = (n: ts.Node): void => {
+    if (ts.isImportDeclaration(n) && n.moduleSpecifier && ts.isStringLiteralLike(n.moduleSpecifier) && SERVING.test(n.moduleSpecifier.text)) bindsServing(n);
+    ts.forEachChild(n, loadsOnly);
+  };
+  loadsOnly(sf);
+  visit(sf);
+  // CommonJS (b-1 design (6) v2): a file that is not an ES module must start with "use strict", so no sloppy function
+  // reaches the module wrapper, and it never names `arguments` (the wrapper's holds `require` and `module`).
+  if (!esm) {
+    const first = sf.statements[0];
+    if (!(first && ts.isExpressionStatement(first) && ts.isStringLiteral(first.expression) && first.expression.text === "use strict" && code.slice(first.expression.getStart(sf) + 1, first.expression.end - 1) === "use strict")) found.add("unreadable_code");
+  }
+  return { findings: [...found].sort(), modules };
+}
