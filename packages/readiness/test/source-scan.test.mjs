@@ -157,6 +157,22 @@ test("what a scan writes is bounded before it writes: a small clone can hold far
   assert.ok(MAX_WRITTEN <= 2 * 1024 ** 3);
 });
 
+test("many names of a past version times many findings is no slow step: each name is read once (pre-review)", async () => {
+  const keys = Array.from({ length: 3000 }, (_, i) => `const k${i} = "${"AK"}${"IA"}${letters(16, i + 11)}";\n`).join("");
+  const p = project({ steps: [(s) => {
+    s.put("k.txt", keys);
+    const id = s.git("hash-object", "-w", "k.txt");
+    s.drop("k.txt");
+    execFileSync("git", ["-C", s.dir, "update-index", "--index-info"], { input: Array.from({ length: 60_000 }, (_, i) => `100644 ${id}\tn/${i}.txt\n`).join(""), timeout: 60_000 });
+    s.git("commit", "-qm", "names"); // the next commit drops them all, so the version is only in history
+  }] });
+  const started = performance.now();
+  const r = await secrets(p);
+  assert.equal(r.ok, false);
+  assert.ok(r.total >= 2000, String(r.total));
+  assert.ok(performance.now() - started < 20_000); // a guard: here 1.7 s, and 3.7 s when each finding copied every name
+});
+
 test("writing has a deadline of its own", async () => {
   const p = project({ steps: [(s) => s.put("big.txt", "0123456789abcde\n".repeat(4 * 1024 * 1024))] });
   await assert.rejects(secrets({ ...p, timeoutMs: 500 }), (e) => e.code === "scan_failed" && /in time/.test(e.message));

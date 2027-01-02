@@ -224,7 +224,9 @@ export async function secretScan(src: SourceInput, gitleaks: string): Promise<Sc
     if ((r.code === LEAKS) !== found.length > 0) failed("gitleaks's report does not match its exit code");
     const now = new Map(files.map((f) => [f.id, f.path]));
     const seen = new Map<string, Finding>(); // pieces overlap, and one version can have several names
-    const place = (id: string): Pick<Entry, "path" | "id"> => ({ path: now.get(id) ?? [...names.get(id)!][0] ?? "", id });
+    // Pre-review (the class of Codex PR591-r3's medium): a blob's first name is read once, never by copying its set of
+    // names for each finding, so many names times many findings costs no more than either.
+    const place = (id: string): Pick<Entry, "path" | "id"> => ({ path: now.get(id) ?? names.get(id)!.values().next().value ?? "", id });
     for (const [id, lines] of keys) for (const line of lines) seen.set(`private-key ${id} ${line}`, { ...at("private-key", place(id)), line });
     for (const f of found) {
       const [, id, piece] = /([0-9a-f]{40})-(\d+)[^/]*$/.exec(f.File) ?? failed("gitleaks named a file that it was not given");
