@@ -491,6 +491,12 @@ test("AT6, b-1b design (13): a module name is judged once, by what it names, aga
     { name: "a", type: "module", imports: { "#client": { node: { import: "ky/distribution/index.js" }, default: "./src/z.mjs" } } },
     { name: "a", type: "module", imports: { "#client": "\u0073uperagent" } },
     { name: "a", type: "module", dependencies: { c: "npm:cross-fetch@4" } },
+    { name: "a", type: "module", dependencies: { c: "github:axios/axios" } },
+    { name: "a", type: "module", dependencies: { c: "axios/axios#v1.7.0" } },
+    { name: "a", type: "module", dependencies: { c: "git+https://github.com/sindresorhus/ky.git" } },
+    { name: "a", type: "module", dependencies: { "left-pad": "1" }, overrides: { "left-pad": "npm:axios@1" } },
+    { name: "a", type: "module", resolutions: { "left-pad": "npm:got@14" } },
+    { name: "a", type: "module", pnpm: { overrides: { "x>left-pad": "npm:undici@6" } } },
   ]) {
     const r = await clients(project({ steps: [(s) => s.put("src/z.mjs", "export default 1;\n"), use, (s) => s.put("package.json", JSON.stringify(pkg))] }));
     assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["raw_http_client", "package.json"]], JSON.stringify(pkg));
@@ -498,7 +504,7 @@ test("AT6, b-1b design (13): a module name is judged once, by what it names, aga
   const self = await clients(project({ steps: [(s) => s.put("package.json", JSON.stringify({ name: "a", type: "module", exports: { "./c": "needle" } }))] }));
   assert.ok(self.findings.some((f) => f.rule === "raw_http_client" && f.file === "package.json"));
   // A registry package that is no client, and a relative target, are no finding.
-  assert.deepEqual((await clients(project({ steps: [(s) => s.put("src/z.mjs", "export default 1;\n"), use, (s) => s.put("package.json", JSON.stringify({ name: "a", type: "module", imports: { "#client": "./src/z.mjs", "#p": "some-pkg" }, dependencies: { d: "npm:left-pad@1" } }))] }))).findings, []);
+  assert.deepEqual((await clients(project({ steps: [(s) => s.put("src/z.mjs", "export default 1;\n"), use, (s) => s.put("package.json", JSON.stringify({ name: "a", type: "module", imports: { "#client": "./src/z.mjs", "#p": "some-pkg" }, dependencies: { d: "npm:left-pad@1", e: "^2.0.0", f: "github:someone/left-pad" } }))] }))).findings, []);
   // (c) A file named like an extensionless file's scratch name fails as it stands, so the scan never collides.
   const clash = await clients(project({ steps: [(s) => s.put("src/helper", "export const one = 1;\n"), (s) => s.put("src/helper.s6-no-extension.mjs", "export const two = 2;\n")] }));
   assert.deepEqual([clash.ok, clash.findings.map((f) => [f.rule, f.file])], [false, [["unreadable_code", "src/helper.s6-no-extension.mjs"]]]);

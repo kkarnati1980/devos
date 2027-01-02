@@ -359,13 +359,19 @@ function packageNamesClient(text: string): boolean {
   const pkg = json as Record<string, unknown>;
   const targets = (v: unknown): unknown[] => (v && typeof v === "object" ? Object.values(v).flatMap(targets) : [v]);
   const named = ["imports", "exports"].some((k) => targets(pkg[k]).some((t) => typeof t === "string" && namesClientPackage(t)));
-  const alias = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"].some((k) => {
-    const m = pkg[k];
-    return m !== null && typeof m === "object" && Object.values(m).some((v) => {
-      const a = typeof v === "string" ? /^npm:((?:@[^/@]+\/)?[^/@]+)/.exec(v) : null;
-      return a !== null && namesClientPackage(a[1]!);
-    });
-  });
+  // Pre-review of design (13): the name an install puts a package under is also set by an override (`overrides`,
+  // `resolutions`, `pnpm.overrides`, any depth) and by a git or GitHub spec, whose repository is judged by its name.
+  const installs = (v: unknown): string | undefined => {
+    if (typeof v !== "string") return undefined;
+    const a = /^npm:((?:@[^/@]+\/)?[^/@]+)/.exec(v);
+    if (a) return a[1];
+    const git = /^(?:(?:github|gitlab|bitbucket):|git\+|git:|https?:\/\/|[A-Za-z0-9_.-]+\/)[^#]*?([A-Za-z0-9_.-]+?)(?:\.git)?(?:#.*)?$/.exec(v);
+    return git ? git[1] : undefined;
+  };
+  const values = (v: unknown): unknown[] => (v && typeof v === "object" ? Object.values(v).flatMap(values) : [v]);
+  const pnpm = pkg.pnpm && typeof pkg.pnpm === "object" ? (pkg.pnpm as Record<string, unknown>).overrides : undefined;
+  const alias = [pkg.dependencies, pkg.devDependencies, pkg.optionalDependencies, pkg.peerDependencies, pkg.overrides, pkg.resolutions, pnpm]
+    .flatMap(values).some((v) => { const n = installs(v); return n !== undefined && namesClientPackage(n); });
   return named || alias;
 }
 /** A workspace folder glob, judged like a folder name: a `*` may stand for `public` or `test`, so it is tried as them. */
@@ -479,7 +485,7 @@ export async function rawClientScan(src: SourceInput, floorCheck: string, templa
       if (f.path.split("/").some((p) => p === "" || p === "." || p === "..") || !Buffer.from(shown(f.path), "utf8").equals(Buffer.from(f.path, "latin1"))) odd.push(at("unreadable_name", f));
       else if (UNREAD.test(f.path)) odd.push(at("not_scanned", f));
       // b-1b design (13)(c), Codex PR593-r3: a file named like the scratch name of an extensionless one would share its path.
-      else if (f.path.endsWith(AS_CODE)) odd.push(at("unreadable_code", f));
+      else if (f.path.endsWith(AS_CODE) && !CLIENT_DIR.test(shown(f.path))) odd.push(at("unreadable_code", f));
       else if (f.mode === "120000") odd.push(at("symbolic_link", f)); // code under a second name, which the check may skip under its first
       else (byId.get(f.id) ?? byId.set(f.id, []).get(f.id)!).push(f); // Codex PR591-r3: linear, however many names share a blob
     }
