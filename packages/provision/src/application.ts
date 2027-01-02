@@ -152,6 +152,41 @@ export function applicationStep(cf: CoolifyClient, gh: GitHubClient, store: Prov
     return s.externalId;
   };
 
+  // DEVOS-330 (M2.4 part 15): a git-based create sends no `docker_compose_raw` (part 7), so Coolify's stored copy is
+  // whatever its own load from the repo left. Probe cycle 31 found it absent on production while preview held it. So
+  // after a create, and when an owned application is adopted, an absent stored Compose (a missing string or an empty
+  // one) is written from the committed file, base64 like the inline create. A field the token cannot see (no
+  // `read:sensitive`) is left alone: that is the probe's `app-compose-hidden`, not something to overwrite blind. A stored
+  // Compose that is present but differs is not overwritten either: the probe's assert reports where it differs.
+  const composeAbsent = (v: unknown): boolean => typeof v !== "string" || v === "";
+  const readApp = async (uuid: string): Promise<Record<string, unknown>> => {
+    const r = await cf.http.get<Record<string, unknown>>(`/api/v1/applications/${uuid}`);
+    if (r.status !== 200 || !r.body || typeof r.body !== "object" || Array.isArray(r.body)) {
+      throw new ProviderError("coolify", "bad-response", `coolify GET /api/v1/applications/{uuid} returned an unexpected response (${r.status})`, r.status);
+    }
+    return r.body;
+  };
+  const ensureCompose = async (uuid: string): Promise<void> => {
+    if (!UUID_RE.test(uuid)) throw new Error("coolify-uuid-invalid");
+    const app = await readApp(uuid);
+    if (!Object.prototype.hasOwnProperty.call(app, "docker_compose_raw") || !composeAbsent(app.docker_compose_raw)) return;
+    const deployCommit = await done("github/deploy_compose", "deploy-compose-not-committed");
+    if (!/^[0-9a-f]{40}$/.test(deployCommit)) throw new Error("deploy-compose-commit-invalid");
+    const repo = new CoreRepo(gh.http, opts.owner, `devos-${p.slug}`);
+    const path = `deploy/compose.${env}.devos.yaml`;
+    const entry = (await repo.treeOf(deployCommit)).get(path);
+    if (!entry) throw new Error(`compose-missing: the deploy commit has no ${path}`);
+    const bytes = await repo.blobContent(entry.sha);
+    // The same defence as the create: only a file that publishes exactly this stack's tailnet port is written.
+    const port = await done(`coolify/port/${env}`, "port-not-allocated");
+    assertPublished(parseCompose(bytes), Number(port), opts.tailnetIp);
+    await store.assertLockHeld(p.id);
+    await cf.http.write("PATCH", `/api/v1/applications/${uuid}`, { docker_compose_raw: bytes.toString("base64") });
+    if (composeAbsent((await readApp(uuid)).docker_compose_raw)) {
+      throw new ProviderError("coolify", "bad-response", "coolify did not store the committed Compose after the update", 200);
+    }
+  };
+
   return {
     key: `coolify/application/${env}`,
     provider: "coolify",
@@ -165,7 +200,11 @@ export function applicationStep(cf: CoolifyClient, gh: GitHubClient, store: Prov
       const owned = all.filter((a) => toFound(a).owned);
       if (owned.length > 1) throw new ProviderError("coolify", "bad-response", `coolify lists ${owned.length} applications named ${name} for this project`, 200);
       const pick = owned[0] ?? all[0];
-      return pick ? toFound(pick) : null;
+      if (!pick) return null;
+      const f = toFound(pick);
+      // DEVOS-330: an adopted application of ours gets its Compose written if Coolify stored none (see ensureCompose).
+      if (f.owned) await ensureCompose(pick.uuid);
+      return f;
     },
     create: async () => {
       const projectUuid = await done("coolify/project", "coolify-project-not-provisioned");
@@ -226,6 +265,8 @@ export function applicationStep(cf: CoolifyClient, gh: GitHubClient, store: Prov
       // Read back by listing, so the marker that proves ownership is the one Coolify stored.
       const got = (await listApplications(cf)).find((a) => a.uuid === uuid);
       if (!got) throw new ProviderError("coolify", "timeout", "coolify application not listed yet after create", r.status);
+      // DEVOS-330: Coolify may leave the stored Compose empty after a git-based create; write the committed file then.
+      if (hasOwnershipMarker(got.description, p.id)) await ensureCompose(uuid);
       return toFound(got);
     },
   };

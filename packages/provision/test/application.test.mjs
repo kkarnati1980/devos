@@ -450,3 +450,92 @@ test("c2c2: a non-blob entry (submodule) on main is refused before any Git write
   assert.equal(s.fake.creates().length, writes);
   assert.equal(g.main, "9".repeat(40));
 });
+
+// DEVOS-330 (docs/modules/M2.4.md, part 15): probe cycle 31 found Coolify's stored Compose absent on production.
+const composePatches = (fake) => fake.creates().filter((c) => c.method === "PATCH" && /^\/api\/v1\/applications\/[^/]+$/.test(c.path));
+const storedOf = (fake, envName) => [...fake.apps.values()].find((a) => a.environment_name === envName).docker_compose_raw;
+
+test("DEVOS-330: after the create, an absent stored Compose is written from the committed file, base64; a loaded one is left alone", async () => {
+  const s = await setup();
+  s.fake.state.composeLoad = "preview";
+  await runProvision(P.id, s.steps(), { store: s.store, authorize: allowAll });
+  const w = composePatches(s.fake);
+  assert.equal(w.length, 1, "only production, whose stored Compose Coolify left empty, is written");
+  const prod = [...s.fake.apps.values()].find((a) => a.environment_name === "production");
+  assert.equal(w[0].path, `/api/v1/applications/${prod.uuid}`);
+  assert.deepEqual(Object.keys(w[0].body), ["docker_compose_raw"], "the update writes the Compose and nothing else");
+  const committed = fileOnMain(s.fake, "deploy/compose.production.devos.yaml");
+  assert.equal(w[0].body.docker_compose_raw, committed.toString("base64"));
+  assert.equal(storedOf(s.fake, "production"), committed.toString("utf8"), "Coolify now holds the committed file");
+  assert.equal(appCreates(s.fake).length, 2, "still one create per environment");
+});
+
+test("DEVOS-330: with neither Compose loaded, both are written once; a re-run writes nothing", async () => {
+  const s = await setup();
+  await runProvision(P.id, s.steps(), { store: s.store, authorize: allowAll });
+  assert.equal(composePatches(s.fake).length, 2);
+  for (const env of ["preview", "production"]) assert.equal(storedOf(s.fake, env), fileOnMain(s.fake, `deploy/compose.${env}.devos.yaml`).toString("utf8"));
+  const before = s.fake.creates().length;
+  for (const env of ["preview", "production"]) s.store.steps.delete(`${P.id}/coolify/application/${env}`);
+  const out = await runProvision(P.id, s.steps(), { store: s.store, authorize: allowAll });
+  assert.deepEqual(out.slice(-2).map((o) => o.outcome), ["adopted", "adopted"]);
+  assert.equal(s.fake.creates().length, before, "an adopted application whose Compose is stored gets no write");
+});
+
+test("DEVOS-330: an adopted application of ours with an empty stored Compose gets it written; one not ours is never written", async () => {
+  const s = await setup();
+  await runProvision(P.id, s.steps(), { store: s.store, authorize: allowAll });
+  const prod = [...s.fake.apps.values()].find((a) => a.environment_name === "production");
+  prod.docker_compose_raw = "";
+  s.store.steps.delete(`${P.id}/coolify/application/production`);
+  const out = await runProvision(P.id, s.steps(), { store: s.store, authorize: allowAll });
+  assert.equal(out.at(-1).outcome, "adopted");
+  assert.equal(composePatches(s.fake).length, 3, "one more write, for the adopted production application");
+  assert.equal(prod.docker_compose_raw, fileOnMain(s.fake, "deploy/compose.production.devos.yaml").toString("utf8"));
+
+  const t = await setup();
+  const proj = [...t.fake.projects.values()][0];
+  t.fake.apps.set("apforeign0000000000001", { uuid: "apforeign0000000000001", name: "devos-acme-preview", description: "someone else", environment_name: "preview", project_uuid: proj.uuid, docker_compose_raw: null });
+  await assert.rejects(runProvision(P.id, t.steps(), { store: t.store, authorize: allowAll }), (e) => e instanceof StepError && e.code === "name_conflict");
+  assert.equal(composePatches(t.fake).length, 0, "a same-named application without our marker is never written");
+});
+
+test("DEVOS-330: a hidden field, or a stored Compose that is present but differs, is not overwritten", async () => {
+  const s = await setup();
+  s.fake.state.composeHidden = true;
+  await runProvision(P.id, s.steps(), { store: s.store, authorize: allowAll });
+  assert.equal(composePatches(s.fake).length, 0, "without read:sensitive the field is missing: the probe reports app-compose-hidden");
+
+  const d = await setup();
+  d.fake.state.composeLoad = "preview";
+  await runProvision(P.id, d.steps(), { store: d.store, authorize: allowAll });
+  const n = composePatches(d.fake).length;
+  const prod = [...d.fake.apps.values()].find((a) => a.environment_name === "production");
+  prod.docker_compose_raw = "services: {}\n";
+  d.store.steps.delete(`${P.id}/coolify/application/production`);
+  await runProvision(P.id, d.steps(), { store: d.store, authorize: allowAll });
+  assert.equal(composePatches(d.fake).length, n, "a differing stored Compose is left for the probe's assert to report");
+  assert.equal(prod.docker_compose_raw, "services: {}\n");
+});
+
+test("DEVOS-330: an update Coolify does not keep fails the step; the re-run retries the write, never the create", async () => {
+  const s = await setup();
+  s.fake.state.composeUpdateIgnored = true;
+  await assert.rejects(runProvision(P.id, s.steps(), { store: s.store, authorize: allowAll }), (e) => e instanceof StepError && e.step === "coolify/application/preview" && e.code === "provider_error");
+  assert.equal(appCreates(s.fake).length, 1, "preview was created once; production was not reached");
+  s.fake.state.composeUpdateIgnored = false;
+  const out = await runProvision(P.id, s.steps(), { store: s.store, authorize: allowAll });
+  assert.deepEqual(out.slice(-2).map((o) => o.outcome), ["adopted", "created"]);
+  assert.equal(appCreates(s.fake).length, 2, "never a second create for preview");
+  for (const env of ["preview", "production"]) assert.equal(storedOf(s.fake, env), fileOnMain(s.fake, `deploy/compose.${env}.devos.yaml`).toString("utf8"));
+});
+
+test("DEVOS-330: a lost lock before the Compose write writes nothing", async () => {
+  const s = await setup();
+  const real = s.store.assertLockHeld.bind(s.store);
+  // The lock is lost once the first application exists: the next check is the one right before its Compose write.
+  s.store.assertLockHeld = async (id) => { if (appCreates(s.fake).length > 0) throw new Error("lock-lost"); return real(id); };
+  await assert.rejects(runProvision(P.id, s.steps(), { store: s.store, authorize: allowAll }), (e) => e instanceof StepError && e.step === "coolify/application/preview");
+  assert.equal(appCreates(s.fake).length, 1, "the preview application was created");
+  assert.equal(composePatches(s.fake).length, 0, "its Compose write was stopped by the lost lock");
+});
