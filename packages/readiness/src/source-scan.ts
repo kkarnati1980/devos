@@ -361,7 +361,8 @@ function packageReaches(path: string, text: string, regular: ReadonlySet<string>
  * explicit local folder or tarball (`file:`, `link:`, `portal:`, anything starting with `.`, `/`, `\\` or `~/`, or a
  * name ending in a tarball extension), and an explicit remote (`github:`, `gitlab:`, `bitbucket:`, `gist:`, `git:`,
  * `git+…:`, `ssh:`, `http(s):`, an scp `user@host:` form on a host npm knows, or a GitHub `owner/repo` shorthand with exactly one `/` before any `#`). A spec
- * of any other form (a second `/`, a drive letter, an unknown scheme) is `unknown` and fails closed. Only string tests
+ * of any other form (a second `/`, a drive letter, an unknown scheme) is `unknown` and fails closed. Under the narrowed
+ * scope (S6.md, after Codex PR598-r1) only the registry, `workspace:`, `$name` and alias readings pass F2-1. Only string tests
  * and cuts are used, so a long value is read in linear time.
  */
 type SpecForm =
@@ -417,7 +418,7 @@ function packageNamesClient(text: string): boolean {
   const targets = (v: unknown): unknown[] => (v && typeof v === "object" ? Object.values(v).flatMap(targets) : [v]);
   const named = ["imports", "exports"].some((k) => targets(pkg[k]).some((t) => typeof t === "string" && namesClientPackage(t)));
   // Pre-review of design (13): the name an install puts a package under is also set by an override (`overrides`,
-  // `resolutions`, `pnpm.overrides`, any depth) and by a git or GitHub spec, whose repository is judged by its name.
+  // `resolutions`, `pnpm.overrides`, any depth). Under the narrowed scope a git, GitHub or local spec fails outright.
   const installs = (v: unknown): string | undefined => {
     if (typeof v !== "string") return undefined;
     const f = specForm(v);
