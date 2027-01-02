@@ -463,6 +463,16 @@ test("AT6, b-1 design (10): F2-1 reads server code with a parser, so a regular e
     const found = (await clients(project({ steps: [(s) => s.put("src/x.mts", text)] }))).findings.filter((f) => f.file === "src/x.mts").map((f) => f.rule);
     assert.ok(found.includes("unreadable_code"), text);
   }
+  // Codex PR593-r2 (b-1b design (12)): a refused name written whole as a string fails wherever the string is (a `<T>` type
+  // assertion, `x<T>`, a variable), never only where a list of key positions reaches; a type's literal is erased, so it passes.
+  for (const text of ["const { [<string>\"constructor\"]: C } = () => 0;\nexport const go = () => C(\"return 1\")();\n", "const k = \"constructor\";\nexport const go = (f) => f[k];\n", "const { [(\"fetch\" as string)!]: F } = globalThis;\nexport const go = () => F;\n"]) {
+    const found = (await clients(project({ steps: [(s) => s.put("src/x.mts", text)] }))).findings.filter((f) => f.file === "src/x.mts").map((f) => f.rule);
+    assert.ok(found.includes("unreadable_code"), text);
+  }
+  assert.deepEqual((await clients(project({ steps: [(s) => s.put("src/t.mts", "export type K = \"constructor\" | \"fetch\";\nexport const ok = 1;\n")] }))).findings, []);
+  // Codex PR593-r2: a program with no extension is parsed too, so a regular expression before a raw client hides nothing.
+  const bare = await clients(project({ steps: [(s) => s.put("src/helper", "export const get = u => /https?:\\/\\//.test(u) && fetch(u);\n")] }));
+  assert.deepEqual(bare.findings.map((f) => [f.rule, f.file]), [["raw_http_client", "src/helper"]]);
 });
 
 test("the static check's list is read whole, whatever the app makes it print", async () => {

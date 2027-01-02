@@ -489,6 +489,10 @@ export async function rawClientScan(src: SourceInput, floorCheck: string, templa
         if (reachesClientCode(shown(f.path), code, regular, read)) reaching.push(at("imports_client_code", f));
         // Codex PR591-r3: the parser, not `floorCheck`'s blanking, finds a raw client; `floorCheck` stays a second reader.
         if (read && f.path !== SAFE_FETCH && !own.has(id) && read.findings.includes("raw_http_client")) parsed.set(f.path, at("raw_http_client", f));
+        // Codex PR593-r2 (b-1b design (12)): a file with no extension that `node` can run as a program (design (2)(c)) is
+        // parsed too, under the module name `floorCheck` gives it, so the parser, not only `floorCheck`, finds a raw client
+        // in it. Only that finding is taken: design (2)(c) reads such a file for a client, not as code held to every form.
+        else if (!read && !own.has(id) && UNNAMED(shown(f.path)) && readJs(shown(f.path) + AS_CODE, code).findings.includes("raw_http_client")) parsed.set(f.path, at("raw_http_client", f));
         // b-1 design (2): a file with no extension outside public/ and test/ can be run by `node` as a program, so
         // `floorCheck`, which reads code by its extension, reads it under a name that has one.
         if (read && unreadableForms(code, own.has(id), read)) reaching.push(at("unreadable_code", f));
