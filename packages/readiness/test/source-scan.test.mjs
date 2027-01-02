@@ -621,6 +621,22 @@ test("AT8, b-1b design (15): a name of RUNTIME_MEMBERS is refused on any object,
       assert.ok(readJs("src/a.mjs", text).findings.includes("unreadable_code"), text);
     }
   }
+  // Pre-review 2 of design (15): the positions are not a list either. A listed name as a class member key (the
+  // `Object.assign(Error, H)` route to V8's CallSites), a static accessor, an `accessor` field or a private name is refused.
+  const assign = "Object.assign(Error, H);\nexport const st = new Error().stack;\n";
+  for (const name of RUNTIME_MEMBERS) {
+    for (const text of [`class H { static ${name} = (_, s) => s }\n${assign}`, `class H { static get ${name}() { return 1; } }\n${assign}`,
+      `class H { static accessor ${name} = 1 }\n${assign}`, `class H { #${name} = 1 }\nexport { H };\n`,
+      // `constructor() {}` is the class's own constructor (no name node), so only the other names are tried as a method.
+      ...(name === "constructor" ? [] : [`class H { ${name}() {} }\nexport { H };\n`])]) {
+      assert.deepEqual(readJs("src/a.mts", text).findings, ["unreadable_code"], text);
+    }
+  }
+  assert.deepEqual(readJs("src/a.mts", "export class H { constructor(x) { this.x = x; } }\n").findings, []);
+  {
+  }
+  // A label and an erased type keep a listed name (nothing runs), and a class member outside the list passes.
+  assert.deepEqual(readJs("src/a.mts", "interface I { getThis: number; eval: string }\ntype T = { eval: 1 };\nexport class H { static load = 1; main() {} }\nexport const f = (x: I, y: T) => { arguments: for (;;) break arguments; return [x, y]; };\n").findings, []);
   // A name outside the list, in the same forms, passes.
   assert.deepEqual(readJs("src/a.mjs", "export const go = (o) => { const { load: l } = o; return [o.main, o?.cache, o[\"parent\"], { children: l }]; };\n").findings, []);
 });

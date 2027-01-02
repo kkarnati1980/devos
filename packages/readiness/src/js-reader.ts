@@ -83,6 +83,20 @@ function isMemberName(id: ts.Identifier): boolean {
   return ts.isBindingElement(p) && ts.isObjectBindingPattern(p.parent) && (p.propertyName ?? p.name) === id;
 }
 
+/**
+ * Pre-review 2 of design (15): whether a name sits where it is erased or never a member: a label, or inside a type
+ * (a type node, an interface or a type alias). Every other non-reference position of a listed name is refused.
+ */
+function erasedOrLabel(id: ts.Identifier): boolean {
+  const p = id.parent;
+  if ((ts.isLabeledStatement(p) || ts.isBreakOrContinueStatement(p)) && p.label === id) return true;
+  for (let n: ts.Node | undefined = p; n; n = n.parent) {
+    if (ts.isTypeNode(n) || ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n)) return true;
+    if (ts.isExpression(n) || ts.isStatement(n)) return false;
+  }
+  return false;
+}
+
 /** The name a declaration or import binds (not a use of it). */
 const isBindingName = (id: ts.Identifier): boolean => {
   const p = id.parent;
@@ -148,6 +162,11 @@ export function readJs(path: string, code: string, esm = /\.m[jt]s$/i.test(path)
     // b-1b design (15): a member or key named in RUNTIME_MEMBERS, or a raw client's name as a key, is refused on any object,
     // by its name alone (dot, `?.`, object literal or destructuring key; a literal element key is the string rule below).
     if (ts.isIdentifier(n) && isMemberName(n) && (RUNS_CODE.has(n.text) || (RAW.has(n.text) && !ts.isPropertyAccessExpression(n.parent)))) found.add("unreadable_code");
+    // Pre-review 2 of design (15): the positions where a listed name counts are not listed either. Outside a reference (judged
+    // below), a label and a type, a listed name is refused wherever it is written: a class member key (also `static`, an
+    // accessor or `accessor` field), an enum member, a JSX attribute, and any form a later parser adds.
+    if (ts.isIdentifier(n) && RUNS_CODE.has(n.text) && !isReference(n) && !erasedOrLabel(n)) found.add("unreadable_code");
+    if (ts.isPrivateIdentifier(n) && RUNS_CODE.has(n.text.slice(1))) found.add("unreadable_code");
     // b-1b design (12), Codex PR593-r2: a refused name is never written whole as a string, wherever the string is. A list of
     // the places where a string becomes a key (binding patterns, object literals, classes, computed names, each past its
     // parentheses, `as`, `satisfies`, `!`, `<T>` and `x<T>`) missed one each round; only a type (erased) is left alone.
