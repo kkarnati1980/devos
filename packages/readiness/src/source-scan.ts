@@ -261,7 +261,10 @@ writeFileSync(out, JSON.stringify({ fails: floorCheck(dir) }));`;
  * or `exports` map leads there is a finding too, since a bare name can reach it. A name is read past spaces and comments in one
  * pass over the text; a name made at run time is `floorCheck`'s own finding (a computed import or require).
  */
-const CLIENT_DIR = /^(?:public|test)(?:\/|$)/;
+// Codex PR604-r1 (medium): a path is in the client or test folder only under it (`public/…`, `test/…`), so a regular file
+// named `public` or `test` at the root is server code like any other (S6 designs (2)(c), (12)(b)). `leadsOut` still
+// refuses a name that leads to the folder itself.
+const CLIENT_DIR = /^(?:public|test)\//;
 const PLAIN = /^(?:node:|#)?[A-Za-z0-9_@./+-]*$/; // a `#` name is judged by its package.json's `imports` map
 /**
  * Codex PR588-r2, b-1 design (2), "a server file may load only what the floor check reads". Node finds a module by more
@@ -276,7 +279,7 @@ const LOADABLE = /\.(?:m?js|cjs|m?ts|cts|tsx|jsx|json)$/;
 const leadsOut = (from: string, name: string): boolean => {
   if (name.startsWith("/")) return /(?:^|\/)(?:public|test)(?:\/|$)/.test(name);
   const at = posix.normalize(posix.join(posix.dirname(from), name));
-  return at === ".." || at.startsWith("../") || CLIENT_DIR.test(at);
+  return at === ".." || at.startsWith("../") || /^(?:public|test)(?:\/|$)/.test(at);
 };
 /**
  * Codex PR591-r1, b-1 design (7), "a relative name loads only the committed file it names": CommonJS tries more than the
@@ -371,7 +374,28 @@ type SpecForm =
   | { kind: "local"; path: string; tarball: boolean }
   | { kind: "remote" }
   | { kind: "unknown" };
-const RANGE = /^[A-Za-z0-9.^~<>=|*+ -]*$/;
+/**
+ * Codex PR604-r1 (medium), b-1b design (16), "a registry spec is a range by the grammar, or a dist-tag": a character
+ * allow-list let `not a valid range` pass. A range is now read against node-semver's documented grammar (range-set,
+ * `||`, hyphen ranges, comparators, `~`/`^`, x-ranges, prerelease and build parts; an optional `v`, and spaces after an
+ * operator, as npm accepts), and a dist-tag is a letter, then letters, digits and `._~-`. Anything else is `unknown` and
+ * fails closed. Each regex is linear (parts are split before they are tested).
+ */
+const NR = "(?:0|[1-9][0-9]*)";
+const XR = `(?:[xX*]|${NR})`;
+const PARTS = "[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*";
+const PARTIAL = `v?${XR}(?:\\.${XR}(?:\\.${XR}(?:-${PARTS})?(?:\\+${PARTS})?)?)?`;
+const SIMPLE = new RegExp(`^(?:<=|>=|<|>|=|~>|~|\\^)?${PARTIAL}$`);
+const HYPHEN = new RegExp(`^${PARTIAL} - ${PARTIAL}$`);
+const isRange = (v: string): boolean =>
+  v.split("||").every((part) => {
+    const r = part.trim().replace(/(<=|>=|<|>|=|~>|~|\^)\s+/g, "$1");
+    return r === "" || HYPHEN.test(r.replace(/\s+/g, " ")) || r.split(/\s+/).every((c) => SIMPLE.test(c));
+  });
+const TAG = /^[A-Za-z][A-Za-z0-9._~-]*$/;
+const RANGE = { test: (v: string): boolean => isRange(v) || TAG.test(v) };
+/** A pnpm `workspace:` range: `*`, `^`, `~` or a range by the grammar (no dist-tag). */
+const WORKSPACE_RANGE = (v: string): boolean => v === "*" || v === "^" || v === "~" || (v !== "" && isRange(v));
 const TARBALL = /\.(?:tgz|tar\.gz|tar)$/i;
 const PKG_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/i;
 /**
@@ -379,7 +403,8 @@ const PKG_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/i;
  * knows, and npm then reads the spec as a local folder (`git@github.com:x/../public`), so such a remote spec fails closed.
  */
 const remote = (bare: string): SpecForm => (/[%\\]/.test(bare) || bare.split(/[/:]/).some((p) => p === "." || p === "..") ? { kind: "unknown" } : { kind: "remote" });
-function specForm(v: string): SpecForm {
+/** `override`: the spec is an override's value, where npm's `$name` reference is allowed (Codex PR604-r1: nowhere else). */
+function specForm(v: string, override = false): SpecForm {
   const lower = v.toLowerCase();
   const bare = v.split("#")[0]!.split("?")[0]!;
   if (/^(?:file|link|portal):/.test(lower)) { const p = v.slice(v.indexOf(":") + 1); return { kind: "local", path: p, tarball: TARBALL.test(p) }; }
@@ -391,12 +416,12 @@ function specForm(v: string): SpecForm {
     const range = at < 0 ? "" : rest.slice(at + 1);
     return PKG_NAME.test(name) && RANGE.test(range) ? { kind: "alias", name } : { kind: "unknown" };
   }
-  if (lower.startsWith("workspace:")) return RANGE.test(v.slice(10)) ? { kind: "registry" } : { kind: "unknown" };
+  if (lower.startsWith("workspace:")) return WORKSPACE_RANGE(v.slice(10)) ? { kind: "registry" } : { kind: "unknown" };
   // Pre-review of design (14): npm reads any spec that starts with `.`, `/`, `\\` or `~/` as a file (`~1.2.3` stays a range) (`".. "` is `..`), so
   // each is a local path, judged by `badDep` as it stands (a space or other unplain character fails closed there).
   if (/^(?:[./\\]|~\/)/.test(v)) return { kind: "local", path: v, tarball: TARBALL.test(bare) };
   if (TARBALL.test(bare) && !bare.includes(":")) return { kind: "local", path: v, tarball: true };
-  if (/^\$/.test(v)) return PKG_NAME.test(v.slice(1)) ? { kind: "registry" } : { kind: "unknown" }; // an override's reference
+  if (/^\$/.test(v)) return override && PKG_NAME.test(v.slice(1)) ? { kind: "registry" } : { kind: "unknown" }; // an override's reference
   if (RANGE.test(v)) return { kind: "registry" };
   // An scp form `git@host:owner/repo` is git only on a host npm knows (hosted-git-info); on any other host npm reads it
   // as a local folder (pre-review of design (14): `a@b:x/../public`), so it is `unknown` and fails closed.
@@ -419,9 +444,9 @@ function packageNamesClient(text: string): boolean {
   const named = ["imports", "exports"].some((k) => targets(pkg[k]).some((t) => typeof t === "string" && namesClientPackage(t)));
   // Pre-review of design (13): the name an install puts a package under is also set by an override (`overrides`,
   // `resolutions`, `pnpm.overrides`, any depth). Under the narrowed scope a git, GitHub or local spec fails outright.
-  const installs = (v: unknown): string | undefined => {
+  const installs = (v: unknown, override: boolean): string | undefined => {
     if (typeof v !== "string") return undefined;
-    const f = specForm(v);
+    const f = specForm(v, override);
     // b-1b narrowed scope (DEADLOCKS after Codex PR598-r1, S6.md): the image runs no install, so a spec passes only as a
     // registry range, a `workspace:` range, an override's `$name` or an `npm:` alias. Every local folder or tarball, git,
     // URL or host spec, and every spec of no known form, in a dependency map or an override at any depth, is judged as a
@@ -433,8 +458,10 @@ function packageNamesClient(text: string): boolean {
   const values = (v: unknown): unknown[] => (v && typeof v === "object" ? Object.values(v).flatMap(values) : [v]);
   const pnpmCfg = pkg.pnpm && typeof pkg.pnpm === "object" ? (pkg.pnpm as Record<string, unknown>) : undefined;
   // Pre-review of the narrowed scope: `pnpm.packageExtensions` adds dependency maps to other packages, read at any depth.
-  const alias = [pkg.dependencies, pkg.devDependencies, pkg.optionalDependencies, pkg.peerDependencies, pkg.overrides, pkg.resolutions, pnpmCfg?.overrides, pnpmCfg?.packageExtensions]
-    .flatMap(values).some((v) => { const n = installs(v); return n !== undefined && namesClientPackage(n); });
+  const judge = (maps: unknown[], override: boolean): boolean =>
+    maps.flatMap(values).some((v) => { const n = installs(v, override); return n !== undefined && namesClientPackage(n); });
+  const alias = judge([pkg.dependencies, pkg.devDependencies, pkg.optionalDependencies, pkg.peerDependencies, pnpmCfg?.packageExtensions], false)
+    || judge([pkg.overrides, pkg.resolutions, pnpmCfg?.overrides], true);
   return named || alias;
 }
 /**

@@ -693,9 +693,31 @@ test("AT6 F2-1, b-1b narrowed scope (DEADLOCKS after Codex PR598-r1): only a reg
     await pkgFails({ resolutions: { x: spec } });
     await pkgFails({ pnpm: { overrides: { x: { y: spec } } } });
   }
+  // Codex PR604-r1, b-1b design (16): a registry spec is a range by node-semver's grammar or a dist-tag; `$name` only in an override.
+  for (const spec of ["not a valid range", "1.2.3.4", "^1.2 3.4 ! ", "01.2.3", ">>1", "1 - ", "-beta", "1.2.3-", "tag with space"]) {
+    await pkgFails({ dependencies: { x: spec } });
+    await pkgFails({ overrides: { x: spec } });
+    await pkgFails({ dependencies: { x: `workspace:${spec}` } });
+    await pkgFails({ dependencies: { x: `npm:left-pad@${spec}` } });
+  }
+  await pkgFails({ dependencies: { x: "workspace:latest" } });
+  await pkgFails({ dependencies: { x: "workspace:" } });
+  await pkgFails({ dependencies: { "left-pad": "$left-pad" } });
+  await pkgFails({ pnpm: { packageExtensions: { "left-pad": { dependencies: { c: "$left-pad" } } } } });
   const ok = await clients(project({ steps: [(s) => s.put("package.json", JSON.stringify({ name: "a", type: "module",
-    dependencies: { a: "npm:left-pad@1", b: "^2.0.0", c: "workspace:^1", d: "latest", e: "1.0.0 - 2.0.0", f: "~1.2.3" }, overrides: { "left-pad": "$left-pad" }, resolutions: { x: "1.2.3" } }))] }));
+    dependencies: { a: "npm:left-pad@1", b: "^2.0.0", c: "workspace:^1", d: "latest", e: "1.0.0 - 2.0.0", f: "~1.2.3", g: ">= 1.2.3 < 2 || 3.x", h: "*", i: "",
+      j: "workspace:*", k: "workspace:~", l: "1.2.3-beta.1+b.5", m: "v1.2.3", n: "next-2.x", o: "npm:left-pad@latest", p: "npm:left-pad" },
+    overrides: { "left-pad": "$left-pad" }, resolutions: { x: "1.2.3" }, pnpm: { overrides: { y: "$left-pad" } } }))] }));
   assert.deepEqual(ok.findings, []);
+});
+
+test("AT6 F2-1, Codex PR604-r1: a root file named public or test is server code, not the folder", async () => {
+  for (const name of ["public", "test"]) {
+    const r = await clients(project({ steps: [(s) => { s.drop(name); s.put(name, 'fetch("http://10.0.0.1/");\n'); }] }));
+    assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["raw_http_client", name]], name);
+  }
+  // Files inside the folders stay exempt.
+  assert.deepEqual((await clients(project({ steps: [(s) => { s.put("public/tool", "fetch(1);\n"); s.put("test/t.mjs", "fetch(1);\n"); }] }))).findings, []);
 });
 
 test("AT6 F2-1, Codex PR598-r2: S3's one serving exception is judged on the decoded module name, in src/server.mjs only", async () => {
