@@ -328,13 +328,20 @@ const leadsOut = (from: string, name: string): boolean => {
   const at = posix.normalize(posix.join(posix.dirname(from), name));
   return at === ".." || at.startsWith("../") || CLIENT_DIR.test(at);
 };
-const intoClientCode = (from: string, name: string): boolean => {
+/**
+ * Codex PR591-r1, b-1 design (7), "a relative name loads only the committed file it names": CommonJS tries more than the
+ * name as written (`require("./h.js")` loads `./h.js.node` when `h.js` is absent), so a relative name must resolve, as
+ * written, to a regular file of the scanned tree (`regular`: committed paths whose mode is a regular file). A name
+ * that names no such file is a finding as it stands, so no extension fallback is ever reached; and a committed `.node`
+ * file outside `public/` and `test/` is `unreadable_code` (native code no reader judges).
+ */
+const intoClientCode = (from: string, name: string, regular: ReadonlySet<string>): boolean => {
   if (!PLAIN.test(name)) return true;
   if (name.startsWith("node:")) return false;
   if (name.startsWith("/")) return true; // pre-review of b-1 design (2): an absolute name may lead to any file of the image
   // Pre-review: a package name with a `.` or `..` part (`pkg/../../public/x.mjs`) leads out of the package.
   if (!name.startsWith(".")) return name.split("/").some((p) => p === "." || p === ".."); // a package: one committed under node_modules is `not_scanned`; a `#` name is its package.json's map
-  return !LOADABLE.test(name) || leadsOut(from, name);
+  return !LOADABLE.test(name) || leadsOut(from, name) || !regular.has(posix.normalize(posix.join(posix.dirname(from), name)));
 };
 /**
  * A package.json's fields that Node loads a file by (`main`, `bin`, and every target of `imports` and `exports`) are judged
@@ -346,7 +353,7 @@ const intoClientCode = (from: string, name: string): boolean => {
 const BUILTINS = new Set(builtinModules.map((m) => m.replace(/^node:/, "")));
 /** A Node built-in by any of its names: `https`, `node:https`, `https/` subpaths such as `fs/promises`, and `node:`-only ones. */
 const BUILTIN = (name: string): boolean => name.startsWith("node:") || BUILTINS.has(name) || BUILTINS.has(name.split("/")[0]!);
-function packageReaches(path: string, text: string): boolean {
+function packageReaches(path: string, text: string, regular: ReadonlySet<string>): boolean {
   let json: unknown;
   // Pre-review: Node reads a package.json that `JSON.parse` refuses (a leading BOM, a second document), so one it cannot read fails closed.
   try { json = JSON.parse(text); } catch { return true; }
@@ -358,13 +365,13 @@ function packageReaches(path: string, text: string): boolean {
     if (typeof t !== "string") return true;
     // b-1 design (4), Codex PR588-r3: an alias of a Node built-in (`"#h": "https"`) hides a raw client from every reader
     // that looks for the built-in's own name, so an `imports` target that is a built-in is a finding as it stands.
-    if (field === "imports" && !t.startsWith(".") && !t.startsWith("/")) return BUILTIN(t) || intoClientCode(path, t); // a package
+    if (field === "imports" && !t.startsWith(".") && !t.startsWith("/")) return BUILTIN(t) || intoClientCode(path, t, regular); // a package
     const name = t.startsWith(".") || t.startsWith("/") || field === "imports" || field === "exports" ? t : `./${t}`;
     if (!name.startsWith(".")) return true; // an absolute target, or an `exports` one without `./`
     const star = name.indexOf("*");
     if (star < 0) {
       if (field === "bin" && PLAIN.test(name) && UNNAMED(posix.normalize(posix.join(posix.dirname(path), name)))) return leadsOut(path, name);
-      return intoClientCode(path, name);
+      return intoClientCode(path, name, regular);
     }
     const before = name.slice(0, star), after = name.slice(star + 1);
     if (!PLAIN.test(before + after) || !before.endsWith("/") || !/^\.[A-Za-z0-9]+$/.test(after) || !LOADABLE.test(after)) return true;
@@ -413,12 +420,12 @@ const DOCKERFILE = /(?:^|\/)(?:(?:Docker|Container)file(?:\.[^/]*)?|[^/]+\.(?:do
 const COMPOSE = /(?:^|\/)(?:docker-)?compose(?:\.[^/]*)?\.ya?ml$/i;
 const LAUNCH: Readonly<Record<string, string>> = { Dockerfile: "Dockerfile", "compose.yaml": "compose.yaml" };
 
-function reachesClientCode(path: string, text: string): boolean {
+function reachesClientCode(path: string, text: string, regular: ReadonlySet<string>): boolean {
   if (CLIENT_DIR.test(path)) return false;
   if (/\.py$/i.test(path)) return /^\s*(?:from|import)\s+\.*\s*(?:public|test)\b/m.test(text);
-  if (/(?:^|\/)package\.json$/.test(path)) return packageReaches(path, text);
+  if (/(?:^|\/)package\.json$/.test(path)) return packageReaches(path, text, regular);
   if (!/\.(?:[cm]?[jt]sx?)$/i.test(path)) return false;
-  return specifiers(text).some((name) => intoClientCode(path, name));
+  return specifiers(text).some((name) => intoClientCode(path, name, regular));
 }
 
 /**
@@ -455,7 +462,7 @@ function spellsIdentifier(code: string): boolean {
  * destructuring, `import * as P from "node:process"`, sloppy `this`): the rule is turned round, as `floorCheck` judges the
  * serving `http` binding. Each use of one of these names is judged by the token that follows it on the same line, and
  * only the forms that cannot hand the object on are allowed: a member access by name (`.x`; the grammar admits only a
- * name after a single dot, and `.constructor` is `RUNTIME_REACH`'s), `?.x`, a call of `require`, a comparison, `typeof`
+ * name after a single dot, and `.constructor` is `RUNTIME_REACH`'s), a call of `require`, a comparison, `typeof`
  * before it, a declaration of the same name, an object key (`{ self: … }`), and a word or quote after it (prose in a
  * comment or string, or the operators `in`/`instanceof`; TypeScript's `as` and `satisfies` are not allowed). Anything
  * else (a bracket, a paren, a comma, a spread, an operator, a comment, the end of a line) passes the object on or hides
@@ -470,7 +477,9 @@ function runtimeValueUse(code: string): boolean {
     // or a call, so it exempts the name only when no `[`, `(`, template, comment or `?.[` follows, even on a later line.
     if (/(?:(?<![\w$])typeof|[!=]==?|(?<![\w$])(?:const|let|var|function|class))\s*$/.test(before) && !/^\s*(?:[[(`/]|\?\.\s*[[(])/.test(rest)) continue;
     const a = rest.replace(/^[ \t]*/, "");
-    if (/^\.(?!\.)/.test(a) || /^\?\.\s*[\p{ID_Start}$_]/u.test(a) || /^[!=]==?/.test(a) || /^['"]/.test(a)) continue;
+    // Codex PR591-r1: `?.x` is not allowed (`globalThis?.fetch` hands on a member that `floorCheck`'s pattern, which
+    // needs a plain `.` or `[`, does not see), so only a plain single dot is.
+    if (/^\.(?!\.)/.test(a) || /^[!=]==?/.test(a) || /^['"]/.test(a)) continue;
     if (m[1] === "require" && a.startsWith("(")) continue;
     if (/^[\p{L}\p{N}_$]/u.test(a) && !/^(?:as|satisfies)(?![\w$])/.test(a)) continue;
     if (/^\??:/.test(a) && /[{,]\s*$/.test(before)) continue;
@@ -562,6 +571,8 @@ export async function rawClientScan(src: SourceInput, floorCheck: string, templa
     // b-1 design (4), Codex PR588-r3: the launch files are a list that must be present. Without the root Dockerfile,
     // compose.yaml or a deploy file DevOS generated, Coolify starts the image some other way, so a missing one fails.
     const present = new Set(files.map((f) => shown(f.path)));
+    const regular = new Set(files.filter((f) => f.mode.startsWith("100")).map((f) => shown(f.path)));
+    for (const f of files) if (f.mode.startsWith("100") && /\.node$/i.test(f.path) && !CLIENT_DIR.test(shown(f.path)) && !UNREAD.test(f.path)) odd.push(at("unreadable_code", f));
     for (const need of [...Object.keys(LAUNCH), ...deployed.keys()]) if (!present.has(need)) odd.push({ rule: "unjudged_launch", file: need, line: null, object: null });
     const client = files.find((f) => f.path === SAFE_FETCH);
     if (client && client.id !== blobId(readFileSync(join(template, "core", SAFE_FETCH)))) odd.push(at("safe_fetch_changed", client));
@@ -573,7 +584,7 @@ export async function rawClientScan(src: SourceInput, floorCheck: string, templa
       for (const f of byId.get(id)!) {
         inTime();
         const code = bytes.toString("utf8");
-        if (reachesClientCode(shown(f.path), code)) reaching.push(at("imports_client_code", f));
+        if (reachesClientCode(shown(f.path), code, regular)) reaching.push(at("imports_client_code", f));
         // Codex PR588-r4 (pre-review): JavaScript also ends a line at a lone CR, U+2028 and U+2029, which neither this
         // reader nor `floorCheck` does, so text after a `//` comment would go unread. Such a line end fails closed.
         if (!CLIENT_DIR.test(shown(f.path)) && /\.(?:[cm]?[jt]sx?)$/i.test(f.path) && /\r(?!\n)|[\u2028\u2029]/.test(code)) reaching.push(at("unreadable_line_end", f));

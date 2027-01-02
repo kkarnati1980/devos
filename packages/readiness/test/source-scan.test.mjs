@@ -246,6 +246,11 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
     ["src/x.mjs", 'import "./helper";\n'],
     ["src/x.cjs", '"use strict";\nrequire("./notes.txt");\n'],
     ["src/x.cjs", '"use strict";\nrequire("./addon.node");\n'],
+    // Codex PR591-r1, b-1 design (7): a relative name must name a committed regular file as written, since CommonJS
+    // tries `./helper.js.node` when `./helper.js` is absent; and a committed `.node` file is native code no reader judges.
+    ["src/x.cjs", '"use strict";\nrequire("./helper.js");\n'],
+    ["src/x.mjs", 'import "./gone.mjs";\n'],
+    ["src/lib/package.json", JSON.stringify({ main: "index.cjs" })],
     ["src/lib/package.json", JSON.stringify({ main: "../../public/h.cjs" })],
     ["package.json", JSON.stringify({ name: "a", main: "public/h.mjs" })],
     ["package.json", JSON.stringify({ name: "a", exports: { "./*": "./*.mjs" } })],
@@ -272,7 +277,7 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
   const fine = await clients(project({ steps: [helper, (s) => { s.put("public/a.mjs", 'import { get } from "./h.mjs";\n'); s.put("test/a.test.mjs", 'import "../public/h.mjs";\n'); s.put("src/y.mjs", 'import "./safe-fetch.mjs";\nimport "node:path";\n'); }] }));
   assert.deepEqual(fine.findings, []);
   // b-1 design (2): what may still be loaded by its package, and what the floor check reads.
-  const maps = await clients(project({ steps: [helper, (s) => { s.put("src/lib/package.json", JSON.stringify({ main: "index.cjs", bin: { a: "./cli" }, imports: { "#p": "some-pkg", "#l": "./index.cjs" }, exports: { ".": "./index.cjs", "./f/*": "./f/*.mjs", "./no": null }, dependencies: { a: "^1.0.0", b: "file:./vendor/b" } })); s.put("src/lib/index.cjs", "\"use strict\";\nmodule.exports = 1;\n"); s.put("src/lib/cli", "console.log(1);\n"); s.put("src/y.cjs", '"use strict";\nrequire("./lib/index.cjs");\nrequire("./data.json");\n'); }] }));
+  const maps = await clients(project({ steps: [helper, (s) => { s.put("src/lib/package.json", JSON.stringify({ main: "index.cjs", bin: { a: "./cli" }, imports: { "#p": "some-pkg", "#l": "./index.cjs" }, exports: { ".": "./index.cjs", "./f/*": "./f/*.mjs", "./no": null }, dependencies: { a: "^1.0.0", b: "file:./vendor/b" } })); s.put("src/lib/index.cjs", "\"use strict\";\nmodule.exports = 1;\n"); s.put("src/lib/cli", "console.log(1);\n"); s.put("src/y.cjs", '"use strict";\nrequire("./lib/index.cjs");\nrequire("./data.json");\n'); s.put("src/data.json", "{}\n"); }] }));
   assert.deepEqual(maps.findings, []);
   // b-1 design (3): the image is started only as the template starts it: its Dockerfile and compose file are the template's bytes.
   for (const [file, text] of [
@@ -361,12 +366,16 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
     ["src/c.mjs", 'import cluster from "node:cluster";\ncluster.setupPrimary({ exec: "public/h.mjs" }); cluster.fork();\n', "unreadable_code"],
     ["src/e.mjs", 'process.execve(process.execPath, [process.execPath, "public/h.mjs"]);\n', "unreadable_code"],
     ["src/d.cjs", 'process.dlopen(module, "./a.node");\n', "unreadable_code"],
+    // Codex PR591-r1: `?.` after a runtime name hands the member on past `floorCheck`, whose pattern needs `.` or `[`.
+    ["src/o.mjs", 'const get = globalThis?.fetch;\nget("http://10.0.0.1/");\n', "unreadable_code"],
+    ["src/o.cjs", '"use strict";\nconst m = require?.("ht" + "tps");\n', "unreadable_code"],
+    ["src/helper.js.node", "\x7fELF", "unreadable_code"],
   ]) {
     const r = await clients(project({ steps: [helper, (s) => s.put(file, text)] }));
     assert.ok(!r.ok && r.findings.some((f) => f.rule === rule && f.file === file), `${file}: ${text}`);
   }
   // Design (6) v2: prose and the uses that cannot hand the object on stay allowed.
-  assert.deepEqual((await clients(project({ steps: [helper, (s) => s.put("src/z.cjs", '#!/usr/bin/env node\n"use strict";\n// process the request and require auth\n/**\n * Runs as a module\n */\nif (typeof process !== "undefined" && process.argv.length > 1) { const self = { global: true, x: 1 }; module.exports = self.x; }\nexports.x = process.env.X ?? require("./y.cjs");\n')] }))).findings, []);
+  assert.deepEqual((await clients(project({ steps: [helper, (s) => s.put("src/y.cjs", '"use strict";\nmodule.exports = 1;\n'), (s) => s.put("src/z.cjs", '#!/usr/bin/env node\n"use strict";\n// process the request and require auth\n/**\n * Runs as a module\n */\nif (typeof process !== "undefined" && process.argv.length > 1) { const self = { global: true, x: 1 }; module.exports = self.x; }\nexports.x = process.env.X ?? require("./y.cjs");\n')] }))).findings, []);
   assert.deepEqual((await clients(project({ steps: [helper, (s) => s.put("src/y.mjs", 'export const a = "\\u0000x", b = /[\\u0000-\\u007f]/; // "\\u2028"\nexport class C { constructor(x) { this.x = [x][0] ?? process.argv[2]; } }\n')] }))).findings, []);
   // Every add-on's own server code passes these rules: its files are the template's own (b-1 design (5)).
   const all = Array.from({ length: 18 }, (_, i) => `SM-${String(i + 1).padStart(2, "0")}`);
