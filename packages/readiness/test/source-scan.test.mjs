@@ -279,7 +279,9 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
     ["package.json", JSON.stringify({ name: "a", workspaces: Array.from({ length: 400 }, (_, i) => "src/**/**/**/**/**/**/" + "a/".repeat(112) + "b" + i) })],
   ]) {
     const r = await clients(project({ steps: [helper, (s) => s.put(file, text)] }));
-    assert.deepEqual([r.ok, r.findings.map((f) => [f.rule, f.file])], [false, [["imports_client_code", file]]], `${file}: ${text}`);
+    // b-1b narrowed scope (Codex PR598-r1): a dependency spec that is a local path is also `raw_http_client` now.
+    const localDep = file === "package.json" && /"dependencies"/.test(text);
+    assert.deepEqual([r.ok, r.findings.map((f) => [f.rule, f.file])], [false, [["imports_client_code", file], ...(localDep ? [["raw_http_client", file]] : [])]], `${file}: ${text}`);
   }
   // Codex PR588-r4, b-1 design (10): JavaScript also ends a line at a lone CR, U+2028 and U+2029; the parser knows it, so
   // the import after such a line end is read and judged, also a node: import.
@@ -291,7 +293,7 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
   const fine = await clients(project({ steps: [helper, (s) => { s.put("public/a.mjs", 'import { get } from "./h.mjs";\n'); s.put("test/a.test.mjs", 'import "../public/h.mjs";\n'); s.put("src/y.mjs", 'import "./safe-fetch.mjs";\nimport "node:path";\n'); }] }));
   assert.deepEqual(fine.findings, []);
   // b-1 design (2): what may still be loaded by its package, and what the floor check reads.
-  const maps = await clients(project({ steps: [helper, (s) => { s.put("src/lib/package.json", JSON.stringify({ main: "index.cjs", bin: { a: "./cli" }, imports: { "#p": "some-pkg", "#l": "./index.cjs" }, exports: { ".": "./index.cjs", "./f/*": "./f/*.mjs", "./no": null }, dependencies: { a: "^1.0.0", b: "file:./vendor/b" } })); s.put("src/lib/index.cjs", "\"use strict\";\nmodule.exports = 1;\n"); s.put("src/lib/cli", "console.log(1);\n"); s.put("src/y.cjs", '"use strict";\nrequire("./lib/index.cjs");\nrequire("./data.json");\n'); s.put("src/data.json", "{}\n"); }] }));
+  const maps = await clients(project({ steps: [helper, (s) => { s.put("src/lib/package.json", JSON.stringify({ main: "index.cjs", bin: { a: "./cli" }, imports: { "#p": "some-pkg", "#l": "./index.cjs" }, exports: { ".": "./index.cjs", "./f/*": "./f/*.mjs", "./no": null }, dependencies: { a: "^1.0.0" } })); /* b-1b narrowed scope: an in-repo `file:` spec now fails closed (tested below) */ s.put("src/lib/index.cjs", "\"use strict\";\nmodule.exports = 1;\n"); s.put("src/lib/cli", "console.log(1);\n"); s.put("src/y.cjs", '"use strict";\nrequire("./lib/index.cjs");\nrequire("./data.json");\n'); s.put("src/data.json", "{}\n"); }] }));
   assert.deepEqual(maps.findings, []);
   // b-1 design (3): the image is started only as the template starts it: its Dockerfile and compose file are the template's bytes.
   for (const [file, text] of [
@@ -537,7 +539,7 @@ test("AT6, b-1b design (13): a module name is judged once, by what it names, aga
   const self = await clients(project({ steps: [(s) => s.put("package.json", JSON.stringify({ name: "a", type: "module", exports: { "./c": "needle" } }))] }));
   assert.ok(self.findings.some((f) => f.rule === "raw_http_client" && f.file === "package.json"));
   // A registry package that is no client, and a relative target, are no finding.
-  assert.deepEqual((await clients(project({ steps: [(s) => s.put("src/z.mjs", "export default 1;\n"), use, (s) => s.put("package.json", JSON.stringify({ name: "a", type: "module", imports: { "#client": "./src/z.mjs", "#p": "some-pkg" }, dependencies: { d: "npm:left-pad@1", e: "^2.0.0", f: "github:someone/left-pad", g: "workspace:^1", h: "latest", i: "1.0.0 - 2.0.0", l: "~1.2.3", j: "GitHub:someone/left-pad", k: "someone/left-pad#v1" }, overrides: { "left-pad": "$left-pad" } }))] }))).findings, []);
+  assert.deepEqual((await clients(project({ steps: [(s) => s.put("src/z.mjs", "export default 1;\n"), use, (s) => s.put("package.json", JSON.stringify({ name: "a", type: "module", imports: { "#client": "./src/z.mjs", "#p": "some-pkg" }, dependencies: { d: "npm:left-pad@1", e: "^2.0.0", g: "workspace:^1", h: "latest", i: "1.0.0 - 2.0.0", l: "~1.2.3", m: "NPM:left-pad" }, overrides: { "left-pad": "$left-pad" } }))] }))).findings, []);
   // (c) A file named like an extensionless file's scratch name fails as it stands, so the scan never collides.
   const clash = await clients(project({ steps: [(s) => s.put("src/helper", "export const one = 1;\n"), (s) => s.put("src/helper.s6-no-extension.mjs", "export const two = 2;\n")] }));
   assert.deepEqual([clash.ok, clash.findings.map((f) => [f.rule, f.file])], [false, [["unreadable_code", "src/helper.s6-no-extension.mjs"]]]);
@@ -634,4 +636,24 @@ test("AT8: a missing add-on manifest or template test fails closed, never as the
   }
   // A Full module has no add-on: its test is the app's own.
   assert.deepEqual(await templateTests(p, TEMPLATE, [c("SM-C1-1")]), []);
+});
+
+test("AT6 F2-1, b-1b narrowed scope (DEADLOCKS after Codex PR598-r1): only a registry range, workspace range, $name or npm: alias passes", async () => {
+  const pkgFails = async (pkg) => {
+    const r = await clients(project({ steps: [(s) => s.put("package.json", JSON.stringify({ name: "a", type: "module", ...pkg }))] }));
+    assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["raw_http_client", "package.json"]], JSON.stringify(pkg));
+  };
+  // The two Codex PR598-r1 specs: a local folder in an override, and a local folder spelled with a trailing `.`.
+  await pkgFails({ pnpm: { overrides: { helper: "file:./public/helper" } } });
+  await pkgFails({ dependencies: { axios: "file:./vendor/axios/." } });
+  for (const spec of ["file:./lib", "link:./lib", "portal:./lib", "./lib", "lib.tgz", "github:someone/left-pad", "GitHub:someone/left-pad",
+    "someone/left-pad#v1", "git+https://github.com/someone/left-pad.git", "https://example.com/x.tgz", "git@github.com:someone/left-pad.git", "c:\\lib", "weird::spec"]) {
+    await pkgFails({ dependencies: { x: spec } });
+    await pkgFails({ overrides: { x: spec } });
+    await pkgFails({ resolutions: { x: spec } });
+    await pkgFails({ pnpm: { overrides: { x: { y: spec } } } });
+  }
+  const ok = await clients(project({ steps: [(s) => s.put("package.json", JSON.stringify({ name: "a", type: "module",
+    dependencies: { a: "npm:left-pad@1", b: "^2.0.0", c: "workspace:^1", d: "latest", e: "1.0.0 - 2.0.0", f: "~1.2.3" }, overrides: { "left-pad": "$left-pad" }, resolutions: { x: "1.2.3" } }))] }));
+  assert.deepEqual(ok.findings, []);
 });

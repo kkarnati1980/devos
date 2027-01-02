@@ -421,17 +421,13 @@ function packageNamesClient(text: string): boolean {
   const installs = (v: unknown): string | undefined => {
     if (typeof v !== "string") return undefined;
     const f = specForm(v);
-    // b-1b design (14): a local tarball installs code no scan reads, and a spec of no known form may be read by npm as
-    // anything (a folder, a package), so both are judged as a client (fail closed).
-    if (f.kind === "unknown" || (f.kind === "local" && f.tarball)) return CLIENT_PACKAGES[0];
+    // b-1b narrowed scope (DEADLOCKS after Codex PR598-r1, S6.md): the image runs no install, so a spec passes only as a
+    // registry range, a `workspace:` range, an override's `$name` or an `npm:` alias. Every local folder or tarball, git,
+    // URL or host spec, and every spec of no known form, in a dependency map or an override at any depth, is judged as a
+    // client (fail closed): no path or repository name is read from it, so no spelling of one can pass.
     if (f.kind === "alias") return f.name;
     if (f.kind === "registry") return undefined;
-    // A git, URL, host-shorthand or local folder spec is cut at `#` and `?`, and its last path part, without `.git`,
-    // names what it installs (Codex PR595-r1: string cuts, no pattern, so a long value is read in linear time).
-    const cut = (f.kind === "local" ? f.path : v).split("#")[0]!.split("?")[0]!;
-    const parts = cut.split(/[/:]/).filter((x) => x !== "");
-    const last = parts.at(-1);
-    return last === undefined ? undefined : last.replace(/\.git$/, "");
+    return CLIENT_PACKAGES[0];
   };
   const values = (v: unknown): unknown[] => (v && typeof v === "object" ? Object.values(v).flatMap(values) : [v]);
   const pnpm = pkg.pnpm && typeof pkg.pnpm === "object" ? (pkg.pnpm as Record<string, unknown>).overrides : undefined;
