@@ -358,9 +358,9 @@ function packageReaches(path: string, text: string, regular: ReadonlySet<string>
  * Now a dependency or override spec is read once, against an allow-list of the forms npm documents, with every prefix
  * read case-insensitively: a registry range or dist-tag (letters, digits and `.^~<>=|*+-` and spaces, no `/` or `:`),
  * `workspace:` and such a range, an override's `$name` reference, an `npm:` alias (`npm:name` or `npm:name@range`), an
- * explicit local folder or tarball (`file:`, `link:`, `portal:`, `.`, `./`, `../`, `/`, `~/`, or a name ending in a
- * tarball extension), and an explicit remote (`github:`, `gitlab:`, `bitbucket:`, `gist:`, `git:`, `git+…:`, `ssh:`,
- * `http(s):`, an scp `user@host:` form, or a GitHub `owner/repo` shorthand with exactly one `/` before any `#`). A spec
+ * explicit local folder or tarball (`file:`, `link:`, `portal:`, anything starting with `.`, `/`, `\\` or `~`, or a
+ * name ending in a tarball extension), and an explicit remote (`github:`, `gitlab:`, `bitbucket:`, `gist:`, `git:`,
+ * `git+…:`, `ssh:`, `http(s):`, an scp `user@host:` form on a host npm knows, or a GitHub `owner/repo` shorthand with exactly one `/` before any `#`). A spec
  * of any other form (a second `/`, a drive letter, an unknown scheme) is `unknown` and fails closed. Only string tests
  * and cuts are used, so a long value is read in linear time.
  */
@@ -386,13 +386,17 @@ function specForm(v: string): SpecForm {
     return PKG_NAME.test(name) && RANGE.test(range) ? { kind: "alias", name } : { kind: "unknown" };
   }
   if (lower.startsWith("workspace:")) return RANGE.test(v.slice(10)) ? { kind: "registry" } : { kind: "unknown" };
-  if (v === "." || v === ".." || /^(?:\.{1,2}\/|\/|~\/)/.test(v)) return { kind: "local", path: v, tarball: TARBALL.test(bare) };
+  // Pre-review of design (14): npm reads any spec that starts with `.`, `/`, `\\` or `~` as a file (`".. "` is `..`), so
+  // each is a local path, judged by `badDep` as it stands (a space or other unplain character fails closed there).
+  if (/^[./\\~]/.test(v)) return { kind: "local", path: v, tarball: TARBALL.test(bare) };
   if (TARBALL.test(bare) && !bare.includes(":")) return { kind: "local", path: v, tarball: true };
   if (/^\$/.test(v)) return PKG_NAME.test(v.slice(1)) ? { kind: "registry" } : { kind: "unknown" }; // an override's reference
   if (RANGE.test(v)) return { kind: "registry" };
-  if (/^[^\s/@:]+@[^\s/:]+:/.test(v)) return { kind: "remote" }; // scp form `git@host:owner/repo`
+  // An scp form `git@host:owner/repo` is git only on a host npm knows (hosted-git-info); on any other host npm reads it
+  // as a local folder (pre-review of design (14): `a@b:x/../public`), so it is `unknown` and fails closed.
+  if (/^[^\s/@:]+@(?:github\.com|gitlab\.com|bitbucket\.org|gist\.github\.com):[^\s]/i.test(v)) return { kind: "remote" };
   const slash = bare.indexOf("/");
-  if (slash > 0 && bare.indexOf("/", slash + 1) < 0 && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(bare)) return { kind: "remote" };
+  if (slash > 0 && bare.indexOf("/", slash + 1) < 0 && /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]+$/.test(bare)) return { kind: "remote" };
   return { kind: "unknown" };
 }
 /**

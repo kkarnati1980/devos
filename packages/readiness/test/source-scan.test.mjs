@@ -264,6 +264,8 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
     ["src/x.mjs", 'import get from "/usr/local/lib/node_modules/npm/node_modules/minipass-fetch/lib/index.js";\n'],
     ["package.json", JSON.stringify({ name: "a", dependencies: { lib: "./public/lib" } })],
     ["package.json", JSON.stringify({ name: "a", dependencies: { lib: "~/lib" } })],
+    // Pre-review of b-1b design (14): npm reads a spec that starts with `.` as a file, a trailing space cut (`..`).
+    ["package.json", JSON.stringify({ name: "a", dependencies: { lib: ".. " } })],
     ["package.json", JSON.stringify({ name: "a", workspaces: ["public/w"] })],
     ["package.json", JSON.stringify({ name: "a", workspaces: { packages: ["*"] } })],
     // Codex PR595-r2: a wildcard part is matched against the exempt folders, not tried as fixed substitutes.
@@ -519,6 +521,7 @@ test("AT6, b-1b design (13): a module name is judged once, by what it names, aga
     { name: "a", type: "module", dependencies: { c: "FILE:./vendor/axios" } },
     { name: "a", type: "module", dependencies: { c: "C:\\vendor\\lib" } },
     { name: "a", type: "module", dependencies: { c: "weird+scheme:x" } },
+    { name: "a", type: "module", dependencies: { c: "a@b:x/../public" } },
     { name: "a", type: "module", dependencies: { "left-pad": "1" }, overrides: { "left-pad": "vendor/a/b" } },
   ]) {
     const r = await clients(project({ steps: [(s) => s.put("src/z.mjs", "export default 1;\n"), use, (s) => s.put("package.json", JSON.stringify(pkg))] }));
