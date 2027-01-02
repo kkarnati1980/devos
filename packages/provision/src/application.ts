@@ -238,8 +238,9 @@ export function applicationStep(cf: CoolifyClient, gh: GitHubClient, store: Prov
  * application is already in the inventory when this write fails (a purge can remove it), the runner's lock and policy
  * checks come before the write, and a failed write is retried alone on the next run.
  * - lookup: the application's body holds the field as a non-empty string (present, whether or not it equals the
- *   committed file: the probe's assert judges that), or has no such field (a token without `read:sensitive`, the probe's
- *   `app-compose-hidden`): nothing to write, recorded. A null or empty field: not there yet.
+ *   committed file: the probe's assert judges that): nothing to write, recorded. A null or empty field: not there yet.
+ *   No such field (a token without `read:sensitive`, the probe's `app-compose-hidden`) or a value of another type fails
+ *   the step unwritten (design note 16: `composeState`).
  * - create: the committed `deploy/compose.<env>.devos.yaml` from the `github/deploy_compose` commit, re-checked like the
  *   create (`assertPublished`), is sent as base64 in `PATCH /api/v1/applications/{uuid}` with nothing else, right after
  *   a lock check; the body is read again, and a body without the ownership marker (`name_conflict`) or without a stored,
