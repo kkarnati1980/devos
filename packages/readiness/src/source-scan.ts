@@ -389,14 +389,17 @@ function packageNamesClient(text: string): boolean {
  * A workspace folder glob, judged like a folder name (Codex PR595-r2: not by fixed substitutes, which `pub*` escaped).
  * Each path part with a `*` is matched as a glob part against the exempt folder names: it is tried as every one of
  * `public` and `test` that it matches, and as a plain name; a `**` part is also tried as no part. Every combination is
- * judged, so a part can reach `public/` or `test/` only where `leadsOut` sees it; a glob with more than 6 such parts
- * fails closed (bounded work).
+ * judged, so a part can reach `public/` or `test/` only where `leadsOut` sees it; a glob longer than 256 characters or
+ * with more than 6 such parts fails closed (bounded work).
  */
 function badGlob(path: string, g: unknown): boolean {
   if (typeof g !== "string") return true;
   if (g.startsWith("!")) return false; // an exclusion links nothing
   if (!/^[A-Za-z0-9_@./+*-]*$/.test(g) || g.startsWith("/")) return true;
   const dir = g.startsWith(".") ? g : `./${g}`;
+  // Pre-review of the PR595-r2 fix: the combinations are built over every part, so the glob's length is capped too
+  // (a real workspace glob is a few parts long); past 256 characters it fails closed, which bounds the work.
+  if (dir.length > 256) return true;
   const parts = dir.split("/");
   if (parts.filter((p) => p.includes("*")).length > 6) return true;
   const options = parts.map((p): string[] => {

@@ -271,6 +271,8 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
     ["package.json", JSON.stringify({ name: "a", workspaces: ["*st/w"] })],
     ["package.json", JSON.stringify({ name: "a", workspaces: ["**/w"] })],
     ["package.json", JSON.stringify({ name: "a", workspaces: ["src/../p*c/w"] })],
+    // Pre-review of that fix: a glob past the length cap fails closed at once (no combinations are built).
+    ["package.json", JSON.stringify({ name: "a", workspaces: ["**/**/**/**/**/**/" + "a/".repeat(20000) + "b"] })],
   ]) {
     const r = await clients(project({ steps: [helper, (s) => s.put(file, text)] }));
     assert.deepEqual([r.ok, r.findings.map((f) => [f.rule, f.file])], [false, [["imports_client_code", file]]], `${file}: ${text}`);
