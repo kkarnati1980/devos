@@ -1,0 +1,242 @@
+// S6-b-1a acceptance tests AT6 (F1-1), AT7 and AT8 (docs/modules/S6.md): real git, the gitleaks that CI pins, and
+// projects made by S3's `apply`.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, utimesSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { after, before, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { install } from "../../../scripts/security/install-gitleaks.mjs";
+import { apply } from "../../../scripts/template/apply.mjs";
+import { MAX_WRITTEN, secretScan, templateTests } from "../dist/source-scan.js";
+
+const TEMPLATE = fileURLToPath(new URL("../../../templates/golden-path", import.meta.url));
+// Built at run time, so the repo's own secret scan never meets it (decision 0024).
+const letters = (n, seed) => Array.from({ length: n }, (_, i) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[(seed * (i + 3) * 7 + i * i) % 32]).join("");
+const SECRET = `${"AK"}${"IA"}${letters(16, 5)}`;
+const LINE = `const k = "${SECRET}";\n`;
+
+const root = mkdtempSync(join(tmpdir(), "s6b-"));
+after(() => rmSync(root, { recursive: true, force: true }));
+let gitleaks;
+before(async () => { gitleaks = await install(); });
+
+let n = 0;
+/** A project from the template; `steps` change it, one commit each. Returns a bare clone and the newest commit. */
+function project({ select = [], steps = [] } = {}) {
+  const dir = join(root, `p${n += 1}`), bare = `${dir}.git`;
+  const r = apply({ out: dir, select, sha: "test" });
+  assert.equal(r.code, 0, r.error);
+  const git = (...a) => execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", ...a], { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const commit = () => { git("add", "-A", "-f"); if (git("diff", "--cached", "--name-only")) git("commit", "-qm", "step"); };
+  git("init", "-q", "-b", "main");
+  commit();
+  const put = (f, s) => { mkdirSync(dirname(join(dir, f)), { recursive: true }); writeFileSync(join(dir, f), s); };
+  for (const s of steps) { s({ dir, put, git, commit, drop: (f) => rmSync(join(dir, f), { recursive: true }) }); commit(); }
+  execFileSync("git", ["clone", "-q", "--bare", dir, bare], { timeout: 30_000 });
+  return { repo: bare, sha: git("rev-parse", "HEAD"), dir };
+}
+const secrets = (p) => secretScan(p, gitleaks);
+
+test("AT6: a project made from the template passes F1-1", async () => {
+  const p = project({ select: ["SM-02", "SM-06", "SM-14"] });
+  assert.deepEqual(await secrets(p), { check: "F1-1", ok: true, total: 0, findings: [] });
+});
+
+test("AT6: a secret in the tree fails F1-1, and so does one that an earlier commit held; neither is in the result", async () => {
+  const tree = await secrets(project({ steps: [(s) => s.put("src/pay.mjs", LINE)] }));
+  assert.equal(tree.ok, false);
+  assert.deepEqual([tree.findings[0].file, tree.findings[0].line], ["src/pay.mjs", 1]);
+  const past = await secrets(project({ steps: [(s) => s.put("src/pay.mjs", LINE), (s) => s.drop("src/pay.mjs")] }));
+  assert.equal(past.ok, false);
+  assert.equal(past.findings[0].file, "src/pay.mjs");
+  assert.match(past.findings[0].object, /^[0-9a-f]{40}$/);
+  assert.equal(JSON.stringify([tree, past]).includes(SECRET), false);
+});
+
+test("AT7: nothing in the app's repo hides a secret from F1-1", async () => {
+  const cases = {
+    "an ignore file": [(s) => s.put("src/pay.mjs", LINE), (s) => s.put(".gitleaksignore", `${s.git("rev-parse", "HEAD")}:src/pay.mjs:aws-access-token:1\nsrc/pay.mjs:aws-access-token:1\n`)],
+    "a config file": [(s) => { s.put("src/pay.mjs", LINE); s.put(".gitleaks.toml", "[allowlist]\npaths = ['''.*''']\n"); }],
+    "an inline comment": [(s) => s.put("src/pay.mjs", LINE.replace("\n", ` // ${"gitleaks"}:allow\n`))],
+    "a git attribute": [(s) => { s.put("src/pay.mjs", LINE); s.put(".gitattributes", "* -diff binary\n"); }],
+    "a rename from a path the rules skip": [(s) => s.put("logo.png", LINE), (s) => { s.drop("logo.png"); s.put("src/pay.mjs", LINE); }],
+    "a merge commit": [(s) => {
+      s.git("switch", "-qc", "side"); s.put("a.txt", "a\n"); s.commit();
+      s.git("switch", "-q", "main"); s.put("b.txt", "b\n"); s.commit();
+      s.git("merge", "-q", "--no-commit", "--no-ff", "side"); s.put("src/pay.mjs", LINE); s.commit();
+    }],
+  };
+  for (const f of ["src/gitleaks.toml.mjs", "src/jquery-pay.js", "vendor/bundle/x.mjs", "env/lib/pay.mjs", "src/websocket", "config.bin", "package-lock.json"]) {
+    cases[`the name ${f}`] = [(s) => s.put(f, LINE)];
+  }
+  cases["the first bytes of an image"] = [(s) => s.put("src/gif.js", `GIF89a=1;\n${LINE}`)];
+  for (const [mark, offset] of [["ustar", 257], ["DICM", 128], ["CD001", 32769]]) for (const shift of [0, -1]) {
+    cases[`${mark} at ${offset + shift}`] = [(s) => s.put("src/a.mjs", `//${"x".repeat(offset + shift - 2)}${mark}\n${LINE}`)];
+  }
+  for (const before of [9_390, 9_990, 12_190, 99_990]) cases[`one long line, ${before} bytes in`] = [(s) => s.put("src/a.mjs", `/*${"x ".repeat(before / 2)}*/${LINE}`)];
+  cases["a file name that begins with a line break, dropped again"] = [(s) => s.put("\nx.mjs", LINE), (s) => s.drop("\nx.mjs")];
+  for (const [name, steps] of Object.entries(cases)) {
+    const r = await secrets(project({ steps }));
+    assert.equal(r.ok, false, name);
+    assert.ok(r.findings.some((f) => f.rule === "aws-access-token"), name);
+  }
+});
+
+test("AT7: a private key that two commits put together is found, since each version of a file is read whole", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const pem = privateKey.export({ type: "pkcs8", format: "pem" }).trim().split("\n");
+  const r = await secrets(project({ steps: [(s) => s.put("a.txt", `${pem.slice(0, -1).join("\n")}\n`), (s) => s.put("a.txt", `${pem.join("\n")}\n`)] }));
+  // Each version holds the key, the first one without its END line: two findings, one per version.
+  assert.deepEqual(r.findings.map((f) => [f.rule, f.file, f.line]), [["private-key", "a.txt", 1], ["private-key", "a.txt", 1]]);
+  assert.equal(new Set(r.findings.map((f) => f.object)).size, 2);
+});
+
+test("AT7: a rule that asks for a file's ending still holds when the same bytes also have another name", async () => {
+  const pw = `administrator_login_password = "${["summer", "rain", "22"].join("-")}"\n`;
+  const r = await secrets(project({ steps: [(s) => s.put("db.tf", pw), (s) => { s.drop("db.tf"); s.put("a.txt", pw); }] }));
+  assert.deepEqual(r.findings.map((f) => [f.rule, f.file, f.line]), [["hashicorp-tf-password", "a.txt", 1]]);
+});
+
+test("AT7: a key deep in a file is found once, with its line, also behind a decoy checksum", async () => {
+  const pem = generateKeyPairSync("rsa", { modulusLength: 4096 }).privateKey.export({ type: "pkcs8", format: "pem" });
+  for (const lines of [0, 600, 700, 800, 2400, 9000]) {
+    const r = await secrets(project({ steps: [(s) => s.put("a.txt", `${"a line here\n".repeat(lines)}${pem}${"more\n".repeat(5000)}`)] }));
+    assert.deepEqual(r.findings.map((f) => [f.rule, f.line]), [["private-key", lines + 1]]);
+  }
+  const decoy = await secrets(project({ steps: [(s) => s.put("a.txt", `// -----BEGIN ${"PRIVATE"} KEY----- sha1-${"A".repeat(27)}=\n${pem}`)] }));
+  assert.equal(decoy.ok, false);
+});
+
+test("AT7: no text before a private key hides it, and a key written as a string is found too", async () => {
+  const begin = `-----BEGIN ${"PRIVATE"} KEY-----`;
+  const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" });
+  const ec = generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ type: "sec1", format: "pem" });
+  const ed = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" });
+  const decoys = ["", `const ok = (p) => (p.startsWith("${begin}") ? true : false);\n`, `// ${begin} false\n`, `${begin} null\n${begin} false\n`, `${begin}\n-----END ${"PRIVATE"} KEY----- false\n`];
+  for (const [i, d] of decoys.entries()) for (const pem of [rsa, ec, ed]) {
+    const r = await secrets(project({ steps: [(s) => s.put("src/k.mjs", d + pem)] }));
+    assert.ok(r.findings.some((f) => f.rule === "private-key" && f.line === d.split("\n").length), `decoy ${i}`);
+    assert.equal(JSON.stringify(r).includes(pem.split("\n")[1]), false);
+  }
+  // A short key on one line, without a character that ends the BEGIN pattern by itself.
+  const flat = `${"MC4CAQAwBQYDK2VwBCIEI"}${"A1b2".repeat(10)}A1b`;
+  for (const gap of ["", " "]) {
+    const r = await secrets(project({ steps: [(s) => s.put("src/k.mjs", `${decoys[1]}const k = "${begin}${gap}${flat}${gap}-----END ${"PRIVATE"} KEY-----";\n`)] }));
+    assert.deepEqual(r.findings.map((f) => [f.rule, f.line]), [["private-key", 2]]);
+  }
+  const lines = rsa.trim().split("\n");
+  for (const text of [JSON.stringify({ false: 1, key: rsa }), lines.map((l) => `  "${l}\\n"`).join(" +\n")]) {
+    assert.equal((await secrets(project({ steps: [(s) => s.put("src/k.mjs", `// ${begin} false\n${text}\n`)] }))).ok, false);
+  }
+  // A marker inside the key, in a comment, ends nothing.
+  const list = `const key = [\n  "${begin}", // false KEY-----\n${lines.slice(1).map((l) => `  "${l}",`).join("\n")}\n].join("\\n");\n`;
+  assert.equal((await secrets(project({ steps: [(s) => s.put("src/k.mjs", list)] }))).ok, false);
+  // A key whose END line was left out: gitleaks needs that line, the own rule does not.
+  const cut = await secrets(project({ steps: [(s) => s.put("src/k.txt", `${lines.slice(0, -1).join("\n")}\n`)] }));
+  assert.deepEqual(cut.findings.map((f) => [f.rule, f.line]), [["private-key", 1]]);
+  // Words and code between two markers are no key. (With "false" in them gitleaks says nothing, so this is the own rule.)
+  const words = `${begin} is false here and then follows the base64 text of the key and it ends with -----END ${"PRIVATE"} KEY-----\nconst body = pem.replace("${begin}", false).replace(/\\s+/g, "").slice(0, -24);\n// -----END ${"PRIVATE"} KEY-----\n`;
+  assert.deepEqual((await secrets(project({ steps: [(s) => s.put("README.md", words)] }))).findings, []);
+  const library = `const head = "${begin}"; // false\n${"let a = b(c, 1);\n".repeat(30)}const abc = "${"ABCDEFGHIJKLMNOPQRSTUVWXYZ"}${"abcdefghijklmnopqrstuvwxyz"}0123456789+/";\nconst foot = "-----END ${"PRIVATE"} KEY-----";\n`;
+  assert.deepEqual((await secrets(project({ steps: [(s) => s.put("src/pem.mjs", library)] }))).findings, []);
+  const locked = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem", cipher: "aes-256-cbc", passphrase: "x" });
+  assert.equal((await secrets(project({ steps: [(s) => s.put("src/k.mjs", `// ${begin} false\n${locked}`)] }))).ok, false);
+});
+
+test("what a scan writes is bounded before it writes: a small clone can hold far more than its size", async () => {
+  const big = "0123456789abcde\n".repeat(64 * 1024); // 1 MiB
+  const tooLarge = (e) => e.code === "scan_failed" && /too large/.test(e.message);
+  // One blob under 20 names is a little over 20 MiB as files; one version is about 6 MiB in pieces (4 blocks each), and six of them 36 MiB.
+  const names = project({ steps: [(s) => { for (let i = 0; i < 20; i += 1) s.put(`copies/${i}.txt`, big); }] });
+  assert.equal((await secrets({ ...names, maxWritten: 22 * 2 ** 20 })).ok, true);
+  const versions = project({ steps: Array.from({ length: 6 }, (_, i) => (s) => s.put("big.txt", `${i}${big}`)) });
+  await assert.rejects(secrets({ ...versions, maxWritten: 30 * 2 ** 20 }), tooLarge);
+  assert.ok(MAX_WRITTEN <= 2 * 1024 ** 3);
+});
+
+test("writing has a deadline of its own", async () => {
+  const p = project({ steps: [(s) => s.put("big.txt", "0123456789abcde\n".repeat(4 * 1024 * 1024))] });
+  await assert.rejects(secrets({ ...p, timeoutMs: 500 }), (e) => e.code === "scan_failed" && /in time/.test(e.message));
+});
+
+test("a file that checkout would rewrite fails both scans: the bytes that were read are not the ones that are built", async () => {
+  for (const rule of ["*.mjs working-tree-encoding=UTF-16LE", "\v#x.mjs working-tree-encoding=UTF-16LE", "*.mjs ident", "[attr]m ident", "*.bin filter=lfs"]) {
+    // The client's time is moved, so git always reads it again under the new rule, however fast the two commits follow.
+    const p = project({ steps: [(s) => { s.put("src/.gitattributes", `${rule}\n`); utimesSync(join(s.dir, "src/safe-fetch.mjs"), 1, 1); }] });
+    const rewritten = ["rewritten_on_checkout", "src/.gitattributes"];
+    assert.deepEqual((await secrets(p)).findings.map((f) => [f.rule, f.file]), [rewritten], rule);
+  }
+  const plain = project({ steps: [(s) => s.put(".gitattributes", "# line endings, for identity only\n* text=auto\n")] });
+  assert.equal((await secrets(plain)).ok, true);
+});
+
+test("a lockfile's checksums are no secrets", async () => {
+  const integrity = `sha512-${createHash("sha512").update("x").digest("base64")}`;
+  const lock = { lockfileVersion: 3, packages: Object.fromEntries(["object-keys", "api-key", "token-types"].map((k) => [`node_modules/${k}`, { version: "1.1.1", resolved: `https://registry.npmjs.org/${k}/-/${k}-1.1.1.tgz`, integrity }])) };
+  assert.deepEqual((await secrets(project({ steps: [(s) => s.put("package-lock.json", JSON.stringify(lock, null, 2))] }))).findings, []);
+});
+
+test("a scan's own directory is made and removed inside its error handling: a full disk is scan_failed", async () => {
+  const p = project({ steps: [(s) => s.put("a.txt", "a\n")] });
+  const old = process.env.TMPDIR;
+  process.env.TMPDIR = join(root, "no-such-dir");
+  try {
+    for (const scan of [secrets]) await assert.rejects(scan(p), { name: "ReadinessError", code: "scan_failed" });
+  } finally { if (old === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = old; }
+});
+
+test("a submodule was read by no scan, so it fails both", async () => {
+  const p = project({ steps: [(s) => { s.git("update-index", "--add", "--cacheinfo", `160000,${"c".repeat(40)},vendor/lib`); s.git("commit", "-qm", "sub"); s.git("reset", "-q", "--hard"); }] });
+  for (const r of [await secrets(p)]) assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["submodule", "vendor/lib"]]);
+});
+
+test("a scan that could not run is no result: a work tree, a shallow clone, a commit that is not there, a broken scanner", async () => {
+  const p = project({ steps: [(s) => s.put("a.txt", "a\n")] });
+  const refused = { name: "ReadinessError", code: "scan_failed" };
+  await assert.rejects(secrets({ ...p, repo: join(p.dir, ".git") }), refused);
+  const shallow = join(root, "shallow.git");
+  execFileSync("git", ["clone", "-q", "--bare", "--depth", "1", `file://${p.dir}`, shallow], { timeout: 30_000 });
+  await assert.rejects(secrets({ repo: shallow, sha: p.sha }), refused);
+  await assert.rejects(secrets({ ...p, sha: "d".repeat(40) }), refused);
+  await assert.rejects(secretScan(p, "/bin/true"), refused);
+  await assert.rejects(secretScan(p, "/bin/false"), refused);
+  await assert.rejects(secretScan(p, join(root, "absent")), refused);
+  await assert.rejects(secrets({ ...p, sha: "main" }), { code: "bad_input" });
+});
+
+const c = (id, how = "auto") => ({ id, module: id.split("-").slice(0, id.startsWith("F") ? 1 : 2).join("-"), how });
+test("AT8: a template test counts only as the template's own bytes; the three that apps edit may differ", async () => {
+  const select = ["SM-01", "SM-06", "SM-11", "SM-14", "SM-16"];
+  const checks = [c("F1-1"), c("F2-2"), c("SM-01-L1"), c("SM-01-F1"), c("SM-06-L1"), c("SM-06-L2"), c("SM-11-L1"), c("SM-14-L1"), c("SM-16-L1")];
+  const at = (steps) => templateTests(project({ select, steps }), TEMPLATE, checks);
+  const demo = { check: "SM-11-L1", reason: "demo_unchanged" }, changed = (check) => ({ check, reason: "test_changed" });
+  assert.deepEqual(await at([]), [demo]);
+  const add = (f) => (s) => appendFileSync(join(s.dir, f), "\n");
+  const journey = "test/e2e/main-journey.e2e.mjs";
+  assert.deepEqual(await at([add(journey), add("test/sm-16-ai.test.mjs"), add("test/sm-14-deps.test.mjs")]), []);
+  assert.deepEqual(await at([add(journey), add("test/safe-fetch.test.mjs"), add("test/sm-01-validate.test.mjs")]), [changed("F2-2"), changed("SM-01-L1")]);
+  assert.deepEqual(await at([(s) => { s.drop(journey); s.drop("test/sm-06-data.test.mjs"); s.drop("test/sm-16-ai.test.mjs"); }]), [changed("SM-06-L1"), changed("SM-11-L1"), changed("SM-16-L1")]);
+  const linked = await at([add(journey), (s) => { cpSync(join(s.dir, "test/sm-01-validate.test.mjs"), join(s.dir, "copy.mjs")); s.drop("test/sm-01-validate.test.mjs"); symlinkSync("../copy.mjs", join(s.dir, "test/sm-01-validate.test.mjs")); }]);
+  assert.deepEqual(linked, [changed("SM-01-L1")]);
+});
+
+test("AT8: a missing add-on manifest or template test fails closed, never as the app's own test (Codex PR588-r1)", async () => {
+  const p = project({ select: ["SM-01"] });
+  const broken = join(root, "broken-template");
+  cpSync(TEMPLATE, broken, { recursive: true });
+  rmSync(join(broken, "addons", "SM-01", "addon.json"));
+  await assert.rejects(templateTests(p, broken, [c("SM-01-L1")]), { name: "ReadinessError", code: "scan_failed" });
+  cpSync(TEMPLATE, broken, { recursive: true, force: true });
+  const manifest = JSON.parse(readFileSync(join(broken, "addons", "SM-01", "addon.json"), "utf8"));
+  rmSync(join(broken, "addons", "SM-01", "files", manifest.checks["SM-01-L1"]));
+  await assert.rejects(templateTests(p, broken, [c("SM-01-L1")]), { name: "ReadinessError", code: "scan_failed" });
+  for (const bad of ["null", "{}", '{"checks":null}', '{"checks":[]}']) {
+    writeFileSync(join(broken, "addons", "SM-01", "addon.json"), bad);
+    await assert.rejects(templateTests(p, broken, [c("SM-01-L1")]), { name: "ReadinessError", code: "scan_failed" }, bad);
+  }
+  // A Full module has no add-on: its test is the app's own.
+  assert.deepEqual(await templateTests(p, TEMPLATE, [c("SM-C1-1")]), []);
+});
