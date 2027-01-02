@@ -10,7 +10,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 25  # DEVOS-139 G3: a ceiling that only stops a hung job. Raised from 15 on 2 Jan 2027: the suite took 12.7-14 min and two runs were cancelled at 15 (decision 0043)
+    timeout-minutes: 25  # DEVOS-139 G3: a ceiling that only stops a hung job. Raised from 15 on 2 Jan 2027: the suite took 12.7-15 min and two runs were cancelled at 15 (decision 0043)
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
