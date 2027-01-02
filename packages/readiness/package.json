@@ -14,10 +14,6 @@
     "./source-scan": {
       "types": "./dist/source-scan.d.ts",
       "default": "./dist/source-scan.js"
-    },
-    "./js-reader": {
-      "types": "./dist/js-reader.d.ts",
-      "default": "./dist/js-reader.js"
     }
   },
   "scripts": {

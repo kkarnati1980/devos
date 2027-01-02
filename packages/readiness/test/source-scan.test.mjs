@@ -448,6 +448,12 @@ test("AT6, b-1 design (10): F2-1 reads server code with a parser, so a regular e
     ["import { run } from \"node:test\";\nexport const go = () => run({ files: [\"public/h.mjs\"] });\n", "unreadable_code"],
     ["export const go = () => Object.getOwnPropertyDescriptor(Object.getPrototypeOf(() => 0), \"constructor\").value(\"return fe\" + \"tch\")();\n", "unreadable_code"],
     ["export const r = () => import(\"node:module\").then((m) => m.createRequire(import.meta.url)(\"ht\" + \"tps\"));\n", "unreadable_code"],
+    // Codex PR593-r1 (design (11)): `valueOf` returns the global object; a raw client named as a member; an identifier key in an assignment pattern.
+    ["const get = globalThis.valueOf().fetch;\nexport const go = () => get(\"http://10.0.0.1/\");\n", "raw_http_client"],
+    ["export const g = () => globalThis.valueOf();\n", "unreadable_code"],
+    ["const w = { a: 1 };\nexport const go = (o) => o.fetch(\"http://10.0.0.1/\");\n", "raw_http_client"],
+    ["let C;\n({constructor: C} = () => 0);\nexport const go = () => C(\"return 1\")();\n", "unreadable_code"],
+    ["let F;\n({fetch: F} = globalThis);\nexport const go = () => F;\n", "unreadable_code"],
   ]) {
     const found = (await clients(project({ steps: [(s) => s.put("src/x.mjs", text)] }))).findings.map((f) => f.rule);
     assert.ok(found.includes(rule), text);

@@ -86,7 +86,8 @@ function runtimeUseAllowed(id: ts.Identifier): boolean {
     const name = p.name.text;
     if (id.text === "module") return MODULE_DATA.has(name);
     if (id.text === "require") return false;
-    return !(RUNTIME.has(name) || RAW.has(name) || RUNS_CODE.has(name));
+    // Codex PR593-r1: `valueOf` on a runtime object returns the object itself, so a chain after it is the runtime again.
+    return !(RUNTIME.has(name) || RAW.has(name) || RUNS_CODE.has(name) || name === "valueOf");
   }
   if (id.text === "require" && ts.isCallExpression(p) && p.expression === id) {
     return p.questionDotToken === undefined && p.arguments.length === 1 && ts.isStringLiteralLike(p.arguments[0]!);
@@ -144,6 +145,12 @@ export function readJs(path: string, code: string, esm = /\.m[jt]s$/i.test(path)
       if (ts.isStringLiteralLike(key) && (RUNS_CODE.has(key.text) || RAW.has(key.text))) found.add("unreadable_code");
     }
     else if (ts.isPropertyAccessExpression(n) && RUNS_CODE.has(n.name.text)) found.add("unreadable_code");
+    // Codex PR593-r1 (b-1b design (11)): a raw client named as a member is judged by its name, whatever object holds it
+    // (`globalThis.valueOf().fetch`, `self.window.fetch`), as a bare `fetch` is: no chain is trusted to end elsewhere.
+    else if (ts.isPropertyAccessExpression(n) && RAW.has(n.name.text)) found.add("raw_http_client");
+    // Codex PR593-r1 (design (11)): an identifier key of an object literal is a name written out, like a string key: an
+    // assignment pattern (`({ constructor: C } = f)`) reads that member, so the names the rules refuse by name fail closed.
+    else if (ts.isIdentifier(n) && ts.isPropertyAssignment(n.parent) && n.parent.name === n && (RUNS_CODE.has(n.text) || RAW.has(n.text))) found.add("unreadable_code");
     else if (ts.isIdentifier(n) && isReference(n)) {
       if (RAW.has(n.text)) found.add("raw_http_client");
       else if (serving.has(n.text) && !isBindingName(n) && !(ts.isPropertyAccessExpression(n.parent) && n.parent.expression === n && n.parent.questionDotToken === undefined && SERVE.has(n.parent.name.text))) found.add("raw_http_client");
