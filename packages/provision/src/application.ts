@@ -262,6 +262,7 @@ export function applicationComposeStep(cf: CoolifyClient, gh: GitHubClient, stor
     }
     return r.body;
   };
+  const ownedBody = (b: Record<string, unknown>): boolean => typeof b.description === "string" && hasOwnershipMarker(b.description, p.id);
   /** Only a missing value or an empty string is absent; any other present value is Coolify's and is left alone. */
   const absent = (b: Record<string, unknown>): boolean =>
     Object.prototype.hasOwnProperty.call(b, "docker_compose_raw") && (b.docker_compose_raw === null || b.docker_compose_raw === undefined || b.docker_compose_raw === "");
@@ -272,9 +273,13 @@ export function applicationComposeStep(cf: CoolifyClient, gh: GitHubClient, stor
     name,
     action: "provision.coolify.application",
     inventory: false,
+    // Codex PR594-r1 (medium 1): the journalled uuid is not proof of ownership; the marker is read from the body each
+    // time, so an application whose marker was removed after its step completed is a conflict, never written.
     lookup: async () => {
       const uuid = await appUuid();
-      return absent(await readApp(uuid)) ? null : { externalId: uuid, name, owned: true };
+      const b = await readApp(uuid);
+      if (!ownedBody(b)) return { externalId: uuid, name, owned: false };
+      return absent(b) ? null : { externalId: uuid, name, owned: true };
     },
     create: async () => {
       const uuid = await appUuid();
@@ -288,6 +293,16 @@ export function applicationComposeStep(cf: CoolifyClient, gh: GitHubClient, stor
       assertPublished(parseCompose(bytes), Number(port), opts.tailnetIp);
       // The reads above are awaits after the runner's last lock check (Codex PR50-r1): check again.
       await store.assertLockHeld(p.id);
+      // Codex PR594-r1 (medium 2): the lookup's read is several awaits old here (policy, journal, GitHub reads), so the
+      // body is read again as the last call before the write: a marker removed meanwhile stops the step, and a Compose
+      // Coolify loaded meanwhile is kept (recorded, no write). Coolify's update has no conditional form, so the window
+      // left is this one read-then-write pair (recorded as a limit in part 15).
+      const now = await readApp(uuid);
+      if (!ownedBody(now)) {
+        throw new StepError(`coolify/application_compose/${env}`, "name_conflict", false, true,
+          `coolify application ${uuid} no longer carries this project's ownership marker`);
+      }
+      if (!absent(now)) return { externalId: uuid, name, owned: true };
       await cf.http.write("PATCH", `/api/v1/applications/${uuid}`, { docker_compose_raw: bytes.toString("base64") });
       if (absent(await readApp(uuid))) throw new ProviderError("coolify", "bad-response", "coolify did not store the committed Compose after the update", 200);
       return { externalId: uuid, name, owned: true };

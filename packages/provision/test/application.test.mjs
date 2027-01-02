@@ -551,3 +551,39 @@ test("DEVOS-330: a policy deny or a lost lock before the Compose write writes no
   await assert.rejects(runProvision(P.id, d.steps(), { store: d.store, authorize }), (e) => e instanceof StepError && e.code === "policy_denied" && e.step === "coolify/application_compose/preview");
   assert.equal(composePatches(d.fake).length, 0, "the Compose write is authorized like the application create");
 });
+
+test("DEVOS-330 (Codex PR594-r1 medium 1): after an interrupted run, an application whose marker was removed is a conflict and is never written", async () => {
+  const s = await setup();
+  s.fake.state.composeUpdateIgnored = true;
+  await assert.rejects(runProvision(P.id, s.steps(), { store: s.store, authorize: allowAll }), (e) => e instanceof StepError && e.step === "coolify/application_compose/preview");
+  const n = composePatches(s.fake).length;
+  s.fake.state.composeUpdateIgnored = false;
+  appOf(s.fake, "preview").description = "no longer ours";
+  await assert.rejects(runProvision(P.id, s.steps(), { store: s.store, authorize: allowAll }),
+    (e) => e instanceof StepError && e.step === "coolify/application_compose/preview" && e.code === "name_conflict");
+  assert.equal(composePatches(s.fake).length, n, "the journalled uuid alone never allows the write");
+  assert.equal(appOf(s.fake, "preview").docker_compose_raw ?? null, null);
+});
+
+test("DEVOS-330 (Codex PR594-r1 medium 2): a Compose Coolify loads, or a marker removed, after the lookup stops the write", async () => {
+  const s = await setup();
+  let n = 0;
+  const loadLate = async (action) => {
+    if (action === "provision.coolify.application" && ++n === 3) appOf(s.fake, "preview").docker_compose_raw = "services: {loaded: {}}\n";
+    return "allow";
+  };
+  const out = await runProvision(P.id, s.steps(), { store: s.store, authorize: loadLate });
+  assert.equal(composeOut(out)[0][0], "coolify/application_compose/preview");
+  assert.equal(appOf(s.fake, "preview").docker_compose_raw, "services: {loaded: {}}\n", "what Coolify loaded meanwhile is kept");
+  assert.deepEqual(composePatches(s.fake).map((c) => c.path), [`/api/v1/applications/${appOf(s.fake, "production").uuid}`], "only production is written");
+
+  const d = await setup();
+  let m = 0;
+  const unmark = async (action) => {
+    if (action === "provision.coolify.application" && ++m === 3) appOf(d.fake, "preview").description = "no longer ours";
+    return "allow";
+  };
+  await assert.rejects(runProvision(P.id, d.steps(), { store: d.store, authorize: unmark }),
+    (e) => e instanceof StepError && e.step === "coolify/application_compose/preview" && e.code === "name_conflict");
+  assert.equal(composePatches(d.fake).length, 0);
+});
