@@ -587,3 +587,30 @@ test("DEVOS-330 (Codex PR594-r1 medium 2): a Compose Coolify loads, or a marker 
     (e) => e instanceof StepError && e.step === "coolify/application_compose/preview" && e.code === "name_conflict");
   assert.equal(composePatches(d.fake).length, 0);
 });
+
+test("DEVOS-330 (Codex PR594-r2 medium 1): a lock lost during the read before the write stops the write", async () => {
+  const s = await setup();
+  let lost = false, gets = 0;
+  const real = s.store.assertLockHeld.bind(s.store);
+  s.store.assertLockHeld = async (id) => { if (lost) throw new Error("lock-lost"); return real(id); };
+  // The preview Compose step reads its application twice before the write (lookup, then the read right before it).
+  s.fake.state.onAppGet = (a) => { if (a.environment_name === "preview" && appCreates(s.fake).length === 2 && ++gets === 2) lost = true; };
+  await assert.rejects(runProvision(P.id, s.steps(), { store: s.store, authorize: allowAll }));
+  assert.equal(gets, 2, "the lock was lost during the last read");
+  assert.equal(composePatches(s.fake).length, 0, "no write after a lost lock");
+});
+
+test("DEVOS-330 (Codex PR594-r2 medium 2): a read after the write without our marker, or without the Compose, is never journalled done", async () => {
+  const s = await setup();
+  s.fake.state.onAppGet = (a) => { if (a.environment_name === "preview" && composePatches(s.fake).length === 1) a.description = "no longer ours"; };
+  await assert.rejects(runProvision(P.id, s.steps(), { store: s.store, authorize: allowAll }),
+    (e) => e instanceof StepError && e.step === "coolify/application_compose/preview" && e.code === "name_conflict");
+  assert.notEqual((await s.store.getStep(P.id, "coolify/application_compose/preview"))?.status, "done");
+  assert.equal(composePatches(s.fake).length, 1, "production is never reached");
+
+  const d = await setup();
+  d.fake.state.onAppGet = () => { if (composePatches(d.fake).length === 1) d.fake.state.composeHidden = true; };
+  await assert.rejects(runProvision(P.id, d.steps(), { store: d.store, authorize: allowAll }),
+    (e) => e instanceof StepError && e.step === "coolify/application_compose/preview" && e.code === "provider_error");
+  assert.notEqual((await d.store.getStep(P.id, "coolify/application_compose/preview"))?.status, "done");
+});

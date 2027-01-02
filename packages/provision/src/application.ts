@@ -241,8 +241,9 @@ export function applicationStep(cf: CoolifyClient, gh: GitHubClient, store: Prov
  *   committed file: the probe's assert judges that), or has no such field (a token without `read:sensitive`, the probe's
  *   `app-compose-hidden`): nothing to write, recorded. A null or empty field: not there yet.
  * - create: the committed `deploy/compose.<env>.devos.yaml` from the `github/deploy_compose` commit, re-checked like the
- *   create (`assertPublished`), is sent as base64 in `PATCH /api/v1/applications/{uuid}` with nothing else; the body is
- *   read again, and a Compose still absent fails the step.
+ *   create (`assertPublished`), is sent as base64 in `PATCH /api/v1/applications/{uuid}` with nothing else, right after
+ *   a lock check; the body is read again, and a body without the ownership marker (`name_conflict`) or without a stored,
+ *   non-empty Compose fails the step.
  */
 export function applicationComposeStep(cf: CoolifyClient, gh: GitHubClient, store: ProvisionStore, p: { id: string; slug: string }, env: StackEnv, opts: ApplicationOptions): StepSpec {
   if (!SLUG_RE.test(p.slug)) throw new Error("slug-invalid");
@@ -303,8 +304,20 @@ export function applicationComposeStep(cf: CoolifyClient, gh: GitHubClient, stor
           `coolify application ${uuid} no longer carries this project's ownership marker`);
       }
       if (!absent(now)) return { externalId: uuid, name, owned: true };
+      // Codex PR594-r2 (medium 1): that read is an await too, so the lock is checked again right before the write.
+      await store.assertLockHeld(p.id);
       await cf.http.write("PATCH", `/api/v1/applications/${uuid}`, { docker_compose_raw: bytes.toString("base64") });
-      if (absent(await readApp(uuid))) throw new ProviderError("coolify", "bad-response", "coolify did not store the committed Compose after the update", 200);
+      // Codex PR594-r2 (medium 2): the read after the write is judged like the one before it. A body without our marker is a
+      // conflict, so the step is never journalled done and the app-secret steps never write to that application; and
+      // only a stored, non-empty Compose counts as written (pre-review low: a body without the field is not proof).
+      const after = await readApp(uuid);
+      if (!ownedBody(after)) {
+        throw new StepError(`coolify/application_compose/${env}`, "name_conflict", false, true,
+          `coolify application ${uuid} no longer carries this project's ownership marker`);
+      }
+      if (typeof after.docker_compose_raw !== "string" || after.docker_compose_raw === "") {
+        throw new ProviderError("coolify", "bad-response", "coolify did not store the committed Compose after the update", 200);
+      }
       return { externalId: uuid, name, owned: true };
     },
   };

@@ -220,6 +220,7 @@ export function fakeProviders() {
       const a = apps.get(m[1]);
       if (!a) return json(404, { message: "Application not found." });
       if (method === "GET") {
+        state.onAppGet?.(a); // a test hook: a change Coolify (or the lock) sees during this read
         const loaded = state.composeLoad === "preview" && a.environment_name === "preview" && a.docker_compose_raw == null ? "loaded-by-coolify" : a.docker_compose_raw;
         // `composeHidden`: a token without `read:sensitive` gets the body without the field at all.
         if (state.composeHidden) return json(200, { uuid: a.uuid, name: a.name, description: a.description });
