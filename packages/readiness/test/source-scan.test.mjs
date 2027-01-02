@@ -443,6 +443,8 @@ test("AT6, b-1 design (10): F2-1 reads server code with a parser, so a regular e
     // Pre-review 2 of design (10): a `http` binding used in a function written above its `require` is still judged.
     ["export {};\nfunction go() { return h.get(\"http://10.0.0.1/\"); }\nconst h = require(\"node:http\");\ngo();\n", "raw_http_client"],
     // Pre-review 2 of design (10): node:test runs files as programs; module.paths/filename steer require; a descriptor reads a constructor.
+    ["const { \"constructor\": C } = () => 0;\nexport const go = () => C(\"return fe\" + \"tch\")();\n", "unreadable_code"],
+    ["const { [(\"getOwnPropertyDescriptor\")]: g } = Object;\nexport const go = () => g;\n", "unreadable_code"],
     ["import { run } from \"node:test\";\nexport const go = () => run({ files: [\"public/h.mjs\"] });\n", "unreadable_code"],
     ["export const go = () => Object.getOwnPropertyDescriptor(Object.getPrototypeOf(() => 0), \"constructor\").value(\"return fe\" + \"tch\")();\n", "unreadable_code"],
     ["export const r = () => import(\"node:module\").then((m) => m.createRequire(import.meta.url)(\"ht\" + \"tps\"));\n", "unreadable_code"],

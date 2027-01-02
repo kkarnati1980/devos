@@ -43,6 +43,17 @@ function isReference(id: ts.Identifier): boolean {
   return true;
 }
 
+/** Whether a string literal is a property key: of a binding pattern, an object literal or a class, or a computed name. */
+function isKey(lit: ts.Node): boolean {
+  let n: ts.Node = lit;
+  while (n.parent && (ts.isParenthesizedExpression(n.parent) || ts.isAsExpression(n.parent) || ts.isSatisfiesExpression(n.parent) || ts.isNonNullExpression(n.parent))) n = n.parent;
+  const p = n.parent;
+  if (!p) return false;
+  if (ts.isComputedPropertyName(p)) return true;
+  if (ts.isBindingElement(p)) return p.propertyName === n;
+  return (ts.isPropertyAssignment(p) || ts.isMethodDeclaration(p) || ts.isPropertyDeclaration(p) || ts.isGetAccessor(p) || ts.isSetAccessor(p)) && p.name === n;
+}
+
 /** The name a declaration or import binds (not a use of it). */
 const isBindingName = (id: ts.Identifier): boolean => {
   const p = id.parent;
@@ -116,6 +127,9 @@ export function readJs(path: string, code: string, esm = /\.m[jt]s$/i.test(path)
     return false;
   };
   const visit = (n: ts.Node): void => {
+    // Pre-review 3 of design (10): a key written as a string (`const { "constructor": C } = f`, `{ ["fetch"]: x }`) is judged
+    // as an element-access key is, so a literal name never reaches what the rules refuse by name.
+    if ((ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) && (RUNS_CODE.has(n.text) || RAW.has(n.text)) && isKey(n)) found.add("unreadable_code");
     if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) { if (n.moduleSpecifier) loads(n.moduleSpecifier, n); }
     else if (ts.isImportEqualsDeclaration(n) && ts.isExternalModuleReference(n.moduleReference)) loads(n.moduleReference.expression, n);
     else if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword) { if (n.arguments.length !== 1) found.add("unreadable_code"); loads(n.arguments[0], n); }
