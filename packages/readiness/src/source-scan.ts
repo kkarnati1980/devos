@@ -430,8 +430,9 @@ function packageNamesClient(text: string): boolean {
     return CLIENT_PACKAGES[0];
   };
   const values = (v: unknown): unknown[] => (v && typeof v === "object" ? Object.values(v).flatMap(values) : [v]);
-  const pnpm = pkg.pnpm && typeof pkg.pnpm === "object" ? (pkg.pnpm as Record<string, unknown>).overrides : undefined;
-  const alias = [pkg.dependencies, pkg.devDependencies, pkg.optionalDependencies, pkg.peerDependencies, pkg.overrides, pkg.resolutions, pnpm]
+  const pnpmCfg = pkg.pnpm && typeof pkg.pnpm === "object" ? (pkg.pnpm as Record<string, unknown>) : undefined;
+  // Pre-review of the narrowed scope: `pnpm.packageExtensions` adds dependency maps to other packages, read at any depth.
+  const alias = [pkg.dependencies, pkg.devDependencies, pkg.optionalDependencies, pkg.peerDependencies, pkg.overrides, pkg.resolutions, pnpmCfg?.overrides, pnpmCfg?.packageExtensions]
     .flatMap(values).some((v) => { const n = installs(v); return n !== undefined && namesClientPackage(n); });
   return named || alias;
 }

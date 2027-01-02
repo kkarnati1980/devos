@@ -646,6 +646,10 @@ test("AT6 F2-1, b-1b narrowed scope (DEADLOCKS after Codex PR598-r1): only a reg
   // The two Codex PR598-r1 specs: a local folder in an override, and a local folder spelled with a trailing `.`.
   await pkgFails({ pnpm: { overrides: { helper: "file:./public/helper" } } });
   await pkgFails({ dependencies: { axios: "file:./vendor/axios/." } });
+  // Pre-review: the dependency maps that `pnpm.packageExtensions` adds are read too.
+  await pkgFails({ pnpm: { packageExtensions: { "left-pad": { dependencies: { c: "file:./public/h" } } } } });
+  await pkgFails({ pnpm: { packageExtensions: { "left-pad": { optionalDependencies: { c: "github:a/b" } } } } });
+  await pkgFails({ pnpm: { packageExtensions: { "left-pad": { dependencies: { c: "npm:axios@1" } } } } });
   for (const spec of ["file:./lib", "link:./lib", "portal:./lib", "./lib", "lib.tgz", "github:someone/left-pad", "GitHub:someone/left-pad",
     "someone/left-pad#v1", "git+https://github.com/someone/left-pad.git", "https://example.com/x.tgz", "git@github.com:someone/left-pad.git", "c:\\lib", "weird::spec"]) {
     await pkgFails({ dependencies: { x: spec } });
