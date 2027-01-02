@@ -453,26 +453,67 @@ test("c2c2: a non-blob entry (submodule) on main is refused before any Git write
   assert.equal(g.main, "9".repeat(40));
 });
 
-// DEVOS-330 (docs/modules/M2.4.md, part 15, design note 17): the stored Compose is checked, never written. Probe cycle 32
-// found that Coolify's update refuses `docker_compose_raw` with 422 (the fake answers the same), and a git-based
-// application holds no Compose before its first deploy, which M2.4 never makes.
+// DEVOS-330 (docs/modules/M2.4.md, part 15, design notes 17 and 18): the stored Compose is checked, never written.
+// Probe cycle 32 found that Coolify's update refuses `docker_compose_raw` with 422 (the fake answers the same). Coolify
+// loads the committed file itself after the create; cycle 31 found production's still absent, so the check waits for
+// that load within a bound and fails closed (`app-compose-not-loaded`) when it never comes.
 const composePatches = (fake) => fake.creates().filter((c) => c.method === "PATCH" && /^\/api\/v1\/applications\/[^/]+$/.test(c.path));
 const appOf = (fake, envName) => [...fake.apps.values()].find((a) => a.environment_name === envName);
 const composeOut = (out) => out.filter((o) => o.key.startsWith("coolify/application_compose/")).map((o) => [o.key, o.outcome]);
+/** A fake clock: each sleep moves it on, so a bound is reached without waiting. */
+const fakeClock = () => { let t = 0; const sleeps = []; return { now: () => t, sleep: async (ms) => { sleeps.push(ms); t += ms; }, sleeps }; };
+const withClock = (s, c, o = {}) => [...s.steps().slice(0, 6), ...applicationSteps(s.cf, s.gh, s.store, P, { ...s.opts, now: c.now, sleep: c.sleep, ...o })];
 
-test("DEVOS-330 (note 17): an absent stored Compose loaded from the committed file's location is done with no write; a loaded one too", async () => {
+test("DEVOS-330 (note 18): a Compose Coolify loads from the committed file is done with no write, after waiting for a late load", async () => {
   const s = await setup();
-  s.fake.state.composeLoad = "preview";
-  const out = await runProvision(P.id, s.steps(), { store: s.store, authorize: allowAll });
+  s.fake.state.composeLoadReads = 3; // each app is read 3 times before Coolify has loaded it
+  const c = fakeClock();
+  const out = await runProvision(P.id, withClock(s, c), { store: s.store, authorize: allowAll });
   assert.deepEqual(composeOut(out), [["coolify/application_compose/preview", "adopted"], ["coolify/application_compose/production", "adopted"]]);
   assert.equal(composePatches(s.fake).length, 0, "nothing is written: Coolify's update refuses docker_compose_raw");
-  assert.equal(appOf(s.fake, "production").docker_compose_raw ?? null, null, "production stays absent until its first deploy");
   for (const env of ["preview", "production"]) {
     assert.equal((await s.store.getStep(P.id, `coolify/application_compose/${env}`))?.status, "done");
     assert.equal(appOf(s.fake, env).docker_compose_location, `/deploy/compose.${env}.devos.yaml`);
   }
+  assert.ok(c.sleeps.length >= 2 && c.sleeps.every((ms) => ms === 2_000), `it polled every 2 s (${c.sleeps})`);
   assert.equal(appCreates(s.fake).length, 2, "still one create per environment");
   assert.ok(!s.store.resources.some((r) => r.kind === "application_compose"), "journal-only: no inventory row");
+});
+
+test("DEVOS-330 (note 18): a Compose still absent at the bound fails closed (app-compose-not-loaded), never done; a re-run checks again", async () => {
+  const s = await setup();
+  s.fake.state.composeNeverLoad = "production";
+  const c = fakeClock();
+  await assert.rejects(runProvision(P.id, withClock(s, c), { store: s.store, authorize: allowAll }),
+    (e) => e instanceof StepError && e.step === "coolify/application_compose/production" && e.code === "provider_error"
+      && e.cause?.code === "app-compose-not-loaded" && e.cause?.status === undefined && e.cause?.transient === false);
+  assert.notEqual((await s.store.getStep(P.id, "coolify/application_compose/production"))?.status, "done", "an absent Compose is never done");
+  assert.equal((await s.store.getStep(P.id, "coolify/application_compose/preview"))?.status, "done");
+  assert.equal(c.sleeps.reduce((a, b) => a + b, 0), 60_000, "it waited the whole 60 s bound");
+  assert.equal(composePatches(s.fake).length, 0);
+  // Once Coolify has loaded it, a re-run is done.
+  delete s.fake.state.composeNeverLoad;
+  await runProvision(P.id, withClock(s, fakeClock()), { store: s.store, authorize: allowAll });
+  assert.equal((await s.store.getStep(P.id, "coolify/application_compose/production"))?.status, "done");
+});
+
+test("DEVOS-330 (note 18): a foreign marker or a hidden field seen while waiting ends the wait at once", async () => {
+  const s = await setup();
+  s.fake.state.composeNeverLoad = "preview";
+  let n = 0;
+  s.fake.state.onAppGet = (a) => { if (a.environment_name === "preview" && ++n === 3) a.description = "no longer ours"; };
+  const c = fakeClock();
+  await assert.rejects(runProvision(P.id, withClock(s, c), { store: s.store, authorize: allowAll }),
+    (e) => e instanceof StepError && e.step === "coolify/application_compose/preview");
+  assert.ok(c.sleeps.length < 30, "the wait stopped before the bound");
+  const t = await setup();
+  t.fake.state.composeNeverLoad = "preview";
+  let m = 0;
+  t.fake.state.onAppGet = (a) => { if (a.environment_name === "preview" && ++m === 3) t.fake.state.composeHidden = true; };
+  const d = fakeClock();
+  await assert.rejects(runProvision(P.id, withClock(t, d), { store: t.store, authorize: allowAll }),
+    (e) => e instanceof StepError && e.cause?.code === "app-compose-hidden");
+  assert.ok(d.sleeps.length < 30);
 });
 
 test("DEVOS-330 (note 17): a re-run or a lost journal writes nothing", async () => {

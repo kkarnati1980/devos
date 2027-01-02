@@ -131,6 +131,12 @@ export interface ApplicationOptions {
   hooks: ProvisionHooks;
   /** Tests only: a shorter hook bound. */
   hookTimeoutMs?: number;
+  /** DEVOS-330 design note 18: how long the Compose check waits for Coolify to load the committed file (default 60 s). */
+  composeLoadMs?: number;
+  /** Tests only: the Compose check's poll interval (default 2 s), clock and sleep. */
+  composePollMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 /**
@@ -231,17 +237,21 @@ export function applicationStep(cf: CoolifyClient, gh: GitHubClient, store: Prov
   };
 }
 
+/** DEVOS-330 design note 18: the bound and poll interval of the Compose load wait. */
+const COMPOSE_LOAD_MS = 60_000;
+const COMPOSE_POLL_MS = 2_000;
+
 /**
- * DEVOS-330 (docs/modules/M2.4.md, part 15, design note 17): a read-only check of one environment's stored Compose, a
- * journal-only step that runs after both application steps. It never writes: probe cycle 32 showed that Coolify's update
- * (`PATCH /api/v1/applications/{uuid}`) refuses `docker_compose_raw` with 422, as its git-based create does (part 7). A
- * git-based `dockercompose` application gets its stored Compose only when Coolify loads the file named by
- * `docker_compose_location`, at a deploy; M2.4 deploys nothing (`instant_deploy:false`), so before the first deploy the
- * field is expected to be absent.
+ * DEVOS-330 (docs/modules/M2.4.md, part 15, design notes 17 and 18): a read-only check of one environment's stored
+ * Compose, a journal-only step that runs after both application steps. It never writes: probe cycle 32 showed that
+ * Coolify's update (`PATCH /api/v1/applications/{uuid}`) refuses `docker_compose_raw` with 422, as its git-based create
+ * does (part 7). Coolify loads the file named by `docker_compose_location` itself after the create (cycles 12-28 held it
+ * with no deploy), and cycle 31 found production's still absent: note 18 waits for that load within a bound.
  * - `stored` (a non-empty string): done. Whether it equals the committed file is the probe's assert to judge.
- * - `absent` (null or empty): done only when `docker_compose_location` names this environment's committed file,
- *   `/deploy/compose.<env>.devos.yaml`, so Coolify's first load reads the generated Compose. Any other location fails
- *   the step (`bad-response`), never done.
+ * - `absent` (null or empty) while `docker_compose_location` names this environment's committed file,
+ *   `/deploy/compose.<env>.devos.yaml`: read again every `composePollMs` until stored; still absent after
+ *   `composeLoadMs` fails the step (`app-compose-not-loaded`), never done. An absent Compose at any other location
+ *   fails at once (`bad-response`).
  * - `unreadable` (no such field: a token without `read:sensitive`, or a value of another type): fails the step
  *   (`app-compose-hidden`, design note 16).
  * - A body without this project's ownership marker is a conflict in every read.
@@ -272,26 +282,44 @@ export function applicationComposeStep(cf: CoolifyClient, _gh: GitHubClient, sto
     if (v === null || v === undefined || v === "") return "absent";
     return typeof v === "string" ? "stored" : "unreadable";
   };
-  /** The one read of the step (design note 17): lookup and create both judge the same body the same way. */
-  const check = async (conflictThrows: boolean): Promise<Found> => {
-    const uuid = await appUuid();
-    const b = await readApp(uuid);
+  const loadMs = opts.composeLoadMs ?? COMPOSE_LOAD_MS;
+  const pollMs = opts.composePollMs ?? COMPOSE_POLL_MS;
+  const now = opts.now ?? Date.now;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  /** One judgement of one read (design notes 16-18): `done`, `wait` (absent at the committed location), or it throws. */
+  const judge = (uuid: string, b: Record<string, unknown>, conflictThrows: boolean): "done" | "foreign" | "wait" => {
     if (!ownedBody(b)) {
       if (conflictThrows) {
         throw new StepError(`coolify/application_compose/${env}`, "name_conflict", false, true,
           `coolify application ${uuid} no longer carries this project's ownership marker`);
       }
-      return { externalId: uuid, name, owned: false };
+      return "foreign";
     }
     const state = composeState(b);
     if (state === "unreadable") {
       // Codex PR596-r1: the fixed code, and no status, so the probe's detail reads `...:app-compose-hidden` (design note 16).
       throw new ProviderError("coolify", "app-compose-hidden", `coolify application ${uuid} does not show its stored Compose (app-compose-hidden: the token needs read:sensitive)`);
     }
-    if (state === "absent" && b.docker_compose_location !== location) {
+    if (state === "stored") return "done";
+    if (b.docker_compose_location !== location) {
       throw new ProviderError("coolify", "bad-response", `coolify application ${uuid} has no stored Compose and does not load it from ${location}`, 200);
     }
-    return { externalId: uuid, name, owned: true };
+    return "wait";
+  };
+  /** The one read loop of the step: lookup and create both judge every body the same way (design notes 17 and 18). */
+  const check = async (conflictThrows: boolean): Promise<Found> => {
+    const uuid = await appUuid();
+    const until = now() + loadMs;
+    for (;;) {
+      const v = judge(uuid, await readApp(uuid), conflictThrows);
+      if (v === "foreign") return { externalId: uuid, name, owned: false };
+      if (v === "done") return { externalId: uuid, name, owned: true };
+      if (now() >= until) {
+        // Fixed code, no status, like app-compose-hidden: the probe's detail names the cause (design note 18).
+        throw new ProviderError("coolify", "app-compose-not-loaded", `coolify application ${uuid} has not loaded ${location} (app-compose-not-loaded)`);
+      }
+      await sleep(pollMs);
+    }
   };
   return {
     key: `coolify/application_compose/${env}`,

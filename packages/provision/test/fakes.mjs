@@ -213,15 +213,18 @@ export function fakeProviders() {
       if (!keys.delete(m[1])) return json(404, { message: "Private Key not found." });
       return json(200, { message: "Private Key deleted." });
     }
-    // DEVOS-330: one application's body. Like the live git-based create, `docker_compose_raw` stays null until Coolify
-    // loads the file named by `docker_compose_location` (at a deploy; `composeLoad: "preview"` stands in for a load of
-    // preview only). Probe cycle 32 (design note 17): the live update refuses `docker_compose_raw` with this 422.
+    // DEVOS-330: one application's body. Like live Coolify after a git-based create, `docker_compose_raw` is null until
+    // Coolify has loaded the file named by `docker_compose_location` (design note 18): here once the app has been read
+    // `composeLoadReads` times (default 0) and only at `/deploy/compose.<env>.devos.yaml`; `composeNeverLoad: "<env>"`
+    // keeps that environment's absent. Probe cycle 32 (design note 17): the live update refuses `docker_compose_raw` with this 422.
     if ((m = path.match(/^\/api\/v1\/applications\/([^/]+)$/)) && (method === "GET" || method === "PATCH")) {
       const a = apps.get(m[1]);
       if (!a) return json(404, { message: "Application not found." });
       if (method === "GET") {
         state.onAppGet?.(a); // a test hook: a change Coolify sees during this read
-        const loaded = state.composeLoad === "preview" && a.environment_name === "preview" && a.docker_compose_raw == null ? "loaded-by-coolify" : a.docker_compose_raw;
+        a.reads = (a.reads ?? 0) + 1;
+        const loads = a.docker_compose_location === `/deploy/compose.${a.environment_name}.devos.yaml` && state.composeNeverLoad !== a.environment_name && a.reads > (state.composeLoadReads ?? 0);
+        const loaded = a.docker_compose_raw == null && loads ? "loaded-by-coolify" : a.docker_compose_raw;
         const base = { uuid: a.uuid, name: a.name, description: a.description, docker_compose_location: a.docker_compose_location ?? null };
         // `composeHidden`: a token without `read:sensitive` gets the body without the field at all.
         if (state.composeHidden) return json(200, base);
