@@ -273,6 +273,19 @@ test("decision 16: script-shell in the checkout's .npmrc cannot hide a failing i
   }
 });
 
+test("decision 16: a .npmrc that is a link, or cannot be read as a plain file, is refused", OPT, async (t) => {
+  const r = await registry(t);
+  // `/proc/self/cwd/x` is another file for the entry point (run folder) than for npm (the checkout).
+  for (const npmrcLink of ["/proc/self/cwd/evil", "evil", "/nonexistent/evil"]) {
+    const w = await world(t, { registry: r.url, repo: r.app({ manifest: { scripts: { postinstall: "exit 3" } }, npmrcLink }) });
+    const i = w.installed();
+    const store = rowStore();
+    await runPlan(job, { store, sandbox: i.sandbox });
+    assert.ok(store.rows.length > 0 && store.rows.every((x) => x.passed !== true), npmrcLink);
+    await i.close();
+  }
+});
+
 test("decision 12: an end without a known exit code is a result, and never a pass", OPT, async (t) => {
   const w = await world(t, { docker: async (a) => { if (a[0] !== "wait") return null; await w.boxes.get(a[1]).over; return { code: 0, stdout: "what\n", timeout: false }; } });
   assert.deepEqual(await w.sandbox(SHA, entry("1")), { kind: "ended", exitCode: null, timedOut: false, error: "exit-code-unknown", outputRef: "artifact:1" });
@@ -364,6 +377,7 @@ async function registry(t) {
     const want = o.want ?? "1.0.0", version = o.version ?? "1.0.0";
     writeFileSync(path.join(d, "package.json"), JSON.stringify({ name: "app", version: "0.1.0", dependencies: { dep: want }, ...o.manifest }));
     if (o.npmrc) writeFileSync(path.join(d, ".npmrc"), o.npmrc);
+    if (o.npmrcLink) symlinkSync(o.npmrcLink, path.join(d, ".npmrc"));
     if (o.lock !== null) writeFileSync(path.join(d, "package-lock.json"), JSON.stringify({ name: "app", version: "0.1.0", lockfileVersion: 3, requires: true, packages: {
       "": { name: "app", version: "0.1.0", dependencies: { dep: "1.0.0" } },
       "node_modules/dep": { version, resolved: `https://registry.npmjs.org/dep/-/dep-${version}.tgz`, integrity: o.integrity ?? integrity, hasInstallScript: true },

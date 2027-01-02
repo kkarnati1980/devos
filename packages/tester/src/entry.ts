@@ -77,9 +77,15 @@ async function runInstall(work: string, out: number, registry: string): Promise<
   // `[]`, a second file named by `globalconfig`) makes `ci` skip workspaces and their scripts, and npm has no flag that clears it.
   // One rule instead of a list of spellings: the root `.npmrc` may hold only comments and the settings of NPMRC_ALLOWED, each as
   // a plain `key=value`. Anything else is refused, so there is no install and no green evidence (decision 16).
+  // Pre-review r3: a link (`.npmrc -> /proc/self/cwd/x`) is read from another folder here than by npm. Only "there is none" (ENOENT)
+  // lets the install go on; a link, any other kind of file or any read error is refused.
   let npmrc: string | null = null;
-  try { npmrc = readFileSync(path.join(repo, ".npmrc"), "utf8"); } catch { /* no .npmrc */ }
-  if (npmrc !== null && npmrc.split(/\r\n|\r|\n/).some((l) => { const t = l.replace(/^\uFEFF/, "").trim(); return t !== "" && !/^[;#]/.test(t) && !NPMRC_ALLOWED.has(/^([a-z][a-z-]*)\s*=/.exec(t)?.[1] ?? ""); })) {
+  let unreadable = false;
+  try {
+    const f = path.join(repo, ".npmrc");
+    if (!lstatSync(f).isFile()) unreadable = true; else npmrc = readFileSync(f, "utf8");
+  } catch (e) { unreadable = (e as NodeJS.ErrnoException).code !== "ENOENT"; }
+  if (unreadable || (npmrc !== null && npmrc.split(/\r\n|\r|\n/).some((l) => { const t = l.replace(/^\uFEFF/, "").trim(); return t !== "" && !/^[;#]/.test(t) && !NPMRC_ALLOWED.has(/^([a-z][a-z-]*)\s*=/.exec(t)?.[1] ?? ""); }))) {
     writeSync(out, "tester: the checkout's .npmrc holds a setting the install does not allow; the install is refused\n");
     return INSTALL_REFUSED;
   }
