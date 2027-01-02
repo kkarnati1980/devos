@@ -36,7 +36,8 @@ const isBuiltin = (name: string): boolean => name.startsWith("node:") || BUILTIN
  */
 const SERVING = /^(?:node:)?http$/;
 const SERVER_FILE = "src/server.mjs";
-const SERVE = new Set(["createServer", "STATUS_CODES", "METHODS", "Server", "IncomingMessage", "ServerResponse", "validateHeaderName", "validateHeaderValue"]);
+// Pre-review of design (15): exactly S3 floorCheck's serving members, so an escaped module name (which floorCheck cannot see) gains nothing.
+const SERVE = new Set(["createServer", "STATUS_CODES", "METHODS"]);
 function servingShape(at: ts.Node): boolean {
   if (!ts.isImportDeclaration(at) || at.attributes !== undefined) return false;
   const c = at.importClause;
@@ -45,7 +46,7 @@ function servingShape(at: ts.Node): boolean {
   const b = c.namedBindings;
   if (!(b && ts.isNamedImports(b) && b.elements.length === 1)) return false;
   const e = b.elements[0]!;
-  return !e.isTypeOnly && ts.isIdentifier(e.propertyName ?? e.name) && (e.propertyName ?? e.name).text === "createServer";
+  return !e.isTypeOnly && e.propertyName === undefined && e.name.text === "createServer";
 }
 /**
  * b-1b design (15), Codex PR598-r3: the one list of member names that run code, load a module or reach the runtime's own

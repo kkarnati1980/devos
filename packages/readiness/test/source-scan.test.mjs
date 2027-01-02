@@ -714,6 +714,15 @@ test("AT6 F2-1, Codex PR598-r2: S3's one serving exception is judged on the deco
     const found = (await clients(project({ steps: [(s) => s.put("src/server.mjs", text)] }))).findings;
     assert.ok(!found.some((f) => f.rule === "raw_http_client"), text);
   }
-  // Design (15) also lets the parser take `{ createServer as <ident> }`; S3's `floorCheck`, the second reader, still refuses it.
-  assert.deepEqual(readJs("src/server.mjs", 'import { createServer as c } from "node:http";\nexport const s = c(() => {});\n').findings, []);
+  // Pre-review of design (15): the parser takes exactly S3's forms, so an escaped module name, which floorCheck cannot see,
+  // gains nothing: a renamed binding, or a member outside createServer / STATUS_CODES / METHODS, is raw_http_client.
+  for (const text of [
+    'import { createServer as c } from "node:\\x68ttp";\nexport const s = c(() => {});\n',
+    'import { createServer as c } from "node:http";\nexport const s = c(() => {});\n',
+    'import h from "node:\\x68ttp";\nexport const s = h.createServer(() => {});\nexport const k = h.Server;\n',
+    'import h from "node:\\x68ttp";\nexport const s = h.createServer(() => {});\nexport const v = h.validateHeaderName;\n',
+  ]) {
+    const found = (await clients(project({ steps: [(s) => s.put("src/server.mjs", text)] }))).findings;
+    assert.ok(found.some((f) => f.rule === "raw_http_client" && f.file === "src/server.mjs"), text);
+  }
 });
