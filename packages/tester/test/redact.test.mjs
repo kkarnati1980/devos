@@ -226,6 +226,10 @@ test("decision 17: every rule of the stored output reads the raw text, so none h
   for (const log of ["a sk-abc1 b", `a\n${kw[0]}: x\ny`, `a ${begin}\nbody`, `${kw[0]}=1 ${begin}`, `x${begin} ${kw[0]}=1`]) assert.equal(redactOutput(log), redactLog(log).replaceAll(R + R, R), log);
   const run = "Ab0_-".repeat(9).slice(0, 43);
   assert.equal(redactOutput(`u http://proxy:1/anthropic/${run}/v1 v`), `u ${R} v`);
+  // PR601 pre-review: the same token as a JSON text or a URL encoding spells its slashes.
+  for (const form of [`{"url":"http:\\/\\/p:1\\/anthropic\\/${run}\\/v1"}`, `{"path":"\\/anthropic\\/${run}"}`, `u%2Fanthropic%2F${run}`]) {
+    assert.ok(!redactOutput(form).includes(run), form);
+  }
   // Linear: 4 MiB that would make a search from every `//`, or for every `@`, quadratic.
   for (const unit of ["//", "//a", "@", "/@", "\\/"]) {
     const t0 = performance.now();

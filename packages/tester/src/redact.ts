@@ -71,10 +71,10 @@ function redactTokens(text: string): string {
   return parts.join("");
 }
 
-/** Where a URL's authority may start: `//`, also as a JSON text escapes it (`\/\/`). */
-const AUTHORITY = /(?:\\?\/){2}/;
+/** Where a URL's authority may start: `//`, also as a JSON text escapes it (`\/\/`, up to 8 backslashes) or a URL encodes it (`%2F`). */
+const AUTHORITY = /(?:\\{0,8}\/|%2[Ff]){2}/;
 /** The run's proxy token in the model route's address (M3.1 decision 6). */
-const RUN_TOKEN = /\/anthropic\/[A-Za-z0-9_-]{43}/;
+const RUN_TOKEN = /(?:\\{0,8}\/|%2[Ff])anthropic(?:\\{0,8}\/|%2[Ff])[A-Za-z0-9_-]{43}/;
 
 /**
  * Decision 17: a run's output as it is stored. Every rule reads the raw text and none reads what another one left, so no
