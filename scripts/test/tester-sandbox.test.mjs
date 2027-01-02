@@ -263,7 +263,7 @@ test("decision 16: the checkout's .npmrc cannot make the install a dry run, a lo
 
 test("decision 16: script-shell in the checkout's .npmrc cannot hide a failing install script, and workspace selection is refused", OPT, async (t) => {
   const r = await registry(t);
-  for (const npmrc of ["script-shell=/bin/true\n", "workspace=a\n", "workspaces=false\n"]) {
+  for (const npmrc of ["script-shell=/bin/true\n", "workspace=a\n", "workspaces=false\n", "\"workspace\"=a\n", "userconfig=o.rc\n", "globalconfig=o.rc\n", "# x\nworkspace[]=a\n"]) {
     const w = await world(t, { registry: r.url, repo: r.app({ manifest: { scripts: { postinstall: "exit 3" } }, npmrc }) });
     const i = w.installed();
     const store = rowStore();

@@ -26,6 +26,8 @@ const FAILED = /^http fetch GET (?!200 |304 |404 )\d{3} |^http fetch GET .+ atte
 /** The waits before the second and third try of a fetch whose failure may be an outage. */
 const RETRY_MS = [1_000, 4_000];
 const MAX_JSON = 1024 * 1024;
+/** The only settings a checkout's root `.npmrc` may hold (each is harmless to what the install checks, or is set again by argument). */
+const NPMRC_ALLOWED = new Set(["save-exact", "engine-strict", "legacy-peer-deps", "strict-peer-deps", "fund", "audit", "update-notifier", "loglevel", "progress", "ignore-scripts", "dry-run", "package-lock-only", "usage", "script-shell", "logs-max", "prefer-online", "cache-max"]);
 
 /** Resolves the exit code: the command's own, 128 + n after signal n (as a shell gives it), 127 when it cannot start. */
 export async function runEntry(work: string, registry = REGISTRY): Promise<number> {
@@ -71,11 +73,16 @@ function wantsInstall(repo: string): boolean {
 async function runInstall(work: string, out: number, registry: string): Promise<number> {
   const repo = path.join(work, REPO_DIR);
   if (!wantsInstall(repo)) return 0;
-  // Pre-review r1 (2 Jan 2027): a `workspace` setting in the checkout's `.npmrc` makes `ci` skip the other workspaces and their
-  // scripts, and npm has no flag that clears it. So such a checkout gets no install, and no evidence that a script passed.
-  try {
-    if (/^\s*workspaces?\s*(\[\s*\])?\s*=/im.test(readFileSync(path.join(repo, ".npmrc"), "utf8"))) { writeSync(out, "tester: the checkout's .npmrc selects workspaces; the install is refused\n"); return INSTALL_REFUSED; }
-  } catch { /* no .npmrc */ }
+  // Pre-review r1 and r2 (2 Jan 2027): a `workspace` or `userconfig` setting in the checkout's `.npmrc` (in any spelling: quoted,
+  // `[]`, a second file named by `globalconfig`) makes `ci` skip workspaces and their scripts, and npm has no flag that clears it.
+  // One rule instead of a list of spellings: the root `.npmrc` may hold only comments and the settings of NPMRC_ALLOWED, each as
+  // a plain `key=value`. Anything else is refused, so there is no install and no green evidence (decision 16).
+  let npmrc: string | null = null;
+  try { npmrc = readFileSync(path.join(repo, ".npmrc"), "utf8"); } catch { /* no .npmrc */ }
+  if (npmrc !== null && npmrc.split(/\r\n|\r|\n/).some((l) => { const t = l.replace(/^\uFEFF/, "").trim(); return t !== "" && !/^[;#]/.test(t) && !NPMRC_ALLOWED.has(/^([a-z][a-z-]*)\s*=/.exec(t)?.[1] ?? ""); })) {
+    writeSync(out, "tester: the checkout's .npmrc holds a setting the install does not allow; the install is refused\n");
+    return INSTALL_REFUSED;
+  }
   // npm 10.9's own retries never end when the bytes do not fit the lockfile, so it gets none and the fetch is tried again here.
   // The cache lies beside the checkout: `/tmp` is small, and only `repo` is copied for the tests. The settings after it keep
   // the checkout's `.npmrc` from turning off the log lines that `lost` reads, or from making `ci` a dry run, a lockfile-only run or a help page (npm exits 0 for all three).
