@@ -310,16 +310,18 @@ export function applicationComposeStep(cf: CoolifyClient, _gh: GitHubClient, sto
     // Fixed code, no status, like app-compose-hidden: the probe's detail names the cause (design note 18).
     new ProviderError("coolify", "app-compose-not-loaded", `coolify application ${uuid} has not loaded ${location} (app-compose-not-loaded)`);
   /**
-   * Codex PR600-r1 (design note 18): the bound covers the reads too. A read, with the client's own retries, races a real
-   * timer set to what is left of the bound; one that has not answered by then is dropped unjudged (a late answer is never
-   * done), and a sleep never runs past the bound.
+   * Design note 19 (Codex PR600-r1..r3): one settle rule for every read. A read, with the client's own retries, is
+   * settled into a value, never raced as a rejection, so its outcome is only ever taken through one gate: if the bound
+   * is spent when it settles, or the timer fires first, the outcome is dropped whatever it is (a body, a 404, a
+   * network error), and the step fails `app-compose-not-loaded`. Only an outcome settled before the bound is used.
    */
-  const readBefore = async (uuid: string, until: number): Promise<Record<string, unknown> | "late"> => {
+  type Settled = { ok: true; body: Record<string, unknown> } | { ok: false; error: unknown };
+  const readBefore = async (uuid: string, until: number): Promise<Settled | "late"> => {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const read = readApp(uuid);
-    read.catch(() => undefined); // a read dropped at the bound may still fail later; nobody waits for it
+    const read: Promise<Settled> = readApp(uuid).then((body) => ({ ok: true as const, body }), (error: unknown) => ({ ok: false as const, error }));
     try {
-      return await Promise.race([read, new Promise<"late">((r) => { timer = setTimeout(() => r("late"), Math.max(0, until - now())); })]);
+      const r = await Promise.race([read, new Promise<"late">((res) => { timer = setTimeout(() => res("late"), Math.max(0, until - now())); })]);
+      return r === "late" || now() >= until ? "late" : r;
     } finally { clearTimeout(timer); }
   };
   /** The one read loop of the step: lookup and create both judge every body the same way (design notes 17 and 18). */
@@ -330,9 +332,10 @@ export function applicationComposeStep(cf: CoolifyClient, _gh: GitHubClient, sto
       // Codex PR600-r2: no read starts once the bound is spent, and an answer that arrives at or after it is late,
       // whatever it says, so it is never judged done (design note 18).
       if (now() >= until) throw notLoaded(uuid);
-      const body = await readBefore(uuid, until);
-      if (body === "late" || now() >= until) throw notLoaded(uuid);
-      const v = judge(uuid, body, conflictThrows);
+      const r = await readBefore(uuid, until);
+      if (r === "late") throw notLoaded(uuid);
+      if (!r.ok) throw r.error;
+      const v = judge(uuid, r.body, conflictThrows);
       if (v === "foreign") return { externalId: uuid, name, owned: false };
       if (v === "done") return { externalId: uuid, name, owned: true };
       await sleep(Math.min(pollMs, Math.max(0, until - now())));

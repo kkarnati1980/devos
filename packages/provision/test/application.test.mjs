@@ -549,6 +549,43 @@ test("DEVOS-330 (note 18), Codex PR600-r2: an answer that comes back after the b
   assert.equal(composePatches(s.fake).length, 0);
 });
 
+test("DEVOS-330 (note 19), Codex PR600-r3: a read that fails after the bound is late too; its error never decides the outcome", async () => {
+  for (const late of ["404", "network"]) {
+    const s = await setup();
+    let t = 0;
+    const c = { now: () => t, sleep: async (ms) => { t += ms; } };
+    const orig = s.cf.http.get.bind(s.cf.http);
+    // Production's read fails at once, but the clock has moved past the 5 s bound while it ran: the failure wins the
+    // race against the timer, and must still end as app-compose-not-loaded, not as the read's own error.
+    s.cf.http.get = async (path) => {
+      const id = /^\/api\/v1\/applications\/([^/]+)$/.exec(path)?.[1];
+      if (id && s.fake.apps.get(id)?.environment_name === "production") {
+        t += 6_000;
+        if (late === "404") return { status: 404, body: { message: "not found" } };
+        throw new Error("socket hang up");
+      }
+      return orig(path);
+    };
+    await assert.rejects(runProvision(P.id, withClock(s, c, { composeLoadMs: 5_000 }), { store: s.store, authorize: allowAll }),
+      (e) => e instanceof StepError && e.step === "coolify/application_compose/production"
+        && e.cause?.code === "app-compose-not-loaded" && e.cause?.status === undefined && e.cause?.transient === false, late);
+    assert.notEqual((await s.store.getStep(P.id, "coolify/application_compose/production"))?.status, "done", late);
+  }
+});
+
+test("DEVOS-330 (note 19): a read that fails before the bound keeps its own error", async () => {
+  const s = await setup();
+  const c = fakeClock();
+  const orig = s.cf.http.get.bind(s.cf.http);
+  s.cf.http.get = async (path) => {
+    const id = /^\/api\/v1\/applications\/([^/]+)$/.exec(path)?.[1];
+    if (id && s.fake.apps.get(id)?.environment_name === "production") return { status: 404, body: { message: "not found" } };
+    return orig(path);
+  };
+  await assert.rejects(runProvision(P.id, withClock(s, c), { store: s.store, authorize: allowAll }),
+    (e) => e instanceof StepError && e.step === "coolify/application_compose/production" && e.cause?.code === "bad-response");
+});
+
 test("DEVOS-330 (note 18), Codex PR600-r1: no sleep runs past the bound", async () => {
   const s = await setup();
   s.fake.state.composeNeverLoad = "production";
