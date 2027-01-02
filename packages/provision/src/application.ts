@@ -279,7 +279,8 @@ export function applicationComposeStep(cf: CoolifyClient, gh: GitHubClient, stor
     return typeof v === "string" ? "stored" : "unreadable";
   };
   const unreadable = (uuid: string): ProviderError =>
-    new ProviderError("coolify", "bad-response", `coolify application ${uuid} does not show its stored Compose (app-compose-hidden: the token needs read:sensitive)`, 200);
+    // Codex PR596-r1: the fixed code, and no status, so the probe's detail reads `...:app-compose-hidden` (design note 16).
+    new ProviderError("coolify", "app-compose-hidden", `coolify application ${uuid} does not show its stored Compose (app-compose-hidden: the token needs read:sensitive)`);
   const conflict = (uuid: string): StepError =>
     new StepError(`coolify/application_compose/${env}`, "name_conflict", false, true,
       `coolify application ${uuid} no longer carries this project's ownership marker`);

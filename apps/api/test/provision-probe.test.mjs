@@ -440,6 +440,10 @@ test("part 4: a final run stop names step, stage and cause through the real runn
   assert.deepEqual(await through({ key: "coolify/application/production", provider: "coolify", kind: "application",
     lookup: async () => { throw new ProviderError("coolify", "bad-response", secret, 200); } }),
     { error: "provider_error:coolify/application/production:lookup:bad-response-200" });
+  // Codex PR596-r1: a Compose the token cannot see keeps its own fixed code in the detail (design note 16).
+  assert.deepEqual(await through({ key: "coolify/application_compose/preview", provider: "coolify", kind: "application_compose",
+    lookup: async () => { throw new ProviderError("coolify", "app-compose-hidden", secret); } }),
+    { error: "provider_error:coolify/application_compose/preview:lookup:app-compose-hidden" });
   // A missing token (no status), a hook refusal with its own fixed code, a plain error: the code alone.
   assert.deepEqual(await through({ create: async () => { throw new ProviderError("github", "no-token", secret); } }),
     { error: "provider_error:github/repo:create:no-token" });

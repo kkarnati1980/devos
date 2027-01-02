@@ -509,7 +509,7 @@ test("DEVOS-330: a hidden field fails the step unwritten (design note 16); a sto
   const s = await setup();
   s.fake.state.composeHidden = true;
   await assert.rejects(runProvision(P.id, s.steps(), { store: s.store, authorize: allowAll }),
-    (e) => e instanceof StepError && e.step === "coolify/application_compose/preview" && e.code === "provider_error" && /app-compose-hidden/.test(String(e.cause?.message)));
+    (e) => e instanceof StepError && e.step === "coolify/application_compose/preview" && e.code === "provider_error" && e.cause?.code === "app-compose-hidden" && e.cause?.status === undefined && e.cause?.transient === false);
   assert.equal(composePatches(s.fake).length, 0, "without read:sensitive the field is missing: nothing is written");
   assert.notEqual((await s.store.getStep(P.id, "coolify/application_compose/preview"))?.status, "done", "a read that cannot see the Compose is never done");
 
@@ -612,7 +612,7 @@ test("DEVOS-330 (Codex PR594-r2 medium 2): a read after the write without our ma
   const d = await setup();
   d.fake.state.onAppGet = () => { if (composePatches(d.fake).length === 1) d.fake.state.composeHidden = true; };
   await assert.rejects(runProvision(P.id, d.steps(), { store: d.store, authorize: allowAll }),
-    (e) => e instanceof StepError && e.step === "coolify/application_compose/preview" && e.code === "provider_error");
+    (e) => e instanceof StepError && e.step === "coolify/application_compose/preview" && e.code === "provider_error" && e.cause?.code === "app-compose-hidden");
   assert.notEqual((await d.store.getStep(P.id, "coolify/application_compose/preview"))?.status, "done");
 });
 
@@ -621,7 +621,7 @@ test("DEVOS-330 (Codex PR594-r3 medium): an uncertain update whose reconciliatio
   s.fake.state.composePatchStatus = 503;
   s.fake.state.onAppGet = () => { if (composePatches(s.fake).length === 1) s.fake.state.composeHidden = true; };
   await assert.rejects(runProvision(P.id, s.steps(), { store: s.store, authorize: allowAll }),
-    (e) => e instanceof StepError && e.step === "coolify/application_compose/preview" && e.code === "provider_error");
+    (e) => e instanceof StepError && e.step === "coolify/application_compose/preview" && e.code === "provider_error" && e.cause?.code === "app-compose-hidden");
   assert.equal(composePatches(s.fake).length, 1, "one write, and production is never reached");
   assert.notEqual((await s.store.getStep(P.id, "coolify/application_compose/preview"))?.status, "done");
   assert.equal((await s.store.getStep(P.id, "coolify/application_compose/production"))?.status, undefined);
