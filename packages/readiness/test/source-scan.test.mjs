@@ -427,6 +427,10 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
 
 test("AT6, b-1 design (10): F2-1 reads server code with a parser, so a regular expression cannot hide a raw client (Codex PR591-r3)", async () => {
   const r = await clients(project({ steps: [(s) => s.put("src/get.mjs", "export const get = u => /https?:\\/\\//.test(u) && fetch(u);\n")] }));
+  for (const text of ['"use strict";\nmodule.paths.unshift(__dirname + "/../public");\nmodule.exports = require("h");\n', '"use strict";\nmodule.filename = __dirname + "/../public/x.js";\nmodule.exports = require("./y.cjs");\n']) {
+    const found = (await clients(project({ steps: [(s) => s.put("src/y.cjs", '"use strict";\nmodule.exports = 1;\n'), (s) => s.put("src/x.cjs", text)] }))).findings;
+    assert.ok(found.some((f) => f.rule === "unreadable_code" && f.file === "src/x.cjs"), text);
+  }
   // Pre-review 2 of design (10): `caller` throws in strict code, so a member of that name is no finding (SM-02's `ctx.caller`).
   assert.deepEqual((await clients(project({ steps: [(s) => s.put("src/c.mjs", "export const who = (ctx) => ctx.caller?.id ?? ctx[\"caller\"];\n")] }))).findings, []);
   assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["raw_http_client", "src/get.mjs"]]);
@@ -438,6 +442,9 @@ test("AT6, b-1 design (10): F2-1 reads server code with a parser, so a regular e
     ["export const e = process.env?.X;\n", "unreadable_code"],
     // Pre-review 2 of design (10): a `http` binding used in a function written above its `require` is still judged.
     ["export {};\nfunction go() { return h.get(\"http://10.0.0.1/\"); }\nconst h = require(\"node:http\");\ngo();\n", "raw_http_client"],
+    // Pre-review 2 of design (10): node:test runs files as programs; module.paths/filename steer require; a descriptor reads a constructor.
+    ["import { run } from \"node:test\";\nexport const go = () => run({ files: [\"public/h.mjs\"] });\n", "unreadable_code"],
+    ["export const go = () => Object.getOwnPropertyDescriptor(Object.getPrototypeOf(() => 0), \"constructor\").value(\"return fe\" + \"tch\")();\n", "unreadable_code"],
     ["export const r = () => import(\"node:module\").then((m) => m.createRequire(import.meta.url)(\"ht\" + \"tps\"));\n", "unreadable_code"],
   ]) {
     const found = (await clients(project({ steps: [(s) => s.put("src/x.mjs", text)] }))).findings.map((f) => f.rule);

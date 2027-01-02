@@ -16,7 +16,7 @@ const NET = /^(?:node:)?(?:http2|net|tls|dgram)(?:\/|$)|^(?:node:)?https?\/|^(?:
  * Pre-review of design (10): a list of forbidden built-ins misses some (`_http_client`, `node:dns`, `node:sqlite`'s
  * extensions, `node:module`, `wasi`), so server code may load only these built-ins; any other is `unreadable_code`.
  */
-const SAFE_BUILTINS = new Set(["assert", "assert/strict", "buffer", "crypto", "events", "fs", "fs/promises", "os", "path", "path/posix", "querystring", "stream", "stream/promises", "string_decoder", "test", "timers", "timers/promises", "url", "util", "zlib"]);
+const SAFE_BUILTINS = new Set(["assert", "assert/strict", "buffer", "crypto", "events", "fs", "fs/promises", "os", "path", "path/posix", "querystring", "stream", "stream/promises", "string_decoder", "timers", "timers/promises", "url", "util", "zlib"]);
 const BUILTINS = new Set(builtinModules.map((m) => m.replace(/^node:/, "")));
 const isBuiltin = (name: string): boolean => name.startsWith("node:") || BUILTINS.has(name) || BUILTINS.has(name.split("/")[0]!);
 /** `http` and `https` also serve: a binding of them is judged by each use, as `floorCheck` judges the serving binding. */
@@ -25,9 +25,10 @@ const SERVE = new Set(["createServer", "STATUS_CODES", "METHODS", "Server", "Inc
 /** Names that run code no reader judges, or start a program or native code, on any object (b-1 design (6)). */
 // Pre-review 2 of design (10): `caller` and `callee` are not listed. All server code is strict (ES modules; CommonJS must
 // start with "use strict"), where both throw, so listing them only refused `ctx.caller` (SM-02) as a false positive.
-const RUNS_CODE = new Set(["setupPrimary", "setupMaster", "eval", "Function", "WebAssembly", "Reflect", "constructor", "arguments", "_load", "_compile", "getBuiltinModule", "binding", "_linkedBinding", "dlopen", "mainModule", "prepareStackTrace", "execve"]);
+const RUNS_CODE = new Set(["setupPrimary", "setupMaster", "eval", "Function", "WebAssembly", "Reflect", "constructor", "arguments", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors", "__lookupGetter__", "__lookupSetter__", "_load", "_compile", "getBuiltinModule", "binding", "_linkedBinding", "dlopen", "mainModule", "prepareStackTrace", "execve"]);
 /** After `module` only its data members (b-1 design (7)); after `require` none. */
-const MODULE_DATA = new Set(["exports", "id", "filename", "loaded", "path", "paths"]);
+// Pre-review 2 of design (10): `paths` and `filename` are writable and steer `require`'s resolution, so they are not data.
+const MODULE_DATA = new Set(["exports", "id", "loaded", "path"]);
 const COMPARE = new Set([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken]);
 
 const kindOf = (path: string): ts.ScriptKind => /\.tsx$/i.test(path) ? ts.ScriptKind.TSX : /\.[cm]?ts$/i.test(path) ? ts.ScriptKind.TS : /\.jsx$/i.test(path) ? ts.ScriptKind.JSX : ts.ScriptKind.JS;
