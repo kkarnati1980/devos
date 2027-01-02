@@ -387,6 +387,12 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
     ["src/a.cjs", '"use strict";\nmodule./* c */load(__dirname + "/../public/h.cjs");\n', "unreadable_code"],
     ["src/a.cjs", '"use strict";\nmodule.// c\nload(__dirname + "/../public/h.cjs");\n', "unreadable_code"],
     ["src/a.cjs", '"use strict";\nif (0 === module . /**/ _compile("module.exports = 1", __filename)) {}\n', "unreadable_code"],
+    // Pre-review of design (8), b-1 design (9): a line that ends in a dot does not make the next line's name a property.
+    ["src/o.mjs", '// Keep a handle.\nglobalThis?.["fet" + "ch"]("http://10.0.0.1/");\n', "unreadable_code"],
+    ["src/a.cjs", '"use strict";\n// Load the plugin.\nmodule.load(require("node:path").join(__dirname, "plugin.txt"));\n', "unreadable_code"],
+    ["src/o.mjs", 'export const n = 1.\nglobalThis?.["fet" + "ch"]("http://10.0.0.1/");\n', "unreadable_code"],
+    ["src/k.mjs", '// Read the wrapper.\nprocess["getBuiltin" + "Module"]("node:" + "http");\n', "unreadable_code"],
+    ["src/e.cjs", '"use strict";\n// Compile it.\nmodule._compile("module.exports = 1", __filename);\n', "unreadable_code"],
   ]) {
     const r = await clients(project({ steps: [helper, (s) => s.put(file, text)] }));
     assert.ok(!r.ok && r.findings.some((f) => f.rule === rule && f.file === file), `${file}: ${text}`);

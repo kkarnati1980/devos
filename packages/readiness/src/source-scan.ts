@@ -496,7 +496,11 @@ const MEMBER_ONLY: Readonly<Record<string, ReadonlySet<string>>> = {
   module: new Set(["exports", "id", "filename", "loaded", "path", "paths"]),
   require: new Set<string>(), // `require.resolve` is already `floorCheck`'s `REQUIRE_VALUE` finding
 };
-const RUNTIME_NAME = /(?<![\w$#@])(?<!(?:^|[^.])\.\s*)(process|module|require|exports|globalThis|global|self)(?![\w$])/g;
+// b-1 design (9), pre-review of design (8) (`// Keep a handle.\nglobalThis?.["fet" + "ch"](u)`, `1.\nprocess[k]`): a name is
+// skipped as a property only when its dot is on the same line and follows a letter, `$`, `_`, `)` or `]`; a dot that
+// ends a line (a comment's full stop, a number such as `1.`), follows a digit, a `?` or another dot is not read as a
+// member access, so the name after it is judged like any other (fail closed).
+const RUNTIME_NAME = /(?<![\w$#@])(?<![\p{L}$_)\]][ \t]*\.[ \t]*)(process|module|require|exports|globalThis|global|self)(?![\w$])/gu;
 function runtimeValueUse(code: string): boolean {
   for (const m of code.matchAll(RUNTIME_NAME)) {
     const before = code.slice(Math.max(0, m.index - 32), m.index);
