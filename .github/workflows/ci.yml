@@ -10,7 +10,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 15  # DEVOS-139 G3: p95 under 4 min on 12 Nov; the ceiling only stops a hung job
+    timeout-minutes: 15  # DEVOS-139 G3: p95 under 4 min on 12 Nov; the ceiling only stops a hung job. DEVOS-325: scripts/test runs in the script-tests-* jobs below
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
@@ -31,4 +31,64 @@ jobs:
       - name: Lint
         run: pnpm lint
       - name: Test
-        run: pnpm test
+        run: pnpm -r --if-present test
+  # DEVOS-325 (docs/decisions/0016-ci-throughput.md, Step 2): `scripts/test/*.test.mjs`, split into 3 shards that cover
+  # every file exactly once (scripts/ci/test-shard.mjs; proved by scripts/test/test-shard.test.mjs).
+  script-tests-1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
+        with:
+          version: 9.12.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Build packages
+        run: pnpm -r --filter '!@devos/dashboard' --if-present build
+      - name: Script tests (shard 1 of 3)
+        run: node scripts/ci/test-shard.mjs --shard 1 --of 3
+  # DEVOS-325 (docs/decisions/0016-ci-throughput.md, Step 2): `scripts/test/*.test.mjs`, split into 3 shards that cover
+  # every file exactly once (scripts/ci/test-shard.mjs; proved by scripts/test/test-shard.test.mjs).
+  script-tests-2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
+        with:
+          version: 9.12.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Build packages
+        run: pnpm -r --filter '!@devos/dashboard' --if-present build
+      - name: Script tests (shard 2 of 3)
+        run: node scripts/ci/test-shard.mjs --shard 2 --of 3
+  # DEVOS-325 (docs/decisions/0016-ci-throughput.md, Step 2): `scripts/test/*.test.mjs`, split into 3 shards that cover
+  # every file exactly once (scripts/ci/test-shard.mjs; proved by scripts/test/test-shard.test.mjs).
+  script-tests-3:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
+        with:
+          version: 9.12.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Build packages
+        run: pnpm -r --filter '!@devos/dashboard' --if-present build
+      - name: Script tests (shard 3 of 3)
+        run: node scripts/ci/test-shard.mjs --shard 3 --of 3
