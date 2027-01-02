@@ -481,7 +481,7 @@ function runtimeValueUse(code: string): boolean {
     // sees, so after `module` and `require` only members from an allow-list that hold data are allowed (any other,
     // including one Node adds later, is `unreadable_code`), whatever comes before the name: a member call binds tighter
     // than `typeof` or a comparison, so it is judged before those exemptions.
-    const member = /^\.(?!\.)\s*([\p{ID_Start}$_][\p{ID_Continue}$]*)/u.exec(rest.replace(/^[ \t]*/, ""))?.[1];
+    const member = /^\.(?!\.)\s*([\p{ID_Start}$_][\p{ID_Continue}$]*)/u.exec(rest.replace(/^\s*/, ""))?.[1]; // past line ends too (`typeof module\n._compile(…)`)
     if (member !== undefined && MEMBER_ONLY[m[1]!] && !MEMBER_ONLY[m[1]!]!.has(member)) return true;
     // Pre-review of v2: `typeof`, a comparison or a declaration before the name binds more loosely than a member access
     // or a call, so it exempts the name only when no `[`, `(`, template, comment or `?.[` follows, even on a later line.
