@@ -10,7 +10,7 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { install } from "../../../scripts/security/install-gitleaks.mjs";
 import { apply } from "../../../scripts/template/apply.mjs";
-import { readJs } from "../dist/js-reader.js";
+import { CLIENT_PACKAGES, readJs } from "../dist/js-reader.js";
 import { MAX_WRITTEN, rawClientScan, secretScan, templateTests } from "../dist/source-scan.js";
 
 const TEMPLATE = fileURLToPath(new URL("../../../templates/golden-path", import.meta.url));
@@ -473,6 +473,35 @@ test("AT6, b-1 design (10): F2-1 reads server code with a parser, so a regular e
   // Codex PR593-r2: a program with no extension is parsed too, so a regular expression before a raw client hides nothing.
   const bare = await clients(project({ steps: [(s) => s.put("src/helper", "export const get = u => /https?:\\/\\//.test(u) && fetch(u);\n")] }));
   assert.deepEqual(bare.findings.map((f) => [f.rule, f.file]), [["raw_http_client", "src/helper"]]);
+});
+
+test("AT6, b-1b design (13): a module name is judged once, by what it names, against one list (Codex PR593-r3)", async () => {
+  // (a) One list: the parser's client packages are `floorCheck`'s own "HTTP client package" rule, name for name.
+  const rule = /\[\/\["'`\]\(([^)]+)\)/.exec(readFileSync(FLOOR_CHECK, "utf8"));
+  assert.ok(rule, "floor-check's client package rule was not found");
+  assert.deepEqual([...CLIENT_PACKAGES].sort(), rule[1].split("|").sort());
+  // Every one, and one written with an escape that `floorCheck`'s pattern does not decode, is a raw client to the parser.
+  for (const name of [...CLIENT_PACKAGES, "ky/distribution/index.js"]) assert.ok(readJs("src/a.mjs", `import c from "${name}";\nexport default c;\n`).findings.includes("raw_http_client"), name);
+  assert.ok(readJs("src/a.mjs", 'import c from "k\\x79";\nexport default c;\n').findings.includes("raw_http_client"));
+  assert.deepEqual(readJs("src/a.mjs", 'import k from "./ky.mjs";\nimport w from "#ws";\nexport { k, w };\n').findings, []);
+  // (b) An alias in package.json to a client package, in `imports` (every condition), `exports` or an npm alias.
+  const use = (s) => s.put("src/y.mjs", 'import c from "#client";\nexport default c;\n');
+  for (const pkg of [
+    { name: "a", type: "module", imports: { "#client": "axios" } },
+    { name: "a", type: "module", imports: { "#client": { node: { import: "ky/distribution/index.js" }, default: "./src/z.mjs" } } },
+    { name: "a", type: "module", imports: { "#client": "\u0073uperagent" } },
+    { name: "a", type: "module", dependencies: { c: "npm:cross-fetch@4" } },
+  ]) {
+    const r = await clients(project({ steps: [(s) => s.put("src/z.mjs", "export default 1;\n"), use, (s) => s.put("package.json", JSON.stringify(pkg))] }));
+    assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["raw_http_client", "package.json"]], JSON.stringify(pkg));
+  }
+  const self = await clients(project({ steps: [(s) => s.put("package.json", JSON.stringify({ name: "a", type: "module", exports: { "./c": "needle" } }))] }));
+  assert.ok(self.findings.some((f) => f.rule === "raw_http_client" && f.file === "package.json"));
+  // A registry package that is no client, and a relative target, are no finding.
+  assert.deepEqual((await clients(project({ steps: [(s) => s.put("src/z.mjs", "export default 1;\n"), use, (s) => s.put("package.json", JSON.stringify({ name: "a", type: "module", imports: { "#client": "./src/z.mjs", "#p": "some-pkg" }, dependencies: { d: "npm:left-pad@1" } }))] }))).findings, []);
+  // (c) A file named like an extensionless file's scratch name fails as it stands, so the scan never collides.
+  const clash = await clients(project({ steps: [(s) => s.put("src/helper", "export const one = 1;\n"), (s) => s.put("src/helper.s6-no-extension.mjs", "export const two = 2;\n")] }));
+  assert.deepEqual([clash.ok, clash.findings.map((f) => [f.rule, f.file])], [false, [["unreadable_code", "src/helper.s6-no-extension.mjs"]]]);
 });
 
 test("the static check's list is read whole, whatever the app makes it print", async () => {

@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { builtinModules } from "node:module";
 import { devNull, tmpdir } from "node:os";
 import { dirname, join, posix } from "node:path";
-import { readJs, type JsRead } from "./js-reader.js";
+import { namesClientPackage, readJs, type JsRead } from "./js-reader.js";
 import { EDITED_CHECKS, provenBy, ReadinessError, type StandardCheck } from "./index.js";
 
 /** Where a finding is (`object`: the git blob, which may be an earlier version of `file`), and the rule that found it. Never the matched text: it can be the secret itself (decision 10). */
@@ -347,6 +347,27 @@ function packageReaches(path: string, text: string, regular: ReadonlySet<string>
   });
   return files || deps;
 }
+/**
+ * b-1b design (13)(b), Codex PR593-r3: a package.json names a module for server code in its `imports` map (each target,
+ * every condition), its `exports` map (a self-reference) and an npm alias (`"c": "npm:axios@1"`, loaded as `c`). Each is
+ * judged by the package it names, after `JSON.parse` decoded it, against the one list: a client package is a raw client.
+ */
+function packageNamesClient(text: string): boolean {
+  let json: unknown;
+  try { json = JSON.parse(text); } catch { return false; } // `packageReaches` already fails it closed
+  if (!json || typeof json !== "object" || Array.isArray(json)) return false;
+  const pkg = json as Record<string, unknown>;
+  const targets = (v: unknown): unknown[] => (v && typeof v === "object" ? Object.values(v).flatMap(targets) : [v]);
+  const named = ["imports", "exports"].some((k) => targets(pkg[k]).some((t) => typeof t === "string" && namesClientPackage(t)));
+  const alias = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"].some((k) => {
+    const m = pkg[k];
+    return m !== null && typeof m === "object" && Object.values(m).some((v) => {
+      const a = typeof v === "string" ? /^npm:((?:@[^/@]+\/)?[^/@]+)/.exec(v) : null;
+      return a !== null && namesClientPackage(a[1]!);
+    });
+  });
+  return named || alias;
+}
 /** A workspace folder glob, judged like a folder name: a `*` may stand for `public` or `test`, so it is tried as them. */
 function badGlob(path: string, g: unknown): boolean {
   if (typeof g !== "string") return true;
@@ -457,6 +478,8 @@ export async function rawClientScan(src: SourceInput, floorCheck: string, templa
       // Only a hand-made tree has such a part in a name; a name that is not UTF-8 is one the check cannot open.
       if (f.path.split("/").some((p) => p === "" || p === "." || p === "..") || !Buffer.from(shown(f.path), "utf8").equals(Buffer.from(f.path, "latin1"))) odd.push(at("unreadable_name", f));
       else if (UNREAD.test(f.path)) odd.push(at("not_scanned", f));
+      // b-1b design (13)(c), Codex PR593-r3: a file named like the scratch name of an extensionless one would share its path.
+      else if (f.path.endsWith(AS_CODE)) odd.push(at("unreadable_code", f));
       else if (f.mode === "120000") odd.push(at("symbolic_link", f)); // code under a second name, which the check may skip under its first
       else (byId.get(f.id) ?? byId.set(f.id, []).get(f.id)!).push(f); // Codex PR591-r3: linear, however many names share a blob
     }
@@ -493,6 +516,8 @@ export async function rawClientScan(src: SourceInput, floorCheck: string, templa
         // parsed too, under the module name `floorCheck` gives it, so the parser, not only `floorCheck`, finds a raw client
         // in it. Only that finding is taken: design (2)(c) reads such a file for a client, not as code held to every form.
         else if (!read && !own.has(id) && UNNAMED(shown(f.path)) && readJs(shown(f.path) + AS_CODE, code).findings.includes("raw_http_client")) parsed.set(f.path, at("raw_http_client", f));
+        // b-1b design (13)(b): a package.json alias to a client package (`#imports`, `exports`, `npm:`) is a raw client.
+        else if (!own.has(id) && !CLIENT_DIR.test(shown(f.path)) && /(?:^|\/)package\.json$/.test(shown(f.path)) && packageNamesClient(code)) parsed.set(f.path, at("raw_http_client", f));
         // b-1 design (2): a file with no extension outside public/ and test/ can be run by `node` as a program, so
         // `floorCheck`, which reads code by its extension, reads it under a name that has one.
         if (read && unreadableForms(code, own.has(id), read)) reaching.push(at("unreadable_code", f));

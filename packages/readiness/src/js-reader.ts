@@ -11,7 +11,16 @@ export interface JsRead { findings: string[]; modules: string[] }
 const RUNTIME = new Set(["process", "module", "require", "exports", "globalThis", "global", "self"]);
 /** Clients that reach the network past `safeFetch`. */
 const RAW = new Set(["fetch", "XMLHttpRequest", "WebSocket", "EventSource"]);
-const NET = /^(?:node:)?(?:http2|net|tls|dgram)(?:\/|$)|^(?:node:)?https?\/|^(?:undici|node-fetch|axios|got|ws)(?:\/|$)/;
+/**
+ * b-1b design (13), Codex PR593-r3: the one list of raw-client packages. It is `floorCheck`'s own (the "HTTP client package"
+ * rule of `scripts/template/floor-check.mjs`), and a test pins that the two are equal, so no reader keeps a shorter one.
+ */
+export const CLIENT_PACKAGES: readonly string[] = ["axios", "undici", "got", "node-fetch", "superagent", "needle", "ky", "cross-fetch", "isomorphic-fetch", "ws"];
+const CLIENTS = new Set(CLIENT_PACKAGES);
+/** Whether a module name, as the parser or `JSON.parse` decoded it, names a client package or one of its files. */
+export const namesClientPackage = (name: string): boolean => CLIENTS.has(name.split("/")[0]!);
+const NET_BUILTIN = /^(?:node:)?(?:http2|net|tls|dgram)(?:\/|$)|^(?:node:)?https?\//;
+const NET = { test: (name: string): boolean => NET_BUILTIN.test(name) || namesClientPackage(name) };
 /**
  * Pre-review of design (10): a list of forbidden built-ins misses some (`_http_client`, `node:dns`, `node:sqlite`'s
  * extensions, `node:module`, `wasi`), so server code may load only these built-ins; any other is `unreadable_code`.
