@@ -340,7 +340,10 @@ function packageReaches(path: string, text: string, regular: ReadonlySet<string>
     return !PLAIN.test(dir) || leadsOut(path, dir);
   };
   const ws = Array.isArray(pkg.workspaces) ? pkg.workspaces : pkg.workspaces && typeof pkg.workspaces === "object" ? (pkg.workspaces as { packages?: unknown }).packages : undefined;
-  if (ws !== undefined && (!Array.isArray(ws) || ws.some((g) => badGlob(path, g)))) return true;
+  // Pre-review of the PR595-r2 fix: one work budget for every glob of this package.json, so no count of globs under the
+  // length cap can hold the scan past its deadline.
+  const budget = { left: GLOB_WORK };
+  if (ws !== undefined && (!Array.isArray(ws) || ws.some((g) => badGlob(path, g, budget)))) return true;
   const deps = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"].some((k) => {
     const m = pkg[k];
     return m !== null && typeof m === "object" && Object.values(m).some(badDep);
@@ -389,10 +392,11 @@ function packageNamesClient(text: string): boolean {
  * A workspace folder glob, judged like a folder name (Codex PR595-r2: not by fixed substitutes, which `pub*` escaped).
  * Each path part with a `*` is matched as a glob part against the exempt folder names: it is tried as every one of
  * `public` and `test` that it matches, and as a plain name; a `**` part is also tried as no part. Every combination is
- * judged, so a part can reach `public/` or `test/` only where `leadsOut` sees it; a glob longer than 256 characters or
- * with more than 6 such parts fails closed (bounded work).
+ * judged, so a part can reach `public/` or `test/` only where `leadsOut` sees it. A glob longer than 256 characters, with
+ * more than 6 such parts, or past the package's shared work budget fails closed (bounded work).
  */
-function badGlob(path: string, g: unknown): boolean {
+const GLOB_WORK = 100_000; // combinations × parts, for all globs of one package.json (a real one uses a few dozen)
+function badGlob(path: string, g: unknown, budget: { left: number }): boolean {
   if (typeof g !== "string") return true;
   if (g.startsWith("!")) return false; // an exclusion links nothing
   if (!/^[A-Za-z0-9_@./+*-]*$/.test(g) || g.startsWith("/")) return true;
@@ -408,6 +412,9 @@ function badGlob(path: string, g: unknown): boolean {
     const exempt = ["public", "test"].filter((n) => glob.test(n));
     return [p.replace(/\*+/g, "x"), ...exempt, ...(/^\*\*$/.test(p) ? [""] : [])];
   });
+  // The work is counted before anything is built; past the budget the glob fails closed.
+  budget.left -= options.reduce((n, o) => n * o.length, 1) * parts.length;
+  if (budget.left < 0) return true;
   const paths = options.reduce<string[]>((acc, o) => acc.flatMap((a) => o.map((x) => (x === "" ? a : a === "" ? x : `${a}/${x}`))), [""]);
   return paths.some((d) => leadsOut(path, `${d}/x`));
 }
