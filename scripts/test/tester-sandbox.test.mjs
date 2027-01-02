@@ -261,6 +261,18 @@ test("decision 16: the checkout's .npmrc cannot make the install a dry run, a lo
   }
 });
 
+test("decision 16: script-shell in the checkout's .npmrc cannot hide a failing install script, and workspace selection is refused", OPT, async (t) => {
+  const r = await registry(t);
+  for (const npmrc of ["script-shell=/bin/true\n", "workspace=a\n", "workspaces=false\n"]) {
+    const w = await world(t, { registry: r.url, repo: r.app({ manifest: { scripts: { postinstall: "exit 3" } }, npmrc }) });
+    const i = w.installed();
+    const store = rowStore();
+    await runPlan(job, { store, sandbox: i.sandbox });
+    assert.ok(store.rows.length > 0 && store.rows.every((x) => x.passed !== true), npmrc);
+    await i.close();
+  }
+});
+
 test("decision 12: an end without a known exit code is a result, and never a pass", OPT, async (t) => {
   const w = await world(t, { docker: async (a) => { if (a[0] !== "wait") return null; await w.boxes.get(a[1]).over; return { code: 0, stdout: "what\n", timeout: false }; } });
   assert.deepEqual(await w.sandbox(SHA, entry("1")), { kind: "ended", exitCode: null, timedOut: false, error: "exit-code-unknown", outputRef: "artifact:1" });

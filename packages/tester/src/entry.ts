@@ -71,10 +71,15 @@ function wantsInstall(repo: string): boolean {
 async function runInstall(work: string, out: number, registry: string): Promise<number> {
   const repo = path.join(work, REPO_DIR);
   if (!wantsInstall(repo)) return 0;
+  // Pre-review r1 (2 Jan 2027): a `workspace` setting in the checkout's `.npmrc` makes `ci` skip the other workspaces and their
+  // scripts, and npm has no flag that clears it. So such a checkout gets no install, and no evidence that a script passed.
+  try {
+    if (/^\s*workspaces?\s*(\[\s*\])?\s*=/im.test(readFileSync(path.join(repo, ".npmrc"), "utf8"))) { writeSync(out, "tester: the checkout's .npmrc selects workspaces; the install is refused\n"); return INSTALL_REFUSED; }
+  } catch { /* no .npmrc */ }
   // npm 10.9's own retries never end when the bytes do not fit the lockfile, so it gets none and the fetch is tried again here.
   // The cache lies beside the checkout: `/tmp` is small, and only `repo` is copied for the tests. The settings after it keep
   // the checkout's `.npmrc` from turning off the log lines that `lost` reads, or from making `ci` a dry run, a lockfile-only run or a help page (npm exits 0 for all three).
-  const args = ["ci", "--no-audit", "--no-fund", "--no-update-notifier", "--include=dev", "--include=optional", "--fetch-retries=0", "--cache", path.join(work, "npm-cache"), "--prefer-online=false", "--logs-max=10", "--dry-run=false", "--package-lock-only=false", "--usage=false", `--registry=${registry}`];
+  const args = ["ci", "--no-audit", "--no-fund", "--no-update-notifier", "--include=dev", "--include=optional", "--fetch-retries=0", "--cache", path.join(work, "npm-cache"), "--prefer-online=false", "--logs-max=10", "--dry-run=false", "--package-lock-only=false", "--usage=false", "--script-shell=/bin/sh", `--registry=${registry}`];
   const logs = (n: string): string => path.join(work, "npm-logs", n);
   for (let i = 0; ; i++) {
     const fetched = await npm(repo, [...args, "--ignore-scripts", "--json", "--logs-dir", logs(`fetch-${i}`)], "pipe", out);
