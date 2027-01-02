@@ -152,41 +152,6 @@ export function applicationStep(cf: CoolifyClient, gh: GitHubClient, store: Prov
     return s.externalId;
   };
 
-  // DEVOS-330 (M2.4 part 15): a git-based create sends no `docker_compose_raw` (part 7), so Coolify's stored copy is
-  // whatever its own load from the repo left. Probe cycle 31 found it absent on production while preview held it. So
-  // after a create, and when an owned application is adopted, an absent stored Compose (a missing string or an empty
-  // one) is written from the committed file, base64 like the inline create. A field the token cannot see (no
-  // `read:sensitive`) is left alone: that is the probe's `app-compose-hidden`, not something to overwrite blind. A stored
-  // Compose that is present but differs is not overwritten either: the probe's assert reports where it differs.
-  const composeAbsent = (v: unknown): boolean => typeof v !== "string" || v === "";
-  const readApp = async (uuid: string): Promise<Record<string, unknown>> => {
-    const r = await cf.http.get<Record<string, unknown>>(`/api/v1/applications/${uuid}`);
-    if (r.status !== 200 || !r.body || typeof r.body !== "object" || Array.isArray(r.body)) {
-      throw new ProviderError("coolify", "bad-response", `coolify GET /api/v1/applications/{uuid} returned an unexpected response (${r.status})`, r.status);
-    }
-    return r.body;
-  };
-  const ensureCompose = async (uuid: string): Promise<void> => {
-    if (!UUID_RE.test(uuid)) throw new Error("coolify-uuid-invalid");
-    const app = await readApp(uuid);
-    if (!Object.prototype.hasOwnProperty.call(app, "docker_compose_raw") || !composeAbsent(app.docker_compose_raw)) return;
-    const deployCommit = await done("github/deploy_compose", "deploy-compose-not-committed");
-    if (!/^[0-9a-f]{40}$/.test(deployCommit)) throw new Error("deploy-compose-commit-invalid");
-    const repo = new CoreRepo(gh.http, opts.owner, `devos-${p.slug}`);
-    const path = `deploy/compose.${env}.devos.yaml`;
-    const entry = (await repo.treeOf(deployCommit)).get(path);
-    if (!entry) throw new Error(`compose-missing: the deploy commit has no ${path}`);
-    const bytes = await repo.blobContent(entry.sha);
-    // The same defence as the create: only a file that publishes exactly this stack's tailnet port is written.
-    const port = await done(`coolify/port/${env}`, "port-not-allocated");
-    assertPublished(parseCompose(bytes), Number(port), opts.tailnetIp);
-    await store.assertLockHeld(p.id);
-    await cf.http.write("PATCH", `/api/v1/applications/${uuid}`, { docker_compose_raw: bytes.toString("base64") });
-    if (composeAbsent((await readApp(uuid)).docker_compose_raw)) {
-      throw new ProviderError("coolify", "bad-response", "coolify did not store the committed Compose after the update", 200);
-    }
-  };
-
   return {
     key: `coolify/application/${env}`,
     provider: "coolify",
@@ -200,11 +165,7 @@ export function applicationStep(cf: CoolifyClient, gh: GitHubClient, store: Prov
       const owned = all.filter((a) => toFound(a).owned);
       if (owned.length > 1) throw new ProviderError("coolify", "bad-response", `coolify lists ${owned.length} applications named ${name} for this project`, 200);
       const pick = owned[0] ?? all[0];
-      if (!pick) return null;
-      const f = toFound(pick);
-      // DEVOS-330: an adopted application of ours gets its Compose written if Coolify stored none (see ensureCompose).
-      if (f.owned) await ensureCompose(pick.uuid);
-      return f;
+      return pick ? toFound(pick) : null;
     },
     create: async () => {
       const projectUuid = await done("coolify/project", "coolify-project-not-provisioned");
@@ -265,9 +226,71 @@ export function applicationStep(cf: CoolifyClient, gh: GitHubClient, store: Prov
       // Read back by listing, so the marker that proves ownership is the one Coolify stored.
       const got = (await listApplications(cf)).find((a) => a.uuid === uuid);
       if (!got) throw new ProviderError("coolify", "timeout", "coolify application not listed yet after create", r.status);
-      // DEVOS-330: Coolify may leave the stored Compose empty after a git-based create; write the committed file then.
-      if (hasOwnershipMarker(got.description, p.id)) await ensureCompose(uuid);
       return toFound(got);
+    },
+  };
+}
+
+/**
+ * DEVOS-330 (docs/modules/M2.4.md, part 15): the stored Compose of one environment's application, a journal-only step
+ * that runs after both application steps. A git-based create sends no `docker_compose_raw` (part 7), so what Coolify
+ * holds is whatever its own load from the repo left; probe cycle 31 found it absent on production. Its own step, so the
+ * application is already in the inventory when this write fails (a purge can remove it), the runner's lock and policy
+ * checks come before the write, and a failed write is retried alone on the next run.
+ * - lookup: the application's body holds the field as a non-empty string (present, whether or not it equals the
+ *   committed file: the probe's assert judges that), or has no such field (a token without `read:sensitive`, the probe's
+ *   `app-compose-hidden`): nothing to write, recorded. A null or empty field: not there yet.
+ * - create: the committed `deploy/compose.<env>.devos.yaml` from the `github/deploy_compose` commit, re-checked like the
+ *   create (`assertPublished`), is sent as base64 in `PATCH /api/v1/applications/{uuid}` with nothing else; the body is
+ *   read again, and a Compose still absent fails the step.
+ */
+export function applicationComposeStep(cf: CoolifyClient, gh: GitHubClient, store: ProvisionStore, p: { id: string; slug: string }, env: StackEnv, opts: ApplicationOptions): StepSpec {
+  if (!SLUG_RE.test(p.slug)) throw new Error("slug-invalid");
+  if (typeof opts.tailnetIp !== "string" || !isTailnetIpv4(opts.tailnetIp)) throw new Error("tailnet-ip-invalid");
+  const name = applicationName(p.slug, env);
+  const done = async (key: string, err: string, re: RegExp): Promise<string> => {
+    const s = await store.getStep(p.id, key);
+    if (s?.status !== "done" || !s.externalId) throw new Error(err);
+    if (!re.test(s.externalId)) throw new Error(`${err}: journalled value is malformed`);
+    return s.externalId;
+  };
+  const appUuid = () => done(`coolify/application/${env}`, "coolify-application-not-provisioned", UUID_RE);
+  const readApp = async (uuid: string): Promise<Record<string, unknown>> => {
+    const r = await cf.http.get<Record<string, unknown>>(`/api/v1/applications/${uuid}`);
+    if (r.status !== 200 || !r.body || typeof r.body !== "object" || Array.isArray(r.body)) {
+      throw new ProviderError("coolify", "bad-response", `coolify GET /api/v1/applications/{uuid} returned an unexpected response (${r.status})`, r.status);
+    }
+    return r.body;
+  };
+  /** Only a missing value or an empty string is absent; any other present value is Coolify's and is left alone. */
+  const absent = (b: Record<string, unknown>): boolean =>
+    Object.prototype.hasOwnProperty.call(b, "docker_compose_raw") && (b.docker_compose_raw === null || b.docker_compose_raw === undefined || b.docker_compose_raw === "");
+  return {
+    key: `coolify/application_compose/${env}`,
+    provider: "coolify",
+    kind: "application_compose",
+    name,
+    action: "provision.coolify.application",
+    inventory: false,
+    lookup: async () => {
+      const uuid = await appUuid();
+      return absent(await readApp(uuid)) ? null : { externalId: uuid, name, owned: true };
+    },
+    create: async () => {
+      const uuid = await appUuid();
+      const commit = await done("github/deploy_compose", "deploy-compose-not-committed", /^[0-9a-f]{40}$/);
+      const port = await done(`coolify/port/${env}`, "port-not-allocated", PORT_RE);
+      const repo = new CoreRepo(gh.http, opts.owner, `devos-${p.slug}`);
+      const path = `deploy/compose.${env}.devos.yaml`;
+      const entry = (await repo.treeOf(commit)).get(path);
+      if (!entry) throw new Error(`compose-missing: the deploy commit has no ${path}`);
+      const bytes = await repo.blobContent(entry.sha);
+      assertPublished(parseCompose(bytes), Number(port), opts.tailnetIp);
+      // The reads above are awaits after the runner's last lock check (Codex PR50-r1): check again.
+      await store.assertLockHeld(p.id);
+      await cf.http.write("PATCH", `/api/v1/applications/${uuid}`, { docker_compose_raw: bytes.toString("base64") });
+      if (absent(await readApp(uuid))) throw new ProviderError("coolify", "bad-response", "coolify did not store the committed Compose after the update", 200);
+      return { externalId: uuid, name, owned: true };
     },
   };
 }
@@ -277,5 +300,10 @@ export function applicationStep(cf: CoolifyClient, gh: GitHubClient, store: Prov
  * one git-based application per environment.
  */
 export function applicationSteps(cf: CoolifyClient, gh: GitHubClient, store: ProvisionStore, p: { id: string; slug: string }, opts: ApplicationOptions): StepSpec[] {
-  return [deployComposeStep(gh, store, p, opts), ...STACK_ENVS.map((e) => applicationStep(cf, gh, store, p, e, opts))];
+  return [
+    deployComposeStep(gh, store, p, opts),
+    ...STACK_ENVS.map((e) => applicationStep(cf, gh, store, p, e, opts)),
+    // DEVOS-330: each stored Compose, once both applications are recorded.
+    ...STACK_ENVS.map((e) => applicationComposeStep(cf, gh, store, p, e, opts)),
+  ];
 }

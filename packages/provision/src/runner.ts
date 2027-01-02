@@ -39,6 +39,7 @@ export interface StepSpec {
  * refuses a journal-only spec whose kind is not listed here, so the list cannot drift from the specs.
  */
 export const JOURNAL_ONLY_KINDS: ReadonlyArray<readonly [string, string]> = [
+  ["coolify", "application_compose"],
   ["github", "core_commit"],
   ["github", "deploy_compose"],
   ["github", "project_files"],
