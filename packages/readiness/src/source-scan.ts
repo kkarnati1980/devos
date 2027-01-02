@@ -367,11 +367,13 @@ function packageNamesClient(text: string): boolean {
     if (a) return a[1];
     // Codex PR595-r1: no pattern here (one with overlapping repetitions backtracked on a long value): a git, URL, host
     // shorthand or local folder spec is cut at `#` and `?`, and its last path part, without `.git`, names what it installs.
+    // Pre-review of the PR595-r1 fix, Codex PR595-r2: a local tarball installs code no scan reads, so it is judged as a
+    // client (fails closed). npm reads any spec ending in a tarball extension as a file (bare `client-1.0.0.tgz` too),
+    // so only a URL or git protocol form is left to the repository-name rule below.
+    if (/\.(?:tgz|tar\.gz|tar)$/i.test(v.split("#")[0]!.split("?")[0]!) && !/^(?:https?:|git\+|git:|ssh:)/.test(v)) return CLIENT_PACKAGES[0];
     const local = /^(?:file:|link:|portal:|\.{1,2}\/|\/|~\/)/.test(v);
     const remote = /^(?:github:|gitlab:|bitbucket:|gist:|git\+|git:|ssh:|https?:)/.test(v) || /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]/.test(v) || /^[^\s/@:]+@[^\s/:]+:/.test(v);
     if (!local && !remote) return undefined;
-    // Pre-review of the PR595-r1 fix: a local tarball installs code no scan reads, so it is judged as a client (fails closed).
-    if (local && /\.(?:tgz|tar\.gz|tar)$/i.test(v.split("#")[0]!)) return CLIENT_PACKAGES[0];
     const cut = v.split("#")[0]!.split("?")[0]!;
     const parts = cut.split(/[/:]/).filter((x) => x !== "");
     const last = parts.at(-1);
@@ -383,13 +385,28 @@ function packageNamesClient(text: string): boolean {
     .flatMap(values).some((v) => { const n = installs(v); return n !== undefined && namesClientPackage(n); });
   return named || alias;
 }
-/** A workspace folder glob, judged like a folder name: a `*` may stand for `public` or `test`, so it is tried as them. */
+/**
+ * A workspace folder glob, judged like a folder name (Codex PR595-r2: not by fixed substitutes, which `pub*` escaped).
+ * Each path part with a `*` is matched as a glob part against the exempt folder names: it is tried as every one of
+ * `public` and `test` that it matches, and as a plain name; a `**` part is also tried as no part. Every combination is
+ * judged, so a part can reach `public/` or `test/` only where `leadsOut` sees it; a glob with more than 6 such parts
+ * fails closed (bounded work).
+ */
 function badGlob(path: string, g: unknown): boolean {
   if (typeof g !== "string") return true;
   if (g.startsWith("!")) return false; // an exclusion links nothing
   if (!/^[A-Za-z0-9_@./+*-]*$/.test(g) || g.startsWith("/")) return true;
   const dir = g.startsWith(".") ? g : `./${g}`;
-  return ["x", "public", "test"].some((part) => leadsOut(path, `${dir.replace(/\*+/g, part)}/x`));
+  const parts = dir.split("/");
+  if (parts.filter((p) => p.includes("*")).length > 6) return true;
+  const options = parts.map((p): string[] => {
+    if (!p.includes("*")) return [p];
+    const glob = new RegExp(`^${p.split(/\*+/).map((s) => s.replace(/[.+]/g, "\\$&")).join("[^/]*")}$`);
+    const exempt = ["public", "test"].filter((n) => glob.test(n));
+    return [p.replace(/\*+/g, "x"), ...exempt, ...(/^\*\*$/.test(p) ? [""] : [])];
+  });
+  const paths = options.reduce<string[]>((acc, o) => acc.flatMap((a) => o.map((x) => (x === "" ? a : a === "" ? x : `${a}/${x}`))), [""]);
+  return paths.some((d) => leadsOut(path, `${d}/x`));
 }
 
 /**

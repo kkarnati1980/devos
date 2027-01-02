@@ -266,6 +266,11 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
     ["package.json", JSON.stringify({ name: "a", dependencies: { lib: "~/lib" } })],
     ["package.json", JSON.stringify({ name: "a", workspaces: ["public/w"] })],
     ["package.json", JSON.stringify({ name: "a", workspaces: { packages: ["*"] } })],
+    // Codex PR595-r2: a wildcard part is matched against the exempt folders, not tried as fixed substitutes.
+    ["package.json", JSON.stringify({ name: "a", workspaces: ["pub*/lib"] })],
+    ["package.json", JSON.stringify({ name: "a", workspaces: ["*st/w"] })],
+    ["package.json", JSON.stringify({ name: "a", workspaces: ["**/w"] })],
+    ["package.json", JSON.stringify({ name: "a", workspaces: ["src/../p*c/w"] })],
   ]) {
     const r = await clients(project({ steps: [helper, (s) => s.put(file, text)] }));
     assert.deepEqual([r.ok, r.findings.map((f) => [f.rule, f.file])], [false, [["imports_client_code", file]]], `${file}: ${text}`);
@@ -499,11 +504,18 @@ test("AT6, b-1b design (13): a module name is judged once, by what it names, aga
     { name: "a", type: "module", pnpm: { overrides: { "x>left-pad": "npm:undici@6" } } },
     { name: "a", type: "module", dependencies: { c: "file:./vendor/axios" } },
     { name: "a", type: "module", dependencies: { c: "file:./vendor/anything-1.0.0.tgz" } },
+    { name: "a", type: "module", dependencies: { c: "anything-1.0.0.tgz" } },
+    { name: "a", type: "module", dependencies: { c: "vendor/anything-1.0.0.tar.gz" } },
     { name: "a", type: "module", dependencies: { c: "git@github.com:axios/axios.git" } },
     { name: "a", type: "module", dependencies: { c: "ssh://git@github.com/axios/axios.git#v1" } },
   ]) {
     const r = await clients(project({ steps: [(s) => s.put("src/z.mjs", "export default 1;\n"), use, (s) => s.put("package.json", JSON.stringify(pkg))] }));
     assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["raw_http_client", "package.json"]], JSON.stringify(pkg));
+  }
+  // Codex PR595-r2: a workspace glob whose wildcards cannot name an exempt folder is no finding.
+  for (const ws of [["packages/*"], ["src/p*"], ["packages/**"]]) {
+    const ok = await clients(project({ steps: [(s) => s.put("package.json", JSON.stringify({ name: "a", type: "module", workspaces: ws }))] }));
+    assert.deepEqual(ok.findings, [], JSON.stringify(ws));
   }
   const self = await clients(project({ steps: [(s) => s.put("package.json", JSON.stringify({ name: "a", type: "module", exports: { "./c": "needle" } }))] }));
   assert.ok(self.findings.some((f) => f.rule === "raw_http_client" && f.file === "package.json"));
