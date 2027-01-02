@@ -3,7 +3,7 @@
 // command's own exit code, which the launcher reads from outside (decision 11). It reads the command before any code of
 // the commit runs. It must stay free of imports outside Node, so the image needs only this file, `entry-main.js` and the package's `package.json`.
 import { spawn } from "node:child_process";
-import { existsSync, openSync, readFileSync, readdirSync, realpathSync, writeSync } from "node:fs";
+import { existsSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, writeSync } from "node:fs";
 import { constants } from "node:os";
 import path from "node:path";
 
@@ -33,12 +33,15 @@ export async function runEntry(work: string, registry = REGISTRY): Promise<numbe
   // `ax`: a new file, written at its end by both streams. The command writes it itself, so it is there after a kill too.
   const out = openSync(path.join(work, OUTPUT_FILE), "ax", 0o644);
   if (install === true) return runInstall(work, out, registry);
-  // AT4, decision 3: the checkout is the commit's own, so a directory link in it may point outside it. The real path must stay under it.
+  // AT4, decisions 3 and 13: the checkout is the commit's own, and a script of the install may have swapped `repo` itself or
+  // a folder in it for a link. So the root must be a real folder (not a link) at its place under the run folder, read once
+  // here, and `cwd` must resolve under that root. What runs is the path read here: nothing is looked up again afterwards.
   let dir: string;
   try {
-    const root = realpathSync(path.join(work, REPO_DIR));
-    dir = realpathSync(path.join(root, cwd));
-    if (dir !== root && !dir.startsWith(root + path.sep)) { writeSync(out, "tester: the command's folder is outside the checkout\n"); return 127; }
+    const place = path.join(realpathSync(work), REPO_DIR);
+    if (!lstatSync(place).isDirectory() || realpathSync(place) !== place) { writeSync(out, "tester: the checkout is not a plain folder of this run\n"); return 127; }
+    dir = realpathSync(path.join(place, cwd));
+    if (dir !== place && !dir.startsWith(place + path.sep)) { writeSync(out, "tester: the command's folder is outside the checkout\n"); return 127; }
   } catch { return 127; }
   return new Promise<number>((resolve) => {
     const child = spawn(command[0] as string, command.slice(1), { cwd: dir, stdio: ["ignore", out, out], shell: false });

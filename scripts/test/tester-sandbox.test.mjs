@@ -218,6 +218,37 @@ test("decision 3: a directory link in the checkout cannot move the command outsi
   assert.equal(fine.exitCode, 0);
 });
 
+test("decision 13: a checkout root that is itself a link (an install script swapped it) runs nothing", OPT, async (t) => {
+  const outside = mkdtempSync(path.join(os.tmpdir(), "tsb-outside-"));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  let base = "";
+  const folders = {
+    async make(w) { const d = path.join(base, w); mkdirSync(d); symlinkSync(outside, path.join(d, "repo")); return d; },
+    async remove(w) { rmSync(path.join(base, w), { recursive: true, force: true }); },
+  };
+  const w = await world(t, { opt: { folders } });
+  base = path.join(w.root, "w");
+  const bad = await w.sandbox(SHA, entry("require('node:fs').writeFileSync('marker', '')"));
+  assert.equal(bad.exitCode, 127);
+  assert.match(w.saved[0], /not a plain folder/);
+  assert.deepEqual(readdirSync(outside), [], "nothing ran in the linked root");
+});
+
+test("decision 16: an install that ended after its limit, with any code, stores no evidence", OPT, async (t) => {
+  // A commit with a dependency and no lockfile is refused (20) at once; the launcher is not heard from until long after the limit.
+  const refused = (d) => writeFileSync(path.join(d, "package.json"), JSON.stringify({ name: "app", version: "0.1.0", dependencies: { dep: "1.0.0" } }));
+  const over = (l) => until(() => [...l.runs.values()].some((r) => r.state === "ended"));
+  const away = await world(t, { opt: { secondMs: 1 }, repo: refused, client: (c, l) => { let back = false; return { start: (r) => c.start(r), status: (i) => (back ? c.status(i) : Promise.reject(new LauncherError("unreachable"))), cancel: async (i) => { await over(l); await new Promise((r) => setTimeout(r, 5_000)); back = true; return c.cancel(i); } }; } });
+  const i = away.installed();
+  assert.deepEqual(await i.sandbox(SHA, entry("1")), { kind: "no_result", reason: "end-time-unknown" });
+  await i.close();
+  // In time, the same commit fails its tests for good.
+  const prompt = await world(t, { repo: refused });
+  const j = prompt.installed();
+  assert.equal((await j.sandbox(SHA, entry("1"))).error, "install-failed");
+  await j.close();
+});
+
 test("decision 16: the checkout's .npmrc cannot make the install a dry run, a lockfile-only run or a help page", OPT, async (t) => {
   const r = await registry(t);
   for (const npmrc of ["dry-run=true\n", "package-lock-only=true\n", "usage=true\n"]) {

@@ -167,7 +167,7 @@ async function inSandbox(o: LauncherSandboxOptions, r: OneRun, signal?: AbortSig
       try { last = await o.launcher.status(runId); } catch { return { kind: "no_result", reason: "launcher-unreachable" }; }
       seenAt = performance.now();
     }
-    const end = endOf(last, why, seenAt - deadline);
+    const end = endOf(last, why, seenAt - deadline, "install" in r.file);
     if (end.kind !== "ended") return end;
     // A run that may still be there may still be writing.
     if (r.keep === true && end.exitCode === 0 && !free) return { kind: "no_result", reason: "not-stopped" };
@@ -180,14 +180,16 @@ async function inSandbox(o: LauncherSandboxOptions, r: OneRun, signal?: AbortSig
 }
 
 /** What the launcher's last word says about the test. `late`: how long after the test's limit it was heard (ms; before it, below 0). */
-function endOf(s: RunStatus | null, why: Why, late: number): SandboxEnd {
+function endOf(s: RunStatus | null, why: Why, late: number, install: boolean): SandboxEnd {
   const timedOut: SandboxEnd = { kind: "ended", exitCode: null, timedOut: true };
   if (why === "overran") return timedOut; // whatever it did after its limit, and whatever the launcher still knows
   if (s === null) return { kind: "no_result", reason: "run-lost" };
   switch (s.reason) {
     case "exited":
-      // The launcher gives no time of the exit. A failure is one either way; a pass must be known to be in time.
-      if (s.exitCode === 0 && late > GRACE_MS) return { kind: "no_result", reason: "end-time-unknown" };
+      // The launcher gives no time of the exit. A test's failure is one either way; a pass must be known to be in time. The
+      // install's every end must be: its failure (INSTALL_REFUSED) marks the commit red for all its tests, and one past
+      // its limit is no statement about the commit (decision 16), whatever its code.
+      if ((s.exitCode === 0 || install) && late > GRACE_MS) return { kind: "no_result", reason: "end-time-unknown" };
       return s.exitCode === undefined ? { kind: "ended", exitCode: null, timedOut: false, error: "exit-code-unknown" } : { kind: "ended", exitCode: s.exitCode, timedOut: false };
     case "cancel":
       return why === "timeout" ? timedOut : { kind: "no_result", reason: why === "lost" ? "start-unanswered" : "cancelled" };
