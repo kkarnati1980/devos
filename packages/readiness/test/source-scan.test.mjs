@@ -10,12 +10,14 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { install } from "../../../scripts/security/install-gitleaks.mjs";
 import { apply } from "../../../scripts/template/apply.mjs";
-import { MAX_WRITTEN, secretScan, templateTests } from "../dist/source-scan.js";
+import { readJs } from "../dist/js-reader.js";
+import { MAX_WRITTEN, rawClientScan, secretScan, templateTests } from "../dist/source-scan.js";
 
 const TEMPLATE = fileURLToPath(new URL("../../../templates/golden-path", import.meta.url));
 // Built at run time, so the repo's own secret scan never meets it (decision 0024).
 const letters = (n, seed) => Array.from({ length: n }, (_, i) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[(seed * (i + 3) * 7 + i * i) % 32]).join("");
 const SECRET = `${"AK"}${"IA"}${letters(16, 5)}`;
+const FLOOR_CHECK = fileURLToPath(new URL("../../../scripts/template/floor-check.mjs", import.meta.url));
 const LINE = `const k = "${SECRET}";\n`;
 
 const root = mkdtempSync(join(tmpdir(), "s6b-"));
@@ -39,6 +41,7 @@ function project({ select = [], steps = [] } = {}) {
   return { repo: bare, sha: git("rev-parse", "HEAD"), dir };
 }
 const secrets = (p) => secretScan(p, gitleaks);
+const clients = (p, deployed = new Map()) => rawClientScan(p, FLOOR_CHECK, TEMPLATE, deployed);
 
 test("AT6: a project made from the template passes F1-1", async () => {
   const p = project({ select: ["SM-02", "SM-06", "SM-14"] });
@@ -193,6 +196,272 @@ test("a lockfile's checksums are no secrets", async () => {
   const integrity = `sha512-${createHash("sha512").update("x").digest("base64")}`;
   const lock = { lockfileVersion: 3, packages: Object.fromEntries(["object-keys", "api-key", "token-types"].map((k) => [`node_modules/${k}`, { version: "1.1.1", resolved: `https://registry.npmjs.org/${k}/-/${k}-1.1.1.tgz`, integrity }])) };
   assert.deepEqual((await secrets(project({ steps: [(s) => s.put("package-lock.json", JSON.stringify(lock, null, 2))] }))).findings, []);
+});
+
+test("AT6: a raw HTTP client fails F2-1, also in a folder that the static check takes for build output", async () => {
+  const raw = await clients(project({ steps: [(s) => s.put("src/x.mjs", 'export const x = () => fetch("http://10.0.0.1");\n')] }));
+  assert.equal(raw.ok, false);
+  assert.ok(raw.findings.every((f) => f.file === "src/x.mjs" && f.rule === "raw_http_client"));
+  for (const file of ["dist/x.mjs", "dist", "node_modules/a/x.mjs", "src/node_modules/a/x.mjs"]) {
+    const r = await clients(project({ steps: [(s) => s.put(file, "fetch(1);\n")] }));
+    assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["not_scanned", file]]);
+  }
+  const odd = await clients(project({ steps: [(s) => s.put("src/a: b\n.mjs", "fetch(1);\n")] }));
+  assert.deepEqual(odd.findings.map((f) => [f.rule, f.file]), [["raw_http_client", "src/a: b\n.mjs"]]);
+  const longer = await clients(project({ steps: [(s) => { s.put("src/a.mjs", "1;\n"); s.put("src/a.mjs: b.mjs", "fetch(1);\n"); }] }));
+  assert.deepEqual(longer.findings.map((f) => f.file), ["src/a.mjs: b.mjs"]);
+});
+
+test("AT6: a changed safe-fetch fails F2-1: the static check exempts that file, so only the template's own bytes count", async () => {
+  const more = await clients(project({ steps: [({ dir, put }) => { appendFileSync(join(dir, "src/safe-fetch.mjs"), "export const raw = (u) => fetch(u);\n"); put("src/x.mjs", 'import { raw } from "./safe-fetch.mjs";\nexport const x = () => raw("http://169.254.169.254/");\n'); }] }));
+  assert.deepEqual([more.ok, more.findings.map((f) => [f.rule, f.file])], [false, [["safe_fetch_changed", "src/safe-fetch.mjs"]]]);
+  // Without the file there is no exemption, and nothing to compare.
+  const none = await clients(project({ steps: [(s) => s.drop("src/safe-fetch.mjs")] }));
+  assert.equal(none.findings.some((f) => f.rule === "safe_fetch_changed"), false);
+});
+
+test("AT6: server code that loads a module from public/ or test/ fails F2-1, as fetch there is allowed (Codex PR588-r1)", async () => {
+  const helper = (s) => s.put("public/h.mjs", 'export const get = (u) => fetch(u);\n');
+  for (const [file, text] of [
+    ["src/x.mjs", 'import { get } from "../public/h.mjs";\nexport const x = () => get("http://169.254.169.254/");\n'],
+    ["src/x.mjs", 'export const x = async () => (await import("../public/h.mjs")).get("http://10.0.0.1/");\n'],
+    ["src/x.cjs", '"use strict";\nconst { get } = require("../test/h.mjs");\n'],
+    ["src/x.mjs", 'import "/app/public/h.mjs";\n'],
+    ["src/x.mjs", 'import "../../outside.mjs";\n'],
+    ["tools/x.py", "from public.h import get\n"],
+    ["package.json", JSON.stringify({ name: "a", type: "module", imports: { "#h": { node: "./public/h.mjs" } } })],
+    // Codex PR588-r2 (pre-review): every other way of writing the name is a finding as it stands.
+    ["src/x.mjs", 'export const x = () => import(/*c*/"../public/h.mjs");\n'],
+    ["src/x.mjs", 'import { get } from /* c */ // d\n "../public/h.mjs";\n'],
+    ["src/x.mjs", 'import { get } from "\\u002e./public/h.mjs";\n'],
+    ["src/x.mjs", 'import { get } from "../%70ublic/h.mjs";\n'],
+    ["src/x.mjs", 'import "data:text/javascript;base64,AAAA";\n'],
+    ["src/x.mjs", 'import "file:///app/src/y.mjs";\n'],
+    ["package.json", JSON.stringify({ name: "golden", type: "module", exports: { "./h": "./public/h.mjs" } })],
+    // Codex PR588-r3 (pre-review): the reader does not know the app's strings, so no comment it skips hides a name.
+    ["src/x.mjs", 'const s = "from /*";\nimport { get } from "../public/h.mjs";\nexport const x = () => get("http://10.0.0.1/");\n'],
+    ["src/x.mjs", 'const s = "from /*";\nimport { get } from "../public/h.mjs";\nconst t = "*/";\n'],
+    // Codex PR588-r2, b-1 design (2): a server file may load only a name that ends in an extension the floor check reads.
+    ["src/x.mjs", 'export const x = () => import(`../pub\nlic/h.mjs`);\n'],
+    ["src/x.mjs", 'import { get } from "../pub\\\nlic/h.mjs";\n'],
+    ["src/x.cjs", '"use strict";\nconst { get } = require("./lib");\n'],
+    ["src/x.mjs", 'import "./helper";\n'],
+    ["src/x.cjs", '"use strict";\nrequire("./notes.txt");\n'],
+    ["src/x.cjs", '"use strict";\nrequire("./addon.node");\n'],
+    // Codex PR591-r1, b-1 design (7): a relative name must name a committed regular file as written, since CommonJS
+    // tries `./helper.js.node` when `./helper.js` is absent; and a committed `.node` file is native code no reader judges.
+    ["src/x.cjs", '"use strict";\nrequire("./helper.js");\n'],
+    ["src/x.mjs", 'import "./gone.mjs";\n'],
+    ["src/lib/package.json", JSON.stringify({ main: "index.cjs" })],
+    ["src/lib/package.json", JSON.stringify({ main: "../../public/h.cjs" })],
+    ["package.json", JSON.stringify({ name: "a", main: "public/h.mjs" })],
+    ["package.json", JSON.stringify({ name: "a", exports: { "./*": "./*.mjs" } })],
+    ["package.json", JSON.stringify({ name: "a", exports: { "./x/*": "./src/*" } })],
+    ["package.json", JSON.stringify({ name: "a", imports: { "#h": "../outside.mjs" } })],
+    ["package.json", JSON.stringify({ name: "a", bin: { a: "./public/cli" } })],
+    ["package.json", JSON.stringify({ name: "a", dependencies: { h: "file:./public" } })],
+    // Pre-review of b-1 design (2): an absolute name, a bare path dependency and a workspace glob.
+    ["src/x.mjs", 'import get from "/usr/local/lib/node_modules/npm/node_modules/minipass-fetch/lib/index.js";\n'],
+    ["package.json", JSON.stringify({ name: "a", dependencies: { lib: "./public/lib" } })],
+    ["package.json", JSON.stringify({ name: "a", dependencies: { lib: "~/lib" } })],
+    ["package.json", JSON.stringify({ name: "a", workspaces: ["public/w"] })],
+    ["package.json", JSON.stringify({ name: "a", workspaces: { packages: ["*"] } })],
+  ]) {
+    const r = await clients(project({ steps: [helper, (s) => s.put(file, text)] }));
+    assert.deepEqual([r.ok, r.findings.map((f) => [f.rule, f.file])], [false, [["imports_client_code", file]]], `${file}: ${text}`);
+  }
+  // Codex PR588-r4, b-1 design (10): JavaScript also ends a line at a lone CR, U+2028 and U+2029; the parser knows it, so
+  // the import after such a line end is read and judged, also a node: import.
+  for (const end of ["\r", "\u2028", "\u2029"]) for (const [name, rule] of [["../public/h.mjs", "imports_client_code"], ["node:https", "raw_http_client"]]) {
+    const r = await clients(project({ steps: [helper, (s) => s.put("src/x.mjs", `import { get } from //c${end}"${name}";\nexport const x = () => get;\n`)] }));
+    assert.deepEqual([r.ok, r.findings.map((f) => f.rule).includes(rule)], [false, true], JSON.stringify([end, name]));
+  }
+  // Browser code and tests may load each other, and server code its own modules.
+  const fine = await clients(project({ steps: [helper, (s) => { s.put("public/a.mjs", 'import { get } from "./h.mjs";\n'); s.put("test/a.test.mjs", 'import "../public/h.mjs";\n'); s.put("src/y.mjs", 'import "./safe-fetch.mjs";\nimport "node:path";\n'); }] }));
+  assert.deepEqual(fine.findings, []);
+  // b-1 design (2): what may still be loaded by its package, and what the floor check reads.
+  const maps = await clients(project({ steps: [helper, (s) => { s.put("src/lib/package.json", JSON.stringify({ main: "index.cjs", bin: { a: "./cli" }, imports: { "#p": "some-pkg", "#l": "./index.cjs" }, exports: { ".": "./index.cjs", "./f/*": "./f/*.mjs", "./no": null }, dependencies: { a: "^1.0.0", b: "file:./vendor/b" } })); s.put("src/lib/index.cjs", "\"use strict\";\nmodule.exports = 1;\n"); s.put("src/lib/cli", "console.log(1);\n"); s.put("src/y.cjs", '"use strict";\nrequire("./lib/index.cjs");\nrequire("./data.json");\n'); s.put("src/data.json", "{}\n"); }] }));
+  assert.deepEqual(maps.findings, []);
+  // b-1 design (3): the image is started only as the template starts it: its Dockerfile and compose file are the template's bytes.
+  for (const [file, text] of [
+    ["Dockerfile", 'FROM node:22-alpine\nCMD ["node", "src/main.txt"]\n'],
+    ["Dockerfile", (d) => d.replace('CMD ["node", "src/server.mjs"]', '# escape=`\nCMD ["node", "public/app.mjs"]')],
+    ["Dockerfile", (d) => `${d}HEALTHCHECK CMD node public/evil.mjs\n`],
+    ["compose.yaml", (d) => `${d}x-b: &b {command: ["node", "public/evil.mjs"]}\n`],
+    ["compose.override.yaml", 'services:\n  app:\n    command: ["node", "--import", "./test/x.mjs", "src/server.mjs"]\n'],
+    ["deploy/Dockerfile", 'FROM node:22-alpine\nCMD ["node", "src/server.mjs"]\n'],
+    ["docker-compose.yml", "services: {}\n"],
+  ]) {
+    const r = await clients(project({ steps: [helper, ({ dir, put }) => put(file, typeof text === "string" ? text : text(readFileSync(join(dir, file), "utf8")))] }));
+    assert.deepEqual([r.ok, r.findings.map((f) => [f.rule, f.file])], [false, [["unjudged_launch", file]]], `${file}: ${text}`);
+  }
+  assert.deepEqual((await clients(project({ steps: [helper, (s) => s.put("public/compose.yaml", "services: {}\n")] }))).findings, []);
+  // The deploy Compose that Coolify runs counts only as the bytes DevOS generated (the pre-review's probe: every real app holds it).
+  const made = "# Generated by DevOS (M2.4-c2c2): the S4-hardened Compose for this environment.\nservices: {}\n";
+  const id = createHash("sha1").update(`blob ${Buffer.byteLength(made)}\0`).update(made).digest("hex");
+  const deploy = (text) => project({ steps: [helper, (s) => { s.put("deploy/compose.preview.devos.yaml", text); s.put("deploy/compose.production.devos.yaml", made); }] });
+  const gen = new Map([["deploy/compose.preview.devos.yaml", id], ["deploy/compose.production.devos.yaml", id]]);
+  assert.deepEqual((await clients(deploy(made), gen)).findings, []);
+  assert.deepEqual((await clients(deploy(`${made}    command: ["node", "public/evil.mjs"]\n`), gen)).findings.map((f) => [f.rule, f.file]), [["unjudged_launch", "deploy/compose.preview.devos.yaml"]]);
+  assert.deepEqual((await clients(deploy(made))).findings.map((f) => f.rule), ["unjudged_launch", "unjudged_launch"]); // not generated by DevOS
+  // b-1 design (4), Codex PR588-r3: the launch files are a list that must be present.
+  for (const gone of ["Dockerfile", "compose.yaml"]) {
+    const r = await clients(project({ steps: [helper, (s) => s.drop(gone)] }));
+    assert.deepEqual([r.ok, r.findings.map((f) => [f.rule, f.file])], [false, [["unjudged_launch", gone]]], gone);
+  }
+  assert.deepEqual((await clients(project({ steps: [helper] }), new Map([["deploy/compose.production.devos.yaml", id]]))).findings.map((f) => [f.rule, f.file]), [["unjudged_launch", "deploy/compose.production.devos.yaml"]]);
+  // b-1 design (4): an `imports` alias of a Node built-in hides the built-in's name, so it is a finding as it stands.
+  for (const target of ["https", "node:https", "http", "fs/promises", "node:test"]) {
+    const r = await clients(project({ steps: [helper, (s) => { s.put("package.json", JSON.stringify({ name: "a", type: "module", imports: { "#h": target } })); s.put("src/y.mjs", 'import h from "#h";\nh.get("http://10.0.0.1/");\n'); }] }));
+    assert.ok(!r.ok && r.findings.some((f) => f.rule === "imports_client_code" && f.file === "package.json"), target);
+  }
+  // b-1 design (4): no counting. A decoded comment no longer offsets a real escaped word elsewhere in the file.
+  for (const text of ['const fetch\\u0041 = 1; // fetch\\u0041\nf\\u0065tch("http://10.0.0.1/");\n', '/* r\\u0065quire */ const require\\u0042 = 1;\nf\\u0065tch("http://10.0.0.1/");\n']) {
+    const r = await clients(project({ steps: [helper, (s) => s.put("src/z.mjs", text)] }));
+    assert.ok(!r.ok && r.findings.some((f) => f.rule === "unreadable_code" && f.file === "src/z.mjs"), text);
+  }
+  // Pre-review: a package.json that Node reads but JSON.parse refuses, and forms neither reader knows, fail closed.
+  for (const [file, text, rule] of [
+    ["package.json", '\uFEFF{"name":"a","type":"module","imports":{"#x":"./public/h.mjs"}}', "imports_client_code"],
+    ["package.json", '{"name":"a","imports":{"#x":"./public/h.mjs"}} {}', "imports_client_code"],
+    ["src/x.cjs", 'import <!--\n("../public/h.mjs");\n', "unreadable_code"],
+    ["src/x.cjs", 'import\n--> c\n("../public/h.mjs");\n', "unreadable_code"],
+    ["src/w.cjs", 'r\\u0065quire("../public/h.cjs");\n', "unreadable_code"],
+    ["src/b.mjs", 'f\\u{65}tch("http://10.0.0.1/");\n', "unreadable_code"],
+    ["src/b.mjs", 'f\\u{0000065}tch("http://10.0.0.1/");\n', "unreadable_code"],
+    ["src/b.cjs", 'r\\u{00000065}quire("../public/h.cjs");\n', "unreadable_code"],
+    ["src/p.mjs", 'const T = process.b\\u0069nding("tcp_wrap");\n', "unreadable_code"],
+    // b-1 design (5): the app picks a local name, so any escape that spells an identifier character is a finding,
+    // in code, in a string, in a comment or after a regular expression that a reader could take for a quote.
+    ["src/h.mjs", 'import h from "node:http";\nh\\u0074tp.request("http://10.0.0.1/");\n', "unreadable_code"],
+    ["src/h.mjs", 'import * as q from "node:http";\nconst r = /"/; q.g\\u0065t("x"); const s = "y";\n', "unreadable_code"],
+    ["src/h.mjs", 'export const a = "caf\\u00e9"; // "timeout\\u004ds"\n', "unreadable_code"],
+    ["src/h.mjs", 'export const \\u{24}x = 1;\n', "unreadable_code"],
+    // b-1 design (6): the runtime's own objects are reached only by name (pre-review of design (5)).
+    ["src/k.mjs", 'export const go = () => process["exec" + "ve"](process.execPath, [process.execPath, "public/h.mjs"]);\n', "unreadable_code"],
+    ["src/k.cjs", 'module.exports = () => module["req" + "uire"]("../public/h.cjs").get("http://10.0.0.1/");\n', "unreadable_code"],
+    ["src/k.mjs", 'process["getBuiltinModule"]("node:https").get("https://10.0.0.1/");\n', "unreadable_code"],
+    ["src/k.mjs", '({}).constructor.constructor("return glob" + "alThis.fe" + "tch")()("http://169.254.169.254/");\n', "unreadable_code"],
+    ["src/k.cjs", 'module.constructor._load("https").get("https://10.0.0.1/");\n', "unreadable_code"],
+    ["src/k.mjs", 'const f = Reflect.get(globalThis, "fe" + "tch");\n', "unreadable_code"],
+    // b-1 design (6) v2: a use of one of those objects that can hand it on is a finding (pre-review of design (6)).
+    ["src/k.mjs", '(process)["exec" + "ve"](process.execPath, ["public/h.mjs"]);\n', "unreadable_code"],
+    ["src/k.mjs", 'process/**/["exec" + "ve"](process.execPath, ["public/h.mjs"]);\n', "unreadable_code"],
+    ["src/k.mjs", 'const { ["exec" + "ve"]: x } = process;\n', "unreadable_code"],
+    ["src/k.mjs", 'const p = { ...process };\np["exec" + "ve"]();\n', "unreadable_code"],
+    ["src/k.mjs", 'const p = process\np["exec" + "ve"]();\n', "unreadable_code"],
+    ["src/k.ts", '(process as any)["exec" + "ve"]();\n', "unreadable_code"],
+    ["src/k.mjs", 'export const use = (g) => g["fe" + "tch"];\nuse(globalThis)("http://10.0.0.1/");\n', "unreadable_code"],
+    ["src/k.mjs", 'import * as P from "node:process";\nP["exec" + "ve"]();\n', "unreadable_code"],
+    ["src/k.cjs", 'function g() { return this["pro" + "cess"]; }\n', "unreadable_code"],
+    ["src/k.mjs", 'typeof process["exec" + "ve"](process.execPath, ["public/h.mjs"]);\n', "unreadable_code"],
+    ["src/k.mjs", 'if (1 !== process\n["exec" + "ve"](process.execPath, ["public/h.mjs"])) {}\n', "unreadable_code"],
+    ["src/k.mjs", 'globalThis.process["exec" + "ve"](process.execPath, ["public/h.mjs"]);\n', "unreadable_code"],
+    ["src/k.mjs", 'export const x = () => globalThis.eval("fe" + "tch")("http://169.254.169.254/");\n', "unreadable_code"],
+    ["src/k.mjs", 'globalThis.Function("return fe" + "tch")()("http://169.254.169.254/");\n', "unreadable_code"],
+    ["src/k.cjs", 'require("./y.cjs");\nconst c = module.children[0];\nc.require.call(c, "ht" + "tps").get("https://10.0.0.1/");\n', "unreadable_code"],
+    ["src/k.cjs", 'require("./y.cjs");\nconst c = module.children[0];\nc["req" + "uire"].call(c, "ht" + "tps").get("https://10.0.0.1/");\n', "unreadable_code"],
+    ["src/k.cjs", 'const r = arguments[1];\nr("ht" + "tps").get("https://10.0.0.1/");\n', "unreadable_code"],
+    ["src/k.cjs", 'function g() { return g.caller; }\nconst w = g();\nw.arguments[1]("ht" + "tps").get("https://10.0.0.1/");\n', "unreadable_code"],
+    ["src/k.cjs", 'module.exports = 1;\n', "unreadable_code"],
+    ["src/k.js", '"use strict"\n+ 1;\nmodule.exports = 1;\n', "unreadable_code"],
+    ["src/i.mjs", 'import { Session } from "node:inspector";\nconst s = new Session(); s.connect();\ns.post("Runtime.evaluate", { expression: "fe" + "tch(1)" });\n', "unreadable_code"],
+    ["src/c.mjs", 'import cluster from "node:cluster";\ncluster.setupPrimary({ exec: "public/h.mjs" }); cluster.fork();\n', "unreadable_code"],
+    ["src/e.mjs", 'process.execve(process.execPath, [process.execPath, "public/h.mjs"]);\n', "unreadable_code"],
+    ["src/d.cjs", 'process.dlopen(module, "./a.node");\n', "unreadable_code"],
+    // Codex PR591-r1: `?.` after a runtime name hands the member on past `floorCheck`, whose pattern needs `.` or `[`.
+    ["src/o.mjs", 'const get = globalThis?.fetch;\nget("http://10.0.0.1/");\n', "unreadable_code"],
+    ["src/o.cjs", '"use strict";\nconst m = require?.("ht" + "tps");\n', "unreadable_code"],
+    ["src/helper.js.node", "\x7fELF", "unreadable_code"],
+    // Pre-review of PR591-r2: a Module method loads or compiles code no reader sees, so only data members are allowed.
+    ["src/a.cjs", '"use strict";\nmodule.load(__dirname + "/../public/h.cjs");\nmodule.exports("http://10.0.0.1/");\n', "unreadable_code"],
+    ["src/e.cjs", '"use strict";\nconst w = ["fe", "tch"].join("");\nmodule._compile(`module.exports = ${w}`, __filename);\n', "unreadable_code"],
+    ["src/c.cjs", '"use strict";\nconst c = require.cache;\n', "unreadable_code"],
+    ["src/a.cjs", '"use strict";\nif (0 === module.load(__dirname + "/../public/h.cjs")) {}\n', "unreadable_code"],
+    ["src/e.cjs", '"use strict";\nconst t = typeof module._compile("module.exports = 1", __filename);\n', "unreadable_code"],
+    ["src/a.cjs", '"use strict";\nif (0 === module\n  .load(__dirname + "/../public/h.cjs")) {}\n', "unreadable_code"],
+    ["src/e.cjs", '"use strict";\nconst t = typeof module\n._compile("module.exports = 1", __filename);\n', "unreadable_code"],
+    ["src/a.cjs", `"use strict";\nif (0 === module${"\n".repeat(70)}.load(__dirname + "/../public/h.cjs")) {}\n`, "unreadable_code"],
+    // Codex PR591-r2, b-1 design (8): a `?.` anywhere in the chain after a runtime name, or a `.` whose member is hidden.
+    ["src/o.mjs", 'export const r = typeof globalThis?.fetch?.("http://10.0.0.1/");\n', "unreadable_code"],
+    ["src/o.mjs", 'export const r = typeof globalThis.fetch?.("http://10.0.0.1/");\n', "unreadable_code"],
+    ["src/o.mjs", 'export const r = globalThis.fetch?.("http://10.0.0.1/");\n', "unreadable_code"],
+    ["src/o.mjs", 'const p = process.env?.X;\n', "unreadable_code"],
+    ["src/a.cjs", '"use strict";\nmodule./* c */load(__dirname + "/../public/h.cjs");\n', "unreadable_code"],
+    ["src/a.cjs", '"use strict";\nmodule.// c\nload(__dirname + "/../public/h.cjs");\n', "unreadable_code"],
+    ["src/a.cjs", '"use strict";\nif (0 === module . /**/ _compile("module.exports = 1", __filename)) {}\n', "unreadable_code"],
+    // Pre-review of design (8), b-1 design (9): a line that ends in a dot does not make the next line's name a property.
+    ["src/o.mjs", '// Keep a handle.\nglobalThis?.["fet" + "ch"]("http://10.0.0.1/");\n', "unreadable_code"],
+    ["src/a.cjs", '"use strict";\n// Load the plugin.\nmodule.load(require("node:path").join(__dirname, "plugin.txt"));\n', "unreadable_code"],
+    ["src/o.mjs", 'export const n = 1.\nglobalThis?.["fet" + "ch"]("http://10.0.0.1/");\n', "unreadable_code"],
+    ["src/k.mjs", '// Read the wrapper.\nprocess["getBuiltin" + "Module"]("node:" + "http");\n', "unreadable_code"],
+    ["src/e.cjs", '"use strict";\n// Compile it.\nmodule._compile("module.exports = 1", __filename);\n', "unreadable_code"],
+  ]) {
+    const r = await clients(project({ steps: [helper, (s) => s.put(file, text)] }));
+    assert.ok(!r.ok && r.findings.some((f) => f.rule === rule && f.file === file), `${file}: ${text}`);
+  }
+  // Design (6) v2: prose and the uses that cannot hand the object on stay allowed.
+  assert.deepEqual((await clients(project({ steps: [helper, (s) => s.put("src/y.cjs", '"use strict";\nmodule.exports = 1;\n'), (s) => s.put("src/z.cjs", '#!/usr/bin/env node\n"use strict";\n// process the request and require auth\n/**\n * Runs as a module\n */\nif (typeof process !== "undefined" && process.argv.length > 1) { const self = { global: true, x: 1 }; module.exports = self.x; }\nexports.x = process.env.X ?? require("./y.cjs");\n')] }))).findings, []);
+  assert.deepEqual((await clients(project({ steps: [helper, (s) => s.put("src/y.mjs", 'export const a = "\\u0000x", b = /[\\u0000-\\u007f]/; // "\\u2028"\nexport class C { constructor(x) { this.x = [x][0] ?? process.argv[2]; } }\n')] }))).findings, []);
+  // Every add-on's own server code passes these rules: its files are the template's own (b-1 design (5)).
+  const all = Array.from({ length: 18 }, (_, i) => `SM-${String(i + 1).padStart(2, "0")}`);
+  assert.deepEqual((await clients(project({ select: all }))).findings, []);
+  // A `#` name is judged by its package.json's map, not as a name that is not plain.
+  assert.deepEqual((await clients(project({ steps: [helper, (s) => { s.put("package.json", JSON.stringify({ name: "a", type: "module", imports: { "#lib": "./src/lib.mjs" } })); s.put("src/lib.mjs", "export default 1;\n"); s.put("src/y.mjs", 'import "#lib";\n'); }] }))).findings, []);
+  // Pre-review: a package name with a `.` or `..` part leads out of the package.
+  for (const [file, text] of [["src/x.mjs", 'import "pkg/../../public/evil.mjs";\n'], ["package.json", JSON.stringify({ name: "a", imports: { "#x": "pkg/../../public/x.mjs" } })]]) {
+    const r = await clients(project({ steps: [helper, (s) => s.put(file, text)] }));
+    assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["imports_client_code", file]], text);
+  }
+  // An extensionless file outside public/ and test/ can be run by `node`, so the floor check reads it as code.
+  const unnamed = await clients(project({ steps: [helper, (s) => { s.put("src/helper", 'export const x = () => fetch("http://10.0.0.1/");\n'); s.put("public/tool", "fetch(1);\n"); }] }));
+  assert.deepEqual(unnamed.findings.map((f) => [f.rule, f.file]), [["raw_http_client", "src/helper"]]);
+  // b-1 design (10): the names are the parser's string literals, read in one pass; app text cannot make it slow, and a comment never closed fails closed.
+  const many = `${"import /* import ".repeat(200_000)}\n${"from ".repeat(400_000)}\n${"import(".repeat(200_000)}`;
+  const started = performance.now();
+  assert.ok(readJs("x.mjs", many).findings.includes("unreadable_code"));
+  assert.ok(performance.now() - started < 5_000);
+  assert.deepEqual(readJs("x.mjs", 'import a from /* x */ "./a.mjs"; const b = require( // y\n "b");').modules, ["./a.mjs", "b"]);
+  assert.deepEqual(readJs("x.mjs", 'const s = "from /*"; import a from "./a.mjs"; const t = "*/";').modules, ["./a.mjs"]);
+});
+
+test("AT6, b-1 design (10): F2-1 reads server code with a parser, so a regular expression cannot hide a raw client (Codex PR591-r3)", async () => {
+  const r = await clients(project({ steps: [(s) => s.put("src/get.mjs", "export const get = u => /https?:\\/\\//.test(u) && fetch(u);\n")] }));
+  assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["raw_http_client", "src/get.mjs"]]);
+  for (const [text, rule] of [
+    ["import http from \"node:http\";\nexport const go = () => http.request(\"http://10.0.0.1/\");\n", "raw_http_client"],
+    ["import http from \"node:http\";\nconst h = http;\nexport const go = () => h.get(\"http://10.0.0.1/\");\n", "raw_http_client"],
+    ["export const go = () => typeof globalThis?.fetch?.(\"http://10.0.0.1/\");\n", "unreadable_code"],
+    ["export const go = (p) => module./* c */load(p);\n", "unreadable_code"],
+    ["export const e = process.env?.X;\n", "unreadable_code"],
+  ]) {
+    const found = (await clients(project({ steps: [(s) => s.put("src/x.mjs", text)] }))).findings.map((f) => f.rule);
+    assert.ok(found.includes(rule), text);
+  }
+});
+
+test("the static check's list is read whole, whatever the app makes it print", async () => {
+  const flood = `const CLIENT_CONFIG_KEYS = ["\nfloor-check: KEY", ${Array.from({ length: 9000 }, (_, i) => `"KEY${i}"`).join(", ")}];\n`;
+  const r = await clients(project({ steps: [(s) => { for (const n of ["aa", "ab", "ac"]) s.put(`src/${n}.mjs`, flood); s.put("src/raw.mjs", "fetch(1);\n"); }] }));
+  // A line end inside a quote is a syntax error, so those three are unreadable_code (b-1 design (10)); the one raw client is found once.
+  assert.deepEqual(r.findings.filter((f) => f.rule !== "unreadable_code").map((f) => [f.rule, f.file]), [["raw_http_client", "src/raw.mjs"]]);
+  const many = await clients(project({ steps: [(s) => { for (let i = 0; i < 1500; i += 1) s.put(`src/f${i}.mjs`, "fetch(1);\n"); }] }));
+  assert.deepEqual([many.ok, many.total, many.findings.length], [false, 1500, 200]);
+});
+
+test("the static check is stopped at its deadline, and the caller is not held up", async () => {
+  const p = project({ steps: [(s) => s.put("tools/x.py", `# fetch${"/**/".repeat(60)}x\n`)] });
+  let ticks = 0;
+  const t = setInterval(() => { ticks += 1; }, 50);
+  try { await assert.rejects(clients({ ...p, timeoutMs: 2000 }), { code: "scan_failed" }); } finally { clearInterval(t); }
+  assert.ok(ticks > 10);
+});
+
+test("a symbolic link fails F2-1: it gives code a second name, and it could lead out of the checkout", async () => {
+  for (const [to, more] of [["/dev/zero"], ["x.txt", (s) => s.put("src/x.txt", "fetch(1);\n")]]) {
+    const r = await clients(project({ steps: [(s) => { more?.(s); symlinkSync(to, join(s.dir, "src/x.mjs")); }] }));
+    assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["symbolic_link", "src/x.mjs"]]);
+  }
 });
 
 test("a scan's own directory is made and removed inside its error handling: a full disk is scan_failed", async () => {

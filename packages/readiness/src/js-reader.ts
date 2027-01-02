@@ -35,7 +35,7 @@ function isReference(id: ts.Identifier): boolean {
 /** The name a declaration or import binds (not a use of it). */
 const isBindingName = (id: ts.Identifier): boolean => {
   const p = id.parent;
-  return ((ts.isVariableDeclaration(p) || ts.isImportClause(p) || ts.isNamespaceImport(p) || ts.isImportSpecifier(p)) && p.name === id);
+  return ((ts.isVariableDeclaration(p) || ts.isParameter(p) || ts.isFunctionDeclaration(p) || ts.isClassDeclaration(p) || ts.isImportClause(p) || ts.isNamespaceImport(p)) && p.name === id);
 };
 
 /** Whether an expression sits in an optional chain, anywhere from its root up. */
@@ -43,7 +43,14 @@ const optional = (n: ts.Node): boolean => (n.flags & ts.NodeFlags.OptionalChain)
 
 /** The one use of a runtime name that is allowed, judged by the node around it. */
 function runtimeUseAllowed(id: ts.Identifier): boolean {
+  // b-1 design (8): a `?.` anywhere in the member chain after the name fails closed, before any exemption.
+  for (let n: ts.Node = id; ; n = n.parent) {
+    const up = n.parent;
+    if (!(up && (ts.isPropertyAccessExpression(up) || ts.isElementAccessExpression(up) || ts.isCallExpression(up) || ts.isNonNullExpression(up)) && up.expression === n)) break;
+    if (optional(up) || ((ts.isPropertyAccessExpression(up) || ts.isElementAccessExpression(up) || ts.isCallExpression(up)) && up.questionDotToken !== undefined)) return false;
+  }
   const p = id.parent;
+  if (isBindingName(id)) return true; // a declaration of the same name (design (6) v2): its uses are still judged
   if (ts.isTypeOfExpression(p)) return true;
   if (ts.isBinaryExpression(p) && COMPARE.has(p.operatorToken.kind)) return true;
   if (ts.isPropertyAccessExpression(p) && p.expression === id) {
