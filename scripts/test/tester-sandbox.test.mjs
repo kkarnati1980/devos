@@ -48,7 +48,7 @@ async function world(t, { repo = () => {}, docker = () => null, opt = {}, client
     return ok;
   };
   const launcher = new Launcher({
-    catalogue: { images: { builder: img("b"), tester: img("t"), architect: img("a") }, proxyImage: img("p"), hosts: { builder: [], tester: [], architect: [] }, caps: { wallMinutes: 45, memoryMb: 2048, cpus: 2, pids: 512, concurrent: 2 }, worktreeRoot: work, modelKeyFile: "/root/.devos/sandbox/model-key" },
+    catalogue: { images: { builder: img("b"), tester: img("t"), architect: img("a"), probe: img("q") }, proxyImage: img("p"), hosts: { builder: [], tester: [], architect: [], probe: [] }, caps: { wallMinutes: 45, memoryMb: 2048, cpus: 2, pids: 512, concurrent: 2 }, worktreeRoot: work, modelKeyFile: "/root/.devos/sandbox/model-key" },
     docker: run, keys: { async put() {}, async remove() {} }, log: () => {}, settleMs: 5, callTimeoutMs: 2_000,
   });
   const server = launcher.server();
