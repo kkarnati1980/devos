@@ -327,12 +327,14 @@ export function applicationComposeStep(cf: CoolifyClient, _gh: GitHubClient, sto
     const uuid = await appUuid();
     const until = now() + loadMs;
     for (;;) {
+      // Codex PR600-r2: no read starts once the bound is spent, and an answer that arrives at or after it is late,
+      // whatever it says, so it is never judged done (design note 18).
+      if (now() >= until) throw notLoaded(uuid);
       const body = await readBefore(uuid, until);
-      if (body === "late") throw notLoaded(uuid);
+      if (body === "late" || now() >= until) throw notLoaded(uuid);
       const v = judge(uuid, body, conflictThrows);
       if (v === "foreign") return { externalId: uuid, name, owned: false };
       if (v === "done") return { externalId: uuid, name, owned: true };
-      if (now() >= until) throw notLoaded(uuid);
       await sleep(Math.min(pollMs, Math.max(0, until - now())));
     }
   };

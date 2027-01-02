@@ -494,10 +494,13 @@ test("DEVOS-330 (note 18): a Compose still absent at the bound fails closed (app
   assert.equal((await s.store.getStep(P.id, "coolify/application_compose/preview"))?.status, "done");
   assert.equal(c.sleeps.reduce((a, b) => a + b, 0), 60_000, "it waited the whole 60 s bound");
   assert.ok(c.sleeps.every((ms) => ms === 2_000), "every 2 s");
-  assert.equal(appOf(s.fake, "production").reads, 31, "31 reads in 60 s: one at once, one after each sleep");
+  assert.equal(appOf(s.fake, "production").reads, 30, "30 reads in 60 s: one at once, one after each sleep but the last (the bound is spent)");
   assert.equal(appOf(s.fake, "preview").reads, 1, "preview was loaded at its first read");
   assert.equal(composePatches(s.fake).length, 0);
   assert.equal(appCreates(s.fake).length, 2, "the failed check creates nothing");
+  // Codex PR600-r2: the failed check still leaves both applications in the inventory, so a purge can remove them.
+  assert.deepEqual(s.store.resources.filter((r) => r.kind === "application").map((r) => r.name).sort(), ["devos-acme-live", "devos-acme-preview"],
+    "both applications are recorded, so a purge can remove them");
   // Once Coolify has loaded it, a re-run is done.
   delete s.fake.state.composeNeverLoad;
   const out = await runProvision(P.id, withClock(s, fakeClock()), { store: s.store, authorize: allowAll });
@@ -523,6 +526,25 @@ test("DEVOS-330 (note 18), Codex PR600-r1: the bound covers a slow read; an answ
     (e) => e instanceof StepError && e.step === "coolify/application_compose/production" && e.cause?.code === "app-compose-not-loaded");
   assert.ok(slow >= 1, "the slow read was made");
   assert.ok(Date.now() - started < 1_400, "the step ended at its bound, not when the slow read answered");
+  assert.notEqual((await s.store.getStep(P.id, "coolify/application_compose/production"))?.status, "done", "a late answer is never done");
+  assert.equal(composePatches(s.fake).length, 0);
+});
+
+test("DEVOS-330 (note 18), Codex PR600-r2: an answer that comes back after the bound is late, even before the timer runs", async () => {
+  const s = await setup();
+  let t = 0;
+  const c = { now: () => t, sleep: async (ms) => { t += ms; } };
+  const orig = s.cf.http.get.bind(s.cf.http);
+  // Production's read answers a stored Compose at once, but the clock has moved past the 5 s bound while it ran:
+  // the answer wins the race against the timer, and must still not be judged done.
+  s.cf.http.get = async (path) => {
+    const r = await orig(path);
+    const id = /^\/api\/v1\/applications\/([^/]+)$/.exec(path)?.[1];
+    if (id && s.fake.apps.get(id)?.environment_name === "production" && r.body?.docker_compose_raw) t += 6_000;
+    return r;
+  };
+  await assert.rejects(runProvision(P.id, withClock(s, c, { composeLoadMs: 5_000 }), { store: s.store, authorize: allowAll }),
+    (e) => e instanceof StepError && e.step === "coolify/application_compose/production" && e.cause?.code === "app-compose-not-loaded");
   assert.notEqual((await s.store.getStep(P.id, "coolify/application_compose/production"))?.status, "done", "a late answer is never done");
   assert.equal(composePatches(s.fake).length, 0);
 });
@@ -568,7 +590,7 @@ test("DEVOS-330 (note 18): a stored Compose emptied later is re-checked on the n
   await assert.rejects(runProvision(P.id, withClock(s, c), { store: s.store, authorize: allowAll }),
     (e) => e instanceof StepError && e.step === "coolify/application_compose/production" && e.cause?.code === "app-compose-not-loaded");
   assert.notEqual((await s.store.getStep(P.id, "coolify/application_compose/production"))?.status, "done", "an emptied Compose is never journalled done");
-  assert.equal(appOf(s.fake, "production").reads, 1 + 31, "one read in the first run, 31 in the 60 s wait");
+  assert.equal(appOf(s.fake, "production").reads, 1 + 30, "one read in the first run, 30 in the 60 s wait");
   assert.equal((await s.store.getStep(P.id, "coolify/application_compose/preview"))?.status, "done", "the other environment keeps its row");
   assert.equal(c.sleeps.reduce((a, b) => a + b, 0), 60_000);
   appOf(s.fake, "production").docker_compose_raw = null; // Coolify loads it again
