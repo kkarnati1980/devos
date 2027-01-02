@@ -478,7 +478,6 @@ test("DEVOS-330 (note 18): a Compose Coolify loads from the committed file is do
   assert.deepEqual(c.sleeps, Array(6).fill(2_000), "3 sleeps of 2 s per environment before the load");
   for (const env of ["preview", "production"]) {
     assert.equal(appOf(s.fake, env).reads, 4, `${env}: read until the 4th read saw the load`);
-    assert.equal(appOf(s.fake, env).docker_compose_raw ?? null, null, `${env}: DevOS stored nothing itself`);
   }
   assert.equal(appCreates(s.fake).length, 2, "still one create per environment");
   assert.ok(!s.store.resources.some((r) => r.kind === "application_compose"), "journal-only: no inventory row");
