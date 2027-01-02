@@ -468,6 +468,10 @@ function spellsIdentifier(code: string): boolean {
  * else (a bracket, a paren, a comma, a spread, an operator, a comment, the end of a line) passes the object on or hides
  * what follows, and is `unreadable_code`. A name after a single dot is a property, not the object, and is not judged.
  */
+const MEMBER_ONLY: Readonly<Record<string, ReadonlySet<string>>> = {
+  module: new Set(["exports", "id", "filename", "loaded", "path", "paths"]),
+  require: new Set(["resolve"]),
+};
 const RUNTIME_NAME = /(?<![\w$#@])(?<!(?:^|[^.])\.\s*)(process|module|require|exports|globalThis|global|self)(?![\w$])/g;
 function runtimeValueUse(code: string): boolean {
   for (const m of code.matchAll(RUNTIME_NAME)) {
@@ -479,6 +483,11 @@ function runtimeValueUse(code: string): boolean {
     const a = rest.replace(/^[ \t]*/, "");
     // Codex PR591-r1: `?.x` is not allowed (`globalThis?.fetch` hands on a member that `floorCheck`'s pattern, which
     // needs a plain `.` or `[`, does not see), so only a plain single dot is.
+    // Pre-review of PR591-r2: `module.load(path)` and `module._compile(src, file)` load or compile code that no reader
+    // sees, so after `module` and `require` only members from an allow-list that hold data are allowed (any other,
+    // including one Node adds later, is `unreadable_code`).
+    const member = /^\.(?!\.)\s*([\p{ID_Start}$_][\p{ID_Continue}$]*)/u.exec(a)?.[1];
+    if (member !== undefined && MEMBER_ONLY[m[1]!] && !MEMBER_ONLY[m[1]!]!.has(member)) return true;
     if (/^\.(?!\.)/.test(a) || /^[!=]==?/.test(a) || /^['"]/.test(a)) continue;
     if (m[1] === "require" && a.startsWith("(")) continue;
     if (/^[\p{L}\p{N}_$]/u.test(a) && !/^(?:as|satisfies)(?![\w$])/.test(a)) continue;

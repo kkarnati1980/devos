@@ -370,6 +370,10 @@ test("AT6: server code that loads a module from public/ or test/ fails F2-1, as 
     ["src/o.mjs", 'const get = globalThis?.fetch;\nget("http://10.0.0.1/");\n', "unreadable_code"],
     ["src/o.cjs", '"use strict";\nconst m = require?.("ht" + "tps");\n', "unreadable_code"],
     ["src/helper.js.node", "\x7fELF", "unreadable_code"],
+    // Pre-review of PR591-r2: a Module method loads or compiles code no reader sees, so only data members are allowed.
+    ["src/a.cjs", '"use strict";\nmodule.load(__dirname + "/../public/h.cjs");\nmodule.exports("http://10.0.0.1/");\n', "unreadable_code"],
+    ["src/e.cjs", '"use strict";\nconst w = ["fe", "tch"].join("");\nmodule._compile(`module.exports = ${w}`, __filename);\n', "unreadable_code"],
+    ["src/c.cjs", '"use strict";\nconst c = require.cache;\n', "unreadable_code"],
   ]) {
     const r = await clients(project({ steps: [helper, (s) => s.put(file, text)] }));
     assert.ok(!r.ok && r.findings.some((f) => f.rule === rule && f.file === file), `${file}: ${text}`);
