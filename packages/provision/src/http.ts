@@ -6,7 +6,7 @@
 
 // Codex PR596-r1: `app-compose-hidden` is a fixed code of its own (a token without `read:sensitive`), so the probe's
 // diagnostic, which keeps only codes and never a message, can tell it from another malformed response.
-export type ErrorCode = "network" | "timeout" | "http" | "bad-response" | "no-token" | "app-compose-hidden";
+export type ErrorCode = "network" | "timeout" | "http" | "bad-response" | "no-token" | "app-compose-hidden" | "app-compose-not-loaded";
 
 export class ProviderError extends Error {
   constructor(
