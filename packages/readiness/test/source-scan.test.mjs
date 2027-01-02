@@ -498,6 +498,7 @@ test("AT6, b-1b design (13): a module name is judged once, by what it names, aga
     { name: "a", type: "module", resolutions: { "left-pad": "npm:got@14" } },
     { name: "a", type: "module", pnpm: { overrides: { "x>left-pad": "npm:undici@6" } } },
     { name: "a", type: "module", dependencies: { c: "file:./vendor/axios" } },
+    { name: "a", type: "module", dependencies: { c: "file:./vendor/anything-1.0.0.tgz" } },
     { name: "a", type: "module", dependencies: { c: "git@github.com:axios/axios.git" } },
     { name: "a", type: "module", dependencies: { c: "ssh://git@github.com/axios/axios.git#v1" } },
   ]) {
@@ -515,9 +516,9 @@ test("AT6, b-1b design (13): a module name is judged once, by what it names, aga
   assert.deepEqual([folder.ok, folder.findings.map((f) => [f.rule, f.file])], [false, [["unreadable_code", "src/helper.s6-no-extension.mjs/index.mjs"]]]);
   // Codex PR595-r1: a long package spec is read in linear time (the pattern it replaces backtracked on it).
   const long = `github:${"a".repeat(200000)}/`;
-  const t0 = Date.now();
-  await clients(project({ steps: [(s) => s.put("package.json", JSON.stringify({ name: "a", type: "module", dependencies: { c: long } }))] }));
-  assert.ok(Date.now() - t0 < 60000, "a long spec does not hold the scan");
+  const timed = async (spec) => { const p = project({ steps: [(s) => s.put("package.json", JSON.stringify({ name: "a", type: "module", dependencies: { c: spec } }))] }); const t0 = Date.now(); await clients(p); return Date.now() - t0; };
+  const base = await timed("github:a/b");
+  assert.ok(await timed(long) < base + 3000, "a long spec costs no more than a short one, within 3 s");
 });
 
 test("the static check's list is read whole, whatever the app makes it print", async () => {

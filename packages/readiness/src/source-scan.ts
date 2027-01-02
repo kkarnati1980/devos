@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { builtinModules } from "node:module";
 import { devNull, tmpdir } from "node:os";
 import { dirname, join, posix } from "node:path";
-import { namesClientPackage, readJs, type JsRead } from "./js-reader.js";
+import { CLIENT_PACKAGES, namesClientPackage, readJs, type JsRead } from "./js-reader.js";
 import { EDITED_CHECKS, provenBy, ReadinessError, type StandardCheck } from "./index.js";
 
 /** Where a finding is (`object`: the git blob, which may be an earlier version of `file`), and the rule that found it. Never the matched text: it can be the secret itself (decision 10). */
@@ -370,6 +370,8 @@ function packageNamesClient(text: string): boolean {
     const local = /^(?:file:|link:|portal:|\.{1,2}\/|\/|~\/)/.test(v);
     const remote = /^(?:github:|gitlab:|bitbucket:|gist:|git\+|git:|ssh:|https?:)/.test(v) || /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]/.test(v) || /^[^\s/@:]+@[^\s/:]+:/.test(v);
     if (!local && !remote) return undefined;
+    // Pre-review of the PR595-r1 fix: a local tarball installs code no scan reads, so it is judged as a client (fails closed).
+    if (local && /\.(?:tgz|tar\.gz|tar)$/i.test(v.split("#")[0]!)) return CLIENT_PACKAGES[0];
     const cut = v.split("#")[0]!.split("?")[0]!;
     const parts = cut.split(/[/:]/).filter((x) => x !== "");
     const last = parts.at(-1);
