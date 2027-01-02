@@ -249,9 +249,9 @@ test("decision 16: an install that ended after its limit, with any code, stores 
   await j.close();
 });
 
-test("decision 16: the checkout's .npmrc cannot make the install a dry run, a lockfile-only run or a help page", OPT, async (t) => {
+test("decision 16: the checkout's .npmrc cannot make the install a dry run or a lockfile-only run (usage is refused outright, see below)", OPT, async (t) => {
   const r = await registry(t);
-  for (const npmrc of ["dry-run=true\n", "package-lock-only=true\n", "usage=true\n"]) {
+  for (const npmrc of ["dry-run=true\n", "package-lock-only=true\n"]) {
     const w = await world(t, { registry: r.url, repo: r.app({ manifest: { scripts: { postinstall: "node -e \"fs.writeFileSync('root','')\"" } }, npmrc }) });
     const i = w.installed();
     const store = rowStore();
@@ -271,6 +271,47 @@ test("decision 16: script-shell in the checkout's .npmrc cannot hide a failing i
     assert.ok(store.rows.length > 0 && store.rows.every((x) => x.passed !== true), npmrc);
     await i.close();
   }
+});
+
+test("decision 16: script-shell or usage in the .npmrc of a checkout with nothing to install is refused too", OPT, async (t) => {
+  const r = await registry(t);
+  for (const npmrc of ["script-shell=/bin/true\n", "usage=true\n", "workspace=a\n"]) {
+    const w = await world(t, { registry: r.url, repo: (d) => { writeFileSync(path.join(d, "package.json"), JSON.stringify({ name: "a", scripts: { test: "exit 3" } })); writeFileSync(path.join(d, ".npmrc"), npmrc); } });
+    const i = w.installed();
+    assert.equal((await i.sandbox(SHA, entry("process.exit(0)"))).error, "install-failed", npmrc);
+    await i.close();
+  }
+});
+
+test("decision 16 (pre-review r4): the command's own npm calls ignore a nested .npmrc, ignore-scripts and a linked package.json is refused", OPT, async (t) => {
+  const r = await registry(t);
+  const npmTest = (cwd) => entry("", { command: ["npm", "test"], cwd });
+  // Any other setting in a nested `.npmrc` that can make npm run nothing or something else: refused at the install (20).
+  for (const rc of ["script-shell=/bin/true\n", "node-options=--require ./e.js\n", "workspace=x\n", "workspaces=true\n", "if-present=true\n"]) {
+    const w = await world(t, { registry: r.url, repo: (d) => {
+      writeFileSync(path.join(d, "package.json"), JSON.stringify({ name: "a" }));
+      mkdirSync(path.join(d, "sub"));
+      writeFileSync(path.join(d, "sub", "package.json"), JSON.stringify({ name: "s", scripts: { test: "exit 3" } }));
+      writeFileSync(path.join(d, "sub", ".npmrc"), rc);
+    } });
+    assert.equal((await w.installed().sandbox(SHA, npmTest("sub"))).error, "install-failed", rc);
+  }
+  // The config files of the other allowed programs that name a script shell or a program to run instead.
+  for (const [f, c] of [["pnpm-workspace.yaml", "scriptShell: /bin/true\n"], [".yarnrc", "script-shell \"/bin/true\"\n"], [".yarnrc", "yarn-path \"./y.js\"\n"]]) {
+    const w = await world(t, { registry: r.url, repo: (d) => { writeFileSync(path.join(d, "package.json"), JSON.stringify({ name: "a", scripts: { test: "exit 3" } })); writeFileSync(path.join(d, f), c); } });
+    assert.equal((await w.installed().sandbox(SHA, entry("process.exit(0)"))).error, "install-failed", f + c);
+  }
+  // ignore-scripts=true (allowed for the install, which sets it again) must not skip `pretest` for the tests.
+  const ign = await world(t, { registry: r.url, repo: (d) => {
+    writeFileSync(path.join(d, "package.json"), JSON.stringify({ name: "a", scripts: { pretest: "exit 3", test: "exit 0" } }));
+    writeFileSync(path.join(d, ".npmrc"), "ignore-scripts=true\n");
+  } });
+  assert.equal((await ign.installed().sandbox(SHA, npmTest("."))).exitCode, 3);
+  // A package.json that is a link is read from another folder by this process than by npm: refused.
+  const linked = await world(t, { registry: r.url, repo: (d) => {
+    symlinkSync("/proc/self/cwd/p.json", path.join(d, "package.json"));
+  } });
+  assert.equal((await linked.installed().sandbox(SHA, entry("process.exit(0)"))).error, "install-failed");
 });
 
 test("decision 16: a .npmrc that is a link, or cannot be read as a plain file, is refused", OPT, async (t) => {
@@ -326,6 +367,10 @@ test("decision 8: the stored output is redacted first and capped after, and a cu
   assert.equal(urls.split(token).length, 6);
   await w.sandbox(SHA, entry(`console.log(${JSON.stringify(urls)})`));
   assert.ok(!w.saved.pop().includes(token.slice(0, 8)));
+  // PR601-r1: a credential of any length goes (no cap before the `@`).
+  await w.sandbox(SHA, entry("console.log('see https://' + 'u'.repeat(2000) + ':' + 'p'.repeat(2000) + '@ss@host/x done')"));
+  const long = w.saved.pop();
+  assert.ok(!/uuuu|pppp/.test(long) && long.includes("//[redacted]@host/x done"));
   // The URL rule runs last, so it hides no keyword from the redaction.
   await w.sandbox(SHA, entry("console.log('open //h?pass' + 'word=not@a-real-one next')"));
   assert.ok(!/real|next/.test(w.saved.pop()));

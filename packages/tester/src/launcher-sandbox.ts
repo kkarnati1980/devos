@@ -275,7 +275,7 @@ export const wholeTokens = (s: string, cut: boolean): string => {
 };
 
 /** The sandbox's environment holds the run's proxy token in URLs (M3.1 decision 6), which no shape of `redactLog` knows: a test that prints it. */
-const withoutRunToken = (s: string): string => s.replace(/\/\/[^\s/@]{1,512}@/g, "//[redacted]@").replace(/\/anthropic\/[A-Za-z0-9_-]{43}/g, "/anthropic/[redacted]");
+const withoutRunToken = (s: string): string => s.replace(/\/\/[^\s/]+@/g, "//[redacted]@").replace(/\/anthropic\/[A-Za-z0-9_-]{43}/g, "/anthropic/[redacted]");
 
 /** At most `MAX_STORED` bytes: the head and the tail, with a line between them. */
 export function capped(text: string): string {

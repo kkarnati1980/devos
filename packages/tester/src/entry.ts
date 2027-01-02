@@ -26,8 +26,10 @@ const FAILED = /^http fetch GET (?!200 |304 |404 )\d{3} |^http fetch GET .+ atte
 /** The waits before the second and third try of a fetch whose failure may be an outage. */
 const RETRY_MS = [1_000, 4_000];
 const MAX_JSON = 1024 * 1024;
+/** Settings the tests' own npm calls must see, whatever a `.npmrc` of the checkout says (an environment setting outranks a project file). */
+const NPM_FIXED = { npm_config_ignore_scripts: "false", npm_config_script_shell: "/bin/sh", npm_config_dry_run: "false", npm_config_package_lock_only: "false", npm_config_usage: "false" };
 /** The only settings a checkout's root `.npmrc` may hold (each is harmless to what the install checks, or is set again by argument). */
-const NPMRC_ALLOWED = new Set(["save-exact", "engine-strict", "legacy-peer-deps", "strict-peer-deps", "fund", "audit", "update-notifier", "loglevel", "progress", "ignore-scripts", "dry-run", "package-lock-only", "usage", "script-shell", "logs-max", "prefer-online", "cache-max"]);
+const NPMRC_ALLOWED = new Set(["save-exact", "engine-strict", "legacy-peer-deps", "strict-peer-deps", "fund", "audit", "update-notifier", "loglevel", "progress", "ignore-scripts", "dry-run", "package-lock-only", "logs-max", "prefer-online", "cache-max"]);
 
 /** Resolves the exit code: the command's own, 128 + n after signal n (as a shell gives it), 127 when it cannot start. */
 export async function runEntry(work: string, registry = REGISTRY): Promise<number> {
@@ -44,18 +46,61 @@ export async function runEntry(work: string, registry = REGISTRY): Promise<numbe
     if (!lstatSync(place).isDirectory() || realpathSync(place) !== place) { writeSync(out, "tester: the checkout is not a plain folder of this run\n"); return 127; }
     dir = realpathSync(path.join(place, cwd));
     if (dir !== place && !dir.startsWith(place + path.sep)) { writeSync(out, "tester: the command's folder is outside the checkout\n"); return 127; }
+    // The `.npmrc` files npm reads for this command (`dir` up to the root) are checked again: an install script may have written one.
+    for (let d = dir; ; d = path.dirname(d)) {
+      if (!npmrcAllowed(path.join(d, ".npmrc")) || [...OTHER_CONFIG].some((n) => existsSync(path.join(d, n)) && !otherConfigAllowed(path.join(d, n)))) { writeSync(out, "tester: a .npmrc of the checkout holds a setting the tests do not allow\n"); return 127; }
+      if (d === place) break;
+    }
   } catch { return 127; }
   return new Promise<number>((resolve) => {
-    const child = spawn(command[0] as string, command.slice(1), { cwd: dir, stdio: ["ignore", out, out], shell: false });
+    // Pre-review r4: whichever `.npmrc` npm finds from `dir` up (a nested one too), environment settings outrank it, so the
+    // command's own npm calls (`npm test` and its pre/post scripts) run scripts, with a real shell, and are no dry run.
+    const child = spawn(command[0] as string, command.slice(1), { cwd: dir, stdio: ["ignore", out, out], shell: false, env: { ...process.env, ...NPM_FIXED } });
     child.once("error", () => resolve(127));
     child.once("exit", (code, signal) => resolve(code ?? 128 + (signal ? constants.signals[signal] : 0)));
   });
 }
 
-/** Whether the app has anything to install: a lockfile, a declared dependency or workspaces. */
-function wantsInstall(repo: string): boolean {
-  if (["package-lock.json", "npm-shrinkwrap.json"].some((f) => existsSync(path.join(repo, f)))) return true;
-  if (!existsSync(path.join(repo, "package.json"))) return false;
+/** Config files of the other programs a plan may name (plan.ts PROGRAMS). Decision 16 installs with npm only; these are refused when they name a shell for scripts or another program to run instead of the tool (PR601 pre-review r5). */
+const OTHER_CONFIG = new Set(["pnpm-workspace.yaml", ".yarnrc", ".yarnrc.yml", "bunfig.toml"]);
+const OTHER_CONFIG_BAD = /script[-_]?shell|yarn[-_]?path/i;
+function otherConfigAllowed(f: string): boolean {
+  try { return lstatSync(f).isFile() && !OTHER_CONFIG_BAD.test(readFileSync(f, "utf8")); } catch { return false; }
+}
+
+/** One `.npmrc`: absent (ENOENT) is fine; a link, another kind of file, a read error or any line that is not a comment or an allowed plain `key=value` is not. */
+function npmrcAllowed(f: string): boolean {
+  let text: string;
+  try {
+    if (!lstatSync(f).isFile()) return false;
+    text = readFileSync(f, "utf8");
+  } catch (e) { return (e as NodeJS.ErrnoException).code === "ENOENT"; }
+  return text.split(/\r\n|\r|\n/).every((l) => { const t = l.replace(/^\uFEFF/, "").trim(); return t === "" || /^[;#]/.test(t) || NPMRC_ALLOWED.has(/^([a-z][a-z-]*)\s*=/.exec(t)?.[1] ?? ""); });
+}
+
+/** Every `.npmrc` under `dir` (not in `node_modules` or `.git`) passes `npmrcAllowed`. A folder that cannot be read fails. */
+function npmrcsAllowed(dir: string): boolean {
+  let names;
+  try { names = readdirSync(dir, { withFileTypes: true }); } catch { return false; }
+  for (const e of names) {
+    if (e.name === ".npmrc") { if (!npmrcAllowed(path.join(dir, e.name))) return false; }
+    else if (OTHER_CONFIG.has(e.name)) { if (!otherConfigAllowed(path.join(dir, e.name))) return false; }
+    else if (e.isDirectory() && e.name !== "node_modules" && e.name !== ".git" && !npmrcsAllowed(path.join(dir, e.name))) return false;
+  }
+  return true;
+}
+
+/** "absent" only for ENOENT; a link or any other kind of file is "other" (npm reads the link from the checkout, this process from another folder). */
+function kindOf(f: string): "absent" | "file" | "other" {
+  try { return lstatSync(f).isFile() ? "file" : "other"; } catch (e) { return (e as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "other"; }
+}
+
+/** Whether the app has anything to install: a lockfile, a declared dependency or workspaces. Null: a link or an unreadable file, so the commit is refused. */
+function wantsInstall(repo: string): boolean | null {
+  const kinds = ["package-lock.json", "npm-shrinkwrap.json", "package.json"].map((f) => kindOf(path.join(repo, f)));
+  if (kinds.includes("other")) return null;
+  if (kinds[0] === "file" || kinds[1] === "file") return true;
+  if (kinds[2] === "absent") return false;
   let p: unknown;
   try { p = JSON.parse(readFileSync(path.join(repo, "package.json"), "utf8")); } catch { return true; } // npm says what is wrong with it
   const fields = p as Record<string, unknown> | null;
@@ -72,23 +117,24 @@ function wantsInstall(repo: string): boolean {
  */
 async function runInstall(work: string, out: number, registry: string): Promise<number> {
   const repo = path.join(work, REPO_DIR);
-  if (!wantsInstall(repo)) return 0;
   // Pre-review r1 and r2 (2 Jan 2027): a `workspace` or `userconfig` setting in the checkout's `.npmrc` (in any spelling: quoted,
   // `[]`, a second file named by `globalconfig`) makes `ci` skip workspaces and their scripts, and npm has no flag that clears it.
-  // One rule instead of a list of spellings: the root `.npmrc` may hold only comments and the settings of NPMRC_ALLOWED, each as
+  // One rule instead of a list of spellings: every `.npmrc` of the checkout may hold only comments and the settings of NPMRC_ALLOWED, each as
   // a plain `key=value`. Anything else is refused, so there is no install and no green evidence (decision 16).
   // Pre-review r3: a link (`.npmrc -> /proc/self/cwd/x`) is read from another folder here than by npm. Only "there is none" (ENOENT)
   // lets the install go on; a link, any other kind of file or any read error is refused.
-  let npmrc: string | null = null;
-  let unreadable = false;
-  try {
-    const f = path.join(repo, ".npmrc");
-    if (!lstatSync(f).isFile()) unreadable = true; else npmrc = readFileSync(f, "utf8");
-  } catch (e) { unreadable = (e as NodeJS.ErrnoException).code !== "ENOENT"; }
-  if (unreadable || (npmrc !== null && npmrc.split(/\r\n|\r|\n/).some((l) => { const t = l.replace(/^\uFEFF/, "").trim(); return t !== "" && !/^[;#]/.test(t) && !NPMRC_ALLOWED.has(/^([a-z][a-z-]*)\s*=/.exec(t)?.[1] ?? ""); }))) {
-    writeSync(out, "tester: the checkout's .npmrc holds a setting the install does not allow; the install is refused\n");
+  // PR601-r1 (pre-review r5): npm reads the `.npmrc` of the folder a command runs in, so the rule holds for every `.npmrc` of the
+  // checkout outside `node_modules` (a test in `sub`, or a script that does `cd sub && npm test`), not only the root's.
+  if (!npmrcsAllowed(repo)) {
+    writeSync(out, "tester: a .npmrc of the checkout holds a setting the install does not allow; the install is refused\n");
     return INSTALL_REFUSED;
   }
+  // PR601-r1: the check comes before this return, so a checkout with nothing to install is refused too. `script-shell` and
+  // `usage` are not allowed at all: the tests' own npm calls read the same `.npmrc`, and `script-shell=/bin/true` would let
+  // `npm test` exit 0 without running its script.
+  const wants = wantsInstall(repo);
+  if (wants === null) { writeSync(out, "tester: package.json or a lockfile of the checkout is a link or not a plain file; the install is refused\n"); return INSTALL_REFUSED; }
+  if (!wants) return 0;
   // npm 10.9's own retries never end when the bytes do not fit the lockfile, so it gets none and the fetch is tried again here.
   // The cache lies beside the checkout: `/tmp` is small, and only `repo` is copied for the tests. The settings after it keep
   // the checkout's `.npmrc` from turning off the log lines that `lost` reads, or from making `ci` a dry run, a lockfile-only run or a help page (npm exits 0 for all three).
@@ -158,7 +204,7 @@ function lost(fetch: string[] | null, check: string[] | null): boolean {
 /** `code` is null when npm could not start or was killed. */
 function npm(cwd: string, args: string[], stdout: "pipe" | "ignore" | number, log: "ignore" | number): Promise<{ code: number | null; stdout: string }> {
   return new Promise((resolve) => {
-    const child = spawn("npm", args, { cwd, stdio: ["ignore", stdout, log], shell: false });
+    const child = spawn("npm", args, { cwd, stdio: ["ignore", stdout, log], shell: false, env: { ...process.env, ...NPM_FIXED, npm_config_ignore_scripts: args.includes("--ignore-scripts=false") ? "false" : "true" } });
     let text = "";
     child.stdout?.setEncoding("utf8").on("data", (d: string) => { if (text.length < MAX_JSON) text += d; });
     child.once("error", () => resolve({ code: null, stdout: "" }));
