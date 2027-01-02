@@ -497,6 +497,9 @@ test("AT6, b-1b design (13): a module name is judged once, by what it names, aga
     { name: "a", type: "module", dependencies: { "left-pad": "1" }, overrides: { "left-pad": "npm:axios@1" } },
     { name: "a", type: "module", resolutions: { "left-pad": "npm:got@14" } },
     { name: "a", type: "module", pnpm: { overrides: { "x>left-pad": "npm:undici@6" } } },
+    { name: "a", type: "module", dependencies: { c: "file:./vendor/axios" } },
+    { name: "a", type: "module", dependencies: { c: "git@github.com:axios/axios.git" } },
+    { name: "a", type: "module", dependencies: { c: "ssh://git@github.com/axios/axios.git#v1" } },
   ]) {
     const r = await clients(project({ steps: [(s) => s.put("src/z.mjs", "export default 1;\n"), use, (s) => s.put("package.json", JSON.stringify(pkg))] }));
     assert.deepEqual(r.findings.map((f) => [f.rule, f.file]), [["raw_http_client", "package.json"]], JSON.stringify(pkg));
@@ -508,6 +511,13 @@ test("AT6, b-1b design (13): a module name is judged once, by what it names, aga
   // (c) A file named like an extensionless file's scratch name fails as it stands, so the scan never collides.
   const clash = await clients(project({ steps: [(s) => s.put("src/helper", "export const one = 1;\n"), (s) => s.put("src/helper.s6-no-extension.mjs", "export const two = 2;\n")] }));
   assert.deepEqual([clash.ok, clash.findings.map((f) => [f.rule, f.file])], [false, [["unreadable_code", "src/helper.s6-no-extension.mjs"]]]);
+  const folder = await clients(project({ steps: [(s) => s.put("src/helper", "export const one = 1;\n"), (s) => s.put("src/helper.s6-no-extension.mjs/index.mjs", "export const two = 2;\n")] }));
+  assert.deepEqual([folder.ok, folder.findings.map((f) => [f.rule, f.file])], [false, [["unreadable_code", "src/helper.s6-no-extension.mjs/index.mjs"]]]);
+  // Codex PR595-r1: a long package spec is read in linear time (the pattern it replaces backtracked on it).
+  const long = `github:${"a".repeat(200000)}/`;
+  const t0 = Date.now();
+  await clients(project({ steps: [(s) => s.put("package.json", JSON.stringify({ name: "a", type: "module", dependencies: { c: long } }))] }));
+  assert.ok(Date.now() - t0 < 60000, "a long spec does not hold the scan");
 });
 
 test("the static check's list is read whole, whatever the app makes it print", async () => {

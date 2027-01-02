@@ -365,8 +365,15 @@ function packageNamesClient(text: string): boolean {
     if (typeof v !== "string") return undefined;
     const a = /^npm:((?:@[^/@]+\/)?[^/@]+)/.exec(v);
     if (a) return a[1];
-    const git = /^(?:(?:github|gitlab|bitbucket):|git\+|git:|https?:\/\/|[A-Za-z0-9_.-]+\/)[^#]*?([A-Za-z0-9_.-]+?)(?:\.git)?(?:#.*)?$/.exec(v);
-    return git ? git[1] : undefined;
+    // Codex PR595-r1: no pattern here (one with overlapping repetitions backtracked on a long value): a git, URL, host
+    // shorthand or local folder spec is cut at `#` and `?`, and its last path part, without `.git`, names what it installs.
+    const local = /^(?:file:|link:|portal:|\.{1,2}\/|\/|~\/)/.test(v);
+    const remote = /^(?:github:|gitlab:|bitbucket:|gist:|git\+|git:|ssh:|https?:)/.test(v) || /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]/.test(v) || /^[^\s/@:]+@[^\s/:]+:/.test(v);
+    if (!local && !remote) return undefined;
+    const cut = v.split("#")[0]!.split("?")[0]!;
+    const parts = cut.split(/[/:]/).filter((x) => x !== "");
+    const last = parts.at(-1);
+    return last === undefined ? undefined : last.replace(/\.git$/, "");
   };
   const values = (v: unknown): unknown[] => (v && typeof v === "object" ? Object.values(v).flatMap(values) : [v]);
   const pnpm = pkg.pnpm && typeof pkg.pnpm === "object" ? (pkg.pnpm as Record<string, unknown>).overrides : undefined;
@@ -485,7 +492,8 @@ export async function rawClientScan(src: SourceInput, floorCheck: string, templa
       if (f.path.split("/").some((p) => p === "" || p === "." || p === "..") || !Buffer.from(shown(f.path), "utf8").equals(Buffer.from(f.path, "latin1"))) odd.push(at("unreadable_name", f));
       else if (UNREAD.test(f.path)) odd.push(at("not_scanned", f));
       // b-1b design (13)(c), Codex PR593-r3: a file named like the scratch name of an extensionless one would share its path.
-      else if (f.path.endsWith(AS_CODE) && !CLIENT_DIR.test(shown(f.path))) odd.push(at("unreadable_code", f));
+      // Codex PR595-r1 (low): any part of the path, so a folder of that name cannot take the scratch path either.
+      else if (f.path.split("/").some((part) => part.endsWith(AS_CODE)) && !CLIENT_DIR.test(shown(f.path))) odd.push(at("unreadable_code", f));
       else if (f.mode === "120000") odd.push(at("symbolic_link", f)); // code under a second name, which the check may skip under its first
       else (byId.get(f.id) ?? byId.set(f.id, []).get(f.id)!).push(f); // Codex PR591-r3: linear, however many names share a blob
     }
