@@ -306,19 +306,34 @@ export function applicationComposeStep(cf: CoolifyClient, _gh: GitHubClient, sto
     }
     return "wait";
   };
+  const notLoaded = (uuid: string): ProviderError =>
+    // Fixed code, no status, like app-compose-hidden: the probe's detail names the cause (design note 18).
+    new ProviderError("coolify", "app-compose-not-loaded", `coolify application ${uuid} has not loaded ${location} (app-compose-not-loaded)`);
+  /**
+   * Codex PR600-r1 (design note 18): the bound covers the reads too. A read, with the client's own retries, races a real
+   * timer set to what is left of the bound; one that has not answered by then is dropped unjudged (a late answer is never
+   * done), and a sleep never runs past the bound.
+   */
+  const readBefore = async (uuid: string, until: number): Promise<Record<string, unknown> | "late"> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const read = readApp(uuid);
+    read.catch(() => undefined); // a read dropped at the bound may still fail later; nobody waits for it
+    try {
+      return await Promise.race([read, new Promise<"late">((r) => { timer = setTimeout(() => r("late"), Math.max(0, until - now())); })]);
+    } finally { clearTimeout(timer); }
+  };
   /** The one read loop of the step: lookup and create both judge every body the same way (design notes 17 and 18). */
   const check = async (conflictThrows: boolean): Promise<Found> => {
     const uuid = await appUuid();
     const until = now() + loadMs;
     for (;;) {
-      const v = judge(uuid, await readApp(uuid), conflictThrows);
+      const body = await readBefore(uuid, until);
+      if (body === "late") throw notLoaded(uuid);
+      const v = judge(uuid, body, conflictThrows);
       if (v === "foreign") return { externalId: uuid, name, owned: false };
       if (v === "done") return { externalId: uuid, name, owned: true };
-      if (now() >= until) {
-        // Fixed code, no status, like app-compose-hidden: the probe's detail names the cause (design note 18).
-        throw new ProviderError("coolify", "app-compose-not-loaded", `coolify application ${uuid} has not loaded ${location} (app-compose-not-loaded)`);
-      }
-      await sleep(pollMs);
+      if (now() >= until) throw notLoaded(uuid);
+      await sleep(Math.min(pollMs, Math.max(0, until - now())));
     }
   };
   return {

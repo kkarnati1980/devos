@@ -506,6 +506,36 @@ test("DEVOS-330 (note 18): a Compose still absent at the bound fails closed (app
   assert.equal(composePatches(s.fake).length, 0, "the re-run writes nothing either");
 });
 
+test("DEVOS-330 (note 18), Codex PR600-r1: the bound covers a slow read; an answer after it is dropped, never done", async () => {
+  const s = await setup();
+  const orig = s.cf.http.get.bind(s.cf.http);
+  let slow = 0;
+  // Production's app read answers a stored Compose, but only after 1.5 s: past the 200 ms bound given to the step.
+  s.cf.http.get = async (path) => {
+    const r = await orig(path);
+    const id = /^\/api\/v1\/applications\/([^/]+)$/.exec(path)?.[1];
+    if (id && s.fake.apps.get(id)?.environment_name === "production" && r.body?.docker_compose_raw) { slow++; await new Promise((res) => setTimeout(res, 1_500)); }
+    return r;
+  };
+  const started = Date.now();
+  const steps = [...s.steps().slice(0, 6), ...applicationSteps(s.cf, s.gh, s.store, P, { ...s.opts, composeLoadMs: 200, composePollMs: 50 })];
+  await assert.rejects(runProvision(P.id, steps, { store: s.store, authorize: allowAll }),
+    (e) => e instanceof StepError && e.step === "coolify/application_compose/production" && e.cause?.code === "app-compose-not-loaded");
+  assert.ok(slow >= 1, "the slow read was made");
+  assert.ok(Date.now() - started < 1_400, "the step ended at its bound, not when the slow read answered");
+  assert.notEqual((await s.store.getStep(P.id, "coolify/application_compose/production"))?.status, "done", "a late answer is never done");
+  assert.equal(composePatches(s.fake).length, 0);
+});
+
+test("DEVOS-330 (note 18), Codex PR600-r1: no sleep runs past the bound", async () => {
+  const s = await setup();
+  s.fake.state.composeNeverLoad = "production";
+  const c = fakeClock();
+  await assert.rejects(runProvision(P.id, withClock(s, c, { composeLoadMs: 5_000, composePollMs: 2_000 }), { store: s.store, authorize: allowAll }),
+    (e) => e instanceof StepError && e.cause?.code === "app-compose-not-loaded");
+  assert.deepEqual(c.sleeps, [2_000, 2_000, 1_000], "the last sleep is cut to what is left of the bound");
+});
+
 test("DEVOS-330 (note 18): a foreign marker or a hidden field seen while waiting ends the wait at once", async () => {
   const s = await setup();
   s.fake.state.composeNeverLoad = "preview";
