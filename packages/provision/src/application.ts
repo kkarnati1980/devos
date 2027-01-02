@@ -264,9 +264,24 @@ export function applicationComposeStep(cf: CoolifyClient, gh: GitHubClient, stor
     return r.body;
   };
   const ownedBody = (b: Record<string, unknown>): boolean => typeof b.description === "string" && hasOwnershipMarker(b.description, p.id);
-  /** Only a missing value or an empty string is absent; any other present value is Coolify's and is left alone. */
-  const absent = (b: Record<string, unknown>): boolean =>
-    Object.prototype.hasOwnProperty.call(b, "docker_compose_raw") && (b.docker_compose_raw === null || b.docker_compose_raw === undefined || b.docker_compose_raw === "");
+  /**
+   * Design note (16), Codex PR594-r3: one judge of the stored Compose, used by every read of this step (lookup, the
+   * runner's reconciliation after an uncertain PATCH, the read before the write and the read after it).
+   * `stored` (a non-empty string) is the only state that is done; `absent` (present and null or empty) is the only state
+   * that is written; a hidden field (no `read:sensitive`) or a value of another type is `unreadable` and fails the step in
+   * every read, so no read can confirm a write it cannot see.
+   */
+  const composeState = (b: Record<string, unknown>): "stored" | "absent" | "unreadable" => {
+    if (!Object.prototype.hasOwnProperty.call(b, "docker_compose_raw")) return "unreadable";
+    const v = b.docker_compose_raw;
+    if (v === null || v === undefined || v === "") return "absent";
+    return typeof v === "string" ? "stored" : "unreadable";
+  };
+  const unreadable = (uuid: string): ProviderError =>
+    new ProviderError("coolify", "bad-response", `coolify application ${uuid} does not show its stored Compose (app-compose-hidden: the token needs read:sensitive)`, 200);
+  const conflict = (uuid: string): StepError =>
+    new StepError(`coolify/application_compose/${env}`, "name_conflict", false, true,
+      `coolify application ${uuid} no longer carries this project's ownership marker`);
   return {
     key: `coolify/application_compose/${env}`,
     provider: "coolify",
@@ -280,7 +295,9 @@ export function applicationComposeStep(cf: CoolifyClient, gh: GitHubClient, stor
       const uuid = await appUuid();
       const b = await readApp(uuid);
       if (!ownedBody(b)) return { externalId: uuid, name, owned: false };
-      return absent(b) ? null : { externalId: uuid, name, owned: true };
+      const state = composeState(b);
+      if (state === "unreadable") throw unreadable(uuid);
+      return state === "absent" ? null : { externalId: uuid, name, owned: true };
     },
     create: async () => {
       const uuid = await appUuid();
@@ -299,11 +316,10 @@ export function applicationComposeStep(cf: CoolifyClient, gh: GitHubClient, stor
       // Coolify loaded meanwhile is kept (recorded, no write). Coolify's update has no conditional form, so the window
       // left is this one read-then-write pair (recorded as a limit in part 15).
       const now = await readApp(uuid);
-      if (!ownedBody(now)) {
-        throw new StepError(`coolify/application_compose/${env}`, "name_conflict", false, true,
-          `coolify application ${uuid} no longer carries this project's ownership marker`);
-      }
-      if (!absent(now)) return { externalId: uuid, name, owned: true };
+      if (!ownedBody(now)) throw conflict(uuid);
+      const before = composeState(now);
+      if (before === "unreadable") throw unreadable(uuid);
+      if (before === "stored") return { externalId: uuid, name, owned: true };
       // Codex PR594-r2 (medium 1): that read is an await too, so the lock is checked again right before the write.
       await store.assertLockHeld(p.id);
       await cf.http.write("PATCH", `/api/v1/applications/${uuid}`, { docker_compose_raw: bytes.toString("base64") });
@@ -311,11 +327,10 @@ export function applicationComposeStep(cf: CoolifyClient, gh: GitHubClient, stor
       // conflict, so the step is never journalled done and the app-secret steps never write to that application; and
       // only a stored, non-empty Compose counts as written (pre-review low: a body without the field is not proof).
       const after = await readApp(uuid);
-      if (!ownedBody(after)) {
-        throw new StepError(`coolify/application_compose/${env}`, "name_conflict", false, true,
-          `coolify application ${uuid} no longer carries this project's ownership marker`);
-      }
-      if (typeof after.docker_compose_raw !== "string" || after.docker_compose_raw === "") {
+      if (!ownedBody(after)) throw conflict(uuid);
+      const written = composeState(after);
+      if (written === "unreadable") throw unreadable(uuid);
+      if (written !== "stored") {
         throw new ProviderError("coolify", "bad-response", "coolify did not store the committed Compose after the update", 200);
       }
       return { externalId: uuid, name, owned: true };

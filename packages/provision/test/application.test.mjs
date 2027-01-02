@@ -505,12 +505,13 @@ test("DEVOS-330: a stored Compose emptied later is written on the next run of it
   assert.equal(composePatches(t.fake).length, 0, "a same-named application without our marker is never written");
 });
 
-test("DEVOS-330: a hidden field, or a stored Compose that is present but differs, is not overwritten", async () => {
+test("DEVOS-330: a hidden field fails the step unwritten (design note 16); a stored Compose that is present but differs is not overwritten", async () => {
   const s = await setup();
   s.fake.state.composeHidden = true;
-  const out = await runProvision(P.id, s.steps(), { store: s.store, authorize: allowAll });
-  assert.deepEqual(composeOut(out).map((x) => x[1]), ["adopted", "adopted"]);
-  assert.equal(composePatches(s.fake).length, 0, "without read:sensitive the field is missing: the probe reports app-compose-hidden");
+  await assert.rejects(runProvision(P.id, s.steps(), { store: s.store, authorize: allowAll }),
+    (e) => e instanceof StepError && e.step === "coolify/application_compose/preview" && e.code === "provider_error" && /app-compose-hidden/.test(String(e.cause?.message)));
+  assert.equal(composePatches(s.fake).length, 0, "without read:sensitive the field is missing: nothing is written");
+  assert.notEqual((await s.store.getStep(P.id, "coolify/application_compose/preview"))?.status, "done", "a read that cannot see the Compose is never done");
 
   const d = await setup();
   await runProvision(P.id, d.steps(), { store: d.store, authorize: allowAll });
@@ -613,4 +614,23 @@ test("DEVOS-330 (Codex PR594-r2 medium 2): a read after the write without our ma
   await assert.rejects(runProvision(P.id, d.steps(), { store: d.store, authorize: allowAll }),
     (e) => e instanceof StepError && e.step === "coolify/application_compose/preview" && e.code === "provider_error");
   assert.notEqual((await d.store.getStep(P.id, "coolify/application_compose/preview"))?.status, "done");
+});
+
+test("DEVOS-330 (Codex PR594-r3 medium): an uncertain update whose reconciliation read hides the field is never journalled done", async () => {
+  const s = await setup();
+  s.fake.state.composePatchStatus = 503;
+  s.fake.state.onAppGet = () => { if (composePatches(s.fake).length === 1) s.fake.state.composeHidden = true; };
+  await assert.rejects(runProvision(P.id, s.steps(), { store: s.store, authorize: allowAll }),
+    (e) => e instanceof StepError && e.step === "coolify/application_compose/preview" && e.code === "provider_error");
+  assert.equal(composePatches(s.fake).length, 1, "one write, and production is never reached");
+  assert.notEqual((await s.store.getStep(P.id, "coolify/application_compose/preview"))?.status, "done");
+  assert.equal((await s.store.getStep(P.id, "coolify/application_compose/production"))?.status, undefined);
+
+  // The same uncertain update with the field visible is confirmed by what Coolify stored.
+  const v = await setup();
+  v.fake.state.composePatchStatus = 503;
+  const out = await runProvision(P.id, v.steps(), { store: v.store, authorize: allowAll });
+  assert.equal((await v.store.getStep(P.id, "coolify/application_compose/preview"))?.status, "done");
+  assert.equal(appOf(v.fake, "preview").docker_compose_raw, committedText(v.fake, "preview"));
+  assert.ok(out.length > 0);
 });

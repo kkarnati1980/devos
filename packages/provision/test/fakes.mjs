@@ -234,6 +234,8 @@ export function fakeProviders() {
         if (typeof raw !== "string" || raw === "" || Buffer.from(raw, "base64").toString("base64") !== raw) return json(422, { message: "Validation failed.", errors: { docker_compose_raw: ["The docker compose raw should be base64 encoded."] } });
         if (!state.composeUpdateIgnored) a.docker_compose_raw = Buffer.from(raw, "base64").toString("utf8");
       }
+      // `composePatchStatus`: the update lands, but its answer is an error (e.g. 503), so the caller cannot tell.
+      if (state.composePatchStatus) return json(state.composePatchStatus, { message: "Service unavailable." });
       return json(200, { uuid: a.uuid });
     }
     if (method === "GET" && path === "/api/v1/applications") return json(200, [...apps.values()].map(({ uuid, name, description }) => ({ uuid, name, description })));
